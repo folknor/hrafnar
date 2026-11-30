@@ -10,9 +10,13 @@ output. Each entry says what to do if you relied on the old behaviour.
 - **Runs started from inside a session.** A session `hrafnar` launched can
   run `hrafnar` itself, and the outer `hrafnar` launches that run outside
   the session's sandbox: a codex `workspace-write` implementer can now
-  start its own codex sparring partner. A nested run must be codex, no
-  wider than its session, in the same project (`hrafnar man run`).
-  `hrafnar message` and `hrafnar interrupt` are refused inside a session.
+  start its own codex sparring partner, on its first turn and on every
+  turn `hrafnar message` continues. A nested run must be codex, no wider
+  than its session, in the same project, and sees only root-protected
+  directories on `PATH` (`hrafnar man run`). `hrafnar message` and
+  `hrafnar interrupt` are refused inside a session, and `hrafnar message`
+  refuses a session whose last turn's nested runs were not confirmed
+  finished (`hrafnar man message`).
 
 ### Changed
 

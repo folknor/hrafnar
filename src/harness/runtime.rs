@@ -102,6 +102,11 @@ pub struct HarnessRuntime {
     /// `invoke` settles before it returns: a nested run this invocation's
     /// harness asked for is recorded before the invocation's own handoff.
     pub settlements: std::sync::Arc<std::sync::Mutex<Vec<crate::broker::Settlement>>>,
+    /// Harness environment overrides a brokered launch's host plan sets
+    /// (`crate::broker::host`): `None` removes the variable.
+    pub host_env: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>,
+    /// The `git` this invocation's `git_watch` runs.
+    pub git: crate::git_watch::Git,
 }
 
 impl HarnessRuntime {
@@ -162,6 +167,8 @@ impl HarnessRuntime {
             delegation: None,
             depth: 0,
             settlements: std::sync::Arc::default(),
+            host_env: Vec::new(),
+            git: crate::git_watch::Git::default(),
         }
     }
 }

@@ -32,8 +32,11 @@ fn parent_pid() -> u32 {
 fn start(exec: Executor, depth: u32) -> (Broker, Lifecycle, Admission, Settlement) {
     let root = Lifecycle::default();
     let broker = Broker::start(&scratch(), &root, exec).expect("broker");
-    let delegation = Arc::new(Delegation::Unsandboxed {
+    let delegation = Arc::new(Delegation {
+        ceiling: crate::broker::policy::Ceiling::Unsandboxed,
         workspace: PathBuf::from("/project"),
+        tmpdir: None,
+        host_view: Vec::new(),
     });
     let (admission, settlement) = broker
         .handle()

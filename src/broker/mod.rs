@@ -21,6 +21,7 @@
 
 pub mod client;
 pub mod fence;
+pub mod host;
 pub mod peer;
 pub mod policy;
 pub mod server;

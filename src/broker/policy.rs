@@ -14,8 +14,8 @@
 //! - Only a delegation that is fully representable is issued. A codex run
 //!   qualifies when its sandbox is `read-only` or `workspace-write` and its
 //!   raw `config` keys are all on `CONFIG_ALLOWED`; claude and maki run with
-//!   no sandbox from hrafnar, so their delegation is unsandboxed. Grok and
-//!   every other codex level get none: their policy has no ceiling here.
+//!   no sandbox from hrafnar, so their ceiling is unsandboxed. Grok and every
+//!   other codex level get none: their policy has no ceiling here.
 //! - Children are codex, at a level no higher than the caller's, in the
 //!   caller's project, with no profile env (it reaches the codex process
 //!   itself, host-side) and only allowlisted raw config.
@@ -24,8 +24,12 @@
 //!   writable root of the caller. Every component of what remains is then
 //!   outside the caller's write view, so the caller cannot change what a root
 //!   names between this check and codex resolving it.
-//! - The codex installation the broker launches lies outside the caller's
-//!   write view, checked as a unit with its package root.
+//!
+//! Two views are kept apart. The caller's write view bounds the child's
+//! sandbox. The host view, the union of the write views of every run above
+//! the child, bounds what is trusted host-side (`broker::host`): a grandchild
+//! must not trust a directory its grandparent can write just because its
+//! parent dropped the grant.
 
 use std::path::{Path, PathBuf};
 
@@ -69,18 +73,26 @@ impl Level {
     }
 }
 
-/// A run's authority as a broker caller.
+/// What a caller's sandbox allows, and so what its children may get.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Delegation {
+pub enum Ceiling {
     /// claude or maki: hrafnar enforces no sandbox on it, so its children
     /// are bounded only by the child rules.
-    Unsandboxed { workspace: PathBuf },
+    Unsandboxed,
     /// codex at a representable level, with the effective roots it got.
-    Codex {
-        level: Level,
-        roots: Vec<String>,
-        workspace: PathBuf,
-    },
+    Codex { level: Level, roots: Vec<String> },
+}
+
+/// A run's authority as a broker caller.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Delegation {
+    pub ceiling: Ceiling,
+    pub workspace: PathBuf,
+    /// The `TMPDIR` the run's harness got: codex's implicit temp root, and
+    /// the one a child gets, so their implicit roots are the same.
+    pub tmpdir: Option<PathBuf>,
+    /// Everything a run at or above this one can write.
+    pub host_view: Vec<PathBuf>,
 }
 
 /// The facts of one launch the policy reads.
@@ -90,6 +102,7 @@ pub struct LaunchFacts<'a> {
     pub workspace: &'a Path,
     pub config: &'a [String],
     pub env_keys: &'a [String],
+    pub tmpdir: Option<&'a Path>,
 }
 
 fn config_key(entry: &str) -> &str {
@@ -111,13 +124,29 @@ fn config_allowed(config: &[String]) -> Result<(), String> {
     }
 }
 
+/// A codex run's write view: its roots, its workspace, and the implicit
+/// temp roots.
+fn codex_view(roots: &[String], workspace: &Path, tmpdir: Option<&Path>) -> Vec<PathBuf> {
+    let mut view: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
+    view.push(workspace.to_path_buf());
+    view.push(PathBuf::from("/tmp"));
+    if let Some(tmp) = tmpdir {
+        view.push(tmp.to_path_buf());
+    }
+    view
+}
+
 impl Delegation {
-    /// The delegation a run carries, or why it gets none.
-    pub fn for_run(facts: &LaunchFacts) -> Result<Self, String> {
+    /// The delegation a run carries, or why it gets none. `above` is the
+    /// host view of the run that brokered this one, empty for a run the
+    /// operator launched.
+    pub fn for_run(facts: &LaunchFacts, above: &[PathBuf]) -> Result<Self, String> {
         let workspace = facts.workspace.to_path_buf();
-        match facts.permissions.harness() {
-            Harness::Claude | Harness::Maki => Ok(Self::Unsandboxed { workspace }),
-            Harness::Grok => Err("grok runs cannot launch nested runs".into()),
+        let tmpdir = facts.tmpdir.map(Path::to_path_buf);
+        let mut host_view = above.to_vec();
+        let ceiling = match facts.permissions.harness() {
+            Harness::Claude | Harness::Maki => Ceiling::Unsandboxed,
+            Harness::Grok => return Err("grok runs cannot launch nested runs".into()),
             Harness::Codex => {
                 let Some(level) = Level::of(facts.permissions) else {
                     return Err(format!(
@@ -126,39 +155,23 @@ impl Delegation {
                     ));
                 };
                 config_allowed(facts.config)?;
-                Ok(Self::Codex {
+                for path in codex_view(facts.roots, &workspace, facts.tmpdir) {
+                    if !host_view.contains(&path) {
+                        host_view.push(path);
+                    }
+                }
+                Ceiling::Codex {
                     level,
                     roots: facts.roots.to_vec(),
-                    workspace,
-                })
-            }
-        }
-    }
-
-    pub fn workspace(&self) -> &Path {
-        match self {
-            Self::Unsandboxed { workspace } | Self::Codex { workspace, .. } => workspace,
-        }
-    }
-
-    /// Everything the caller can write: its roots, its workspace, and codex's
-    /// implicit temp roots. Empty for an unsandboxed caller, which the checks
-    /// below treat as unbounded rather than as writing nothing.
-    fn write_view(&self, tmpdir: Option<&Path>) -> Vec<PathBuf> {
-        match self {
-            Self::Unsandboxed { .. } => Vec::new(),
-            Self::Codex {
-                roots, workspace, ..
-            } => {
-                let mut view: Vec<PathBuf> = roots.iter().map(PathBuf::from).collect();
-                view.push(workspace.clone());
-                view.push(PathBuf::from("/tmp"));
-                if let Some(tmp) = tmpdir {
-                    view.push(tmp.to_path_buf());
                 }
-                view
             }
-        }
+        };
+        Ok(Self {
+            ceiling,
+            workspace,
+            tmpdir,
+            host_view,
+        })
     }
 
     /// The roots a child may keep: entries of the caller's list, outside the
@@ -166,10 +179,7 @@ impl Delegation {
     /// dropped, never refused: a workspace-write child always derives the
     /// project's `.git`, which this drops.
     pub fn clamp_roots(&self, child: &[String]) -> (Vec<String>, Vec<String>) {
-        let Self::Codex {
-            roots, workspace, ..
-        } = self
-        else {
+        let Ceiling::Codex { roots, .. } = &self.ceiling else {
             return (child.to_vec(), Vec::new());
         };
         let nested = |p: &Path| {
@@ -180,17 +190,12 @@ impl Delegation {
         };
         child.iter().cloned().partition(|path| {
             let p = Path::new(path.as_str());
-            roots.contains(path) && !p.starts_with(workspace) && !nested(p)
+            roots.contains(path) && !p.starts_with(&self.workspace) && !nested(p)
         })
     }
 
     /// Admit a child whose roots were already clamped, or say why not.
-    pub fn admit(
-        &self,
-        child: &LaunchFacts,
-        program: Option<&Path>,
-        tmpdir: Option<&Path>,
-    ) -> Result<(), String> {
+    pub fn admit(&self, child: &LaunchFacts) -> Result<(), String> {
         if child.permissions.harness() != Harness::Codex {
             return Err(format!(
                 "a nested run must be codex, whose sandbox hrafnar enforces (asked for {})",
@@ -203,7 +208,7 @@ impl Delegation {
                 child.permissions.recorded_level().unwrap_or("unknown")
             ));
         };
-        if child.workspace != self.workspace() {
+        if child.workspace != self.workspace {
             return Err("a nested run must be in its caller's project".into());
         }
         config_allowed(child.config)?;
@@ -214,11 +219,22 @@ impl Delegation {
                 child.env_keys.join(", ")
             ));
         }
-        let Self::Codex {
+        // The project's own components must be immutable to every run
+        // above, or one could change what the child's workspace names.
+        if let Some(root) = self
+            .host_view
+            .iter()
+            .find(|v| **v != self.workspace && self.workspace.starts_with(v))
+        {
+            return Err(format!(
+                "the project lies inside {}, which a run above it can write",
+                root.display()
+            ));
+        }
+        let Ceiling::Codex {
             level: ceiling,
             roots,
-            workspace,
-        } = self
+        } = &self.ceiling
         else {
             return Ok(());
         };
@@ -234,44 +250,8 @@ impl Delegation {
                 "a nested run may not be granted {extra}, which its caller lacks"
             ));
         }
-        let view = self.write_view(tmpdir);
-        // The project's own components must be immutable to the caller, or
-        // it could change what the child's workspace names.
-        if let Some(root) = view
-            .iter()
-            .find(|v| *v != workspace && workspace.starts_with(v))
-        {
-            return Err(format!(
-                "the project lies inside {}, which its caller can write",
-                root.display()
-            ));
-        }
-        if let Some(program) = program {
-            let unit = package_root(program);
-            if let Some(root) = view
-                .iter()
-                .find(|v| unit.starts_with(v) || v.starts_with(&unit))
-            {
-                return Err(format!(
-                    "the codex installation at {} overlaps {}, which its caller can write",
-                    unit.display(),
-                    root.display()
-                ));
-            }
-        }
         Ok(())
     }
-}
-
-/// The directory that holds everything an executable loads with it: the
-/// nearest ancestor carrying a `package.json` (an npm install), else the
-/// executable's own directory.
-fn package_root(program: &Path) -> PathBuf {
-    let dir = program.parent().unwrap_or(program);
-    dir.ancestors()
-        .find(|a| a.join("package.json").is_file())
-        .unwrap_or(dir)
-        .to_path_buf()
 }
 
 #[cfg(test)]

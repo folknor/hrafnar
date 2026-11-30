@@ -149,7 +149,8 @@ you can inspect it with `hrafnar sessions ID` or continue it with
 ## Starting a run from inside a session
 
 A session `hrafnar` launched can start runs of its own, such as a
-sparring partner. Inside such a session, `hrafnar` doesn't launch the
+sparring partner, on its first turn and on every turn `hrafnar message`
+continues. Inside such a session, `hrafnar` doesn't launch the
 harness itself. The `hrafnar` that launched the session does, outside the
 session's sandbox, and the result is printed back as if the run were local.
 The nested run is recorded like any other, so you can inspect it with
@@ -170,6 +171,12 @@ A nested run can do no more than the session that asked for it:
   `model_verbosity`.
 - Profiles are read as they were when the session's run started. Edits to
   `.hrafnar.toml` since then don't reach a nested run.
+- Its `PATH` keeps only system directories that only root can change, so
+  tools installed under your home directory, such as `cargo` or `brokkr`,
+  aren't available to it.
+- It runs codex's native binary directly. A codex installation that a
+  session above it can write is refused, as is one that isn't a static
+  binary or the npm package.
 
 Which sessions can start nested runs:
 
@@ -183,10 +190,13 @@ once under one top-level run. A request past either limit is refused at
 once, not queued.
 
 Inside a session, `hrafnar message` and `hrafnar interrupt` are refused.
-When the session's run ends, its nested runs end their turns and are
-recorded before it reports. A nested `hrafnar` that is killed ends its
-run's turn the same way. A refused request launches nothing and exits 1
-with the reason.
+When a session's turn ends, its nested runs end their turns and are
+recorded before the turn is. One that doesn't end within about a minute
+and a half is torn down, and if that can't be confirmed, the turn exits 3
+and `hrafnar message` refuses the session until it is (see
+`hrafnar man message`). A nested `hrafnar` that is killed ends its run's
+turn the same way. A refused request launches nothing and exits 1 with
+the reason.
 
 ## Long runs
 

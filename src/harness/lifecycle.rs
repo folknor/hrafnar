@@ -537,7 +537,12 @@ impl Run {
         };
         let mut contained = crate::contained::spawn(
             &runtime.lifecycle,
-            spec.launch_spec(broker_env(runtime))?,
+            spec.launch_spec(
+                broker_env(runtime)
+                    .into_iter()
+                    .chain(runtime.host_env.iter().cloned())
+                    .collect(),
+            )?,
             stdin_cfg,
             &runtime.teardown,
             &label(harness, lease.session().as_deref()),

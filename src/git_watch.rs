@@ -238,10 +238,36 @@ pub struct Snapshot {
     gaps: Vec<String>,
 }
 
+/// The `git` this module runs. By default whatever `git` the process `PATH`
+/// finds. A brokered run's invocation pins it (`broker::host`): the session
+/// that asked for the run may be able to write a directory on that `PATH`,
+/// and this `git` runs host-side.
+#[derive(Clone, Debug)]
+pub struct Git {
+    pub program: std::ffi::OsString,
+    /// Replaces `PATH` for the child, so nothing git itself looks up comes
+    /// from a directory the session can write either.
+    pub path: Option<std::ffi::OsString>,
+}
+
+impl Default for Git {
+    fn default() -> Self {
+        Self {
+            program: "git".into(),
+            path: None,
+        }
+    }
+}
+
 impl Snapshot {
     /// Capture the metadata git may execute from, for the repository holding
     /// `root`. Empty outside a repository.
     pub fn take(root: &Path) -> Self {
+        Self::take_with(root, &Git::default())
+    }
+
+    /// `take`, running `git` as `git` says.
+    pub fn take_with(root: &Path, git: &Git) -> Self {
         let layout = locate(root);
         let mut snap = Self {
             root: root.to_path_buf(),
@@ -323,7 +349,7 @@ impl Snapshot {
                     continue;
                 }
             };
-            let entries = match path_entries(&bytes) {
+            let entries = match path_entries(&bytes, git) {
                 Ok(entries) => entries,
                 Err(e) => {
                     snap.gaps.push(format!(
@@ -494,8 +520,12 @@ const GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
 /// did not read through its own size limit. The input is written from its own
 /// thread while the output is drained here: `git config --list` prints while
 /// it parses, so writing everything first deadlocks once both pipes fill.
-fn path_entries(bytes: &[u8]) -> Result<Vec<PathEntry>, String> {
-    let mut child = Command::new("git")
+fn path_entries(bytes: &[u8], git: &Git) -> Result<Vec<PathEntry>, String> {
+    let mut command = Command::new(&git.program);
+    if let Some(path) = &git.path {
+        command.env("PATH", path);
+    }
+    let mut child = command
         .args([
             "--no-pager",
             "config",
@@ -918,7 +948,7 @@ mod tests {
         while config.len() < 900 * 1024 {
             config.push_str("\tkey = some value that fills the pipe buffers\n");
         }
-        let entries = path_entries(config.as_bytes()).expect("parsed");
+        let entries = path_entries(config.as_bytes(), &Git::default()).expect("parsed");
         assert_eq!(entries, vec![PathEntry::Include(b"x.cfg".to_vec())]);
     }
 
