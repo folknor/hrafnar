@@ -266,6 +266,9 @@ rollout_started
 fn fast_runtime(scratch: &Scratch) -> HarnessRuntime {
     HarnessRuntime {
         claude_token: None,
+        broker: None,
+        delegation: None,
+        depth: 0,
         run_id: hrafnar::sessions::handoff::RunId::default(),
         reservation: None,
         predecessor: None,

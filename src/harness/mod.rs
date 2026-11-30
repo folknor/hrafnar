@@ -311,6 +311,8 @@ pub async fn invoke(
                 .map(prepare::Prepared::Grok),
         },
     };
+    let (setup, runtime_with_delegation) = delegate(&launch, &mut plan, setup, runtime);
+    let runtime = &runtime_with_delegation;
     let derives = plan.derives();
     let resumes_profile = plan.uses_recorded_roots();
     let root_paths = &plan.paths;
@@ -343,7 +345,7 @@ pub async fn invoke(
     // therefore a policy warning, not a correctness diagnostic - but silence
     // here is what let 40 consecutive runs record no roots unnoticed while every
     // build inside them died at a lock outside the sandbox.
-    if derives && plan.lacks_build_roots() {
+    if derives && setup.is_ok() && plan.lacks_build_roots() {
         eprintln!(
             "warning: workspace-write run with no writable roots outside the \
              workspace - a build needing one (the build lock, the cargo home, \
@@ -436,6 +438,71 @@ pub async fn invoke(
         prepared.record(&mut result);
     }
     result
+}
+
+/// Apply the broker's policy to a prepared launch (see `crate::broker::policy`).
+///
+/// A brokered run's grants are clamped to its caller's and the run admitted
+/// against it here, after preparation has settled the plan and before
+/// anything launches: the plan is what the run will actually get, whatever
+/// config said. A refusal fails the launch like a failed preparation.
+///
+/// Every run also gets its own delegation from the plan, for its harness's
+/// nested calls; the runtime returned carries it to `Run::spawn`.
+fn delegate(
+    launch: &LaunchSpec,
+    plan: &mut permissions::PermissionPlan,
+    setup: Result<prepare::Prepared>,
+    runtime: &HarnessRuntime,
+) -> (Result<prepare::Prepared>, HarnessRuntime) {
+    use crate::broker::policy::{Delegation, LaunchFacts};
+    let harness = launch.harness;
+    let env_keys = launch.settings.env_keys();
+    let setup = match (setup, &launch.settings.ceiling) {
+        (Ok(state), Some(ceiling)) => {
+            let (kept, dropped) = ceiling.clamp_roots(&plan.paths);
+            plan.granted.retain(|g| kept.contains(&g.path));
+            plan.paths = kept;
+            let program = which::which(&runtime.commands.get(harness).program)
+                .ok()
+                .and_then(|p| std::fs::canonicalize(p).ok());
+            let tmpdir = std::env::var_os("TMPDIR").map(std::path::PathBuf::from);
+            let facts = LaunchFacts {
+                permissions: &plan.permissions,
+                roots: &plan.paths,
+                workspace: &launch.root,
+                config: &launch.settings.config,
+                env_keys: &env_keys,
+            };
+            match ceiling.admit(&facts, program.as_deref(), tmpdir.as_deref()) {
+                Ok(()) => {
+                    // Only for a run that will launch: a refused one gets the
+                    // refusal and nothing about grants it never had.
+                    for path in &dropped {
+                        eprintln!(
+                            "note: {harness}: nested run not granted {path}: its caller \
+                             lacks it, or could change what it names"
+                        );
+                    }
+                    Ok(state)
+                }
+                Err(why) => Err(anyhow::anyhow!("nested run refused: {why}")),
+            }
+        }
+        (setup, _) => setup,
+    };
+    let mut runtime = runtime.clone();
+    runtime.delegation = Some(
+        Delegation::for_run(&LaunchFacts {
+            permissions: &plan.permissions,
+            roots: &plan.paths,
+            workspace: &launch.root,
+            config: &launch.settings.config,
+            env_keys: &env_keys,
+        })
+        .map(std::sync::Arc::new),
+    );
+    (setup, runtime)
 }
 
 /// Warn about git metadata a run changed. Advisory: names paths and the kind

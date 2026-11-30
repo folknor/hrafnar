@@ -10,6 +10,7 @@ use crate::{
     prompt,
 };
 
+mod brokered;
 mod history;
 mod launch;
 mod message;
@@ -72,12 +73,67 @@ fn resolve_archetype_arg(flag: Option<&str>, legacy: Option<&str>) -> Result<Opt
     }
 }
 
+/// A `hrafnar` started inside a session hrafnar launched, which may not
+/// launch a harness itself (`crate::broker` says why). A fresh run goes to
+/// the broker; `None` means this command needs no broker and runs here.
+fn nested(cli: &Cli) -> Result<Option<CommandExit>> {
+    use crate::broker::client::{ENV, ENV_REFUSED};
+    let path = std::env::var_os(ENV).filter(|p| !p.is_empty());
+    let refused = std::env::var(ENV_REFUSED).ok().filter(|r| !r.is_empty());
+    if path.is_none() && refused.is_none() {
+        return Ok(None);
+    }
+    match &cli.command {
+        None if cli.session.is_none() => {}
+        None
+        | Some(
+            cli::Command::Message { .. }
+            | cli::Command::Resume { .. }
+            | cli::Command::Interrupt { .. },
+        ) => bail!(
+            "`hrafnar message` and `hrafnar interrupt` are not available inside a session \
+             hrafnar launched; start a fresh run instead"
+        ),
+        Some(_) => return Ok(None),
+    }
+    if cli.dry_run {
+        return Ok(None);
+    }
+    let Some(path) = path else {
+        bail!(
+            "this session cannot launch nested runs: {}",
+            refused.unwrap_or_default()
+        );
+    };
+    if cli.project.is_some() {
+        bail!("-C does not apply to a nested run, which runs in its caller's project");
+    }
+    let archetype =
+        resolve_archetype_arg(cli.archetype.as_deref(), cli.legacy_archetype.as_deref())?;
+    let prompt = input::read_stdin()?;
+    let hello = crate::broker::wire::Hello {
+        op: crate::broker::wire::Op::Launch,
+        profile: cli.profile.clone(),
+        harness: cli.harness.map(|h| h.as_str().to_string()),
+        archetype,
+        prompt_bytes: prompt.len(),
+    };
+    let code = crate::broker::client::run(std::path::Path::new(&path), hello, &prompt)?;
+    Ok(Some(CommandExit::from_code(code)))
+}
+
 pub async fn run() -> Result<CommandExit> {
     // Total wall clock, started before anything else runs. This deliberately
     // includes the stdin read and the global-lock wait: it is what the operator
     // waited, not just what the harnesses spent.
     let started = std::time::Instant::now();
     let cli = Cli::parse_checked();
+    // Inside a session hrafnar launched: launches go through the hrafnar
+    // that launched it (`crate::broker`). Before the signal supervisor, so a
+    // killed client just dies and the broker stops what it asked for.
+    if let Some(exit) = nested(&cli)? {
+        return Ok(exit);
+    }
     if !matches!(cli.command, Some(cli::Command::Man { .. })) {
         // Resolve once before any command work; no filesystem effects.
         let _ = crate::data::DataDir::process();
@@ -277,16 +333,32 @@ pub async fn run() -> Result<CommandExit> {
     let scope = crate::data::LogScope::new(audit_id, cfg.audit.private);
     let data = crate::data::DataDir::process().clone();
 
+    // From here the config is the run's snapshot, which brokered runs also
+    // resolve against: the session may edit `.hrafnar.toml`, and a nested run
+    // must not see its edits (the policy, not the config, bounds it).
+    let cfg = std::sync::Arc::new(cfg);
+    let broker = brokered::start(
+        brokered::Ctx {
+            cfg: std::sync::Arc::clone(&cfg),
+            project_root: project_root.clone(),
+            data: data.clone(),
+            scope: scope.clone(),
+            broker: std::sync::OnceLock::new(),
+        },
+        &lifecycle,
+    );
+
     // Codex run settings from project config: today just the stall timeout,
     // which is tunable (and disableable) because it rests on an empirical codex
     // property rather than a documented contract.
-    let harness_runtime = harness::HarnessRuntime::from_config(
+    let mut harness_runtime = harness::HarnessRuntime::from_config(
         lifecycle.clone(),
         cfg.stall_timeout(),
         cfg.claude_token_command.as_deref(),
         data.clone(),
         &scope,
     );
+    harness_runtime.broker = broker.as_ref().map(crate::broker::Broker::handle);
 
     let settings = harness::RunSettings::from_profile(prov_name, Some(&definition));
     let ctx = std::sync::Arc::new(RecordCtx {
@@ -357,6 +429,12 @@ pub async fn run() -> Result<CommandExit> {
         }
     };
 
+    // Before the verdict: brokered runs settle, and are recorded, first. The
+    // outer session is gone, so its nested callers are too, and each of their
+    // runs is already ending its turn; this closes admission and waits.
+    if let Some(broker) = broker {
+        broker.shutdown().await;
+    }
     harness::print_result(&result);
     let left_running = print_left_running(&lifecycle);
 

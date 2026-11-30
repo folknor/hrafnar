@@ -24,6 +24,9 @@ pub struct RunSettings {
     /// Claude only: a token from `claude_token_command`, passed to the child
     /// as `CLAUDE_CODE_OAUTH_TOKEN`. Its presence is recorded; never its value.
     pub(super) claude_token: Option<super::claude_token::ClaudeToken>,
+    /// Set on a brokered run: its caller's delegation, which `invoke`
+    /// clamps this run's grants to and admits it against before launching.
+    pub(super) ceiling: Option<std::sync::Arc<crate::broker::policy::Delegation>>,
 }
 
 impl RunSettings {
@@ -48,6 +51,7 @@ impl RunSettings {
                 table: d.table.clone(),
             }),
             claude_token: None,
+            ceiling: None,
         }
     }
 
@@ -72,11 +76,21 @@ impl RunSettings {
             config: Vec::new(),
             origin: None,
             claude_token: None,
+            ceiling: None,
         }
     }
 
     pub fn origin(&self) -> Option<&ProfileOrigin> {
         self.origin.as_ref()
+    }
+
+    /// Launch as a brokered run under `caller`'s delegation.
+    pub fn with_ceiling(
+        mut self,
+        caller: std::sync::Arc<crate::broker::policy::Delegation>,
+    ) -> Self {
+        self.ceiling = Some(caller);
+        self
     }
 
     /// Launch claude with this token in place of its own login.

@@ -91,7 +91,13 @@ impl ProcessSpec {
         }
     }
 
-    fn launch_spec(&self) -> std::io::Result<crate::keeper::Launch> {
+    /// `broker` is applied last and is not part of `env`, so the incident
+    /// bundle never replays a socket path that only meant something to this
+    /// process.
+    fn launch_spec(
+        &self,
+        broker: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>,
+    ) -> std::io::Result<crate::keeper::Launch> {
         crate::keeper::Launch::new(
             std::ffi::OsStr::new(&self.program),
             self.args.iter().map(std::ffi::OsString::from),
@@ -100,10 +106,24 @@ impl ProcessSpec {
                 self.env
                     .iter()
                     .map(|(k, v)| (k.into(), Some(v.into())))
+                    .chain(broker)
                     .collect(),
             ),
         )
     }
+}
+
+/// The broker variables a run's harness gets: the socket path when the run
+/// may call the broker, the reason when it may not, and neither value
+/// inherited from whatever launched this hrafnar.
+fn broker_env(runtime: &HarnessRuntime) -> Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> {
+    use crate::broker::client::{ENV, ENV_REFUSED};
+    let (path, refused) = match (&runtime.broker, &runtime.delegation) {
+        (Some(broker), Some(Ok(_))) => (Some(broker.path().as_os_str().to_owned()), None),
+        (Some(_), Some(Err(why))) => (None, Some(why.into())),
+        _ => (None, None),
+    };
+    vec![(ENV.into(), path), (ENV_REFUSED.into(), refused)]
 }
 
 /// The in-flight marker state behind a `Lease`.
@@ -419,6 +439,10 @@ pub struct Pipes {
 pub struct Run {
     harness: Harness,
     contained: Option<crate::contained::Contained>,
+    /// This run's registration with the broker. Dropped the moment the
+    /// harness exits, before the keeper is reaped: an ended run admits no
+    /// nested launch, and its pid can never match after reuse.
+    admission: Option<crate::broker::Admission>,
     lease: Lease,
     owner: Option<LeaseOwner>,
     stdin: Option<(tokio::process::ChildStdin, Vec<u8>)>,
@@ -513,7 +537,7 @@ impl Run {
         };
         let mut contained = crate::contained::spawn(
             &runtime.lifecycle,
-            spec.launch_spec()?,
+            spec.launch_spec(broker_env(runtime))?,
             stdin_cfg,
             &runtime.teardown,
             &label(harness, lease.session().as_deref()),
@@ -522,6 +546,18 @@ impl Run {
         // Before `go`, so a marker whose owner dies mid-run says who is
         // cleaning up.
         lease.record_keeper(contained.pid());
+        // Also before `go`: nothing the harness starts can call the broker
+        // before its run is known there.
+        let admission = match (&runtime.broker, &runtime.delegation) {
+            (Some(broker), Some(Ok(delegation))) => Some(broker.register(
+                contained.pid(),
+                crate::broker::Caller {
+                    delegation: Arc::clone(delegation),
+                    depth: runtime.depth,
+                },
+            )),
+            _ => None,
+        };
         let stdin = match &spec.stdin {
             Stdin::Pipe(bytes) => Some((
                 contained
@@ -546,6 +582,7 @@ impl Run {
         let run = Run {
             harness,
             contained: Some(contained),
+            admission,
             lease,
             owner,
             stdin,
@@ -609,6 +646,7 @@ impl Run {
         let Run {
             harness,
             contained,
+            admission,
             lease,
             stop,
             stopped_by_signal,
@@ -638,6 +676,9 @@ impl Run {
                 }
             }
         }
+        // The harness is gone: its run admits no nested launch from here on,
+        // and the entry goes before phase 2 reaps the keeper.
+        *admission = None;
         // Phase 2: the keeper's teardown. The session still reads as in
         // flight until nothing of the run is left, and a stop arriving now
         // still counts.

@@ -5,6 +5,15 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+### Added
+
+- **Runs started from inside a session.** A session `hrafnar` launched can
+  run `hrafnar` itself, and the outer `hrafnar` launches that run outside
+  the session's sandbox: a codex `workspace-write` implementer can now
+  start its own codex sparring partner. A nested run must be codex, no
+  wider than its session, in the same project (`hrafnar man run`).
+  `hrafnar message` and `hrafnar interrupt` are refused inside a session.
+
 ### Changed
 
 - **A writable root overlapping `hrafnar`'s data directory is refused.**

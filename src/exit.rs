@@ -36,6 +36,19 @@ impl CommandExit {
         }
     }
 
+    /// The status a code stands for, for a nested `hrafnar` ending with the
+    /// status of the run the broker made for it. A code this type never
+    /// produces reads as `Failed`.
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::Success,
+            2 => Self::Usage,
+            3 => Self::LeftRunning,
+            129..=255 => Self::Signalled(code - 128),
+            _ => Self::Failed,
+        }
+    }
+
     /// The status of a finished run or message. Leftovers win: a failed run is
     /// retried or resumed, but with its processes possibly still changing the
     /// tree, the first thing to do is check them, whatever the answers were.
@@ -67,6 +80,21 @@ mod tests {
         assert_eq!(CommandExit::of_runs(true, false).code(), 1);
         assert_eq!(CommandExit::of_runs(false, true).code(), 3);
         assert_eq!(CommandExit::of_runs(true, true).code(), 3);
+    }
+
+    #[test]
+    fn a_relayed_code_maps_back_to_its_status() {
+        for exit in [
+            CommandExit::Success,
+            CommandExit::Failed,
+            CommandExit::Usage,
+            CommandExit::LeftRunning,
+            CommandExit::Signalled(libc::SIGTERM),
+        ] {
+            assert_eq!(CommandExit::from_code(exit.code()), exit);
+        }
+        assert_eq!(CommandExit::from_code(77), CommandExit::Failed);
+        assert_eq!(CommandExit::from_code(-1), CommandExit::Failed);
     }
 
     #[test]
