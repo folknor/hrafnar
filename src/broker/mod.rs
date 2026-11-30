@@ -10,6 +10,7 @@
 //! broker its request and the broker runs it.
 //!
 //! `peer` establishes who sent each packet and which run that sender belongs
-//! to; policy and execution build on it.
+//! to; `policy` decides what that run may have launched for it.
 
 pub mod peer;
+pub mod policy;
