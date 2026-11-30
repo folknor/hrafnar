@@ -1,186 +1,141 @@
-//! Brokered runs: a nested `hrafnar` inside a session asks the outer one to
-//! launch for it (`crate::broker`), and this is what the outer runs.
+//! Relayed commands: a nested `hrafnar` inside a session hands its command
+//! to the outer one (`crate::broker`), and this runs it.
 //!
-//! It is `app::run`'s fresh launch against the config the outer run loaded,
-//! with three differences. Nothing writes `.hrafnar.toml`: the audit id is
-//! the outer's. The run is clamped to its caller's delegation, which
-//! `harness::invoke` enforces on the plan it launches with. And the result is
-//! rendered for the client instead of printed here.
+//! The command runs as an ordinary `hrafnar` process outside the sandbox,
+//! with the arguments, working directory and stdin the nested call had, and
+//! this process's environment. That is the whole point: a nested call does
+//! exactly what the same call does typed by hand. The relayed `hrafnar`
+//! serves a broker of its own, so what it launches can nest further.
+//!
+//! Stopping a relayed command goes through the same signals an operator
+//! would use: SIGINT ends its turns and records them, a second signal tears
+//! its runs down, and SIGKILL is the last resort.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::broker::wire::{Reply, Request};
 use crate::broker::{self, Caller, Executor};
-use crate::config::{self, HrafnarConfig};
-use crate::exit::CommandExit;
 use crate::supervisor::Lifecycle;
-use crate::{harness, prompt};
 
-use super::launch::{Launch, RecordCtx, run_launch};
-use super::{format_runtime, run_failed};
-
-/// What the outer run fixed before launching, shared by every request.
-pub(super) struct Ctx {
-    pub(super) cfg: Arc<HrafnarConfig>,
-    pub(super) project_root: std::path::PathBuf,
-    pub(super) data: crate::data::DataDir,
-    pub(super) scope: crate::data::LogScope,
-    /// The broker's own handle, so a brokered run can serve nested runs in
-    /// turn. Set once the listener exists.
-    pub(super) broker: OnceLock<broker::Handle>,
-}
+/// How long a relayed command gets after each signal before the next.
+const SIGNAL_GRACE: Duration = Duration::from_secs(30);
 
 /// Start the broker for a run, or say why not and run without one: a run
-/// works without it, only its nested launches do not.
-pub(super) fn start(ctx: Ctx, lifecycle: &Lifecycle) -> Option<broker::Broker> {
-    let ctx = Arc::new(ctx);
-    let dir = ctx.data.root()?.join("broker");
-    let exec: Executor = {
-        let ctx = Arc::clone(&ctx);
-        Arc::new(move |request, caller, scope| {
-            let ctx = Arc::clone(&ctx);
-            Box::pin(async move { launch(&ctx, request, &caller, scope).await })
-        })
-    };
+/// works without it, only nested calls inside it do not.
+pub(super) fn start(data: &crate::data::DataDir, lifecycle: &Lifecycle) -> Option<broker::Broker> {
+    let dir = data.root()?.join("broker");
+    let exec: Executor = Arc::new(|request, caller, scope| {
+        Box::pin(async move { relay(request, &caller, scope).await })
+    });
     match broker::Broker::start(&dir, lifecycle, exec) {
-        Ok(broker) => {
-            let _ = ctx.broker.set(broker.handle());
-            Some(broker)
-        }
+        Ok(broker) => Some(broker),
         Err(e) => {
-            eprintln!("warning: nested runs unavailable for this run: {e}");
+            eprintln!("warning: nested hrafnar calls unavailable for this run: {e}");
             None
         }
     }
 }
 
-/// The host launch lock, or `None` once `scope` is stopped.
-async fn take_lock(scope: &Lifecycle) -> anyhow::Result<Option<std::fs::File>> {
-    let file = crate::lock::open_lock_file(&std::env::temp_dir().join("hrafnar.lock"))?;
-    let mut stop = scope.subscribe();
-    loop {
-        if *stop.borrow() {
-            return Ok(None);
-        }
-        if crate::lock::try_acquire(&file)? {
-            // Rechecked once held: a stop that raced the lock launches
-            // nothing; the keeper gate settles any later race.
-            return Ok((!*stop.borrow()).then_some(file));
-        }
-        tokio::select! {
-            () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
-            _ = stop.wait_for(|s| *s) => return Ok(None),
-        }
+fn failed(why: impl std::fmt::Display) -> Reply {
+    Reply {
+        stdout: String::new(),
+        stderr: format!("error: {why}\n"),
+        code: crate::exit::CommandExit::Failed.code(),
     }
 }
 
-fn refused(why: impl std::fmt::Display) -> Reply {
-    Reply::refused(&why.to_string())
+fn signal(child: &tokio::process::Child, sig: libc::c_int) {
+    if let Some(pid) = child.id().and_then(|p| libc::pid_t::try_from(p).ok()) {
+        // SAFETY: signalling our own unreaped child.
+        unsafe { libc::kill(pid, sig) };
+    }
 }
 
-async fn launch(ctx: &Ctx, request: Request, caller: &Caller, scope: Lifecycle) -> Reply {
-    let started = std::time::Instant::now();
-    let hello = &request.hello;
-    let cfg = &ctx.cfg;
-    let (arch_name, prime) = match cfg.select_archetype(hello.archetype.as_deref()) {
-        Ok(selected) => selected,
-        Err(e) => return refused(e),
+async fn relay(request: Request, caller: &Caller, scope: Lifecycle) -> Reply {
+    let hello = request.hello;
+    let mut command = tokio::process::Command::new("/proc/self/exe");
+    command
+        .args(&hello.args)
+        .current_dir(&hello.cwd)
+        // An ordinary `hrafnar` from here on, one level deeper.
+        .env_remove(broker::client::ENV)
+        .env(broker::DEPTH_ENV, (caller.depth + 1).to_string())
+        .stdin(if hello.stdin {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) => return failed(format!("could not start hrafnar: {e}")),
     };
-    let Some(profile_name) = hello.profile.as_deref().or_else(|| cfg.default_profile()) else {
-        return refused("no profile to run: pass -p <name>");
-    };
-    let profile_def = match cfg.require_profile(profile_name) {
-        Ok(def) => def,
-        Err(e) => return refused(e),
-    };
-    let flag = match hello.harness.as_deref().map(str::parse::<harness::Harness>) {
-        None => None,
-        Some(Ok(h)) => Some(h),
-        Some(Err(e)) => return refused(e),
-    };
-    let prov_name = match config::choose_harness(
-        profile_name,
-        profile_def,
-        flag,
-        cfg.prefer(),
-        &harness::is_available,
-    ) {
-        Ok(h) => h,
-        Err(e) => return refused(e),
-    };
-    let Some(definition) = profile_def.entry(prov_name) else {
-        return refused(format!("profile '{profile_name}' has no {prov_name} entry"));
-    };
-    if !harness::is_available(prov_name) {
-        return refused(format!("{prov_name} is not installed on this host"));
+    if let Some(mut stdin) = child.stdin.take() {
+        let prompt = request.prompt.into_bytes();
+        tokio::spawn(async move {
+            let _ = stdin.write_all(&prompt).await;
+        });
     }
-    let assembled = prompt::assemble(&prime, &request.prompt);
-
-    // The host launch lock spaces brokered launches like any other. Polled
-    // rather than waited on: a blocking flock cannot be cancelled, and a stop
-    // while waiting must launch nothing and leave nothing behind.
-    let lock = match take_lock(&scope).await {
-        Ok(Some(file)) => file,
-        Ok(None) => return refused("stopped before launch"),
-        Err(e) => return refused(format!("could not take the launch lock: {e}")),
-    };
-
-    let mut runtime = harness::HarnessRuntime::from_config(
-        scope,
-        cfg.stall_timeout(),
-        cfg.claude_token_command.as_deref(),
-        ctx.data.clone(),
-        &ctx.scope,
-    );
-    runtime.broker = ctx.broker.get().cloned();
-    runtime.depth = caller.depth + 1;
-    let settings = harness::RunSettings::from_profile(prov_name, Some(&definition))
-        .with_ceiling(Arc::clone(&caller.delegation));
-    let record = Arc::new(RecordCtx {
-        project_root: ctx.project_root.clone(),
-        data: ctx.data.clone(),
-        scope: ctx.scope.clone(),
-        archetype: arch_name,
-        env_keys: settings.env_keys(),
-        profile_origin: settings.origin().cloned(),
-        operator_prompt: request.prompt.clone(),
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
+    let out = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(s) = stdout.as_mut() {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
     });
-    let launch = Launch {
-        spec: harness::LaunchSpec {
-            harness: prov_name,
-            start: harness::SessionStart::Fresh { id: None },
-            settings,
-            prompt: assembled,
-            root: ctx.project_root.clone(),
-        },
-        runtime,
-    };
-    let mut stop = launch.runtime.lifecycle.subscribe();
-    let mut handle = tokio::spawn(run_launch(launch, record));
-    let joined = tokio::select! {
-        joined = &mut handle => Some(joined),
-        () = tokio::time::sleep(crate::timings::LAUNCH_SPACING) => None,
-        // A stopped run holds the host's launches up no longer.
+    let err = tokio::spawn(async move {
+        let mut buf = Vec::new();
+        if let Some(s) = stderr.as_mut() {
+            let _ = s.read_to_end(&mut buf).await;
+        }
+        buf
+    });
+
+    let mut stop = scope.subscribe();
+    let finished = tokio::select! {
+        status = child.wait() => Some(status),
         _ = stop.wait_for(|s| *s) => None,
     };
-    drop(lock);
-    let joined = match joined {
-        Some(joined) => joined,
-        None => handle.await,
+    let status = match finished {
+        Some(status) => status,
+        None => {
+            // The session that asked has ended, or this hrafnar is stopping:
+            // end the command's turns as Ctrl-C would, then escalate if it
+            // does not finish.
+            signal(&child, libc::SIGINT);
+            for next in [libc::SIGTERM, libc::SIGKILL] {
+                if tokio::time::timeout(SIGNAL_GRACE, child.wait())
+                    .await
+                    .is_ok()
+                {
+                    break;
+                }
+                signal(&child, next);
+            }
+            child.wait().await
+        }
     };
-    let result = match joined {
-        Ok(outcome) => outcome.into_result(),
-        Err(e) => return refused(format!("the nested run's task failed: {e}")),
+    let stdout = String::from_utf8_lossy(&out.await.unwrap_or_default()).into_owned();
+    let stderr = String::from_utf8_lossy(&err.await.unwrap_or_default()).into_owned();
+    let code = match status {
+        Ok(status) => {
+            use std::os::unix::process::ExitStatusExt;
+            status
+                .code()
+                .or_else(|| status.signal().map(|s| 128 + s))
+                .unwrap_or(1)
+        }
+        Err(e) => return failed(format!("lost track of hrafnar: {e}")),
     };
-    let rendered = harness::render_result(&result);
-    let left_running = !result.leftovers.is_clean();
     Reply {
-        stdout: format!(
-            "{}\nruntime: {}\n",
-            rendered.stdout,
-            format_runtime(started.elapsed())
-        ),
-        stderr: rendered.stderr,
-        code: CommandExit::of_runs(run_failed(&result), left_running).code(),
+        stdout,
+        stderr,
+        code,
     }
 }

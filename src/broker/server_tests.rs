@@ -1,7 +1,6 @@
 use super::*;
 use crate::broker::client;
-use crate::broker::policy::Delegation;
-use crate::broker::wire::{Hello, Op};
+use crate::broker::wire::Hello;
 use std::sync::atomic::AtomicBool;
 
 fn scratch() -> PathBuf {
@@ -12,10 +11,9 @@ fn scratch() -> PathBuf {
 
 fn hello(prompt: &str) -> Hello {
     Hello {
-        op: Op::Launch,
-        profile: Some("review".into()),
-        harness: Some("codex".into()),
-        archetype: None,
+        args: vec!["-p".into(), "review".into()],
+        cwd: "/project".into(),
+        stdin: true,
         prompt_bytes: prompt.len(),
     }
 }
@@ -32,15 +30,7 @@ fn parent_pid() -> u32 {
 fn start(exec: Executor, depth: u32) -> (Broker, Lifecycle, Admission, Settlement) {
     let root = Lifecycle::default();
     let broker = Broker::start(&scratch(), &root, exec).expect("broker");
-    let delegation = Arc::new(Delegation {
-        ceiling: crate::broker::policy::Ceiling::Unsandboxed,
-        workspace: PathBuf::from("/project"),
-        tmpdir: None,
-        host_view: Vec::new(),
-    });
-    let (admission, settlement) = broker
-        .handle()
-        .register(parent_pid(), delegation, depth, &root);
+    let (admission, settlement) = broker.handle().register(parent_pid(), depth, &root);
     (broker, root, admission, settlement)
 }
 
@@ -51,7 +41,7 @@ fn echo() -> Executor {
             Reply {
                 stdout: format!(
                     "{}|{}|depth {}",
-                    request.hello.profile.unwrap_or_default(),
+                    request.hello.args.join(" "),
                     request.prompt,
                     caller.depth
                 ),

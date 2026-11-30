@@ -1,4 +1,4 @@
-//! A nested `hrafnar`: send the request to the broker, print what comes
+//! A nested `hrafnar`: send the command to the broker, print what comes
 //! back, exit with its status.
 //!
 //! Plain blocking I/O, run before the signal supervisor is installed: killed,
@@ -12,12 +12,9 @@ use std::path::Path;
 use super::server::{connect, send_raw, seqpacket};
 use super::wire::{self, ClientPacket, Hello, ServerPacket};
 
-/// The environment variable a run's harness carries when it may call the
-/// broker: the socket path. Not a secret: the broker authenticates every
-/// packet by its sender.
+/// The environment variable a run's harness carries: the broker's socket
+/// path. Not a secret: the broker authenticates every packet by its sender.
 pub const ENV: &str = "HRAFNAR_BROKER";
-/// Set instead of `ENV` when the run may not call the broker: why not.
-pub const ENV_REFUSED: &str = "HRAFNAR_BROKER_REFUSED";
 
 fn recv(fd: &OwnedFd, buf: &mut [u8]) -> std::io::Result<usize> {
     // SAFETY: recv into a live buffer.

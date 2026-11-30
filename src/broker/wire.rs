@@ -1,11 +1,12 @@
 //! The broker's packets. One JSON value per `SOCK_SEQPACKET` packet, so a
 //! read is always exactly one message and never part of two.
 //!
-//! The client opens with a `Hello`, then sends its prompt in `Prompt` chunks
-//! until the byte count the `Hello` announced is reached. Every client packet
-//! is authenticated on its own (`peer`), so a prompt chunk from a different
-//! sender than the `Hello` ends the connection. The server answers with
-//! `Stdout` and `Stderr` chunks and a final `Exit`.
+//! The client opens with a `Hello` naming the command (its arguments and
+//! working directory), then sends its stdin in `Prompt` chunks until the byte
+//! count the `Hello` announced is reached. Every client packet is
+//! authenticated on its own (`peer`), so a chunk from a different sender than
+//! the `Hello` ends the connection. The server answers with `Stdout` and
+//! `Stderr` chunks and a final `Exit`.
 
 use serde::{Deserialize, Serialize};
 
@@ -17,23 +18,21 @@ pub const MAX_PACKET: usize = 64 * 1024;
 /// control character sixfold, so the payload stays far below `MAX_PACKET`).
 const CHUNK: usize = 8 * 1024;
 
-/// The largest prompt the broker accepts.
+/// The largest stdin the broker accepts. Above `hrafnar`'s own limit, so an
+/// oversized input reaches the relayed command and is refused there, with
+/// the same error a direct call gets.
 pub const MAX_PROMPT: usize = 16 << 20;
 
-/// What a client asks for.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Op {
-    /// A fresh run.
-    Launch,
-}
-
+/// The command a nested `hrafnar` was called with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Hello {
-    pub op: Op,
-    pub profile: Option<String>,
-    pub harness: Option<String>,
-    pub archetype: Option<String>,
+    /// Its arguments, without the program name.
+    pub args: Vec<String>,
+    /// Where it was run, so project discovery finds what a direct call would.
+    pub cwd: String,
+    /// Whether it reads stdin, which then follows as `Prompt` chunks. A
+    /// command that does not is relayed with no stdin at all.
+    pub stdin: bool,
     pub prompt_bytes: usize,
 }
 

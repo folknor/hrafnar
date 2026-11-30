@@ -267,11 +267,8 @@ fn fast_runtime(scratch: &Scratch) -> HarnessRuntime {
     HarnessRuntime {
         claude_token: None,
         broker: None,
-        delegation: None,
         depth: 0,
         settlements: std::sync::Arc::default(),
-        host_env: Vec::new(),
-        git: hrafnar::git_watch::Git::default(),
         run_id: hrafnar::sessions::handoff::RunId::default(),
         reservation: None,
         predecessor: None,

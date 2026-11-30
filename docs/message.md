@@ -107,12 +107,12 @@ A session whose earlier `hrafnar` died while its processes were still being
 torn down shows as `[cleanup pending]` in `hrafnar sessions`. `hrafnar`
 refuses messages and interrupts to it until the teardown ends.
 
-A session whose last turn started nested runs (see `hrafnar man run`) that
-weren't confirmed finished is refused too. While the `hrafnar` that ran the
-turn is still waiting for them, the refusal says so; retry once it exits.
-If that `hrafnar` is gone, the refusal names a file: check that nothing
-the nested runs started is still running in the project, remove the file,
-and send the message again.
+A session whose last turn ran `hrafnar` commands (see `hrafnar man run`)
+that weren't confirmed finished is refused too. While the `hrafnar` that
+ran the turn is still waiting for them, the refusal says so; retry once it
+exits. If that `hrafnar` is gone, the refusal names a file: check that
+nothing those commands started is still running in the project, remove the
+file, and send the message again.
 
 ## Cold sessions
 

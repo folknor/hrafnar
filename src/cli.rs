@@ -40,10 +40,9 @@ Runs can take hours. A harness that stops background commands after a timeout
 `hrafnar`, which interrupts the turn exactly as above, so launch `hrafnar` with
 the largest timeout the harness allows.
 
-Inside a session hrafnar launched, `hrafnar` has the hrafnar that launched it
-start the run, outside the session's sandbox. It must be a codex run no wider
-than the session, in the same project; `hrafnar message` and `hrafnar
-interrupt` are refused there (`hrafnar man run`).
+Inside a session hrafnar launched, any `hrafnar` command works as typed: the
+hrafnar that launched the session runs it outside the session's sandbox and
+prints the result (`hrafnar man run`).
 
 Settings resolve from the command line, then the project's .hrafnar.toml, then
 the global config ($XDG_CONFIG_HOME/hrafnar/config.toml, else

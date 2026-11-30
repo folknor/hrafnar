@@ -311,8 +311,10 @@ pub async fn invoke(
                 .map(prepare::Prepared::Grok),
         },
     };
-    let (setup, runtime_with_delegation) = delegate(&launch, &mut plan, setup, runtime);
-    let runtime = &runtime_with_delegation;
+    // This invocation settles the broker registrations its own runs make.
+    let mut own_runtime = runtime.clone();
+    own_runtime.settlements = std::sync::Arc::default();
+    let runtime = &own_runtime;
     let derives = plan.derives();
     let resumes_profile = plan.uses_recorded_roots();
     let root_paths = &plan.paths;
@@ -363,14 +365,9 @@ pub async fn invoke(
             // Filesystem reads and a `git config` child: kept off the runtime's
             // worker threads.
             let root = project_root.to_path_buf();
-            // A brokered invocation's `git` is pinned by its host plan: the
-            // session that asked for it may write a directory on `PATH`.
-            let pinned = runtime.git.clone();
-            let git = tokio::task::spawn_blocking(move || {
-                crate::git_watch::Snapshot::take_with(&root, &pinned)
-            })
-            .await
-            .ok();
+            let git = tokio::task::spawn_blocking(move || crate::git_watch::Snapshot::take(&root))
+                .await
+                .ok();
             let result = state.run(&launch, &plan, launched, runtime).await;
             match git {
                 Some(git) => {
@@ -489,104 +486,6 @@ async fn settle_nested(runtime: &HarnessRuntime, result: &mut HarnessResult) {
         }
         crate::broker::fence::clear(&data, &session);
     });
-}
-
-/// Apply the broker's policy to a prepared launch (see `crate::broker::policy`).
-///
-/// A brokered run's grants are clamped to its caller's and the run admitted
-/// against it here, after preparation has settled the plan and before
-/// anything launches: the plan is what the run will actually get, whatever
-/// config said. A refusal fails the launch like a failed preparation.
-///
-/// Every run also gets its own delegation from the plan, for its harness's
-/// nested calls; the runtime returned carries it to `Run::spawn`.
-fn delegate(
-    launch: &LaunchSpec,
-    plan: &mut permissions::PermissionPlan,
-    setup: Result<prepare::Prepared>,
-    runtime: &HarnessRuntime,
-) -> (Result<prepare::Prepared>, HarnessRuntime) {
-    use crate::broker::policy::{Delegation, LaunchFacts};
-    let harness = launch.harness;
-    let env_keys = launch.settings.env_keys();
-    let ceiling = launch.settings.ceiling.as_deref();
-    // The TMPDIR this run's harness gets: a brokered run is given its
-    // caller's, any other run its profile's or this process's.
-    let tmpdir = match ceiling {
-        Some(ceiling) => ceiling.tmpdir.clone(),
-        None => launch
-            .settings
-            .env
-            .as_ref()
-            .and_then(|env| env.get("TMPDIR"))
-            .map(std::path::PathBuf::from)
-            .or_else(|| std::env::var_os("TMPDIR").map(std::path::PathBuf::from)),
-    }
-    .map(|t| std::fs::canonicalize(&t).unwrap_or(t));
-    let mut runtime = runtime.clone();
-    runtime.settlements = std::sync::Arc::default();
-    let setup = match (setup, ceiling) {
-        (Ok(state), Some(ceiling)) => {
-            let (kept, dropped) = ceiling.clamp_roots(&plan.paths);
-            plan.granted.retain(|g| kept.contains(&g.path));
-            plan.paths = kept;
-            let facts = LaunchFacts {
-                permissions: &plan.permissions,
-                roots: &plan.paths,
-                workspace: &launch.root,
-                config: &launch.settings.config,
-                env_keys: &env_keys,
-                tmpdir: tmpdir.as_deref(),
-            };
-            let host = ceiling.admit(&facts).and_then(|()| {
-                crate::broker::host::plan(
-                    &runtime.commands.get(harness).program,
-                    &ceiling.host_view,
-                    ceiling.tmpdir.as_deref(),
-                )
-            });
-            match host {
-                Ok(host) => {
-                    // Only for a run that will launch: a refused one gets the
-                    // refusal and nothing about grants it never had.
-                    for path in &dropped {
-                        eprintln!(
-                            "note: {harness}: nested run not granted {path}: its caller \
-                             lacks it, or could change what it names"
-                        );
-                    }
-                    runtime.commands.set(
-                        harness,
-                        HarnessCommand {
-                            program: host.program.to_string_lossy().into_owned(),
-                            leading_args: Vec::new(),
-                        },
-                    );
-                    runtime.host_env = host.env;
-                    runtime.git = host.git;
-                    Ok(state)
-                }
-                Err(why) => Err(anyhow::anyhow!("nested run refused: {why}")),
-            }
-        }
-        (setup, _) => setup,
-    };
-    let above = ceiling.map(|c| c.host_view.clone()).unwrap_or_default();
-    runtime.delegation = Some(
-        Delegation::for_run(
-            &LaunchFacts {
-                permissions: &plan.permissions,
-                roots: &plan.paths,
-                workspace: &launch.root,
-                config: &launch.settings.config,
-                env_keys: &env_keys,
-                tmpdir: tmpdir.as_deref(),
-            },
-            &above,
-        )
-        .map(std::sync::Arc::new),
-    );
-    (setup, runtime)
 }
 
 /// Warn about git metadata a run changed. Advisory: names paths and the kind

@@ -73,49 +73,36 @@ fn resolve_archetype_arg(flag: Option<&str>, legacy: Option<&str>) -> Result<Opt
     }
 }
 
-/// A `hrafnar` started inside a session hrafnar launched, which may not
-/// launch a harness itself (`crate::broker` says why). A fresh run goes to
-/// the broker; `None` means this command needs no broker and runs here.
+/// A `hrafnar` started inside a session hrafnar launched, which cannot run a
+/// harness itself (`crate::broker` says why). The whole command goes to the
+/// hrafnar that launched the session, which runs it exactly as typed and
+/// relays the result. `None` outside such a session.
 fn nested(cli: &Cli) -> Result<Option<CommandExit>> {
-    use crate::broker::client::{ENV, ENV_REFUSED};
-    let path = std::env::var_os(ENV).filter(|p| !p.is_empty());
-    let refused = std::env::var(ENV_REFUSED).ok().filter(|r| !r.is_empty());
-    if path.is_none() && refused.is_none() {
+    use std::io::{IsTerminal, Read};
+    let Some(path) = std::env::var_os(crate::broker::client::ENV).filter(|p| !p.is_empty()) else {
         return Ok(None);
-    }
-    match &cli.command {
-        None if cli.session.is_none() => {}
-        None
-        | Some(
-            cli::Command::Message { .. }
-            | cli::Command::Resume { .. }
-            | cli::Command::Interrupt { .. },
-        ) => bail!(
-            "`hrafnar message` and `hrafnar interrupt` are not available inside a session \
-             hrafnar launched; start a fresh run instead"
-        ),
-        Some(_) => return Ok(None),
-    }
-    if cli.dry_run {
-        return Ok(None);
-    }
-    let Some(path) = path else {
-        bail!(
-            "this session cannot launch nested runs: {}",
-            refused.unwrap_or_default()
-        );
     };
-    if cli.project.is_some() {
-        bail!("-C does not apply to a nested run, which runs in its caller's project");
+    // Only the commands that read stdin get it, raw: the relayed hrafnar
+    // applies its own limits and errors. Reading it for any other command
+    // could wait forever on a pipe nobody closes.
+    let reads_stdin = cli.session.is_some()
+        || matches!(
+            cli.command,
+            None | Some(cli::Command::Message { .. } | cli::Command::Resume { .. })
+        );
+    let mut prompt = String::new();
+    if reads_stdin && !std::io::stdin().is_terminal() {
+        std::io::stdin()
+            .take(crate::broker::wire::MAX_PROMPT as u64)
+            .read_to_string(&mut prompt)?;
     }
-    let archetype =
-        resolve_archetype_arg(cli.archetype.as_deref(), cli.legacy_archetype.as_deref())?;
-    let prompt = input::read_stdin()?;
     let hello = crate::broker::wire::Hello {
-        op: crate::broker::wire::Op::Launch,
-        profile: cli.profile.clone(),
-        harness: cli.harness.map(|h| h.as_str().to_string()),
-        archetype,
+        args: std::env::args_os()
+            .skip(1)
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect(),
+        cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
+        stdin: reads_stdin,
         prompt_bytes: prompt.len(),
     };
     let code = crate::broker::client::run(std::path::Path::new(&path), hello, &prompt)?;
@@ -333,20 +320,8 @@ pub async fn run() -> Result<CommandExit> {
     let scope = crate::data::LogScope::new(audit_id, cfg.audit.private);
     let data = crate::data::DataDir::process().clone();
 
-    // From here the config is the run's snapshot, which brokered runs also
-    // resolve against: the session may edit `.hrafnar.toml`, and a nested run
-    // must not see its edits (the policy, not the config, bounds it).
-    let cfg = std::sync::Arc::new(cfg);
-    let broker = brokered::start(
-        brokered::Ctx {
-            cfg: std::sync::Arc::clone(&cfg),
-            project_root: project_root.clone(),
-            data: data.clone(),
-            scope: scope.clone(),
-            broker: std::sync::OnceLock::new(),
-        },
-        &lifecycle,
-    );
+    // Serves the `hrafnar` calls the session makes (`crate::broker`).
+    let broker = brokered::start(&data, &lifecycle);
 
     // Codex run settings from project config: today just the stall timeout,
     // which is tunable (and disableable) because it rests on an empirical codex

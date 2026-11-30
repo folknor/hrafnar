@@ -3,8 +3,8 @@
 This page covers a run: `hrafnar` with no subcommand, which sends your
 instructions to one new session on one harness. It explains the input, the
 archetype and profile flags, how concurrent runs are spaced, the dry run,
-the output, auto-resume, the exit status, and runs started from inside a
-session. `hrafnar --help` has the short
+the output, auto-resume, the exit status, and running `hrafnar` from
+inside a session. `hrafnar --help` has the short
 form of each rule.
 
 ```sh
@@ -146,57 +146,28 @@ A failed run still prints its session ID when the harness created one, so
 you can inspect it with `hrafnar sessions ID` or continue it with
 `hrafnar message ID`.
 
-## Starting a run from inside a session
+## Running hrafnar from inside a session
 
-A session `hrafnar` launched can start runs of its own, such as a
-sparring partner, on its first turn and on every turn `hrafnar message`
-continues. Inside such a session, `hrafnar` doesn't launch the
-harness itself. The `hrafnar` that launched the session does, outside the
-session's sandbox, and the result is printed back as if the run were local.
-The nested run is recorded like any other, so you can inspect it with
-`hrafnar sessions ID` and continue it from outside with
-`hrafnar message ID`.
+A session `hrafnar` launched can run `hrafnar` itself: start a run,
+message or interrupt a session, anything you can type. A sandboxed
+session can't start a harness on its own, so the `hrafnar` that launched
+the session runs the command for it, outside the session's sandbox, with
+the same arguments, directory and stdin, and prints the result back. The
+command behaves exactly as if you had typed it: the same profiles,
+sandboxes, writable roots and environment, and `-C` works. A run started
+this way is recorded like any other.
 
-A nested run can do no more than the session that asked for it:
+When a session's turn ends, the `hrafnar` commands it started end too:
+they get a SIGINT, as Ctrl-C would send, which ends their turns and
+records them. They are recorded before the turn itself is. One that hasn't
+finished within about a minute and a half is torn down; if that can't be
+confirmed, the turn exits 3 and `hrafnar message` refuses the session until
+it is (see `hrafnar man message`). Killing a nested `hrafnar` ends its
+command the same way.
 
-- It must be a codex run.
-- Its sandbox can't be wider than the session's. A read-only session can
-  start only read-only runs.
-- It runs in the session's project, and `-C` is refused.
-- It gets only the session's own writable roots outside the project, and
-  never the project's `.git`, so a nested `workspace-write` run can't
-  commit.
-- Its profile may not set `env`. A codex `config` in it may set only
-  `model`, `model_reasoning_effort`, `model_reasoning_summary` and
-  `model_verbosity`.
-- Profiles are read as they were when the session's run started. Edits to
-  `.hrafnar.toml` since then don't reach a nested run.
-- Its `PATH` keeps only system directories that only root can change, so
-  tools installed under your home directory, such as `cargo` or `brokkr`,
-  aren't available to it.
-- It runs codex's native binary directly. A codex installation that a
-  session above it can write is refused, as is one that isn't a static
-  binary or the npm package.
-
-Which sessions can start nested runs:
-
-- **codex**, when its sandbox is `read-only` or `workspace-write` and its
-  profile's `config` sets only the keys above.
-- **claude and maki**, which `hrafnar` doesn't sandbox.
-- **grok**: none.
-
-Nesting goes at most four levels deep, with at most eight nested runs at
-once under one top-level run. A request past either limit is refused at
-once, not queued.
-
-Inside a session, `hrafnar message` and `hrafnar interrupt` are refused.
-When a session's turn ends, its nested runs end their turns and are
-recorded before the turn is. One that doesn't end within about a minute
-and a half is torn down, and if that can't be confirmed, the turn exits 3
-and `hrafnar message` refuses the session until it is (see
-`hrafnar man message`). A nested `hrafnar` that is killed ends its run's
-turn the same way. A refused request launches nothing and exits 1 with
-the reason.
+Calls nest at most four levels deep, with at most eight running at once
+under one top-level `hrafnar`, so agents starting agents can't run away. A
+call past either limit fails at once with the reason.
 
 ## Long runs
 

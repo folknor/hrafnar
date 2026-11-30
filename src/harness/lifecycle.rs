@@ -113,17 +113,15 @@ impl ProcessSpec {
     }
 }
 
-/// The broker variables a run's harness gets: the socket path when the run
-/// may call the broker, the reason when it may not, and neither value
-/// inherited from whatever launched this hrafnar.
+/// The broker variable a run's harness gets: this process's socket path, so
+/// a `hrafnar` the harness runs is relayed here, and never a value inherited
+/// from whatever launched this hrafnar.
 fn broker_env(runtime: &HarnessRuntime) -> Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> {
-    use crate::broker::client::{ENV, ENV_REFUSED};
-    let (path, refused) = match (&runtime.broker, &runtime.delegation) {
-        (Some(broker), Some(Ok(_))) => (Some(broker.path().as_os_str().to_owned()), None),
-        (Some(_), Some(Err(why))) => (None, Some(why.into())),
-        _ => (None, None),
-    };
-    vec![(ENV.into(), path), (ENV_REFUSED.into(), refused)]
+    let path = runtime
+        .broker
+        .as_ref()
+        .map(|broker| broker.path().as_os_str().to_owned());
+    vec![(crate::broker::client::ENV.into(), path)]
 }
 
 /// The in-flight marker state behind a `Lease`.
@@ -537,12 +535,7 @@ impl Run {
         };
         let mut contained = crate::contained::spawn(
             &runtime.lifecycle,
-            spec.launch_spec(
-                broker_env(runtime)
-                    .into_iter()
-                    .chain(runtime.host_env.iter().cloned())
-                    .collect(),
-            )?,
+            spec.launch_spec(broker_env(runtime))?,
             stdin_cfg,
             &runtime.teardown,
             &label(harness, lease.session().as_deref()),
@@ -553,24 +546,17 @@ impl Run {
         lease.record_keeper(contained.pid());
         // Also before `go`: nothing the harness starts can call the broker
         // before its run is known there.
-        let admission = match (&runtime.broker, &runtime.delegation) {
-            (Some(broker), Some(Ok(delegation))) => {
-                let (admission, settlement) = broker.register(
-                    contained.pid(),
-                    Arc::clone(delegation),
-                    runtime.depth,
-                    &runtime.lifecycle,
-                );
-                // The invocation settles it, whatever becomes of this run.
-                runtime
-                    .settlements
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .push(settlement);
-                Some(admission)
-            }
-            _ => None,
-        };
+        let admission = runtime.broker.as_ref().map(|broker| {
+            let (admission, settlement) =
+                broker.register(contained.pid(), runtime.depth, &runtime.lifecycle);
+            // The invocation settles it, whatever becomes of this run.
+            runtime
+                .settlements
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(settlement);
+            admission
+        });
         let stdin = match &spec.stdin {
             Stdin::Pipe(bytes) => Some((
                 contained

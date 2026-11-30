@@ -89,24 +89,16 @@ pub struct HarnessRuntime {
     /// The global `claude_token_command`, shared by every claude run in this
     /// process so it is run at most once. `None` when unconfigured.
     pub claude_token: Option<std::sync::Arc<super::claude_token::TokenSource>>,
-    /// The broker this process serves, which a run's harness may call to
-    /// launch nested runs (`crate::broker`). `None` serves nothing.
+    /// The broker this process serves, which a run's harness calls when it
+    /// runs `hrafnar` itself (`crate::broker`). `None` serves nothing.
     pub broker: Option<crate::broker::Handle>,
-    /// This invocation's own delegation, set by `invoke` from the plan it
-    /// launches with: what its harness may have the broker launch, or why
-    /// nothing.
-    pub delegation: Option<Result<std::sync::Arc<crate::broker::policy::Delegation>, String>>,
-    /// How many brokered levels below the operator's run this run is.
+    /// How many relayed levels below the operator's own call this process
+    /// runs (`crate::broker::own_depth`).
     pub depth: u32,
     /// Every broker registration this invocation's runs made, which
-    /// `invoke` settles before it returns: a nested run this invocation's
-    /// harness asked for is recorded before the invocation's own handoff.
+    /// `invoke` settles before it returns: a command this invocation's
+    /// harness relayed is recorded before the invocation's own handoff.
     pub settlements: std::sync::Arc<std::sync::Mutex<Vec<crate::broker::Settlement>>>,
-    /// Harness environment overrides a brokered launch's host plan sets
-    /// (`crate::broker::host`): `None` removes the variable.
-    pub host_env: Vec<(std::ffi::OsString, Option<std::ffi::OsString>)>,
-    /// The `git` this invocation's `git_watch` runs.
-    pub git: crate::git_watch::Git,
 }
 
 impl HarnessRuntime {
@@ -164,11 +156,8 @@ impl HarnessRuntime {
             teardown: crate::contained::Settings::default(),
             claude_token: None,
             broker: None,
-            delegation: None,
-            depth: 0,
+            depth: crate::broker::own_depth(),
             settlements: std::sync::Arc::default(),
-            host_env: Vec::new(),
-            git: crate::git_watch::Git::default(),
         }
     }
 }

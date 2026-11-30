@@ -1,19 +1,25 @@
 //! Nested runs from inside a sandbox.
 //!
-//! A session hrafnar launched under a sandbox cannot launch a nested run
-//! itself: the nested harness needs its own home writable (codex opens
+//! A session hrafnar launched under a sandbox cannot run `hrafnar` itself:
+//! the harness it would start needs its own home writable (codex opens
 //! `~/.codex/installation_id` read-write on every start; claude writes its
-//! transcript under `~/.claude`), and granting a harness home to a sandbox
-//! hands it the config, rules and credentials that switch that sandbox off.
-//! So the outer hrafnar process, which is unsandboxed and alive for the whole
-//! run, serves a broker. A nested `hrafnar` inside the session sends the
-//! broker its request and the broker runs it.
+//! transcript under `~/.claude`), and the sandbox forbids that. So the outer
+//! hrafnar process, which is unsandboxed and alive for the whole run, serves
+//! a broker, and a nested `hrafnar` hands its whole command to it: the
+//! arguments, the working directory and stdin. The broker runs that command
+//! as an ordinary `hrafnar` outside the sandbox and relays its output and
+//! exit status. A nested call is therefore exactly the call the operator
+//! would make: same profiles, sandboxes, roots and environment, any verb.
+//!
+//! What the broker adds is plumbing, not policy: it identifies which run a
+//! request came from, stops a relayed command when that run ends, and lets
+//! the run's turn hand off only once the commands it relayed have settled.
 //!
 //! - `peer`: who sent each packet, and which run that sender belongs to.
-//! - `policy`: what that run may have launched for it.
 //! - `wire`: the packets.
 //! - `server`: the listener the outer hrafnar serves, and run registration.
 //! - `client`: what a nested `hrafnar` becomes.
+//! - `fence`: a session whose relayed commands were not confirmed settled.
 //!
 //! The transport is a `SOCK_SEQPACKET` socket. hrafnar runs codex with
 //! network enabled at both sandbox levels (`harness::codex` says why), so
@@ -21,10 +27,20 @@
 
 pub mod client;
 pub mod fence;
-pub mod host;
 pub mod peer;
-pub mod policy;
 pub mod server;
 pub mod wire;
 
 pub use server::{Admission, Broker, Caller, Executor, Handle, Settlement};
+
+/// The variable carrying how many relayed levels deep a hrafnar process
+/// runs: 0, or unset, for one the operator started.
+pub const DEPTH_ENV: &str = "HRAFNAR_BROKER_DEPTH";
+
+/// This process's depth, from `DEPTH_ENV`.
+pub fn own_depth() -> u32 {
+    std::env::var(DEPTH_ENV)
+        .ok()
+        .and_then(|d| d.parse().ok())
+        .unwrap_or(0)
+}

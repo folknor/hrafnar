@@ -32,7 +32,6 @@ use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 
 use super::peer::{self, Step};
-use super::policy::Delegation;
 use super::wire::{self, ClientPacket, Reply, Request};
 use crate::supervisor::Lifecycle;
 
@@ -74,7 +73,6 @@ impl Drop for Permit {
 
 /// A registered caller: the run a sender belongs to.
 pub struct Caller {
-    pub delegation: Arc<Delegation>,
     /// 0 for a run the operator launched, one more per brokered level.
     pub depth: u32,
     /// Its requests run under this scope; closing it closes them all.
@@ -195,7 +193,6 @@ impl Handle {
     pub fn register(
         &self,
         keeper_pid: u32,
-        delegation: Arc<Delegation>,
         depth: u32,
         lifecycle: &Lifecycle,
     ) -> (Admission, Settlement) {
@@ -208,7 +205,6 @@ impl Handle {
             self.0.scope.scope()
         };
         let caller = Arc::new(Caller {
-            delegation,
             depth,
             scope,
             permits: Arc::new(Permits::default()),

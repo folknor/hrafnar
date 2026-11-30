@@ -399,21 +399,8 @@ pub(super) async fn run_message(
     let audit_id = config_write::ensure_audit_id(&local_config_path)?;
     let scope = crate::data::LogScope::new(audit_id, cfg.audit.private);
     let data = crate::data::DataDir::process().clone();
-    // A resumed session can launch nested runs as a fresh one can, so an
-    // implementer driven by messages reaches its sparring partner on every
-    // turn. The config loaded for this message is the snapshot they resolve
-    // against; the delegation from the resumed plan bounds them.
-    let cfg = std::sync::Arc::new(cfg);
-    let broker = super::brokered::start(
-        super::brokered::Ctx {
-            cfg: std::sync::Arc::clone(&cfg),
-            project_root: project_root.clone(),
-            data: data.clone(),
-            scope: scope.clone(),
-            broker: std::sync::OnceLock::new(),
-        },
-        lifecycle,
-    );
+    // A resumed session calls `hrafnar` like a fresh one, on every turn.
+    let broker = super::brokered::start(&data, lifecycle);
     // Prompt/profile settings are inherited; the current stall safety setting is honoured.
     let mut harness_runtime = harness::HarnessRuntime::from_config(
         lifecycle.clone(),
