@@ -42,7 +42,7 @@ pub(super) fn start(ctx: Ctx, lifecycle: &Lifecycle) -> Option<broker::Broker> {
             Box::pin(async move { launch(&ctx, request, &caller, scope).await })
         })
     };
-    match broker::Broker::start(&dir, lifecycle.clone(), exec) {
+    match broker::Broker::start(&dir, lifecycle, exec) {
         Ok(broker) => {
             let _ = ctx.broker.set(broker.handle());
             Some(broker)
@@ -50,6 +50,26 @@ pub(super) fn start(ctx: Ctx, lifecycle: &Lifecycle) -> Option<broker::Broker> {
         Err(e) => {
             eprintln!("warning: nested runs unavailable for this run: {e}");
             None
+        }
+    }
+}
+
+/// The host launch lock, or `None` once `scope` is stopped.
+async fn take_lock(scope: &Lifecycle) -> anyhow::Result<Option<std::fs::File>> {
+    let file = crate::lock::open_lock_file(&std::env::temp_dir().join("hrafnar.lock"))?;
+    let mut stop = scope.subscribe();
+    loop {
+        if *stop.borrow() {
+            return Ok(None);
+        }
+        if crate::lock::try_acquire(&file)? {
+            // Rechecked once held: a stop that raced the lock launches
+            // nothing; the keeper gate settles any later race.
+            return Ok((!*stop.borrow()).then_some(file));
+        }
+        tokio::select! {
+            () = tokio::time::sleep(std::time::Duration::from_millis(250)) => {}
+            _ = stop.wait_for(|s| *s) => return Ok(None),
         }
     }
 }
@@ -96,21 +116,13 @@ async fn launch(ctx: &Ctx, request: Request, caller: &Caller, scope: Lifecycle) 
     }
     let assembled = prompt::assemble(&prime, &request.prompt);
 
-    // The host launch lock spaces brokered launches like any other, and a
-    // stop while waiting for it launches nothing.
-    let lock = tokio::task::spawn_blocking(|| {
-        let file = crate::lock::open_lock_file(&std::env::temp_dir().join("hrafnar.lock"))?;
-        crate::lock::acquire_blocking(&file)?;
-        Ok::<_, anyhow::Error>(file)
-    });
-    let mut stop = scope.subscribe();
-    let lock = tokio::select! {
-        lock = lock => match lock {
-            Ok(Ok(file)) => file,
-            Ok(Err(e)) => return refused(format!("could not take the launch lock: {e}")),
-            Err(e) => return refused(format!("could not take the launch lock: {e}")),
-        },
-        _ = stop.wait_for(|s| *s) => return refused("stopped before launch"),
+    // The host launch lock spaces brokered launches like any other. Polled
+    // rather than waited on: a blocking flock cannot be cancelled, and a stop
+    // while waiting must launch nothing and leave nothing behind.
+    let lock = match take_lock(&scope).await {
+        Ok(Some(file)) => file,
+        Ok(None) => return refused("stopped before launch"),
+        Err(e) => return refused(format!("could not take the launch lock: {e}")),
     };
 
     let mut runtime = harness::HarnessRuntime::from_config(
@@ -143,10 +155,13 @@ async fn launch(ctx: &Ctx, request: Request, caller: &Caller, scope: Lifecycle) 
         },
         runtime,
     };
+    let mut stop = launch.runtime.lifecycle.subscribe();
     let mut handle = tokio::spawn(run_launch(launch, record));
     let joined = tokio::select! {
         joined = &mut handle => Some(joined),
         () = tokio::time::sleep(crate::timings::LAUNCH_SPACING) => None,
+        // A stopped run holds the host's launches up no longer.
+        _ = stop.wait_for(|s| *s) => None,
     };
     drop(lock);
     let joined = match joined {

@@ -549,13 +549,21 @@ impl Run {
         // Also before `go`: nothing the harness starts can call the broker
         // before its run is known there.
         let admission = match (&runtime.broker, &runtime.delegation) {
-            (Some(broker), Some(Ok(delegation))) => Some(broker.register(
-                contained.pid(),
-                crate::broker::Caller {
-                    delegation: Arc::clone(delegation),
-                    depth: runtime.depth,
-                },
-            )),
+            (Some(broker), Some(Ok(delegation))) => {
+                let (admission, settlement) = broker.register(
+                    contained.pid(),
+                    Arc::clone(delegation),
+                    runtime.depth,
+                    &runtime.lifecycle,
+                );
+                // The invocation settles it, whatever becomes of this run.
+                runtime
+                    .settlements
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(settlement);
+                Some(admission)
+            }
             _ => None,
         };
         let stdin = match &spec.stdin {

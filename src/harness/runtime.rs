@@ -98,6 +98,10 @@ pub struct HarnessRuntime {
     pub delegation: Option<Result<std::sync::Arc<crate::broker::policy::Delegation>, String>>,
     /// How many brokered levels below the operator's run this run is.
     pub depth: u32,
+    /// Every broker registration this invocation's runs made, which
+    /// `invoke` settles before it returns: a nested run this invocation's
+    /// harness asked for is recorded before the invocation's own handoff.
+    pub settlements: std::sync::Arc<std::sync::Mutex<Vec<crate::broker::Settlement>>>,
 }
 
 impl HarnessRuntime {
@@ -157,6 +161,7 @@ impl HarnessRuntime {
             broker: None,
             delegation: None,
             depth: 0,
+            settlements: std::sync::Arc::default(),
         }
     }
 }

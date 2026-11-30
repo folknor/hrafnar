@@ -273,6 +273,12 @@ pub(super) async fn run_message(
     }
     // Looked up once and reused by the cache-age gate and inheritance below.
     let (record, harness_name) = resume_record(session_id, snapshot.latest(session_id).cloned())?;
+    // After any interrupt and handoff wait, before anything launches: a turn
+    // whose nested runs were never confirmed settled fences the session, so
+    // its next turn cannot run beside them (`broker::fence`).
+    if let Some(why) = crate::broker::fence::check(crate::data::DataDir::process(), &validated_id) {
+        bail!("{why}");
+    }
     eprintln!("harness: {harness_name} (from the session record)");
     let archetype = record.archetype.as_str();
 
@@ -393,14 +399,30 @@ pub(super) async fn run_message(
     let audit_id = config_write::ensure_audit_id(&local_config_path)?;
     let scope = crate::data::LogScope::new(audit_id, cfg.audit.private);
     let data = crate::data::DataDir::process().clone();
+    // A resumed session can launch nested runs as a fresh one can, so an
+    // implementer driven by messages reaches its sparring partner on every
+    // turn. The config loaded for this message is the snapshot they resolve
+    // against; the delegation from the resumed plan bounds them.
+    let cfg = std::sync::Arc::new(cfg);
+    let broker = super::brokered::start(
+        super::brokered::Ctx {
+            cfg: std::sync::Arc::clone(&cfg),
+            project_root: project_root.clone(),
+            data: data.clone(),
+            scope: scope.clone(),
+            broker: std::sync::OnceLock::new(),
+        },
+        lifecycle,
+    );
     // Prompt/profile settings are inherited; the current stall safety setting is honoured.
-    let harness_runtime = harness::HarnessRuntime::from_config(
+    let mut harness_runtime = harness::HarnessRuntime::from_config(
         lifecycle.clone(),
         cfg.stall_timeout(),
         cfg.claude_token_command.as_deref(),
         data.clone(),
         &scope,
     );
+    harness_runtime.broker = broker.as_ref().map(crate::broker::Broker::handle);
 
     // Permissions, model and effort are inherited from the session's own last
     // recorded run rather than defaulted (see `InheritedSettings::from_record`). Each is
@@ -472,6 +494,11 @@ pub(super) async fn run_message(
     };
     let recorded = ctx.record_message(&result, &stdin_instructions);
     let _ = ctx.publish(&result, &result, recorded);
+    // The invocation already settled the nested runs it asked for; this
+    // closes the broker and catches any request that outlived a failed one.
+    if let Some(broker) = broker {
+        broker.shutdown().await;
+    }
 
     if result
         .output

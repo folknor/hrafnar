@@ -29,6 +29,23 @@ pub fn open_lock_file(path: &Path) -> Result<File> {
         .map_err(|e| anyhow::anyhow!("failed to open lock file {}: {e}", path.display()))
 }
 
+/// Try once for the exclusive lock without waiting: `Ok(true)` when taken,
+/// `Ok(false)` when another process holds it. For a waiter that has to stay
+/// cancellable, which a blocking `flock` is not.
+pub fn try_acquire(file: &File) -> Result<bool> {
+    // SAFETY: flock on a descriptor we own.
+    let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if ret == 0 {
+        return Ok(true);
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        bail!("failed to acquire lock: {err}")
+    }
+}
+
 /// Acquire an exclusive advisory lock on the given file.
 /// If the lock is contested, prints a message and reports wait time.
 /// Released when the file is dropped.

@@ -437,7 +437,53 @@ pub async fn invoke(
     if let Some(prepared) = prepared {
         prepared.record(&mut result);
     }
+    settle_nested(runtime, &mut result).await;
     result
+}
+
+/// Wait, bounded, for every nested run this invocation's harness asked the
+/// broker for to be recorded, whatever became of the invocation itself: this
+/// is what lets its handoff, an auto-resume or a retry follow it safely.
+/// Runs that do not settle in time are reported as an unconfirmed teardown,
+/// which blocks auto-resume and sets the exit status, and fence the session
+/// (`crate::broker::fence`) until they do.
+async fn settle_nested(runtime: &HarnessRuntime, result: &mut HarnessResult) {
+    let settlements = std::mem::take(
+        &mut *runtime
+            .settlements
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner),
+    );
+    let mut pending = Vec::new();
+    for settlement in settlements {
+        if !settlement.settle().await {
+            pending.push(settlement);
+        }
+    }
+    if pending.is_empty() {
+        return;
+    }
+    result.leftovers.unknown.get_or_insert_with(|| {
+        format!(
+            "{} nested run(s) this turn started were not confirmed settled",
+            pending.len()
+        )
+    });
+    let Some(session) = result
+        .session_id
+        .as_deref()
+        .and_then(|s| SessionId::parse(s).ok())
+    else {
+        return;
+    };
+    crate::broker::fence::raise(&runtime.data, &session);
+    let data = runtime.data.clone();
+    tokio::spawn(async move {
+        for settlement in &pending {
+            settlement.settled().await;
+        }
+        crate::broker::fence::clear(&data, &session);
+    });
 }
 
 /// Apply the broker's policy to a prepared launch (see `crate::broker::policy`).
@@ -492,6 +538,7 @@ fn delegate(
         (setup, _) => setup,
     };
     let mut runtime = runtime.clone();
+    runtime.settlements = std::sync::Arc::default();
     runtime.delegation = Some(
         Delegation::for_run(&LaunchFacts {
             permissions: &plan.permissions,

@@ -6,19 +6,26 @@
 //! and its entry is gone before the keeper is reaped, so a reused pid can
 //! never match it.
 //!
-//! Each connection is authenticated packet by packet (`peer`). A request runs
-//! in its own `Lifecycle` scope: the client disconnecting (its process killed,
-//! or its whole session torn down) stops that scope alone, and the run ends
-//! its turn and is recorded as an interrupted one would be. `shutdown` closes
-//! admission, stops every scope, and waits for every request to settle before
-//! the outer reports its own verdict.
+//! Admission is one gate, the `Lifecycle` scope tree. The broker owns a scope
+//! under the command's root; each registered caller gets a scope under it (a
+//! top-level run) or under the run's own request scope (a brokered run); each
+//! request runs in a scope under its caller's. Closing any of them is one
+//! locked transition that refuses spawn and keeper `go` for everything below:
+//! a caller whose harness exits, a client that disconnects, a broker shutting
+//! down. Each closure then interrupts the runs below it and, after a grace,
+//! terminates their keepers.
+//!
+//! A request's drain permit is taken inside that same locked check and held
+//! until its run is recorded, so `Settlement::settle` (awaited by the
+//! invocation that registered the caller) never sees a caller empty while a
+//! request it admitted is still running.
 
 use std::collections::HashMap;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -41,12 +48,38 @@ const MAX_PENDING: usize = 16;
 const HANDSHAKE: Duration = Duration::from_secs(30);
 /// How long a finished reply may take to reach a slow client.
 const REPLY: Duration = Duration::from_secs(30);
+/// How long a stopped run gets to end its turn and be recorded before its
+/// keepers are terminated.
+const GRACE: Duration = Duration::from_secs(30);
+/// How long a settlement waits in all: the grace, then the teardown.
+const SETTLE: Duration = Duration::from_secs(90);
+
+/// Requests admitted for one caller and not yet settled.
+#[derive(Default)]
+struct Permits {
+    count: AtomicUsize,
+    settled: tokio::sync::Notify,
+}
+
+/// One admitted request, counted until dropped.
+struct Permit(Arc<Permits>);
+
+impl Drop for Permit {
+    fn drop(&mut self) {
+        if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.0.settled.notify_waiters();
+        }
+    }
+}
 
 /// A registered caller: the run a sender belongs to.
 pub struct Caller {
     pub delegation: Arc<Delegation>,
     /// 0 for a run the operator launched, one more per brokered level.
     pub depth: u32,
+    /// Its requests run under this scope; closing it closes them all.
+    scope: Lifecycle,
+    permits: Arc<Permits>,
 }
 
 pub type Executor = Arc<
@@ -59,18 +92,20 @@ struct Inner {
     path: PathBuf,
     own_pid: u32,
     runs: Mutex<HashMap<u32, Arc<Caller>>>,
-    open: AtomicBool,
+    /// The broker's own scope, under the command root.
+    scope: Lifecycle,
     pending: AtomicUsize,
     active: AtomicUsize,
-    scopes: Mutex<Vec<Lifecycle>>,
+    /// Set on shutdown: transport I/O (handshakes, replies) stops at once.
+    closing: tokio::sync::watch::Sender<bool>,
 }
 
 /// What a run needs of the broker: where it listens, and registration.
 #[derive(Clone)]
 pub struct Handle(Arc<Inner>);
 
-/// Held by a run while it may call the broker; dropping it closes the run's
-/// admission.
+/// Held by a run while it may call the broker. Dropping it removes the run
+/// and closes its caller scope: nothing more is admitted below it.
 pub struct Admission {
     inner: Arc<Inner>,
     pid: u32,
@@ -79,13 +114,68 @@ pub struct Admission {
 
 impl Drop for Admission {
     fn drop(&mut self) {
-        let mut runs = lock(&self.inner.runs);
-        if runs
-            .get(&self.pid)
-            .is_some_and(|c| Arc::ptr_eq(c, &self.caller))
         {
-            runs.remove(&self.pid);
+            let mut runs = lock(&self.inner.runs);
+            if runs
+                .get(&self.pid)
+                .is_some_and(|c| Arc::ptr_eq(c, &self.caller))
+            {
+                runs.remove(&self.pid);
+            }
         }
+        close(&self.caller.scope);
+    }
+}
+
+/// What the invocation that registered a caller awaits before it returns:
+/// every request that caller made, settled.
+#[derive(Clone)]
+pub struct Settlement(Arc<Caller>);
+
+impl Settlement {
+    /// Close the caller (if its harness has not already closed it) and wait
+    /// until every request it made has been recorded, escalating as `close`
+    /// does. False when they did not settle within the bound: something may
+    /// still be running, which the invocation must report.
+    pub async fn settle(&self) -> bool {
+        close(&self.0.scope);
+        let permits = &self.0.permits;
+        let drained = async {
+            loop {
+                let notified = permits.settled.notified();
+                if permits.count.load(Ordering::SeqCst) == 0 {
+                    return;
+                }
+                notified.await;
+            }
+        };
+        tokio::time::timeout(SETTLE, drained).await.is_ok()
+    }
+
+    /// Wait without a bound, for a fence to clear on: only a positive
+    /// settlement clears it.
+    pub async fn settled(&self) {
+        let permits = &self.0.permits;
+        loop {
+            let notified = permits.settled.notified();
+            if permits.count.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+/// Close a scope and escalate: its runs are told to end their turns now,
+/// and whatever is still running after the grace is terminated.
+fn close(scope: &Lifecycle) {
+    scope.request_stop();
+    let scope = scope.clone();
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move {
+            tokio::time::sleep(GRACE).await;
+            scope.terminate_scope();
+        });
     }
 }
 
@@ -98,17 +188,40 @@ impl Handle {
         &self.0.path
     }
 
-    /// Register the run whose keeper is `keeper_pid`. Call between the
-    /// keeper's spawn and its `go`, so nothing the run starts can call before
-    /// it is known.
-    pub fn register(&self, keeper_pid: u32, caller: Caller) -> Admission {
-        let caller = Arc::new(caller);
+    /// Register the run whose keeper is `keeper_pid`, running in
+    /// `lifecycle`. Call between the keeper's spawn and its `go`, so nothing
+    /// the run starts can call before it is known. The settlement is the
+    /// invocation's to await.
+    pub fn register(
+        &self,
+        keeper_pid: u32,
+        delegation: Arc<Delegation>,
+        depth: u32,
+        lifecycle: &Lifecycle,
+    ) -> (Admission, Settlement) {
+        // A brokered run's requests nest under its own request scope, so
+        // closing any ancestor closes them; a top-level run's sit under the
+        // broker's scope, so shutdown closes them.
+        let scope = if lifecycle.within(&self.0.scope) {
+            lifecycle.scope()
+        } else {
+            self.0.scope.scope()
+        };
+        let caller = Arc::new(Caller {
+            delegation,
+            depth,
+            scope,
+            permits: Arc::new(Permits::default()),
+        });
         lock(&self.0.runs).insert(keeper_pid, Arc::clone(&caller));
-        Admission {
-            inner: Arc::clone(&self.0),
-            pid: keeper_pid,
-            caller,
-        }
+        (
+            Admission {
+                inner: Arc::clone(&self.0),
+                pid: keeper_pid,
+                caller: Arc::clone(&caller),
+            },
+            Settlement(caller),
+        )
     }
 
     /// Where the walk stops at one parent pid: a registered keeper, this
@@ -122,10 +235,6 @@ impl Handle {
             return Step::Refuse("the run that sent this has ended");
         }
         Step::Climb
-    }
-
-    fn still_registered(&self, caller: &Arc<Caller>) -> bool {
-        lock(&self.0.runs).values().any(|c| Arc::ptr_eq(c, caller))
     }
 }
 
@@ -211,8 +320,8 @@ pub(super) fn send_raw(fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
 
 impl Broker {
     /// Listen in `dir`, created private if missing, serving requests through
-    /// `exec` in scopes of `lifecycle`.
-    pub fn start(dir: &Path, lifecycle: Lifecycle, exec: Executor) -> anyhow::Result<Broker> {
+    /// `exec` in scopes under `lifecycle`.
+    pub fn start(dir: &Path, lifecycle: &Lifecycle, exec: Executor) -> anyhow::Result<Broker> {
         use std::os::unix::fs::DirBuilderExt;
         std::fs::DirBuilder::new()
             .recursive(true)
@@ -237,16 +346,15 @@ impl Broker {
             path,
             own_pid,
             runs: Mutex::new(HashMap::new()),
-            open: AtomicBool::new(true),
+            scope: lifecycle.scope(),
             pending: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
-            scopes: Mutex::new(Vec::new()),
+            closing: tokio::sync::watch::channel(false).0,
         }));
         let conns = Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new()));
         let accept = tokio::spawn(accept_loop(
             listener,
             handle.clone(),
-            lifecycle,
             exec,
             Arc::clone(&conns),
         ));
@@ -261,17 +369,21 @@ impl Broker {
         self.handle.clone()
     }
 
-    /// Close admission, stop every request's scope, and wait for each to
-    /// end its turn and be recorded. Then the socket goes away.
-    pub async fn shutdown(self) {
-        self.handle.0.open.store(false, Ordering::SeqCst);
+    /// Close admission for everything brokered, in one transition, and wait
+    /// (bounded) for what is running to end its turn and be recorded.
+    /// Returns false when something had not settled in time.
+    pub async fn shutdown(self) -> bool {
+        close(&self.handle.0.scope);
+        self.handle.0.closing.send_replace(true);
         self.accept.abort();
-        for scope in lock(&self.handle.0.scopes).iter() {
-            scope.request_stop();
-        }
-        let mut conns = self.conns.lock().await;
-        while conns.join_next().await.is_some() {}
+        let conns = Arc::clone(&self.conns);
+        let drained = async move {
+            let mut conns = conns.lock().await;
+            while conns.join_next().await.is_some() {}
+        };
+        let settled = tokio::time::timeout(SETTLE, drained).await.is_ok();
         let _ = std::fs::remove_file(&self.handle.0.path);
+        settled
     }
 }
 
@@ -285,7 +397,6 @@ impl Drop for Broker {
 async fn accept_loop(
     listener: AsyncFd<OwnedFd>,
     handle: Handle,
-    lifecycle: Lifecycle,
     exec: Executor,
     conns: Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>,
 ) {
@@ -311,9 +422,7 @@ async fn accept_loop(
         }
         // SAFETY: a fresh descriptor from accept4.
         let conn = unsafe { OwnedFd::from_raw_fd(fd) };
-        if !handle.0.open.load(Ordering::SeqCst)
-            || handle.0.pending.load(Ordering::SeqCst) >= MAX_PENDING
-        {
+        if *handle.0.closing.borrow() || handle.0.pending.load(Ordering::SeqCst) >= MAX_PENDING {
             continue;
         }
         let Ok(conn) = async_fd(conn) else {
@@ -321,12 +430,7 @@ async fn accept_loop(
         };
         let mut set = conns.lock().await;
         while set.try_join_next().is_some() {}
-        set.spawn(serve(
-            conn,
-            handle.clone(),
-            lifecycle.clone(),
-            Arc::clone(&exec),
-        ));
+        set.spawn(serve(conn, handle.clone(), Arc::clone(&exec)));
     }
 }
 
@@ -408,15 +512,16 @@ async fn handshake(
 
 /// Resolves once the client has gone: its socket closed or failed.
 async fn closed(conn: &AsyncFd<OwnedFd>) {
-    loop {
-        match recv(conn).await {
-            Ok(_) => {}
-            Err(_) => return,
-        }
-    }
+    while recv(conn).await.is_ok() {}
 }
 
-async fn reply(conn: &AsyncFd<OwnedFd>, reply: &Reply) {
+/// Resolves once the broker is shutting down.
+async fn closing(handle: &Handle) {
+    let mut closing = handle.0.closing.subscribe();
+    let _ = closing.wait_for(|c| *c).await;
+}
+
+async fn reply(conn: &AsyncFd<OwnedFd>, handle: &Handle, reply: &Reply) {
     let sent = async {
         for packet in reply.packets() {
             if send(conn, &wire::encode(&packet)).await.is_err() {
@@ -428,75 +533,79 @@ async fn reply(conn: &AsyncFd<OwnedFd>, reply: &Reply) {
         // sent before the prompt was read into ECONNRESET at the client.
         closed(conn).await;
     };
-    let _ = tokio::time::timeout(REPLY, sent).await;
+    tokio::select! {
+        _ = tokio::time::timeout(REPLY, sent) => {}
+        () = closing(handle) => {}
+    }
 }
 
-async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, lifecycle: Lifecycle, exec: Executor) {
+async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, exec: Executor) {
     let shaken = {
         let _pending = Count::take(&handle.0.pending);
-        tokio::time::timeout(HANDSHAKE, handshake(&conn, &handle)).await
+        tokio::select! {
+            shaken = tokio::time::timeout(HANDSHAKE, handshake(&conn, &handle)) => shaken,
+            () = closing(&handle) => return,
+        }
     };
     let (request, caller) = match shaken {
         Ok(Ok(admitted)) => admitted,
-        Ok(Err(why)) => return reply(&conn, &Reply::refused(&why)).await,
-        Err(_) => return reply(&conn, &Reply::refused("the request was not sent in time")).await,
+        Ok(Err(why)) => return reply(&conn, &handle, &Reply::refused(&why)).await,
+        Err(_) => {
+            return reply(
+                &conn,
+                &handle,
+                &Reply::refused("the request was not sent in time"),
+            )
+            .await;
+        }
     };
-    // Rechecked at admission: the caller's run may have ended during the
-    // handshake, and hrafnar may be shutting down.
-    if !handle.0.open.load(Ordering::SeqCst) {
-        return reply(&conn, &Reply::refused("hrafnar is shutting down")).await;
-    }
-    if !handle.still_registered(&caller) {
-        return reply(&conn, &Reply::refused("the run that sent this has ended")).await;
-    }
     if caller.depth >= MAX_DEPTH {
-        return reply(
-            &conn,
-            &Reply::refused(&format!("nested runs may go {MAX_DEPTH} levels deep")),
-        )
-        .await;
+        let why = format!("nested runs may go {MAX_DEPTH} levels deep");
+        return reply(&conn, &handle, &Reply::refused(&why)).await;
     }
     let active = Count::take(&handle.0.active);
     if handle.0.active.load(Ordering::SeqCst) > MAX_ACTIVE {
         drop(active);
+        let why = format!("{MAX_ACTIVE} nested runs are already running");
+        return reply(&conn, &handle, &Reply::refused(&why)).await;
+    }
+    // The request's scope, and its permit taken inside the locked check of
+    // every scope above it: a caller that has ended, or a broker that is
+    // shutting down, admits nothing, and one that ends after this point
+    // still waits for this request to settle.
+    let scope = caller.scope.scope();
+    let permits = Arc::clone(&caller.permits);
+    let Some(permit) = scope.admit(|| {
+        permits.count.fetch_add(1, Ordering::SeqCst);
+        Permit(Arc::clone(&permits))
+    }) else {
         return reply(
             &conn,
-            &Reply::refused(&format!("{MAX_ACTIVE} nested runs are already running")),
+            &handle,
+            &Reply::refused("the run that sent this has ended"),
         )
         .await;
-    }
-    // Checked and registered under the lock `shutdown` stops scopes under:
-    // either this scope is listed before shutdown walks the list, or this
-    // sees admission closed.
-    let scope = {
-        let mut scopes = lock(&handle.0.scopes);
-        handle.0.open.load(Ordering::SeqCst).then(|| {
-            let scope = lifecycle.scope();
-            scopes.push(scope.clone());
-            scope
-        })
     };
-    let Some(scope) = scope else {
-        return reply(&conn, &Reply::refused("hrafnar is shutting down")).await;
-    };
-    let run = exec(request, caller, scope.clone());
+    let run = exec(request, Arc::clone(&caller), scope.clone());
     tokio::pin!(run);
-    let mut stopped = false;
+    let mut gone = false;
     let result = loop {
         tokio::select! {
             result = &mut run => break result,
-            () = closed(&conn), if !stopped => {
-                // The client is gone. End the turn so it is recorded, then
+            () = closed(&conn), if !gone => {
+                // The client is gone: end the turn so it is recorded, and
                 // let the run finish; nothing waits for the reply.
-                stopped = true;
-                scope.request_stop();
+                gone = true;
+                close(&scope);
             }
         }
     };
-    lock(&handle.0.scopes).retain(|s| !s.same(&scope));
+    // Settled and recorded: release before any reply I/O, so a slow client
+    // never holds its caller's settlement.
+    drop(permit);
     drop(active);
-    if !stopped {
-        reply(&conn, &result).await;
+    if !gone {
+        reply(&conn, &handle, &result).await;
     }
 }
 

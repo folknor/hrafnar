@@ -117,6 +117,48 @@ representable:
   concurrent workspace-write sandbox, before codex opens it. It moves to a
   host-private directory.
 
+## Second spar: the message path and host-side trust
+
+Agreed in codex session 01a22bcf-84f2-7c41-b63b-e9a7494691ea.
+
+- `hrafnar message` starts a broker through the same helper as a fresh run.
+  The message-time config is a valid snapshot: the child is bounded by the
+  delegation from the resumed plan, never by config.
+- Host-side execution is trusted separately from sandbox permissions:
+  - A brokered child execs codex's native binary directly: a static ELF
+    (no `PT_INTERP`), from one of two fixed npm candidates under the
+    wrapper's package root, or given directly. No node, no module
+    resolution. The wrapper's two env vars are set as it would.
+  - That unit is checked against `host_view`: the union of every
+    ancestor's write view, so a grandchild cannot trust what its
+    grandparent can write.
+  - The child's host env keeps only `PATH` entries passing the secure-path
+    test (the directory and every ancestor root-owned and not writable by
+    this uid). `git` and `bwrap` must resolve through them with every
+    traversed symlink and directory passing it. `LD_*` and `NODE_*` are
+    removed. Tools inherit that `PATH`: no user-installed binaries in a
+    nested run.
+  - hrafnar's own `git_watch` for a brokered invocation runs that pinned
+    `git` with the same env.
+  - The child's `TMPDIR` is its caller's exact `TMPDIR`.
+- One gate: `Lifecycle` scopes know their ancestors, and closure of any
+  ancestor refuses spawn and `go` under the registry lock. The broker owns
+  scope B; a caller scope sits under B (top-level run) or under the run's own
+  request scope (brokered run); requests sit under their caller's scope.
+  Revocation and shutdown are each one locked transition.
+- A request's drain permit is taken in the same locked check, released when
+  the executor returns, after recording and handoff, before any reply I/O.
+- Bounded escalation (interrupt, then terminate the scope subtree) starts on
+  any closure: caller revocation, client disconnect, shutdown.
+- The drain owner is `harness::invoke`: it awaits its callers' descendants,
+  bounded, before returning. Unsettled descendants become
+  `leftovers.unknown` and set a fence of unconfirmed settlement on the
+  handoff and the session row, which `hrafnar message` honours. It clears on
+  a positive settlement result; if its owner dies first, it stays as an
+  explicit recovery state.
+- The lock wait is a cancellable non-blocking loop; transport shutdown
+  aborts handshakes and reply I/O at once.
+
 ## Acceptance
 
 - A read-only codex outer launches and steers a read-only codex child that

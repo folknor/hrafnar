@@ -131,6 +131,27 @@ async fn stopping_the_root_stops_every_scope() {
         .expect("stop channel open");
 }
 
+/// Closing a scope closes everything under it at once, without waiting for
+/// the stop to be forwarded: a grandchild's `go` is refused the moment its
+/// grandparent's scope closes. A sibling subtree is untouched.
+#[tokio::test]
+async fn closing_a_scope_closes_its_whole_subtree_at_once() {
+    let root = Lifecycle::default();
+    let caller = root.scope();
+    let request = caller.scope();
+    let grandchild = request.scope();
+    let sibling = root.scope();
+    assert!(grandchild.within(&caller) && grandchild.within(&root));
+    assert!(!sibling.within(&caller));
+    assert!(grandchild.admit(|| ()).is_some());
+    caller.request_stop();
+    assert!(grandchild.admit(|| ()).is_none());
+    assert!(grandchild.admit_go(|| Ok(())).is_err());
+    assert!(request.admit_go(|| Ok(())).is_err());
+    assert!(sibling.admit_go(|| Ok(())).is_ok());
+    assert!(root.admit_go(|| Ok(())).is_ok());
+}
+
 /// The launch byte is sent only while the domain admits; refused, the
 /// keeper never hears `go`.
 #[test]

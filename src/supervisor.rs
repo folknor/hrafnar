@@ -48,6 +48,9 @@ struct Registry {
     /// `closed`. The root never appears here; it closes `closed`.
     closed_scopes: std::collections::HashSet<u64>,
     live: std::collections::HashMap<u32, Arc<Control>>,
+    /// Each live keeper's scope and that scope's ancestors, so a scope's
+    /// whole subtree can be terminated (`Lifecycle::terminate_scope`).
+    scopes_of: std::collections::HashMap<u32, Vec<u64>>,
     bounds: std::collections::HashMap<u32, std::time::Duration>,
 }
 
@@ -72,6 +75,8 @@ struct State {
     unrecorded: Arc<AtomicUsize>,
     /// 0 for the root; a scope's id otherwise.
     scope: u64,
+    /// Every scope above this one, nearest last; the root is implicit.
+    ancestors: Vec<u64>,
 }
 
 impl Default for Lifecycle {
@@ -82,6 +87,7 @@ impl Default for Lifecycle {
             stop: tokio::sync::watch::channel(false).0,
             unrecorded: Arc::new(AtomicUsize::new(0)),
             scope: 0,
+            ancestors: Vec::new(),
         }))
     }
 }
@@ -90,7 +96,59 @@ impl Lifecycle {
     /// Whether this domain admits nothing more: the root closed, or this
     /// scope stopped on its own.
     fn closed_for(&self, registry: &Registry) -> bool {
-        registry.closed || registry.closed_scopes.contains(&self.0.scope)
+        registry.closed
+            || registry.closed_scopes.contains(&self.0.scope)
+            || self
+                .0
+                .ancestors
+                .iter()
+                .any(|a| registry.closed_scopes.contains(a))
+    }
+
+    /// This scope's id and its ancestors', for the registry.
+    fn chain(&self) -> Vec<u64> {
+        let mut chain = self.0.ancestors.clone();
+        chain.push(self.0.scope);
+        chain
+    }
+
+    /// Whether this domain is `other` or lies under it.
+    pub fn within(&self, other: &Lifecycle) -> bool {
+        other.0.scope == 0 && Arc::ptr_eq(&self.0.registry, &other.0.registry)
+            || self.0.scope == other.0.scope
+            || self.0.ancestors.contains(&other.0.scope)
+    }
+
+    /// Run `f` only while this scope and every scope above it still admit,
+    /// under the lock that closes them: work admitted here is counted before
+    /// any closure can see the scope as empty.
+    pub fn admit<T>(&self, f: impl FnOnce() -> T) -> Option<T> {
+        let registry = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        (!self.closed_for(&registry)).then(f)
+    }
+
+    /// Tear down every keeper in this scope's subtree now. The escalation
+    /// after a stop that did not end its runs in time.
+    pub fn terminate_scope(&self) -> usize {
+        let registry = self
+            .0
+            .registry
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut told = 0;
+        for (pid, chain) in &registry.scopes_of {
+            if (self.0.scope == 0 || chain.contains(&self.0.scope))
+                && let Some(control) = registry.live.get(pid)
+            {
+                let _ = control.send(keeper::Control::Terminate.byte());
+                told += 1;
+            }
+        }
+        told
     }
 
     /// A child scope of this domain (see the type). Must be called inside the
@@ -98,12 +156,18 @@ impl Lifecycle {
     /// it weakly so a finished scope is not kept alive.
     pub fn scope(&self) -> Lifecycle {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let ancestors = if self.0.scope == 0 {
+            Vec::new()
+        } else {
+            self.chain()
+        };
         let child = Lifecycle(Arc::new(State {
             registry: Arc::clone(&self.0.registry),
             ledger: Arc::clone(&self.0.ledger),
             stop: tokio::sync::watch::channel(false).0,
             unrecorded: Arc::clone(&self.0.unrecorded),
             scope: NEXT.fetch_add(1, Ordering::Relaxed),
+            ancestors,
         }));
         let weak = Arc::downgrade(&child.0);
         let mut parent = self.subscribe();
@@ -189,6 +253,7 @@ impl Lifecycle {
         if let Some(pid) = child.id() {
             registry.live.insert(pid, Arc::clone(control));
             registry.bounds.insert(pid, bound);
+            registry.scopes_of.insert(pid, self.chain());
         }
         Ok(child)
     }
@@ -226,6 +291,7 @@ impl Lifecycle {
         {
             registry.live.remove(&pid);
             registry.bounds.remove(&pid);
+            registry.scopes_of.remove(&pid);
         }
     }
 

@@ -20,9 +20,10 @@
 //! codex installs no seccomp filter that would block `connect` from inside.
 
 pub mod client;
+pub mod fence;
 pub mod peer;
 pub mod policy;
 pub mod server;
 pub mod wire;
 
-pub use server::{Admission, Broker, Caller, Executor, Handle};
+pub use server::{Admission, Broker, Caller, Executor, Handle, Settlement};
