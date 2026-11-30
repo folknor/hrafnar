@@ -117,6 +117,11 @@ impl Lifecycle {
         child
     }
 
+    /// Whether `other` is this same domain or scope.
+    pub fn same(&self, other: &Lifecycle) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     /// Observe graceful-stop requests, including one made before subscribing.
     /// This notification does not describe keeper admission or completed teardown.
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {

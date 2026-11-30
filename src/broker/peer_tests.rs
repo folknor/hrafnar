@@ -138,12 +138,43 @@ fn passed_descriptors_are_closed_and_the_pidfd_still_arrives() {
 /// The walk ends at the first registered keeper above the sender. Here the
 /// test process stands in for a sandboxed caller and its parent for the
 /// keeper.
+fn keeper_at<K: Copy>(at: u32, keeper: K) -> impl Fn(u32) -> Step<K> {
+    move |pid| {
+        if pid == at {
+            Step::Keeper(keeper)
+        } else {
+            Step::Climb
+        }
+    }
+}
+
 #[test]
 fn the_walk_finds_the_registered_ancestor() {
     let (parent, _) = stat_ppid_start(own_pid()).expect("own stat");
     let sender = pidfd_open(own_pid()).expect("own pidfd");
-    let found = walk_to_keeper(sender, |pid| (pid == parent).then_some("keeper"));
+    let found = walk_to_keeper(sender, keeper_at(parent, "keeper"));
     assert_eq!(found, Ok("keeper"));
+}
+
+/// A boundary stops the walk even with a registered keeper above it: a
+/// closed run's tree must not climb into anything wider.
+#[test]
+fn a_boundary_stops_the_walk_before_a_keeper_above_it() {
+    let (parent, _) = stat_ppid_start(own_pid()).expect("own stat");
+    let Some((grandparent, _)) = stat_ppid_start(parent) else {
+        return;
+    };
+    let sender = pidfd_open(own_pid()).expect("own pidfd");
+    let found = walk_to_keeper(sender, |pid| {
+        if pid == parent {
+            Step::Refuse("closed")
+        } else if pid == grandparent {
+            Step::Keeper(())
+        } else {
+            Step::Climb
+        }
+    });
+    assert_eq!(found, Err("closed"));
 }
 
 /// A grandparent works the same way: the walk climbs through pinned hops.
@@ -157,7 +188,7 @@ fn the_walk_climbs_more_than_one_hop() {
         return;
     }
     let sender = pidfd_open(own_pid()).expect("own pidfd");
-    let found = walk_to_keeper(sender, |pid| (pid == grandparent).then_some(7));
+    let found = walk_to_keeper(sender, keeper_at(grandparent, 7));
     assert_eq!(found, Ok(7));
 }
 
@@ -165,7 +196,7 @@ fn the_walk_climbs_more_than_one_hop() {
 #[test]
 fn a_sender_under_no_keeper_is_refused() {
     let sender = pidfd_open(own_pid()).expect("own pidfd");
-    assert!(walk_to_keeper(sender, |_| None::<()>).is_err());
+    assert!(walk_to_keeper(sender, |_| Step::<()>::Climb).is_err());
 }
 
 /// A sender that has exited and been reaped cannot be placed in any tree.
@@ -183,5 +214,5 @@ fn a_reaped_sender_is_refused() {
     // SAFETY: reap our own child.
     unsafe { libc::waitpid(child, &raw mut status, 0) };
     assert_eq!(pidfd_pid(&pidfd), None);
-    assert!(walk_to_keeper(pidfd, |_| Some(())).is_err());
+    assert!(walk_to_keeper(pidfd, |_| Step::Keeper(())).is_err());
 }

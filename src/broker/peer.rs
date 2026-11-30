@@ -165,12 +165,23 @@ pub fn pidfd_pid(pidfd: &OwnedFd) -> Option<u32> {
     u32::try_from(pid).ok().filter(|&p| p > 0)
 }
 
-/// Walk `sender` up its parent chain to the first registered keeper.
-/// `keeper_of` answers only for keepers that are registered and not yet
-/// reaped, which is what makes a pid match an identity. Any doubt refuses.
+/// What the walk does at one parent pid.
+pub enum Step<K> {
+    /// A registered, unreaped keeper: the sender belongs to its run.
+    Keeper(K),
+    /// A boundary the sender may not climb past.
+    Refuse(&'static str),
+    /// Neither: keep climbing.
+    Climb,
+}
+
+/// Walk `sender` up its parent chain until `classify` names a keeper or a
+/// boundary. `classify` answers `Keeper` only for keepers that are
+/// registered and not yet reaped, which is what makes a pid match an
+/// identity. Any doubt refuses.
 pub fn walk_to_keeper<K>(
     sender: OwnedFd,
-    keeper_of: impl Fn(u32) -> Option<K>,
+    classify: impl Fn(u32) -> Step<K>,
 ) -> Result<K, &'static str> {
     let mut current = sender;
     for _ in 0..MAX_DEPTH {
@@ -185,15 +196,19 @@ pub fn walk_to_keeper<K>(
         if pidfd_pid(&current) != Some(pid) {
             return Err("the sender exited during the check");
         }
-        if let Some(keeper) = keeper_of(parent) {
-            // Re-read the edge: had the parent exited, the process would
-            // have been reparented and would now name a different parent.
-            if stat_ppid_start(pid).map(|(p, _)| p) != Some(parent)
-                || pidfd_pid(&current) != Some(pid)
-            {
-                return Err("the sender's parent changed during the check");
+        match classify(parent) {
+            Step::Keeper(keeper) => {
+                // Re-read the edge: had the parent exited, the process would
+                // have been reparented and would now name a different parent.
+                if stat_ppid_start(pid).map(|(p, _)| p) != Some(parent)
+                    || pidfd_pid(&current) != Some(pid)
+                {
+                    return Err("the sender's parent changed during the check");
+                }
+                return Ok(keeper);
             }
-            return Ok(keeper);
+            Step::Refuse(why) => return Err(why),
+            Step::Climb => {}
         }
         if parent <= 1 {
             return Err("the sender does not belong to a run of this hrafnar");
