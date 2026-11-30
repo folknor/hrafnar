@@ -44,36 +44,79 @@ struct Registry {
     // No caller needs an escalation phase: termination is a request, while
     // completion is established separately for each registered keeper.
     closed: bool,
+    /// Scopes stopped on their own (`Lifecycle::scope`), each as monotonic as
+    /// `closed`. The root never appears here; it closes `closed`.
+    closed_scopes: std::collections::HashSet<u64>,
     live: std::collections::HashMap<u32, Arc<Control>>,
     bounds: std::collections::HashMap<u32, std::time::Duration>,
 }
 
 /// Shared by every attempt, wake and probe belonging to one command. Default
 /// creates a fresh domain; cloning preserves it. No process-global fallback.
+///
+/// A domain can have scopes (`scope`): a brokered run's own cancellation
+/// inside the command that serves it. A scope shares the registry, the ledger
+/// and the recording count, so its keepers are torn down by a signal, its
+/// leftovers reach the command's exit status, and the supervisor waits for
+/// its recording. Its stop is its own: stopping a scope ends only its runs,
+/// while stopping the root also stops every scope.
 #[derive(Clone)]
 pub struct Lifecycle(Arc<State>);
 
 struct State {
-    registry: Mutex<Registry>,
-    ledger: Mutex<Vec<Unresolved>>,
+    registry: Arc<Mutex<Registry>>,
+    ledger: Arc<Mutex<Vec<Unresolved>>>,
     // Latched graceful-stop notification, not a second admission authority.
     // Escalation can close admission without publishing this notification.
     stop: tokio::sync::watch::Sender<bool>,
-    unrecorded: AtomicUsize,
+    unrecorded: Arc<AtomicUsize>,
+    /// 0 for the root; a scope's id otherwise.
+    scope: u64,
 }
 
 impl Default for Lifecycle {
     fn default() -> Self {
         Self(Arc::new(State {
-            registry: Mutex::new(Registry::default()),
-            ledger: Mutex::new(Vec::new()),
+            registry: Arc::new(Mutex::new(Registry::default())),
+            ledger: Arc::new(Mutex::new(Vec::new())),
             stop: tokio::sync::watch::channel(false).0,
-            unrecorded: AtomicUsize::new(0),
+            unrecorded: Arc::new(AtomicUsize::new(0)),
+            scope: 0,
         }))
     }
 }
 
 impl Lifecycle {
+    /// Whether this domain admits nothing more: the root closed, or this
+    /// scope stopped on its own.
+    fn closed_for(&self, registry: &Registry) -> bool {
+        registry.closed || registry.closed_scopes.contains(&self.0.scope)
+    }
+
+    /// A child scope of this domain (see the type). Must be called inside the
+    /// tokio runtime: a task forwards this domain's stop to the scope, holding
+    /// it weakly so a finished scope is not kept alive.
+    pub fn scope(&self) -> Lifecycle {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let child = Lifecycle(Arc::new(State {
+            registry: Arc::clone(&self.0.registry),
+            ledger: Arc::clone(&self.0.ledger),
+            stop: tokio::sync::watch::channel(false).0,
+            unrecorded: Arc::clone(&self.0.unrecorded),
+            scope: NEXT.fetch_add(1, Ordering::Relaxed),
+        }));
+        let weak = Arc::downgrade(&child.0);
+        let mut parent = self.subscribe();
+        tokio::spawn(async move {
+            if parent.wait_for(|stopped| *stopped).await.is_ok()
+                && let Some(state) = weak.upgrade()
+            {
+                Lifecycle(state).request_stop();
+            }
+        });
+        child
+    }
+
     /// Observe graceful-stop requests, including one made before subscribing.
     /// This notification does not describe keeper admission or completed teardown.
     pub fn subscribe(&self) -> tokio::sync::watch::Receiver<bool> {
@@ -89,19 +132,40 @@ impl Lifecycle {
     /// Close admission and notify turns without terminating their keepers.
     /// The registry mutex serializes this transition with spawn and recording
     /// guard registration. Never retain a watch borrow while taking this lock.
+    /// On a scope this closes only the scope.
     pub fn request_stop(&self) {
         let mut registry = self
             .0
             .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        registry.closed = true;
+        if self.0.scope == 0 {
+            registry.closed = true;
+        } else {
+            registry.closed_scopes.insert(self.0.scope);
+        }
         self.0.stop.send_replace(true);
+    }
+
+    /// Run `go` (the keeper's launch byte) only while this domain still
+    /// admits, under the lock that closes it: either the launch wins and the
+    /// stop that follows tears it down, or the stop wins and the harness never
+    /// starts.
+    pub(crate) fn admit_go(&self, go: impl FnOnce() -> std::io::Result<()>) -> Result<()> {
+        let registry = self
+            .0
+            .registry
+            .lock()
+            .map_err(|_| anyhow::anyhow!("keeper registry unavailable"))?;
+        if self.closed_for(&registry) {
+            anyhow::bail!("not launched: hrafnar was signalled to stop");
+        }
+        go().context("could not tell the keeper to launch")
     }
 
     // The only keeper admission authority: closure, spawn and registration
     // serialize under this mutex. A false stop snapshot cannot authorize a
-    // launch. This admits the keeper, not the later harness `go` operation.
+    // launch. This admits the keeper; `admit_go` admits the harness.
     pub(crate) fn spawn(
         &self,
         cmd: &mut Command,
@@ -113,7 +177,7 @@ impl Lifecycle {
             .registry
             .lock()
             .map_err(|_| anyhow::anyhow!("keeper registry unavailable"))?;
-        if registry.closed {
+        if self.closed_for(&registry) {
             anyhow::bail!("not launched: hrafnar was signalled to stop");
         }
         let child = cmd.spawn().context("failed to spawn the keeper")?;
@@ -204,7 +268,7 @@ impl Lifecycle {
             .registry
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if registry.closed || !harness.interruptible() {
+        if self.closed_for(&registry) || !harness.interruptible() {
             return None;
         }
         self.0.unrecorded.fetch_add(1, Ordering::SeqCst);

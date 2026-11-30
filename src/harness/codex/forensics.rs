@@ -47,32 +47,41 @@ pub(crate) fn answer_presence(
 }
 
 impl CodexForensics {
-    pub(crate) fn print(&self) {
+    pub(crate) fn render(&self, out: &mut String) {
+        use std::fmt::Write as _;
         let c = self;
         if !c.log_lines.is_empty() {
-            println!("--- codex log lines ({}) ---", c.log_lines.len());
+            let _ = writeln!(out, "--- codex log lines ({}) ---", c.log_lines.len());
             for line in &c.log_lines {
-                println!("{line}");
+                let _ = writeln!(out, "{line}");
             }
-            println!("--- end log lines ---");
+            let _ = writeln!(out, "--- end log lines ---");
         }
         if let Some(ref t) = c.transcript {
-            print_transcript(t);
+            render_transcript(out, t);
         }
     }
 }
 
 pub(crate) fn print_transcript(t: &crate::transcript::TranscriptSummary) {
-    println!("transcript: {}", t.path.display());
-    println!(
+    let mut out = String::new();
+    render_transcript(&mut out, t);
+    print!("{out}");
+}
+
+fn render_transcript(out: &mut String, t: &crate::transcript::TranscriptSummary) {
+    use std::fmt::Write as _;
+    let _ = writeln!(out, "transcript: {}", t.path.display());
+    let _ = writeln!(
+        out,
         "  task_complete={} stream_error={}",
         t.task_complete, t.stream_error
     );
     if let Some(ref last) = t.last_event {
-        println!("  last_event: {last}");
+        let _ = writeln!(out, "  last_event: {last}");
     }
     if let Some(ref tool) = t.last_in_flight_tool {
-        println!("  last_in_flight_tool: {tool}");
+        let _ = writeln!(out, "  last_in_flight_tool: {tool}");
     }
 }
 

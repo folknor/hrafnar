@@ -85,6 +85,78 @@ async fn stopping_refuses_spawn_in_the_same_domain_only() {
     assert!(error.to_string().contains("failed to spawn"), "{error:#}");
 }
 
+/// A brokered run's scope stops on its own without closing the command that
+/// serves it, while sharing that command's ledger and recording count.
+#[tokio::test]
+async fn a_scope_stops_alone_and_shares_accounting() {
+    let root = Lifecycle::default();
+    let scope = root.scope();
+    let guard = scope.unrecorded_for(Harness::Codex).expect("guard");
+    assert_eq!(
+        root.unrecorded(),
+        1,
+        "the root waits for a scope's recording"
+    );
+    drop(guard);
+    scope.complete("a brokered run", 7, &control(), &unknown());
+    assert_eq!(
+        root.unresolved().len(),
+        1,
+        "a scope's leftovers are the root's"
+    );
+    scope.request_stop();
+    assert!(scope.stop_requested());
+    assert!(!root.stop_requested());
+    assert!(scope.unrecorded_for(Harness::Codex).is_none());
+    assert!(root.unrecorded_for(Harness::Codex).is_some());
+    assert!(scope.admit_go(|| Ok(())).is_err());
+    assert!(root.admit_go(|| Ok(())).is_ok());
+}
+
+/// Stopping the root closes every scope at once, under the same lock, and
+/// tells their turns to end.
+#[tokio::test]
+async fn stopping_the_root_stops_every_scope() {
+    let root = Lifecycle::default();
+    let scope = root.scope();
+    root.request_stop();
+    assert!(
+        scope.admit_go(|| Ok(())).is_err(),
+        "admission closes at once"
+    );
+    let mut stop = scope.subscribe();
+    tokio::time::timeout(std::time::Duration::from_secs(5), stop.wait_for(|s| *s))
+        .await
+        .expect("forwarded in time")
+        .expect("stop channel open");
+}
+
+/// The launch byte is sent only while the domain admits; refused, the
+/// keeper never hears `go`.
+#[test]
+fn go_is_not_sent_after_admission_closes() {
+    let lifecycle = Lifecycle::default();
+    let mut sent = false;
+    lifecycle
+        .admit_go(|| {
+            sent = true;
+            Ok(())
+        })
+        .expect("admitted");
+    assert!(sent);
+    lifecycle.request_stop();
+    let mut late = false;
+    assert!(
+        lifecycle
+            .admit_go(|| {
+                late = true;
+                Ok(())
+            })
+            .is_err()
+    );
+    assert!(!late);
+}
+
 #[test]
 fn completion_cannot_remove_another_registration_that_reused_the_pid() {
     let lifecycle = Lifecycle::default();

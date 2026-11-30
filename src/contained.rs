@@ -469,9 +469,11 @@ impl Contained {
     /// not prove the harness exec'd (see `keeper::Event::Spawned`); its
     /// wait status, from `wait`, does.
     pub async fn go(&mut self) -> Result<u32> {
-        self.control
-            .send(keeper::Control::Go.byte())
-            .context("could not tell the keeper to launch")?;
+        // Under the admission lock: a stop that has closed this domain wins
+        // over a keeper that was admitted before it (`Lifecycle::admit_go`).
+        let control = Arc::clone(&self.control);
+        self.lifecycle
+            .admit_go(|| control.send(keeper::Control::Go.byte()))?;
         let rx = self
             .spawned
             .take()

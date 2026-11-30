@@ -1,35 +1,56 @@
 //! Printing a result: the digest above the message, and the command to
 //! continue the session. Live and persisted summaries share this rendering;
 //! harness-specific evidence keeps its adapter's renderer.
+//!
+//! Everything renders into strings first. A brokered run's result goes back
+//! to the nested `hrafnar` that asked for it rather than to this process's
+//! stdout, and both must read the same.
 
 use super::*;
+use std::fmt::Write as _;
 
-pub fn print_result(result: &HarnessResult) {
+/// A result as the two streams it prints to: the digest and answer for
+/// stdout, an error for stderr.
+pub struct Rendered {
+    pub stdout: String,
+    pub stderr: String,
+}
+
+pub fn render_result(result: &HarnessResult) -> Rendered {
+    let mut stdout = String::new();
+    let mut stderr = String::new();
     match &result.output {
         Ok(turn) => {
-            println!("--- {} ---", result.harness);
+            let _ = writeln!(stdout, "--- {} ---", result.harness);
             if let Some(ref sid) = result.session_id {
-                println!("session: {sid}");
+                let _ = writeln!(stdout, "session: {sid}");
             }
             // A clean answer prints no digest; any other outcome does, with or
             // without forensics behind it.
             match &result.digest {
-                Some(d) => print_digest(&turn.outcome, d),
+                Some(d) => render_digest(&mut stdout, &turn.outcome, d),
                 None if !turn.outcome.is_clean() => {
-                    print_digest(&turn.outcome, &Digest::default());
+                    render_digest(&mut stdout, &turn.outcome, &Digest::default());
                 }
                 None => {}
             }
-            println!("{}", turn.text);
+            let _ = writeln!(stdout, "{}", turn.text);
             if let (Some(sid), true) = (result.session_id.as_deref(), turn.outcome.interrupted()) {
-                println!("\n{}", resume_hint(result.harness, sid));
+                let _ = writeln!(stdout, "\n{}", resume_hint(result.harness, sid));
             }
         }
         Err(err) => {
-            eprintln!("--- {} ---", result.harness);
-            eprintln!("error: {err}");
+            let _ = writeln!(stderr, "--- {} ---", result.harness);
+            let _ = writeln!(stderr, "error: {err}");
         }
     }
+    Rendered { stdout, stderr }
+}
+
+pub fn print_result(result: &HarnessResult) {
+    let rendered = render_result(result);
+    print!("{}", rendered.stdout);
+    eprint!("{}", rendered.stderr);
 }
 
 /// How to continue an interrupted session, and by when - shared by the run's
@@ -42,42 +63,46 @@ pub fn resume_hint(harness: Harness, session_id: &str) -> String {
     )
 }
 
-fn print_digest(outcome: &Outcome, d: &Digest) {
-    print_status(
+fn render_digest(out: &mut String, outcome: &Outcome, d: &Digest) {
+    render_status(
+        out,
         d.exit.code(),
         d.exit.signal_name().as_deref(),
         outcome,
         &d.status_facts(),
     );
-    print_denials(&d.denials);
-    print_usage(d.turns, &d.usage);
+    render_denials(out, &d.denials);
+    render_usage(out, d.turns, &d.usage);
     if let Some(evidence) = &d.harness {
         match evidence {
-            HarnessForensics::Codex(c) => c.print(),
+            HarnessForensics::Codex(c) => c.render(out),
         }
     }
     if let Some(ref path) = d.incident_path {
-        println!("incident: {}", path.display());
+        let _ = writeln!(out, "incident: {}", path.display());
     }
 }
 
 /// Print a persisted `DigestSummary` (from the sidecar) in the same shape as the
 /// inline post-mortem, so `hrafnar sessions <id>` reads like a live run.
 pub(crate) fn print_digest_summary(d: &super::DigestSummary) {
-    print_status(
+    let mut out = String::new();
+    render_status(
+        &mut out,
         d.exit_code,
         d.signal.as_deref(),
         &Outcome::interpret_summary(d),
         &d.status_facts(),
     );
-    print_denials(&d.denials());
+    render_denials(&mut out, &d.denials());
     if let Some(false) = d.task_complete {
-        println!("task_complete: false");
+        let _ = writeln!(out, "task_complete: false");
     }
     if let Some(true) = d.stream_error {
-        println!("stream_error: true");
+        let _ = writeln!(out, "stream_error: true");
     }
-    print_usage(
+    render_usage(
+        &mut out,
         d.turns,
         &Usage {
             total_input: d.input_tokens,
@@ -87,39 +112,42 @@ pub(crate) fn print_digest_summary(d: &super::DigestSummary) {
         },
     );
     if let Some(ref path) = d.incident_path {
-        println!("incident: {path}");
+        let _ = writeln!(out, "incident: {path}");
     }
+    print!("{out}");
 }
 
-fn print_status(
+fn render_status(
+    out: &mut String,
     exit_code: Option<i32>,
     signal: Option<&str>,
     outcome: &Outcome,
     facts: &super::outcome::StatusFacts<'_>,
 ) {
-    match exit_code {
-        Some(code) => println!("exit: {code}"),
-        None => println!("exit: -"),
-    }
+    let _ = match exit_code {
+        Some(code) => writeln!(out, "exit: {code}"),
+        None => writeln!(out, "exit: -"),
+    };
     if let Some(signal) = signal {
-        println!("signal: {signal}");
+        let _ = writeln!(out, "signal: {signal}");
     }
     for line in outcome.lines(facts) {
-        println!("{line}");
+        let _ = writeln!(out, "{line}");
     }
 }
 
 /// Right after the outcome lines: a refused gate is the first thing an
 /// orchestrator needs to see, even beside a captured answer.
-fn print_denials(denials: &Denials) {
+fn render_denials(out: &mut String, denials: &Denials) {
     if let Some(line) = denials.line() {
-        println!("{line}");
+        let _ = writeln!(out, "{line}");
     }
 }
 
-fn print_usage(turns: u32, usage: &Usage) {
-    println!("turns: {turns}");
-    println!(
+fn render_usage(out: &mut String, turns: u32, usage: &Usage) {
+    let _ = writeln!(out, "turns: {turns}");
+    let _ = writeln!(
+        out,
         "usage: input={} cached={} output={} reasoning={}",
         usage.total_input, usage.cached_input, usage.output, usage.reasoning_output
     );

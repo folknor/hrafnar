@@ -36,7 +36,7 @@ pub use model::ModelSpec;
 pub use outcome::{
     Answer, AuthFailure, EndedBy, Outcome, StatusFacts, Termination, Turn, WatchdogTermination,
 };
-pub use output::{print_result, resume_hint};
+pub use output::{Rendered, print_result, render_result, resume_hint};
 pub use permissions::Permissions;
 pub use result::{
     CodexForensics, Denials, Digest, DigestSummary, HarnessForensics, HarnessResult, Served, Usage,
