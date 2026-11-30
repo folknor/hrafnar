@@ -79,31 +79,19 @@ pub fn recovery(r: &HarnessResult) -> Option<&'static str> {
     }
 }
 
-/// Create a fresh, exclusively-owned scratch file for codex's `-o` output and
-/// return its path. The file is created empty; codex overwrites it with the
-/// final message.
-fn new_output_file(data: &crate::data::DataDir) -> Result<String> {
-    new_temp_file(data, "codex")
+/// Create a fresh, exclusively-owned temp file for codex's `-o` output and
+/// return its path. A random unguessable name (UUID) plus `O_EXCL` creation
+/// (`create_new`) makes collisions between concurrent runs impossible and
+/// defeats the symlink pre-planting a predictable path would allow. The file is created empty; codex overwrites it with the final message.
+fn new_output_file() -> Result<String> {
+    new_temp_file("codex")
 }
 
-/// A fresh scratch file a harness is handed by path, in hrafnar's private
-/// scratch directory (`DataDir::scratch`, which says why not the temp
-/// directory). A random unguessable name (UUID) plus `O_EXCL` creation
-/// (`create_new`) makes collisions between concurrent runs impossible. `tag`
-/// only distinguishes the files to a human reading the directory.
-///
-/// No data directory means no scratch directory, and the run fails rather
-/// than falling back to the temp directory, which would reopen the race.
-fn new_temp_file(data: &crate::data::DataDir, tag: &str) -> Result<String> {
-    use std::os::unix::fs::DirBuilderExt;
-    let Some(dir) = data.scratch() else {
-        anyhow::bail!("no data directory for the {tag} scratch file: set HOME or XDG_DATA_HOME");
-    };
-    std::fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&dir)
-        .with_context(|| format!("failed to create scratch directory {}", dir.display()))?;
+/// The same exclusive-creation dance for any harness temp file. `tag` only
+/// distinguishes the files to a human reading the temp dir; the UUID is what
+/// makes the name unique and unguessable.
+fn new_temp_file(tag: &str) -> Result<String> {
+    let dir = std::env::temp_dir();
     for _ in 0..8 {
         let path = dir.join(format!("hrafnar-{tag}-{}.txt", crate::ids::generate_uuid()));
         match std::fs::OpenOptions::new()

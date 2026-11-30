@@ -9,7 +9,6 @@ pub(super) struct FakeHost {
     canon: HashMap<PathBuf, PathBuf>,
     files: HashMap<PathBuf, String>,
     dirs: Vec<PathBuf>,
-    private: Vec<PathBuf>,
 }
 
 impl FakeHost {
@@ -20,12 +19,7 @@ impl FakeHost {
             canon: HashMap::new(),
             files: HashMap::new(),
             dirs: Vec::new(),
-            private: Vec::new(),
         }
-    }
-    pub(super) fn private(mut self, at: &str) -> Self {
-        self.private.push(PathBuf::from(at));
-        self
     }
     pub(super) fn file(mut self, at: &str, contents: &str) -> Self {
         self.files.insert(PathBuf::from(at), contents.to_string());
@@ -74,9 +68,6 @@ impl Host for FakeHost {
     }
     fn is_dir(&self, path: &Path) -> bool {
         self.dirs.iter().any(|d| d == path)
-    }
-    fn private_dirs(&self) -> Vec<PathBuf> {
-        self.private.clone()
     }
 }
 

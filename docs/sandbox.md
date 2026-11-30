@@ -130,12 +130,8 @@ Every root, derived or from the profile, passes the same filters. A root
 spelled with `..` is refused. An existing root is resolved through its
 symlinks first, and the rest of the filters apply to where it leads. A
 root is refused when it is `/`, or is the project or one of its parents.
-A root is also refused when it is `hrafnar`'s own data directory
-(`hrafnar` under `$XDG_DATA_HOME`, else under `$HOME/.local/share`), lies
-inside it, or contains it: that directory holds every run's records and
-the files `hrafnar` hands a harness. A root inside the project is skipped,
-since the project is writable already. A sibling of the project is
-allowed.
+A root inside the project is skipped, since the project is writable
+already. A sibling of the project is allowed.
 
 A codex profile whose `config` sets `sandbox_workspace_write.writable_roots`
 **replaces** the whole set, project `.git` included, with exactly what it

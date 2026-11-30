@@ -50,19 +50,9 @@ impl DataDir {
     fn child(&self, name: &str) -> Option<PathBuf> {
         Some(self.root()?.join(name))
     }
-    /// hrafnar's own directory. No sandbox may be granted a path at, under or
-    /// above it (`writable_roots::Host::private_dirs`): it holds every run's
-    /// records and the scratch files a harness reads host-side.
+    /// hrafnar's own directory.
     pub fn root(&self) -> Option<PathBuf> {
         Some(self.0.as_ref()?.join("hrafnar"))
-    }
-    /// Files hrafnar hands a harness by path, such as codex's `-o` output and
-    /// grok's prompt. They live here rather than in the temp directory because
-    /// every workspace-write sandbox can write the temp directory, and a
-    /// concurrent session could replace one between its creation and the
-    /// harness opening it.
-    pub fn scratch(&self) -> Option<PathBuf> {
-        self.child("scratch")
     }
     pub fn sessions(&self, family: LogFamily) -> Option<PathBuf> {
         self.child(match family {

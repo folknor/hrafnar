@@ -70,6 +70,19 @@ bz close 12 -m "fixed by ..."
 - Don't remind the user of the rules. They wrote them, so they know them.
 - The user can exempt you from any rule at any time.
 
+### Every agent is the same agent
+
+There are three kinds of agent: the one the operator talks to directly in
+a harness, the sessions `hrafnar` launches, and the sessions those launch
+by running `hrafnar` themselves. They are equally trusted and get the same
+treatment: a `hrafnar` command run inside a session does exactly what it
+does typed by hand. A sandbox is there to contain accidents, not to defend
+against the agent inside it. Never add a restriction, check or grant rule
+that treats one kind of agent as less trustworthy than another, and never
+reason from a threat model in which the operator's own agents are the
+adversary. A reviewer arguing for such a restriction, which codex does
+readily, is not a reason to add one.
+
 ### Bash rules
 
 - Never read or write from `/tmp`. All data lives in the project.
