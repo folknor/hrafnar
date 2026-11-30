@@ -5,6 +5,17 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+### Changed
+
+- **A writable root overlapping `hrafnar`'s data directory is refused.**
+  A profile `writable_roots` entry that is the data directory, lies inside
+  it or contains it (`~/.local/share`, for one) is dropped with a warning.
+  Grant a narrower directory beside it instead.
+- **Codex's last-message file and grok's prompt file live in `scratch`
+  under the data directory** rather than in the temp directory, which every
+  `workspace-write` sandbox can write. A run with no data directory (neither
+  `HOME` nor `XDG_DATA_HOME` set) now fails before launching codex or grok.
+
 ### Renamed
 
 - **`review` is now `hrafnar`.** The binary, the project file

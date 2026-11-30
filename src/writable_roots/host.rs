@@ -13,6 +13,10 @@ pub trait Host {
     /// The contents of a file, or `None` if it cannot be read.
     fn read_to_string(&self, path: &Path) -> Option<String>;
     fn is_dir(&self, path: &Path) -> bool;
+    /// Directories no grant may be at, under or above. A sandbox that could
+    /// write one could forge the records and scratch files that hrafnar trusts
+    /// host-side.
+    fn private_dirs(&self) -> Vec<PathBuf>;
 }
 
 /// The real host.
@@ -45,6 +49,21 @@ impl Host for RealHost {
 
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
+    }
+
+    fn private_dirs(&self) -> Vec<PathBuf> {
+        // Both spellings: the root may not exist yet, and when it does a
+        // grant is compared by its resolved path.
+        let Some(root) = crate::data::DataDir::process().root() else {
+            return Vec::new();
+        };
+        let mut dirs = vec![root.clone()];
+        if let Ok(resolved) = std::fs::canonicalize(&root)
+            && resolved != root
+        {
+            dirs.push(resolved);
+        }
+        dirs
     }
 }
 

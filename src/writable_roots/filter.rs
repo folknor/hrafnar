@@ -51,6 +51,21 @@ pub(super) fn push_root(
         );
         return;
     }
+    // hrafnar's own directory, in both directions: a grant inside it would let
+    // the session forge the records and scratch files hrafnar trusts
+    // host-side, and one above it (`~/.local/share`) would contain it.
+    if let Some(private) = host
+        .private_dirs()
+        .into_iter()
+        .find(|p| path.starts_with(p) || p.starts_with(path))
+    {
+        eprintln!(
+            "warning: ignoring writable root that overlaps hrafnar's own directory {}: {}",
+            private.display(),
+            path.display()
+        );
+        return;
+    }
     // Only paths outside the workspace are worth granting: cwd is already
     // writable, so granting a subpath of it would be noise that reads like a
     // widening.
@@ -236,6 +251,27 @@ mod tests {
         let host = FakeHost::new().var("CARGO_HOME", "/home/dev/.cargo\nx");
         let grants = derive(&cwd(), &host);
         assert!(grants.is_empty(), "{grants:?}");
+    }
+
+    /// hrafnar's own directory is never writable from a sandbox: not itself,
+    /// not inside it, and not a directory that contains it.
+    #[test]
+    fn a_root_overlapping_hrafnars_directory_is_refused() {
+        let host = FakeHost::new().private("/home/dev/.local/share/hrafnar");
+        for entry in [
+            "/home/dev/.local/share/hrafnar",
+            "/home/dev/.local/share/hrafnar/scratch",
+            "/home/dev/.local/share",
+        ] {
+            let grants = derive_with(&cwd(), &host, &[entry.to_string()]);
+            assert!(grants.is_empty(), "{entry} produced {grants:?}");
+        }
+        let sibling = derive_with(
+            &cwd(),
+            &host,
+            &["/home/dev/.local/share/brokkr".to_string()],
+        );
+        assert_eq!(sibling.len(), 1, "a sibling stays grantable: {sibling:?}");
     }
 
     /// Granting `/` would hand the run the entire filesystem, which is the one

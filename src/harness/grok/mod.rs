@@ -369,7 +369,7 @@ async fn run_grok_turn(
     // literally as a one-character prompt. `--prompt-file` is the equivalent
     // escape from shell argument length limits, so the prompt goes via a temp
     // file instead of a pipe.
-    let prompt_path = new_temp_file("grok-prompt")?;
+    let prompt_path = new_temp_file(&runtime.data, "grok-prompt")?;
     std::fs::write(&prompt_path, prompt)
         .with_context(|| format!("failed to write grok prompt file {prompt_path}"))?;
     let _prompt_file = RemoveOnDrop(prompt_path.clone());

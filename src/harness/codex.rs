@@ -184,7 +184,7 @@ pub(super) async fn run_codex(
     // The helper returns the exclusively-created path needed in argv. Cleanup
     // transfers to run_codex_json, which handles its pre-guard stop and guards
     // every fallible launch path after that.
-    let last_msg_path = new_output_file()?;
+    let last_msg_path = new_output_file(&runtime.data)?;
 
     // Exec-level options shared by both paths.
     let mut args: Vec<String> = vec![
