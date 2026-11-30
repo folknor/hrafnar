@@ -72,6 +72,7 @@
 
 pub mod app;
 pub mod audit;
+pub mod broker;
 pub mod cli;
 pub mod config;
 pub mod config_cmd;
