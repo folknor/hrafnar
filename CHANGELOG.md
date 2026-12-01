@@ -27,6 +27,12 @@ output. Each entry says what to do if you relied on the old behaviour.
   transcript path. A run that never reported its totals shows
   `usage: unreported` and records `usage_unreported` instead of zeros.
 
+### Changed
+
+- **A claude launch with `CLAUDE_CONFIG_DIR` set is refused**, whether the
+  profile's `env` or `hrafnar`'s own environment sets it: a later
+  `hrafnar message` could not find the session. Unset it.
+
 ### Renamed
 
 - **`review` is now `hrafnar`.** The binary, the project file

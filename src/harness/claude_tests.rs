@@ -3,6 +3,29 @@
 use super::*;
 use std::path::Path;
 
+#[test]
+fn a_profile_moving_the_claude_config_directory_is_refused() {
+    let mut settings = super::super::RunSettings::from_profile(Harness::Claude, None);
+    let spec = |settings: super::super::RunSettings| super::super::LaunchSpec {
+        harness: Harness::Claude,
+        start: SessionStart::Fresh { id: None },
+        settings,
+        prompt: "p".into(),
+        root: "/project".into(),
+    };
+    // Only the profile half is tested: the inherited half reads this test
+    // process's own environment, which other tests share.
+    if std::env::var_os("CLAUDE_CONFIG_DIR").is_none() {
+        assert!(refuse_config_dir(&spec(settings.clone())).is_ok());
+    }
+    settings.env = Some(std::collections::BTreeMap::from([(
+        "CLAUDE_CONFIG_DIR".to_owned(),
+        "/elsewhere".to_owned(),
+    )]));
+    let err = refuse_config_dir(&spec(settings)).expect_err("refused");
+    assert!(err.to_string().contains("profile's env"), "{err}");
+}
+
 #[tokio::test]
 async fn claude_output_past_the_cap_keeps_its_final_result_and_middle_metrics() {
     // The stream ends in the result: keeping only the head would lose it.

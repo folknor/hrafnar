@@ -164,3 +164,4 @@ Each row below is an error a profile can produce at load or launch:
 | `has no HARNESS entry` | `--harness` names a harness the profile lacks | Pick one of the listed harnesses |
 | `several installed harnesses` | Nothing orders the installed entries | Pass `--harness` or set `[_defaults].prefer` |
 | `none of its harnesses ... is installed` | No entry's harness is on this host | Install one, or pick another profile with `-p` |
+| `CLAUDE_CONFIG_DIR is set` | A claude launch with a moved config directory, from the profile's `env` or `hrafnar`'s own environment; a later message could not find the session | Unset it |

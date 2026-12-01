@@ -564,3 +564,29 @@ mod tests;
 /// Neither dialect has hrafnar-managed permission files to prepare: each runs
 /// on its own permission configuration.
 pub(super) fn prepare(_launch: &super::LaunchSpec) {}
+
+/// Refuse a claude launch whose `CLAUDE_CONFIG_DIR` is set, by the profile or
+/// inherited. It moves where claude keeps its sessions, and a `hrafnar
+/// message` carries no profile env, so the session would be launched in one
+/// directory and resumed against another. Setting it at all also moves where
+/// claude reads `.claude.json`, so it cannot simply be saved and replayed.
+pub(super) fn refuse_config_dir(launch: &super::LaunchSpec) -> anyhow::Result<()> {
+    const VAR: &str = "CLAUDE_CONFIG_DIR";
+    let from_profile = launch
+        .settings
+        .env
+        .as_ref()
+        .is_some_and(|env| env.contains_key(VAR));
+    if from_profile || std::env::var_os(VAR).is_some() {
+        let source = if from_profile {
+            "the profile's env"
+        } else {
+            "the environment hrafnar was started in"
+        };
+        anyhow::bail!(
+            "not launched: {VAR} is set in {source}. hrafnar does not support a moved claude \
+             config directory: a later `hrafnar message` could not find the session. Unset it."
+        );
+    }
+    Ok(())
+}

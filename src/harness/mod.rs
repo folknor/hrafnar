@@ -282,10 +282,10 @@ pub async fn invoke(
     let setup = match launch.start.prepare(harness) {
         Err(e) => Err(e),
         Ok(()) => match harness {
-            Harness::Claude => {
+            Harness::Claude => claude_compat::refuse_config_dir(&launch).map(|()| {
                 claude_compat::prepare(&launch);
-                Ok(prepare::Prepared::ClaudeCompat(Dialect::Claude))
-            }
+                prepare::Prepared::ClaudeCompat(Dialect::Claude)
+            }),
             Harness::Maki => {
                 claude_compat::prepare(&launch);
                 Ok(prepare::Prepared::ClaudeCompat(Dialect::Maki))
