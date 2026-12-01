@@ -3,28 +3,37 @@
 //! operator; nothing in `hrafnar` reads it back. Where it lives is
 //! `data::DataDir::audit`.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
-#[derive(Serialize)]
-struct AuditEntry {
-    timestamp: String,
-    project: String,
-    archetype: String,
+/// One audit line. Read back only by the invocation index
+/// (`sessions::tree`), which needs the attempts the session log never holds.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct AuditEntry {
+    pub timestamp: String,
+    pub project: String,
+    pub archetype: String,
     /// On disk as `provider`, the key every existing row uses.
     #[serde(rename = "provider")]
-    harness: String,
-    session: String,
-    prompt: String,
-    response: Option<String>,
-    error: Option<String>,
-    /// Flat run digest (codex): exit/signal/captured/turns/task_complete/usage.
-    /// Absent for harnesses without a machine-readable stream (claude).
-    #[serde(skip_serializing_if = "Option::is_none")]
-    digest: Option<crate::harness::DigestSummary>,
+    pub harness: String,
+    pub session: String,
+    pub prompt: String,
+    pub response: Option<String>,
+    pub error: Option<String>,
+    /// The flat run digest, when the run recorded one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<crate::harness::DigestSummary>,
     /// What the run's processes left behind (see `contained::Leftovers`);
     /// absent when nothing was.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    leftovers: Option<crate::contained::Leftovers>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub leftovers: Option<crate::contained::Leftovers>,
+    /// The row kind, as in the session log. Absent on older lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<crate::sessions::SessionKind>,
+    /// This invocation's id and its parent's, as in the session log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run: Option<String>,
 }
 
 pub(crate) fn log_result(
@@ -58,6 +67,9 @@ pub(crate) fn log_result(
         error: row.error.clone(),
         digest: row.digest.clone(),
         leftovers: row.leftovers.clone(),
+        kind: Some(row.kind.clone()),
+        run_id: row.run_id.clone(),
+        parent_run: row.parent_run.clone(),
     };
 
     let line = match serde_json::to_string(&entry) {

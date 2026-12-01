@@ -14,6 +14,10 @@ use std::sync::LazyLock;
 pub struct DataDir(Option<PathBuf>);
 
 static PROCESS: LazyLock<DataDir> = LazyLock::new(|| {
+    // A relayed command records into the store of the broker that ran it.
+    if let Some(base) = &crate::broker::relay_context().data_base {
+        return DataDir::at(base.clone());
+    }
     DataDir::resolve(
         std::env::var("XDG_DATA_HOME").ok(),
         std::env::var("HOME").ok(),
@@ -45,6 +49,17 @@ impl DataDir {
     /// Compatibility boundary for the frozen inflight lock API.
     pub(crate) fn from_override(root: Option<&Path>) -> Self {
         root.map_or_else(|| Self::process().clone(), |p| Self::at(p.to_path_buf()))
+    }
+
+    /// The data base made absolute against this process's cwd, which is what
+    /// it was resolved against, for handing to a relayed command whose cwd
+    /// differs.
+    pub fn absolute_base(&self) -> Option<PathBuf> {
+        let base = self.0.as_ref()?;
+        if base.is_absolute() {
+            return Some(base.clone());
+        }
+        Some(std::env::current_dir().ok()?.join(base))
     }
 
     fn child(&self, name: &str) -> Option<PathBuf> {

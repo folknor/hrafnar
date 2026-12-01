@@ -6,6 +6,8 @@ fn main() -> std::process::ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(hrafnar::keeper::ARG.as_ref()) {
         std::process::exit(hrafnar::keeper::main());
     }
+    // Before the runtime exists: it removes variables from the environment.
+    hrafnar::broker::capture_relay_context();
     let result = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()

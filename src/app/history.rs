@@ -3,6 +3,7 @@
 use anyhow::Result;
 
 use super::selected_root;
+use crate::sessions::tree;
 use crate::{config, harness, incident, project, sessions};
 
 /// `hrafnar incidents` - list recent forensic bundles (see `incident.rs`) so a
@@ -65,14 +66,75 @@ pub(super) fn run_incidents(limit: usize) -> Result<()> {
 /// The session names its own project, so the caller's directory plays no part
 /// and a checkout that has since been deleted still shows. `-C` is an
 /// assertion that the session belongs to the selected project.
-pub(super) fn run_session_show(session_id: &str, selector: Option<&str>) -> Result<()> {
+pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&str>) -> Result<()> {
     let snapshot = sessions::query::Snapshot::read();
+    // From the same rows the header shows, so a turn recorded meanwhile
+    // cannot appear in one and not the other.
+    let index = tree::Index::build(&snapshot.rows, crate::data::DataDir::process());
+    // Session ids and run ids share one syntax, so a bare ID may name either.
+    // Both at once is refused rather than guessed: `--run` is unambiguous.
+    match (
+        snapshot.latest(session_id).is_some(),
+        index.node(session_id),
+    ) {
+        (true, Some(_)) => anyhow::bail!(
+            "{session_id} names both a session and a run; use `hrafnar sessions --run {session_id}` for the run"
+        ),
+        (false, Some(_)) => return run_run_show(session_id, json, selector),
+        _ => {}
+    }
     let session = snapshot.require(session_id)?;
     let records = &session.rows;
     let latest = session.latest();
     if let Some(sel) = selector {
         let selected = selected_root(sel)?;
         sessions::query::assert_project(session_id, &latest.project, selected.as_path(), sel)?;
+    }
+    let artifacts = harness::session_artifacts(latest, records);
+    // Creation lineage comes from the row that opened the session, and only a
+    // `run` row opens one; a later message from elsewhere does not reparent it.
+    let opener = session.opener();
+    let parent = (opener.kind == sessions::SessionKind::Run)
+        .then_some(opener.parent_run.as_deref())
+        .flatten()
+        .map(|run| ParentView::of(run, &index));
+    let invocations = index.of_session(session_id);
+
+    if json {
+        let view = SessionView {
+            session_id,
+            harness: &latest.harness,
+            project: &latest.project,
+            archetype: &opener.archetype,
+            kind: opener.kind.to_string(),
+            touches: records.len(),
+            model: latest.model.as_deref(),
+            effort: latest.effort.as_deref(),
+            sandbox: latest.sandbox.as_deref(),
+            parent,
+            transcript: artifacts.view(),
+            digest: latest.digest.as_ref(),
+            response: latest.response.as_deref(),
+            error: latest.error.as_deref(),
+            invocations: invocations
+                .iter()
+                .map(|node| InvocationView {
+                    run_id: &node.run_id,
+                    parent_run: node.parent_run.as_deref(),
+                    kind: node.kind.as_deref(),
+                    timestamp: &node.timestamp,
+                    source: node.source,
+                    digest: node.digest.as_ref(),
+                    children: index
+                        .children(&node.run_id)
+                        .into_iter()
+                        .map(ChildView::of)
+                        .collect(),
+                })
+                .collect(),
+        };
+        println!("{}", serde_json::to_string_pretty(&view)?);
+        return Ok(());
     }
 
     let now = harness::now_epoch_secs();
@@ -104,12 +166,19 @@ pub(super) fn run_session_show(session_id: &str, selector: Option<&str>) -> Resu
     for root in &latest.writable_roots {
         println!("writable root: {root}");
     }
+    if let Some(parent) = &parent {
+        println!("parent: {}", parent.line());
+    }
+    for node in &invocations {
+        for child in index.children(&node.run_id) {
+            println!("nested: {}", ChildView::of(child).line());
+        }
+    }
 
     if let Some(ref d) = latest.digest {
         harness::print_digest_summary(d);
     }
 
-    let artifacts = harness::session_artifacts(latest);
     artifacts.print();
     let recovered = artifacts.final_answer();
     println!("--- response ---");
@@ -125,6 +194,172 @@ pub(super) fn run_session_show(session_id: &str, selector: Option<&str>) -> Resu
         (None, None, None) => println!("(no response recorded)"),
     }
     Ok(())
+}
+
+/// `hrafnar sessions --run <RUN_ID>` - one invocation: what it recorded, the
+/// run that relayed it, and the nested runs it relayed. The way down a job's
+/// tree through an attempt that never got a session of its own.
+pub(super) fn run_run_show(run_id: &str, json: bool, selector: Option<&str>) -> Result<()> {
+    let index = tree::Index::read();
+    let Some(node) = index.node(run_id) else {
+        anyhow::bail!("no recorded run {run_id}");
+    };
+    if let Some(sel) = selector {
+        let selected = selected_root(sel)?;
+        sessions::query::assert_project(run_id, &node.project, selected.as_path(), sel)?;
+    }
+    let parent = node
+        .parent_run
+        .as_deref()
+        .map(|run| ParentView::of(run, &index));
+    let children: Vec<_> = index
+        .children(run_id)
+        .into_iter()
+        .map(ChildView::of)
+        .collect();
+    if json {
+        #[derive(serde::Serialize)]
+        struct RunView<'a> {
+            #[serde(flatten)]
+            node: &'a tree::Node,
+            parent: Option<ParentView>,
+            children: Vec<ChildView<'a>>,
+        }
+        let view = RunView {
+            node,
+            parent,
+            children,
+        };
+        println!("{}", serde_json::to_string_pretty(&view)?);
+        return Ok(());
+    }
+    println!("run: {run_id}");
+    println!(
+        "harness: {} / {} / recorded in the {}",
+        node.harness,
+        node.kind.as_deref().unwrap_or("unknown kind"),
+        match node.source {
+            tree::Source::SessionLog => "session log",
+            tree::Source::Audit => "audit log only",
+        }
+    );
+    match &node.session {
+        Some(session) => println!("session: {session}"),
+        None => println!("session: (none)"),
+    }
+    println!("project: {}", node.project);
+    if let Some(parent) = &parent {
+        println!("parent: {}", parent.line());
+    }
+    for child in &children {
+        println!("nested: {}", child.line());
+    }
+    if let Some(d) = &node.digest {
+        harness::print_digest_summary(d);
+    }
+    println!("--- response ---");
+    match (&node.response, &node.error) {
+        (Some(r), _) => println!("{r}"),
+        (None, Some(e)) => println!("(no response) error: {e}"),
+        (None, None) => println!("(no response recorded)"),
+    }
+    Ok(())
+}
+
+/// The run that relayed a command, and its session when it was recorded.
+#[derive(serde::Serialize)]
+struct ParentView {
+    run_id: String,
+    session: Option<String>,
+    /// False when no row of that run was found: it is still running, or its
+    /// rows were never written.
+    resolved: bool,
+}
+
+impl ParentView {
+    fn of(run: &str, index: &tree::Index) -> Self {
+        let node = index.node(run);
+        Self {
+            run_id: run.to_owned(),
+            session: node.and_then(|n| n.session.clone()),
+            resolved: node.is_some(),
+        }
+    }
+
+    fn line(&self) -> String {
+        match (&self.session, self.resolved) {
+            (Some(session), _) => format!("session {session} (run {})", self.run_id),
+            (None, true) => format!("run {} (no session)", self.run_id),
+            (None, false) => format!("run {} (not recorded)", self.run_id),
+        }
+    }
+}
+
+/// A nested run, enough to follow it: by session when it has one, by run
+/// (`--run`) always.
+#[derive(serde::Serialize)]
+struct ChildView<'a> {
+    run_id: &'a str,
+    session: Option<&'a str>,
+    harness: &'a str,
+    kind: Option<&'a str>,
+    source: tree::Source,
+}
+
+impl<'a> ChildView<'a> {
+    fn of(node: &'a tree::Node) -> Self {
+        Self {
+            run_id: &node.run_id,
+            session: node.session.as_deref(),
+            harness: &node.harness,
+            kind: node.kind.as_deref(),
+            source: node.source,
+        }
+    }
+
+    fn line(&self) -> String {
+        let kind = self.kind.unwrap_or("?");
+        match self.session {
+            Some(session) => format!(
+                "{} {kind} session {session} (run {})",
+                self.harness, self.run_id
+            ),
+            None => format!("{} {kind} run {} (no session)", self.harness, self.run_id),
+        }
+    }
+}
+
+#[derive(serde::Serialize)]
+struct InvocationView<'a> {
+    run_id: &'a str,
+    parent_run: Option<&'a str>,
+    kind: Option<&'a str>,
+    timestamp: &'a str,
+    source: tree::Source,
+    digest: Option<&'a harness::DigestSummary>,
+    children: Vec<ChildView<'a>>,
+}
+
+/// `hrafnar sessions ID --json`. `digest`, `response` and `error` are the
+/// latest row's, as stored; the text view may show a codex answer recovered
+/// from the transcript instead.
+#[derive(serde::Serialize)]
+struct SessionView<'a> {
+    session_id: &'a str,
+    harness: &'a str,
+    project: &'a str,
+    archetype: &'a str,
+    kind: String,
+    touches: usize,
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+    sandbox: Option<&'a str>,
+    parent: Option<ParentView>,
+    transcript: Option<harness::TranscriptView>,
+    digest: Option<&'a harness::DigestSummary>,
+    response: Option<&'a str>,
+    error: Option<&'a str>,
+    invocations: Vec<InvocationView<'a>>,
 }
 
 /// `hrafnar sessions` - aggregate sidecar records by session_id and print

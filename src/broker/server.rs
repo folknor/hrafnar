@@ -75,6 +75,9 @@ impl Drop for Permit {
 pub struct Caller {
     /// 0 for a run the operator launched, one more per brokered level.
     pub depth: u32,
+    /// The invocation that registered: the parent every command it relays
+    /// records. Known at registration, before the harness can call.
+    pub run_id: crate::sessions::handoff::RunId,
     /// Its requests run under this scope; closing it closes them all.
     scope: Lifecycle,
     permits: Arc<Permits>,
@@ -194,6 +197,7 @@ impl Handle {
         &self,
         keeper_pid: u32,
         depth: u32,
+        run_id: &crate::sessions::handoff::RunId,
         lifecycle: &Lifecycle,
     ) -> (Admission, Settlement) {
         // A brokered run's requests nest under its own request scope, so
@@ -206,6 +210,7 @@ impl Handle {
         };
         let caller = Arc::new(Caller {
             depth,
+            run_id: run_id.clone(),
             scope,
             permits: Arc::new(Permits::default()),
         });

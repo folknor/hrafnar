@@ -366,6 +366,7 @@ pub(super) async fn run_claude_compat(
     let auth_failure = metrics.auth_failure();
     let turns = metrics.turns;
     let usage = metrics.usage;
+    let usage_unreported = metrics.results == 0;
     let denials = match &launch.settings.claude_token {
         // The descriptions quote tool input from the stream, which was read
         // before it was scrubbed.
@@ -380,25 +381,15 @@ pub(super) async fn run_claude_compat(
         },
         None => metrics.denials,
     };
-    let with_usage = |digest: Digest| Digest {
+    // Every established turn records its digest, a clean answer included:
+    // exit, capture, turns and usage are what an orchestrator accounts a run
+    // by, whatever became of it, as codex's always are.
+    let digest = Digest {
         turns,
         usage: usage.clone(),
+        usage_unreported,
         denials: denials.clone(),
-        ..digest
-    };
-    // An abnormal end always keeps its observed status; a clean answer with a
-    // clean exit records no digest, as for grok - unless the permission gate
-    // refused a call, which the orchestrator must see even beside an answer.
-    let forensics = |outcome: &Outcome| {
-        if outcome.is_clean() {
-            match answered_status_digest(status) {
-                Some(digest) => Some(with_usage(digest)),
-                None if !denials.is_empty() => Some(with_usage(status_digest(status))),
-                None => None,
-            }
-        } else {
-            Some(with_usage(status_digest(status)))
-        }
+        ..status_digest(status)
     };
     // An interrupt explains the missing answer, so claude's own complaint
     // about being cut off is not kept as a stated reason; `ended` applies
@@ -521,10 +512,17 @@ pub(super) async fn run_claude_compat(
     };
     Ok(RunOutput {
         text,
-        digest: forensics(&outcome),
+        digest: Some(digest),
         outcome,
         session_id: keep_id(session_id),
-        codex_home: None,
+        // maki keeps its sessions elsewhere; only claude's directory is
+        // resolved for transcript lookup.
+        harness_home: (dialect == Dialect::Claude)
+            .then(|| {
+                crate::transcript::claude_config_dir(launch.settings.env.as_ref(), &launch.root)
+            })
+            .flatten()
+            .map(|dir| dir.to_string_lossy().into_owned()),
         served,
         leftovers,
     })

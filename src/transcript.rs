@@ -180,6 +180,90 @@ fn resolve_codex_home(
     }
 }
 
+/// The claude config directory as the child sees it: `CLAUDE_CONFIG_DIR`,
+/// else `HOME/.claude`, each taken from the profile's env before the inherited
+/// one, a relative result based on the harness working directory. Claude
+/// keeps its session transcripts under `projects/` there.
+pub(crate) fn claude_config_dir(
+    profile_env: Option<&std::collections::BTreeMap<String, String>>,
+    working_dir: &Path,
+) -> Option<PathBuf> {
+    let var = |name: &str| {
+        profile_env
+            .and_then(|env| env.get(name).cloned())
+            .or_else(|| std::env::var(name).ok())
+            .filter(|v| !v.is_empty())
+    };
+    let path = match var("CLAUDE_CONFIG_DIR") {
+        Some(dir) => PathBuf::from(dir),
+        None => var("HOME")
+            .map(PathBuf::from)
+            .or_else(home_directory_from_passwd)?
+            .join(".claude"),
+    };
+    if path.is_absolute() {
+        Some(path)
+    } else if working_dir.is_absolute() {
+        Some(working_dir.join(path))
+    } else {
+        Some(std::env::current_dir().ok()?.join(working_dir).join(path))
+    }
+}
+
+/// Where a claude session's transcript is, as far as a scan can say.
+pub enum ClaudeTranscript {
+    Found(PathBuf),
+    Absent,
+    /// The same session file under more than one project directory.
+    Ambiguous(Vec<PathBuf>),
+    /// Part of the scan failed, so neither absence nor uniqueness holds.
+    Unreadable(io::Error),
+    UnknownHome,
+}
+
+/// Find `<config>/projects/<any>/<SESSION>.jsonl`. Claude names the project
+/// directory after the launch cwd with its own mangling, which is not ours
+/// to reproduce, so every project directory is checked; the session id is a
+/// uuid, so more than one hit is not expected and is reported as such.
+pub(crate) fn find_claude_transcript(config: Option<&Path>, session_id: &str) -> ClaudeTranscript {
+    let Ok(id) = crate::harness::SessionId::parse(session_id) else {
+        return ClaudeTranscript::Absent;
+    };
+    let Some(config) = config else {
+        return ClaudeTranscript::UnknownHome;
+    };
+    let file = format!("{}.jsonl", id.as_str());
+    let entries = match std::fs::read_dir(config.join("projects")) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return ClaudeTranscript::Absent,
+        Err(e) => return ClaudeTranscript::Unreadable(e),
+    };
+    let mut found = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => return ClaudeTranscript::Unreadable(e),
+        };
+        let candidate = entry.path().join(&file);
+        match std::fs::metadata(&candidate) {
+            Ok(meta) if meta.is_file() => found.push(candidate),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // A project directory that vanished mid-scan holds nothing.
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => {}
+            Err(e) => return ClaudeTranscript::Unreadable(e),
+        }
+    }
+    match found.len() {
+        0 => ClaudeTranscript::Absent,
+        1 => ClaudeTranscript::Found(found.remove(0)),
+        _ => {
+            found.sort();
+            ClaudeTranscript::Ambiguous(found)
+        }
+    }
+}
+
 fn home_directory_from_passwd() -> Option<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let mut capacity = 16 * 1024;

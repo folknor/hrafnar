@@ -27,8 +27,10 @@ const SIGNAL_GRACE: Duration = Duration::from_secs(30);
 /// works without it, only nested calls inside it do not.
 pub(super) fn start(data: &crate::data::DataDir, lifecycle: &Lifecycle) -> Option<broker::Broker> {
     let dir = data.root()?.join("broker");
-    let exec: Executor = Arc::new(|request, caller, scope| {
-        Box::pin(async move { relay(request, &caller, scope).await })
+    let base = data.absolute_base();
+    let exec: Executor = Arc::new(move |request, caller, scope| {
+        let base = base.clone();
+        Box::pin(async move { relay(request, &caller, base.as_deref(), scope).await })
     });
     match broker::Broker::start(&dir, lifecycle, exec) {
         Ok(broker) => Some(broker),
@@ -54,7 +56,12 @@ fn signal(child: &tokio::process::Child, sig: libc::c_int) {
     }
 }
 
-async fn relay(request: Request, caller: &Caller, scope: Lifecycle) -> Reply {
+async fn relay(
+    request: Request,
+    caller: &Caller,
+    data_base: Option<&std::path::Path>,
+    scope: Lifecycle,
+) -> Reply {
     let hello = request.hello;
     let mut command = tokio::process::Command::new("/proc/self/exe");
     command
@@ -63,6 +70,15 @@ async fn relay(request: Request, caller: &Caller, scope: Lifecycle) -> Reply {
         // An ordinary `hrafnar` from here on, one level deeper.
         .env_remove(broker::client::ENV)
         .env(broker::DEPTH_ENV, (caller.depth + 1).to_string())
+        // Where it came from, stamped from the registration rather than from
+        // anything in the request, so whatever it records names its parent
+        // run, and in the same store as that parent.
+        .env(broker::PARENT_ENV, caller.run_id.as_str());
+    match data_base {
+        Some(base) => command.env(broker::DATA_ENV, base),
+        None => command.env_remove(broker::DATA_ENV),
+    };
+    command
         .stdin(if hello.stdin {
             std::process::Stdio::piped()
         } else {

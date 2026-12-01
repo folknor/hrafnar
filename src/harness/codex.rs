@@ -837,6 +837,9 @@ async fn run_codex_json(
         exit: status,
         turns,
         usage,
+        // Codex's counts come only from `turn.completed`: a run that saw
+        // none never reported them.
+        usage_unreported: turns == 0,
         incident_path,
         denials: super::Denials::default(),
         harness: Some(super::HarnessForensics::Codex(super::CodexForensics {
@@ -864,7 +867,7 @@ async fn run_codex_json(
         text,
         outcome,
         session_id,
-        codex_home: codex_home.map(|path| path.to_string_lossy().into_owned()),
+        harness_home: codex_home.map(|path| path.to_string_lossy().into_owned()),
         digest: Some(digest),
         served: Served::default(),
         leftovers,

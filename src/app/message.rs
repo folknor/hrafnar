@@ -478,6 +478,8 @@ pub(super) async fn run_message(
         env_keys: Vec::new(),
         profile_origin: None,
         operator_prompt: stdin_instructions.clone(),
+        // A message relayed from a session is a turn that session delegated.
+        parent_run: crate::broker::relay_context().parent_run.clone(),
     };
     let recorded = ctx.record_message(&result, &stdin_instructions);
     let _ = ctx.publish(&result, &result, recorded);

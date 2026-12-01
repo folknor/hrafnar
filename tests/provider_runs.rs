@@ -1576,7 +1576,15 @@ async fn a_claude_run_launches_with_background_off_and_reports_its_answer() {
         .await
         .expect("run completes");
     assert_eq!(run.text, "THE ANSWER");
-    assert!(run.digest.is_none(), "a clean answer carries no digest");
+    let digest = run
+        .digest
+        .as_ref()
+        .expect("a clean answer still records its digest");
+    assert!(digest.exit.success());
+    assert!(
+        digest.usage_unreported,
+        "a result without usage leaves the totals unknown, not zero"
+    );
     let args = std::fs::read_to_string(scratch.root.join("args")).expect("args");
     let sid = run.session_id.expect("a fresh run reports its session");
     assert!(

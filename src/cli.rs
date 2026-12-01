@@ -403,10 +403,20 @@ pub enum Command {
 
     /// List recent sessions, or show one session's artifacts by ID
     Sessions {
-        /// Session ID to show artifacts for (transcript, digest, response).
-        /// Omit to list recent sessions.
+        /// Session ID to show artifacts for (transcript, digest, response,
+        /// parent and nested runs), or the run ID of one invocation. Omit to
+        /// list recent sessions.
         #[arg(value_name = "ID")]
         id: Option<String>,
+
+        /// Show one invocation by its run ID: the node a nested run's parent
+        /// names, including attempts that never got a session
+        #[arg(long, value_name = "RUN_ID", conflicts_with_all = ["id", "all"])]
+        run: Option<String>,
+
+        /// Print the session or run as one JSON object instead of text
+        #[arg(long, conflicts_with = "all")]
+        json: bool,
 
         /// List sessions across all projects, not just the current one
         #[arg(long, conflicts_with = "id")]
@@ -448,7 +458,9 @@ impl Command {
     pub(crate) fn project_scope(&self) -> ProjectScope {
         match self {
             Self::Message { .. } | Self::Resume { .. } => ProjectScope::Asserted,
-            Self::Sessions { id: Some(_), .. } => ProjectScope::Asserted,
+            Self::Sessions { id: Some(_), .. } | Self::Sessions { run: Some(_), .. } => {
+                ProjectScope::Asserted
+            }
             Self::Sessions {
                 id: None,
                 all: true,
@@ -488,6 +500,8 @@ fn project_refusals() -> String {
         Command::Man { topic: None },
         Command::Sessions {
             id: None,
+            run: None,
+            json: false,
             all: true,
             limit: 20,
         },

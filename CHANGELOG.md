@@ -13,6 +13,19 @@ output. Each entry says what to do if you relied on the old behaviour.
   (`hrafnar man run`). `hrafnar message` refuses a session whose last
   turn's `hrafnar` commands were not confirmed finished
   (`hrafnar man message`).
+- **Nested runs know their parent.** Every recorded invocation carries a
+  `run_id`, and one started from inside a session carries the `parent_run`
+  of the invocation that ran it, in the session log and the audit log.
+  `hrafnar sessions ID` shows a session's parent and the nested runs it
+  started; `--run RUN_ID` shows one invocation, including one that never
+  got a session; `--json` prints either as one JSON object
+  (`hrafnar man tree`).
+- **Claude runs record their digest and transcript.** A claude run now
+  records exit, capture, turns and usage on every turn, a clean answer
+  included, and prints them above the answer as codex runs do. Its row
+  saves the claude config directory, and `hrafnar sessions ID` shows the
+  transcript path. A run that never reported its totals shows
+  `usage: unreported` and records `usage_unreported` instead of zeros.
 
 ### Renamed
 

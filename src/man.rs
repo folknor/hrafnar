@@ -72,6 +72,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/sessions.md"),
     },
     Topic {
+        name: "tree",
+        summary: "nested runs: which run started which, and --json for a job's tree",
+        path: "docs/tree.md",
+        content: include_str!("../docs/tree.md"),
+    },
+    Topic {
         name: "projects",
         summary: "-C: acting on another project, the [_projects] registry",
         path: "docs/projects.md",

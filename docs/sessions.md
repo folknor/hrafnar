@@ -92,21 +92,31 @@ output has:
 
 - the harness, archetype, `kind`, touch count and age
 - the project, model, effort, sandbox and each writable root, when recorded
+- `parent:`, the run that started the session, when it was started from
+  inside another session
+- one `nested:` line for each run the session's turns started
 - the run digest, when one was recorded
+- the transcript, for codex and claude sessions
 - the response, or the error when there was no response
 
-For a codex session, `hrafnar sessions ID` also reads the session's transcript
-from the codex home saved with the row. A row with no saved `codex_home` uses
-the current environment's `CODEX_HOME`, or codex's default. The transcript
-section shows its path, whether the turn completed, the last event, and any
-tool call still in flight. When the transcript can't be read, the section
-says whether it was not found, unreadable, or the codex home couldn't be
-resolved.
+For a codex session, the transcript comes from the codex home saved with the
+row. A row with no saved `codex_home` uses the current environment's
+`CODEX_HOME`, or codex's default. The transcript section shows its path,
+whether the turn completed, the last event, and any tool call still in
+flight. For a claude session, it is the path of the session's transcript
+under the claude config directory saved with each row, or under the current
+environment's for rows without one. When the transcript can't be found, the
+section says whether it was not found, unreadable, matched more than once, or
+the directory couldn't be resolved.
 
-The transcript's final answer, when it has one, is shown in place of the
+A codex transcript's final answer, when it has one, is shown in place of the
 recorded response. It is marked `(recovered final answer from transcript)`
 when the two differ. A completed transcript with no final answer gets a note
 that the turn produced no conclusion, and the recorded response follows it.
+
+`--json` prints the session as one JSON object instead, and `--run RUN_ID`
+shows one invocation. Both, and how nested runs are linked, are in
+`hrafnar man tree`.
 
 ## Listing incidents
 
@@ -153,11 +163,19 @@ The fields of a row are:
 - **`provider_sandbox`**: grok's own permission selector, grok rows only
 - **`writable_roots`**: roots granted beyond the harness's defaults
 - **`codex_home`**: the codex home the run used, codex rows only
+- **`claude_config_dir`**: the claude config directory the run used, claude
+  rows only
+- **`run_id`**: the invocation, the node a nested run's parent names
+- **`parent_run`**: the invocation that ran this command from inside its
+  session, absent for a command you typed
 - **`operator_prompt`**, **`assembled_prompt`**: the two prompts
 - **`response`**, **`error`**: the answer, or why there was none
-- **`digest`**: the flat run summary, absent for a clean answer with nothing
-  else to record. Its `permission_denials` counts the tool calls claude's or
-  maki's permission gate refused, and `denied` describes the first few
+- **`digest`**: the flat run summary: exit, capture, turns and token usage.
+  Codex, claude and maki record it on every turn; grok only when something
+  went wrong. `usage_unreported` is true when the harness never reported its
+  totals, so the zeros beside it mean unknown. Its `permission_denials`
+  counts the tool calls claude's or maki's permission gate refused, and
+  `denied` describes the first few
 - **`served_model`**, **`cost_usd`**, **`grok_trust`**, **`leftovers`**:
   what the harness reported serving, and what the run left running
 - **`credential`**: `token_command` when claude authenticated with the

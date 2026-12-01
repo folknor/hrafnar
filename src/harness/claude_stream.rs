@@ -71,6 +71,9 @@ pub(super) struct ClaudeMetrics {
     dialect: Dialect,
     pub(super) turns: u32,
     pub(super) usage: Usage,
+    /// How many `result` events reported usage. Turns and usage come only
+    /// from them, so with none the totals are unknown, not zero.
+    pub(super) results: u32,
     models: std::collections::BTreeSet<String>,
     cost_usd: Option<f64>,
     auth: AuthEvidence,
@@ -255,7 +258,8 @@ struct ClaudeMetricEvent {
     #[serde(rename = "type")]
     kind: String,
     num_turns: u32,
-    usage: ClaudeMetricUsage,
+    /// `None` when the result carried no usage: its totals are unknown.
+    usage: Option<ClaudeMetricUsage>,
     #[serde(rename = "modelUsage")]
     model_usage: Option<serde_json::Map<String, serde_json::Value>>,
     total_cost_usd: Option<f64>,
@@ -363,16 +367,18 @@ impl ClaudeMetrics {
             return;
         }
         self.turns += event.num_turns;
-        self.usage += &Usage::from_parts(
-            event.usage.input_tokens,
-            event.usage.cache_creation_input_tokens,
-            event.usage.cache_read_input_tokens,
-            event.usage.output_tokens,
-            event
-                .usage
-                .output_tokens_details
-                .map_or(0, |details| details.thinking_tokens),
-        );
+        if let Some(usage) = event.usage {
+            self.results += 1;
+            self.usage += &Usage::from_parts(
+                usage.input_tokens,
+                usage.cache_creation_input_tokens,
+                usage.cache_read_input_tokens,
+                usage.output_tokens,
+                usage
+                    .output_tokens_details
+                    .map_or(0, |details| details.thinking_tokens),
+            );
+        }
         // maki writes no `modelUsage`; the model ID in its other events is the
         // one it requested, not one the backend reported, so nothing else is
         // read as the served model.

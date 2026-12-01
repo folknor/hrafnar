@@ -64,6 +64,9 @@ pub struct Digest {
     /// harness reports the other's unit.
     pub turns: u32,
     pub usage: Usage,
+    /// The harness never reported its totals (claude: no `result` event), so
+    /// `turns` and `usage` are unknown rather than zero.
+    pub usage_unreported: bool,
     /// Directory of the forensic bundle written for a suspicious run (stderr,
     /// raw stream, transcript tail, argv, codex version). `None` on clean runs.
     pub incident_path: Option<std::path::PathBuf>,
@@ -161,6 +164,10 @@ pub struct DigestSummary {
     pub cached_input_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_output_tokens: u64,
+    /// The turn and token counts above were never reported, so their zeros
+    /// mean unknown: `jq 'select(.digest.usage_unreported)'`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usage_unreported: bool,
     /// Forensic-bundle directory for a suspicious run (see `incident.rs`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incident_path: Option<String>,
@@ -228,6 +235,7 @@ impl Digest {
             cached_input_tokens: self.usage.cached_input,
             output_tokens: self.usage.output,
             reasoning_output_tokens: self.usage.reasoning_output,
+            usage_unreported: self.usage_unreported,
             incident_path: self
                 .incident_path
                 .as_ref()
@@ -304,9 +312,11 @@ pub struct HarnessResult {
     /// caller. Fresh runs capture the newly-created session; resumes retain
     /// the ID they were given.
     pub session_id: Option<String>,
-    /// Resolved Codex home used for rollout lookup, persisted so resumes and
-    /// session forensics can find the same session even when a profile set it.
-    pub codex_home: Option<String>,
+    /// The harness's own storage the run used, resolved at launch: the codex
+    /// home (rollout lookup and resumes) or the claude config directory
+    /// (transcript lookup). Persisted under the harness's own row field, so
+    /// session forensics find the session even when a profile moved it.
+    pub harness_home: Option<String>,
     /// Forensics: always for codex, for grok and claude only when the process
     /// status is worth keeping.
     pub digest: Option<Digest>,
@@ -427,8 +437,8 @@ pub(super) struct RunOutput {
     pub outcome: super::Outcome,
     /// Session ID associated with this invocation, including a resumed ID.
     pub session_id: Option<String>,
-    /// Resolved Codex home used for rollout lookup, when this is a Codex run.
-    pub codex_home: Option<String>,
+    /// The harness storage the run used (`HarnessResult::harness_home`).
+    pub harness_home: Option<String>,
     pub digest: Option<Digest>,
     pub served: Served,
     /// What the run's processes left behind, across every invocation it made.

@@ -258,7 +258,7 @@ fn grok_run(outcome: super::Outcome, digest: Option<super::Digest>) -> super::Ru
         text: String::new(),
         outcome,
         session_id: None,
-        codex_home: None,
+        harness_home: None,
         digest,
         served: super::Served::default(),
         leftovers: crate::contained::Leftovers::default(),

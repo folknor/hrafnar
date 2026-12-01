@@ -26,7 +26,7 @@ mod runtime;
 mod session;
 mod stream;
 
-pub(crate) use artifacts::session_artifacts;
+pub(crate) use artifacts::{TranscriptView, session_artifacts};
 use claude_compat::{Dialect, run_claude_compat};
 pub use kind::{Harness, UnknownHarness};
 pub use launch::{InheritedSettings, LaunchSpec, ProfileOrigin, RunSettings};
@@ -266,7 +266,7 @@ pub async fn invoke(
                     )
                 })),
             session_id: None,
-            codex_home: None,
+            harness_home: None,
             digest: None,
             completed_epoch: now_epoch_secs(),
             permissions: None,
@@ -382,7 +382,7 @@ pub async fn invoke(
                 outcome: run.outcome,
             }),
             session_id: run.session_id,
-            codex_home: run.codex_home,
+            harness_home: run.harness_home,
             digest: run.digest,
             completed_epoch,
             permissions: Some(plan.permissions.clone()),
@@ -406,7 +406,7 @@ pub async fn invoke(
                 SessionStart::Resume(id) => Some(id.as_str().to_owned()),
                 SessionStart::Fresh { .. } => None,
             },
-            codex_home: None,
+            harness_home: None,
             digest: None,
             completed_epoch,
             // A launch that failed still launched with these permissions

@@ -550,7 +550,7 @@ async fn run_grok_turn(
             text: answer.text,
             outcome: Outcome::answered(Answer::Captured),
             session_id: keep_id(answer.session_id),
-            codex_home: None,
+            harness_home: None,
             served,
             leftovers,
             // A real answer from a process that nonetheless exited non-zero is
@@ -584,7 +584,7 @@ async fn run_grok_turn(
                 text,
                 outcome,
                 session_id: keep_id(session_id),
-                codex_home: None,
+                harness_home: None,
                 digest: Some(with_usage(status_digest(status))),
                 served,
                 leftovers,

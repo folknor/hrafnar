@@ -22,6 +22,8 @@ pub(super) struct RecordCtx {
     pub(super) env_keys: Vec<String>,
     pub(super) profile_origin: Option<harness::ProfileOrigin>,
     pub(super) operator_prompt: String,
+    /// The run that relayed this command, which every row it records names.
+    pub(super) parent_run: Option<crate::sessions::handoff::RunId>,
 }
 
 impl RecordCtx {
@@ -94,7 +96,16 @@ impl RecordCtx {
             hrafnar_version: env!("CARGO_PKG_VERSION").to_owned(),
             digest: summary_of(result),
             leftovers: (!result.leftovers.is_empty()).then(|| result.leftovers.clone()),
-            codex_home: result.codex_home.clone(),
+            codex_home: result
+                .harness_home
+                .clone()
+                .filter(|_| result.harness == harness::Harness::Codex),
+            claude_config_dir: result
+                .harness_home
+                .clone()
+                .filter(|_| result.harness == harness::Harness::Claude),
+            run_id: result.run_id.as_ref().map(|id| id.as_str().to_owned()),
+            parent_run: self.parent_run.as_ref().map(|id| id.as_str().to_owned()),
             // Only a token that was accepted: on a `run` row this becomes the
             // session's credential policy, and a rejected token must not make
             // later messages require it.
@@ -588,7 +599,7 @@ mod tests {
                 outcome: harness::Outcome::answered(answer).ended(interrupted, false, None),
             }),
             session_id: Some(sid.into()),
-            codex_home: None,
+            harness_home: None,
             digest: Some(harness::Digest {
                 exit: crate::process::Exit::Code(i32::from(!answered)),
                 turns: 1,
@@ -631,6 +642,7 @@ mod tests {
             env_keys: Vec::new(),
             profile_origin: None,
             operator_prompt: "operator".into(),
+            parent_run: None,
         };
         let mut first = codex_run("session", false, false);
         first.run_id = Some(crate::sessions::handoff::RunId::default());
@@ -691,6 +703,7 @@ mod tests {
                 env_keys: Vec::new(),
                 profile_origin: None,
                 operator_prompt: "operator".into(),
+                parent_run: None,
             };
             let result = codex_run(sid, true, false);
             ctx.record(&result, "assembled");

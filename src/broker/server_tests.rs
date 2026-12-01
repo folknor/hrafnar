@@ -30,7 +30,12 @@ fn parent_pid() -> u32 {
 fn start(exec: Executor, depth: u32) -> (Broker, Lifecycle, Admission, Settlement) {
     let root = Lifecycle::default();
     let broker = Broker::start(&scratch(), &root, exec).expect("broker");
-    let (admission, settlement) = broker.handle().register(parent_pid(), depth, &root);
+    let (admission, settlement) = broker.handle().register(
+        parent_pid(),
+        depth,
+        &crate::sessions::handoff::RunId::default(),
+        &root,
+    );
     (broker, root, admission, settlement)
 }
 

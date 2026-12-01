@@ -9,6 +9,7 @@
 
 pub mod handoff;
 pub mod query;
+pub mod tree;
 use serde::{Deserialize, Serialize, Serializer};
 use std::fmt;
 
@@ -171,6 +172,18 @@ pub struct SessionRow {
     /// Absent on rows written before Codex home persistence was added.
     #[serde(default)]
     pub codex_home: Option<String>,
+    /// The claude config directory the run used, resolved at launch (claude
+    /// rows), so its transcript is found where it was written.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_config_dir: Option<String>,
+    /// This invocation's id, the node a nested run's `parent_run` names.
+    /// Absent on older rows and on an invocation that never reserved one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// The invocation whose harness asked the broker for this command (see
+    /// `crate::broker::RelayContext`). Absent for a command typed by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_run: Option<String>,
     /// `token_command` when this attempt authenticated claude with the global
     /// `claude_token_command` (the fact, never the token). On a session's
     /// `run` row it is also the session's launch policy: messages and resumes

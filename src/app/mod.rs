@@ -15,7 +15,7 @@ mod history;
 mod launch;
 mod message;
 
-use history::{run_incidents, run_session_show, run_sessions};
+use history::{run_incidents, run_run_show, run_session_show, run_sessions};
 use launch::{Launch, RecordCtx, run_launch};
 use message::run_message;
 
@@ -180,10 +180,20 @@ pub async fn run() -> Result<CommandExit> {
             interrupt_cmd::run(id).await?;
             return Ok(CommandExit::Success);
         }
-        Some(cli::Command::Sessions { id, all, limit }) => {
-            match id {
-                Some(id) => run_session_show(id, selector)?,
-                None => run_sessions(*all, *limit, selector)?,
+        Some(cli::Command::Sessions {
+            id,
+            run,
+            json,
+            all,
+            limit,
+        }) => {
+            match (id, run) {
+                (_, Some(run)) => run_run_show(run, *json, selector)?,
+                (Some(id), None) => run_session_show(id, *json, selector)?,
+                (None, None) if *json => {
+                    bail!("--json shows one session or run: give an ID or --run <RUN_ID>")
+                }
+                (None, None) => run_sessions(*all, *limit, selector)?,
             }
             return Ok(CommandExit::Success);
         }
@@ -344,6 +354,7 @@ pub async fn run() -> Result<CommandExit> {
         env_keys: settings.env_keys(),
         profile_origin: settings.origin().cloned(),
         operator_prompt: stdin_instructions,
+        parent_run: crate::broker::relay_context().parent_run.clone(),
     });
     let launch = Launch {
         spec: harness::LaunchSpec {
@@ -383,7 +394,7 @@ pub async fn run() -> Result<CommandExit> {
                 harness: prov_name,
                 output: Err(anyhow::anyhow!("task panicked: {err}")),
                 session_id: None,
-                codex_home: None,
+                harness_home: None,
                 digest: None,
                 completed_epoch: harness::now_epoch_secs(),
                 // A task can panic after spawning. Its effective launch facts

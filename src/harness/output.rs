@@ -72,7 +72,7 @@ fn render_digest(out: &mut String, outcome: &Outcome, d: &Digest) {
         &d.status_facts(),
     );
     render_denials(out, &d.denials);
-    render_usage(out, d.turns, &d.usage);
+    render_usage(out, d.turns, &d.usage, d.usage_unreported);
     if let Some(evidence) = &d.harness {
         match evidence {
             HarnessForensics::Codex(c) => c.render(out),
@@ -110,6 +110,7 @@ pub(crate) fn print_digest_summary(d: &super::DigestSummary) {
             output: d.output_tokens,
             reasoning_output: d.reasoning_output_tokens,
         },
+        d.usage_unreported,
     );
     if let Some(ref path) = d.incident_path {
         let _ = writeln!(out, "incident: {path}");
@@ -144,7 +145,12 @@ fn render_denials(out: &mut String, denials: &Denials) {
     }
 }
 
-fn render_usage(out: &mut String, turns: u32, usage: &Usage) {
+fn render_usage(out: &mut String, turns: u32, usage: &Usage, unreported: bool) {
+    if unreported {
+        let _ = writeln!(out, "turns: unreported");
+        let _ = writeln!(out, "usage: unreported");
+        return;
+    }
     let _ = writeln!(out, "turns: {turns}");
     let _ = writeln!(
         out,

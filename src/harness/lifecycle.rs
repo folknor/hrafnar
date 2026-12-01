@@ -547,8 +547,12 @@ impl Run {
         // Also before `go`: nothing the harness starts can call the broker
         // before its run is known there.
         let admission = runtime.broker.as_ref().map(|broker| {
-            let (admission, settlement) =
-                broker.register(contained.pid(), runtime.depth, &runtime.lifecycle);
+            let (admission, settlement) = broker.register(
+                contained.pid(),
+                runtime.depth,
+                &runtime.run_id,
+                &runtime.lifecycle,
+            );
             // The invocation settles it, whatever becomes of this run.
             runtime
                 .settlements
