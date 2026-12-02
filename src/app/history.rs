@@ -110,6 +110,7 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
             touches: records.len(),
             model: latest.model.as_deref(),
             effort: latest.effort.as_deref(),
+            served_model: latest.served_model.as_deref(),
             sandbox: latest.sandbox.as_deref(),
             parent,
             transcript: artifacts.view(),
@@ -124,6 +125,8 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
                     kind: node.kind.as_deref(),
                     timestamp: &node.timestamp,
                     source: node.source,
+                    launch: node.launch.as_deref(),
+                    served_model: node.served_model.as_deref(),
                     digest: node.digest.as_ref(),
                     children: index
                         .children(&node.run_id)
@@ -266,6 +269,20 @@ pub(super) fn run_run_show(run_id: &str, json: bool, selector: Option<&str>) -> 
     Ok(())
 }
 
+/// `hrafnar sessions --launch <LAUNCH_ID>` - one launch and every launch
+/// reachable below it, read from the launch store alone (`crate::launches`).
+/// Not scoped to a project: a launch's children can run in other projects.
+pub(super) fn run_launch_show(launch: &str, json: bool) -> Result<()> {
+    let id = crate::launches::LaunchId::try_from(launch.to_owned())?;
+    let view = crate::launches::tree(crate::data::DataDir::process(), &id)?;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&view)?);
+    } else {
+        crate::launches::print(&view);
+    }
+    Ok(())
+}
+
 /// The run that relayed a command, and its session when it was recorded.
 #[derive(serde::Serialize)]
 struct ParentView {
@@ -304,6 +321,7 @@ struct ChildView<'a> {
     harness: &'a str,
     kind: Option<&'a str>,
     source: tree::Source,
+    launch: Option<&'a str>,
 }
 
 impl<'a> ChildView<'a> {
@@ -314,6 +332,7 @@ impl<'a> ChildView<'a> {
             harness: &node.harness,
             kind: node.kind.as_deref(),
             source: node.source,
+            launch: node.launch.as_deref(),
         }
     }
 
@@ -336,6 +355,8 @@ struct InvocationView<'a> {
     kind: Option<&'a str>,
     timestamp: &'a str,
     source: tree::Source,
+    launch: Option<&'a str>,
+    served_model: Option<&'a str>,
     digest: Option<&'a harness::DigestSummary>,
     children: Vec<ChildView<'a>>,
 }
@@ -353,6 +374,7 @@ struct SessionView<'a> {
     touches: usize,
     model: Option<&'a str>,
     effort: Option<&'a str>,
+    served_model: Option<&'a str>,
     sandbox: Option<&'a str>,
     parent: Option<ParentView>,
     transcript: Option<harness::TranscriptView>,

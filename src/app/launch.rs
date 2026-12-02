@@ -24,9 +24,13 @@ pub(super) struct RecordCtx {
     pub(super) operator_prompt: String,
     /// The run that relayed this command, which every row it records names.
     pub(super) parent_run: Option<crate::sessions::handoff::RunId>,
+    /// The launch this command is, which every row names and whose journal
+    /// learns each attempt's outcome before its rows are written.
+    pub(super) launch: Option<crate::launches::Launch>,
 }
 
 impl RecordCtx {
+    #[cfg(test)]
     pub(super) fn record(&self, result: &harness::HarnessResult, prompt: &str) {
         let _ = self.record_as(result, sessions::SessionKind::Run, prompt);
     }
@@ -54,14 +58,27 @@ impl RecordCtx {
         self.record_policy(result, kind, prompt, sidecar).1
     }
 
-    fn record_policy(
+    /// Journal an attempt's outcome now, ahead of its rows: for an attempt
+    /// whose rows wait on a later one (the dead run an auto-resume follows),
+    /// so a panic in between cannot lose what it returned.
+    pub(super) fn note_outcome(
         &self,
         result: &harness::HarnessResult,
         kind: sessions::SessionKind,
         prompt: &str,
-        sidecar: bool,
-    ) -> (bool, bool) {
-        let row = sessions::SessionRow {
+    ) {
+        if let Some(launch) = &self.launch {
+            launch.outcome(&self.row(result, kind, prompt), result);
+        }
+    }
+
+    fn row(
+        &self,
+        result: &harness::HarnessResult,
+        kind: sessions::SessionKind,
+        prompt: &str,
+    ) -> sessions::SessionRow {
+        sessions::SessionRow {
             timestamp: audit::chrono_utc(result.completed_epoch),
             epoch_secs: Some(result.completed_epoch),
             project: self.project_root.to_string_lossy().into_owned(),
@@ -106,6 +123,7 @@ impl RecordCtx {
                 .filter(|_| result.harness == harness::Harness::Claude),
             run_id: result.run_id.as_ref().map(|id| id.as_str().to_owned()),
             parent_run: self.parent_run.as_ref().map(|id| id.as_str().to_owned()),
+            launch: self.launch.as_ref().map(|l| l.id().as_str().to_owned()),
             // Only a token that was accepted: on a `run` row this becomes the
             // session's credential policy, and a rejected token must not make
             // later messages require it.
@@ -115,13 +133,44 @@ impl RecordCtx {
                 // with no auth error never showed the token worked.
                 .filter(|_| outcome_of(result).is_some_and(|o| o.auth.is_none() && o.has_answer()))
                 .map(str::to_owned),
-        };
+        }
+    }
+
+    fn record_policy(
+        &self,
+        result: &harness::HarnessResult,
+        kind: sessions::SessionKind,
+        prompt: &str,
+        sidecar: bool,
+    ) -> (bool, bool) {
+        let row = self.row(result, kind, prompt);
+        use crate::launches::{Obligation, State};
+        let run = result.run_id.as_ref();
+        // The launch's journal first: a panic between here and the rows
+        // still leaves the outcome where the launch's caller looks for it.
+        if let Some(launch) = &self.launch {
+            launch.outcome(&row, result);
+            launch.begin(run, Obligation::Audit);
+        }
         let audit_written = audit::log_result(&self.data, &self.scope, &row);
         // A manual failed launch did not warm the cache. Automatic recovery is
         // already an established invocation and retains its historical row policy.
-        let sidecar_written = sidecar
-            && result.session_id.is_some()
-            && sessions::append(&self.data, &self.scope, &row);
+        let sidecar_owed = sidecar && result.session_id.is_some();
+        if let Some(launch) = &self.launch {
+            launch.settle(run, Obligation::Audit, done(audit_written));
+            if sidecar_owed {
+                launch.begin(run, Obligation::Sidecar);
+            }
+        }
+        let sidecar_written = sidecar_owed && sessions::append(&self.data, &self.scope, &row);
+        if let Some(launch) = &self.launch {
+            let state = if sidecar_owed {
+                done(sidecar_written)
+            } else {
+                State::Skipped
+            };
+            launch.settle(run, Obligation::Sidecar, state);
+        }
         (audit_written, sidecar_written)
     }
 
@@ -130,15 +179,22 @@ impl RecordCtx {
         if pending.is_empty() {
             return;
         }
+        // The final run is the last invocation that launched: one refused
+        // before it got a run id never ran, and must not hand off over the
+        // run before it.
+        let mut final_run = &pending.last().expect("nonempty").result;
         let mut recorded = false;
         for invocation in pending {
-            recorded = self.record_as(
+            let written = self.record_as(
                 &invocation.result,
                 invocation.kind.clone(),
                 &invocation.prompt,
             );
+            if invocation.result.run_id.is_some() {
+                final_run = &invocation.result;
+                recorded = written;
+            }
         }
-        let final_run = &pending.last().expect("nonempty").result;
         for invocation in pending {
             let _ = self.publish(&invocation.result, final_run, recorded);
         }
@@ -180,7 +236,14 @@ impl RecordCtx {
             final_session: final_run.session_id.clone(),
             sidecar_written,
         };
-        match sessions::handoff::publish(&self.data, &handoff) {
+        use crate::launches::{Obligation, State};
+        // Kept above the panic boundary before it is published, so a panic
+        // from here on publishes exactly this.
+        if let Some(launch) = &self.launch {
+            launch.payload(&handoff);
+            launch.begin(Some(id), Obligation::Handoff);
+        }
+        let published = match sessions::handoff::publish(&self.data, &handoff) {
             Ok(()) => {
                 if let Some(reservation) = &requested._reservation {
                     reservation.complete();
@@ -191,7 +254,66 @@ impl RecordCtx {
                 eprintln!("warning: failed to publish run handoff: {e}");
                 false
             }
+        };
+        if let Some(launch) = &self.launch {
+            let state = if published {
+                State::Done
+            } else {
+                State::Failed
+            };
+            launch.settle(Some(id), Obligation::Handoff, state);
         }
+        published
+    }
+
+    /// The audit row of an attempt a panicked launch could not record
+    /// itself: its real run id, so a nested run naming it still resolves.
+    pub(super) fn record_panicked(
+        &self,
+        run: &crate::sessions::handoff::RunId,
+        session: Option<&str>,
+        harness: harness::Harness,
+        why: &str,
+        prompt: &str,
+    ) -> bool {
+        let mut row = sessions::SessionRow::blank();
+        row.project = self.project_root.to_string_lossy().into_owned();
+        row.audit_id = self.scope.id().as_str().to_owned();
+        row.harness = harness.as_str().to_owned();
+        row.archetype = self.archetype.clone();
+        row.session_id = session.unwrap_or_default().to_owned();
+        row.operator_prompt = self.operator_prompt.clone();
+        row.assembled_prompt = prompt.to_owned();
+        row.error = Some(why.to_owned());
+        row.run_id = Some(run.as_str().to_owned());
+        row.parent_run = self.parent_run.as_ref().map(|id| id.as_str().to_owned());
+        row.launch = self.launch.as_ref().map(|l| l.id().as_str().to_owned());
+        audit::log_result(&self.data, &self.scope, &row)
+    }
+
+    /// Settle what a panicked launch task left owed (`crate::launches`).
+    pub(super) fn reconcile_panic(&self, harness: harness::Harness, why: &str, prompt: &str) {
+        let Some(launch) = &self.launch else {
+            return;
+        };
+        launch.reconcile_panic(why, &|r| match r.row {
+            Some(row) => audit::log_result(&self.data, &self.scope, row),
+            None => self.record_panicked(
+                r.run,
+                r.session,
+                r.harness.unwrap_or(harness),
+                r.why,
+                prompt,
+            ),
+        });
+    }
+}
+
+fn done(written: bool) -> crate::launches::State {
+    if written {
+        crate::launches::State::Done
+    } else {
+        crate::launches::State::Failed
     }
 }
 
@@ -542,6 +664,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             nudge,
         } => {
             eprintln!("{prov} session {sid} died without a final answer - auto-resuming once");
+            ctx.note_outcome(&first, sessions::SessionKind::Run, &launch.spec.prompt);
             let second = launch
                 .invoke(
                     harness::SessionStart::Resume(
@@ -643,6 +766,7 @@ mod tests {
             profile_origin: None,
             operator_prompt: "operator".into(),
             parent_run: None,
+            launch: None,
         };
         let mut first = codex_run("session", false, false);
         first.run_id = Some(crate::sessions::handoff::RunId::default());
@@ -704,6 +828,7 @@ mod tests {
                 profile_origin: None,
                 operator_prompt: "operator".into(),
                 parent_run: None,
+                launch: None,
             };
             let result = codex_run(sid, true, false);
             ctx.record(&result, "assembled");

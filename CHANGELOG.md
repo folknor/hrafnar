@@ -20,6 +20,16 @@ output. Each entry says what to do if you relied on the old behaviour.
   started; `--run RUN_ID` shows one invocation, including one that never
   got a session; `--json` prints either as one JSON object
   (`hrafnar man tree`).
+- **Launches you can name.** Every run and message is a launch: name it
+  with `--launch-id ID`, or read the minted id from the first stderr line,
+  `launch: ID`. `hrafnar sessions --launch ID` shows every invocation that
+  launch made, an automatic recovery or token retry included, what became
+  of each, and the launches they relayed, recursively, with `complete`
+  once nothing more can join the tree; `--json` prints it as one object
+  (`hrafnar man tree`). Rows carry their `launch`, and the session and run
+  JSON views now include `served_model`. A message to a session whose last
+  run died in a `hrafnar` panic is refused until you check it
+  (`hrafnar man message`).
 - **Claude runs record their digest and transcript.** A claude run now
   records exit, capture, turns and usage on every turn, a clean answer
   included, and prints them above the answer as codex runs do. Its row

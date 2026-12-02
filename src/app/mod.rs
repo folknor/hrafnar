@@ -15,7 +15,7 @@ mod history;
 mod launch;
 mod message;
 
-use history::{run_incidents, run_run_show, run_session_show, run_sessions};
+use history::{run_incidents, run_launch_show, run_run_show, run_session_show, run_sessions};
 use launch::{Launch, RecordCtx, run_launch};
 use message::run_message;
 
@@ -109,6 +109,53 @@ fn nested(cli: &Cli) -> Result<Option<CommandExit>> {
     Ok(Some(CommandExit::from_code(code)))
 }
 
+/// Whether this command launches a harness, and so is a launch
+/// (`crate::launches`): a run or a message that is not a dry run.
+fn launch_verb(cli: &Cli) -> Option<crate::launches::Verb> {
+    use crate::launches::Verb;
+    match &cli.command {
+        Some(cli::Command::Message { dry_run, .. } | cli::Command::Resume { dry_run, .. }) => {
+            (!dry_run).then_some(Verb::Message)
+        }
+        Some(_) => None,
+        None if cli.session.is_some() => (!cli.dry_run).then_some(Verb::Message),
+        None => (!cli.dry_run).then_some(Verb::Run),
+    }
+}
+
+/// Admit this command as a launch when it is one. Before anything else it
+/// does, so a caller's id names it from its first effect, and a launch that
+/// fails on the spot still records how it ended.
+fn admit(cli: &Cli) -> Result<Option<SealOnDrop>> {
+    let requested = cli
+        .launch_id
+        .clone()
+        .map(crate::launches::LaunchId::try_from)
+        .transpose()?;
+    let Some(verb) = launch_verb(cli) else {
+        if requested.is_some() {
+            bail!(
+                "--launch-id names a run or a message that is sent; this command launches nothing"
+            );
+        }
+        return Ok(None);
+    };
+    let minted = requested.is_none();
+    let launch = crate::launches::Launch::admit(
+        crate::data::DataDir::process(),
+        requested,
+        verb,
+        crate::broker::relay_context().parent_run.as_ref(),
+    )?;
+    // Guarded from the receipt on, so even this line panicking on a closed
+    // stderr leaves the launch sealed.
+    let seal = SealOnDrop(launch, false);
+    if minted {
+        eprintln!("launch: {}", seal.0.id());
+    }
+    Ok(Some(seal))
+}
+
 pub async fn run() -> Result<CommandExit> {
     // Total wall clock, started before anything else runs. This deliberately
     // includes the stdin read and the global-lock wait: it is what the operator
@@ -125,7 +172,46 @@ pub async fn run() -> Result<CommandExit> {
         // Resolve once before any command work; no filesystem effects.
         let _ = crate::data::DataDir::process();
     }
+    let seal = admit(&cli)?;
+    let result = dispatch(&cli, started, seal.as_ref().map(|s| &s.0)).await;
+    // Every way out but a forced exit seals the launch: a refusal, an error
+    // and a finished run here, a panic in the guard's drop.
+    if let Some(seal) = seal {
+        seal.finish(match &result {
+            Ok(exit) => exit.code(),
+            Err(_) => CommandExit::Failed.code(),
+        });
+    }
+    result
+}
 
+/// Seals its launch when dropped by a panic, with the status the process
+/// then exits with. The normal path seals through `finish` instead.
+struct SealOnDrop(crate::launches::Launch, bool);
+
+/// What an unwinding panic out of `main` exits with.
+const PANIC_EXIT: i32 = 101;
+
+impl SealOnDrop {
+    fn finish(mut self, code: i32) {
+        self.1 = true;
+        self.0.seal(code);
+    }
+}
+
+impl Drop for SealOnDrop {
+    fn drop(&mut self) {
+        if !self.1 {
+            self.0.seal(PANIC_EXIT);
+        }
+    }
+}
+
+async fn dispatch(
+    cli: &Cli,
+    started: std::time::Instant,
+    launch: Option<&crate::launches::Launch>,
+) -> Result<CommandExit> {
     // Forward SIGINT/SIGTERM to any running codex process groups before exiting.
     // codex runs in its own process group (so we can kill it and its children as
     // a unit), which means it no longer receives a terminal Ctrl-C implicitly -
@@ -170,11 +256,11 @@ pub async fn run() -> Result<CommandExit> {
             return Ok(CommandExit::Success);
         }
         Some(cli::Command::Message { id, dry_run }) => {
-            return run_message(id, *dry_run, selector, started, &lifecycle).await;
+            return run_message(id, *dry_run, selector, started, &lifecycle, launch).await;
         }
         Some(cli::Command::Resume { id, dry_run }) => {
             eprintln!("warning: `hrafnar resume <ID>` is now `hrafnar message <ID>`");
-            return run_message(id, *dry_run, selector, started, &lifecycle).await;
+            return run_message(id, *dry_run, selector, started, &lifecycle, launch).await;
         }
         Some(cli::Command::Interrupt { id }) => {
             interrupt_cmd::run(id).await?;
@@ -183,17 +269,20 @@ pub async fn run() -> Result<CommandExit> {
         Some(cli::Command::Sessions {
             id,
             run,
+            launch: shown,
             json,
             all,
             limit,
         }) => {
-            match (id, run) {
-                (_, Some(run)) => run_run_show(run, *json, selector)?,
-                (Some(id), None) => run_session_show(id, *json, selector)?,
-                (None, None) if *json => {
-                    bail!("--json shows one session or run: give an ID or --run <RUN_ID>")
-                }
-                (None, None) => run_sessions(*all, *limit, selector)?,
+            match (id, run, shown) {
+                (_, _, Some(shown)) => run_launch_show(shown, *json)?,
+                (_, Some(run), None) => run_run_show(run, *json, selector)?,
+                (Some(id), None, None) => run_session_show(id, *json, selector)?,
+                (None, None, None) if *json => bail!(
+                    "--json shows one session, run or launch: give an ID, --run <RUN_ID> \
+                     or --launch <LAUNCH_ID>"
+                ),
+                (None, None, None) => run_sessions(*all, *limit, selector)?,
             }
             return Ok(CommandExit::Success);
         }
@@ -215,7 +304,15 @@ pub async fn run() -> Result<CommandExit> {
                  session keeps its own harness and settings"
             );
         }
-        return run_message(session_id, cli.dry_run, selector, started, &lifecycle).await;
+        return run_message(
+            session_id,
+            cli.dry_run,
+            selector,
+            started,
+            &lifecycle,
+            launch,
+        )
+        .await;
     }
 
     // Retired: replaced by -p and --harness. Still parsed, so the refusal can
@@ -329,9 +426,16 @@ pub async fn run() -> Result<CommandExit> {
     cfg.audit.id = Some(audit_id.clone());
     let scope = crate::data::LogScope::new(audit_id, cfg.audit.private);
     let data = crate::data::DataDir::process().clone();
+    // The project and family are known now; nothing has launched.
+    if let Some(launch) = launch {
+        launch.resolve(scope.family(), &project_root, None)?;
+    }
 
     // Serves the `hrafnar` calls the session makes (`crate::broker`).
     let broker = brokered::start(&data, &lifecycle);
+    if let (Some(launch), Some(_)) = (launch, &broker) {
+        launch.serving();
+    }
 
     // Codex run settings from project config: today just the stall timeout,
     // which is tunable (and disableable) because it rests on an empirical codex
@@ -344,6 +448,7 @@ pub async fn run() -> Result<CommandExit> {
         &scope,
     );
     harness_runtime.broker = broker.as_ref().map(crate::broker::Broker::handle);
+    harness_runtime.launch = launch.cloned();
 
     let settings = harness::RunSettings::from_profile(prov_name, Some(&definition));
     let ctx = std::sync::Arc::new(RecordCtx {
@@ -355,8 +460,9 @@ pub async fn run() -> Result<CommandExit> {
         profile_origin: settings.origin().cloned(),
         operator_prompt: stdin_instructions,
         parent_run: crate::broker::relay_context().parent_run.clone(),
+        launch: launch.cloned(),
     });
-    let launch = Launch {
+    let job = Launch {
         spec: harness::LaunchSpec {
             harness: prov_name,
             start: harness::SessionStart::Fresh { id: None },
@@ -366,7 +472,7 @@ pub async fn run() -> Result<CommandExit> {
         },
         runtime: harness_runtime,
     };
-    let mut handle = tokio::spawn(run_launch(launch, std::sync::Arc::clone(&ctx)));
+    let mut handle = tokio::spawn(run_launch(job, std::sync::Arc::clone(&ctx)));
 
     // Hold the lock for the launch spacing, so the next queued `hrafnar` on this
     // host launches that much later. A run that is over sooner releases it
@@ -387,30 +493,12 @@ pub async fn run() -> Result<CommandExit> {
     let result = match joined {
         Ok(outcome) => outcome.into_result(),
         Err(err) => {
-            let result = harness::HarnessResult {
-                credential: None,
-                run_id: None,
-                _reservation: None,
-                harness: prov_name,
-                output: Err(anyhow::anyhow!("task panicked: {err}")),
-                session_id: None,
-                harness_home: None,
-                digest: None,
-                completed_epoch: harness::now_epoch_secs(),
-                // A task can panic after spawning. Its effective launch facts
-                // are unavailable here; do not replace them with requested
-                // permissions and claim they were granted.
-                permissions: None,
-                writable_roots: Vec::new(),
-                model: None,
-                effort: None,
-                served: harness::Served::default(),
-                grok_trust: None,
-                // Whatever it had launched is in the ledger, which the exit
-                // status reads.
-                leftovers: contained::Leftovers::default(),
-            };
-            ctx.record(&result, &assembled);
+            let why = format!("task panicked: {err}");
+            // Each attempt it admitted keeps its real run id, and what it
+            // still owed is settled from what the launch saw.
+            ctx.reconcile_panic(prov_name, &why, &assembled);
+            let mut result = panicked_result(prov_name, &why);
+            result.run_id = launch.and_then(|l| l.run_ids().pop());
             result
         }
     };
@@ -419,7 +507,10 @@ pub async fn run() -> Result<CommandExit> {
     // outer session is gone, so its nested callers are too, and each of their
     // runs is already ending its turn; this closes admission and waits.
     if let Some(broker) = broker {
-        broker.shutdown().await;
+        let settled = broker.shutdown().await;
+        if let Some(launch) = launch {
+            launch.set_settled(settled);
+        }
     }
     harness::print_result(&result);
     let left_running = print_left_running(&lifecycle);
@@ -431,6 +522,33 @@ pub async fn run() -> Result<CommandExit> {
     // hrafnar that exits 0 lies to scripts and CI. Leftovers are a separate
     // verdict that outranks it.
     Ok(CommandExit::of_runs(run_failed(&result), left_running))
+}
+
+/// The result reported for a launch task that panicked.
+fn panicked_result(harness: harness::Harness, why: &str) -> harness::HarnessResult {
+    harness::HarnessResult {
+        credential: None,
+        run_id: None,
+        _reservation: None,
+        harness,
+        output: Err(anyhow::anyhow!("{why}")),
+        session_id: None,
+        harness_home: None,
+        digest: None,
+        completed_epoch: harness::now_epoch_secs(),
+        // A task can panic after spawning. Its effective launch facts are
+        // unavailable here; do not replace them with requested permissions
+        // and claim they were granted.
+        permissions: None,
+        writable_roots: Vec::new(),
+        model: None,
+        effort: None,
+        served: harness::Served::default(),
+        grok_trust: None,
+        // Whatever it had launched is in the ledger, which the exit status
+        // reads.
+        leftovers: contained::Leftovers::default(),
+    }
 }
 
 /// Print what is still running, or may be, from every invocation this

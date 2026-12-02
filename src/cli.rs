@@ -110,6 +110,13 @@ The output ends with a `runtime:` line. The exit status is 1 when the run
 produced no answer, including runs that died, stalled or were interrupted, or
 an answer that came with `hrafnar failed`.
 
+Every run and message is a launch. Name it with --launch-id <ID> (never used
+before on this host), or read the id hrafnar picks from the first stderr
+line, `launch: <ID>`. `hrafnar sessions --launch <ID>` (--json for one
+object) shows every invocation that launch made, retries included, what
+became of each, and the launches they ran, recursively; `complete` says
+nothing more can join (`hrafnar man tree`).
+
 When a run ends, whatever its agent left running (background commands, daemons,
 shells in sessions of their own) is ended before `hrafnar` reports. That is
 recorded and never printed. Anything that could not be ended is printed above
@@ -236,6 +243,12 @@ pub struct Cli {
     /// the global config, or a path spelled as one (/..., ./..., ../..., ~/...)
     #[arg(short = 'C', long = "project", global = true, value_name = "PROJECT")]
     pub project: Option<String>,
+
+    /// Name this launch (a run or a message) for `hrafnar sessions --launch`:
+    /// letters, digits, - and _, never used before on this host. Without it
+    /// hrafnar mints one and prints `launch: <ID>` first on stderr
+    #[arg(long, global = true, value_name = "ID")]
+    pub launch_id: Option<String>,
 
     #[command(flatten)]
     pub run: RunArgs,
@@ -414,7 +427,12 @@ pub enum Command {
         #[arg(long, value_name = "RUN_ID", conflicts_with_all = ["id", "all"])]
         run: Option<String>,
 
-        /// Print the session or run as one JSON object instead of text
+        /// Show one launch: every invocation it made, what became of each,
+        /// and the launches they relayed, recursively
+        #[arg(long, value_name = "LAUNCH_ID", conflicts_with_all = ["id", "all", "run"])]
+        launch: Option<String>,
+
+        /// Print the session, run or launch as one JSON object instead of text
         #[arg(long, conflicts_with = "all")]
         json: bool,
 
@@ -462,6 +480,9 @@ impl Command {
                 ProjectScope::Asserted
             }
             Self::Sessions {
+                launch: Some(_), ..
+            } => ProjectScope::Unscoped("hrafnar sessions --launch"),
+            Self::Sessions {
                 id: None,
                 all: true,
                 ..
@@ -501,8 +522,17 @@ fn project_refusals() -> String {
         Command::Sessions {
             id: None,
             run: None,
+            launch: None,
             json: false,
             all: true,
+            limit: 20,
+        },
+        Command::Sessions {
+            id: None,
+            run: None,
+            launch: Some(String::new()),
+            json: false,
+            all: false,
             limit: 20,
         },
     ]

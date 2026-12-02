@@ -78,6 +78,10 @@ async fn relay(
         Some(base) => command.env(broker::DATA_ENV, base),
         None => command.env_remove(broker::DATA_ENV),
     };
+    // A relay dropped before its child is reaped (a panic, an abort) kills
+    // the child rather than leaving it to admit launches nobody waits for;
+    // that ending is still reported as unconfirmed.
+    command.kill_on_drop(true);
     command
         .stdin(if hello.stdin {
             std::process::Stdio::piped()
@@ -90,6 +94,9 @@ async fn relay(
         Ok(child) => child,
         Err(e) => return failed(format!("could not start hrafnar: {e}")),
     };
+    // Settles `exit_unconfirmed` on every path out that does not reach a
+    // confirmed wait, a panic included.
+    let mut confirmed = Unconfirmed(Some(caller));
     if let Some(mut stdin) = child.stdin.take() {
         let prompt = request.prompt.into_bytes();
         tokio::spawn(async move {
@@ -141,17 +148,32 @@ async fn relay(
     let stderr = String::from_utf8_lossy(&err.await.unwrap_or_default()).into_owned();
     let code = match status {
         Ok(status) => {
+            // Reaped: it can admit nothing more.
+            confirmed.0 = None;
             use std::os::unix::process::ExitStatusExt;
             status
                 .code()
                 .or_else(|| status.signal().map(|s| 128 + s))
                 .unwrap_or(1)
         }
+        // Its exit was never observed, so it may still be running and still
+        // admit nested launches under this caller; the guard says so.
         Err(e) => return failed(format!("lost track of hrafnar: {e}")),
     };
     Reply {
         stdout,
         stderr,
         code,
+    }
+}
+
+/// Marks its caller's request as ended unconfirmed when dropped armed.
+struct Unconfirmed<'a>(Option<&'a Caller>);
+
+impl Drop for Unconfirmed<'_> {
+    fn drop(&mut self) {
+        if let Some(caller) = self.0 {
+            caller.exit_unconfirmed();
+        }
     }
 }

@@ -25,7 +25,7 @@ use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -58,6 +58,9 @@ const SETTLE: Duration = Duration::from_secs(90);
 struct Permits {
     count: AtomicUsize,
     settled: tokio::sync::Notify,
+    /// A request of this caller ended without its process confirmed exited.
+    /// Sticky: a drained count no longer proves nothing is left.
+    unconfirmed: AtomicBool,
 }
 
 /// One admitted request, counted until dropped.
@@ -65,6 +68,12 @@ struct Permit(Arc<Permits>);
 
 impl Drop for Permit {
     fn drop(&mut self) {
+        // Dropped by a panic: the request's process was never seen to exit.
+        // Marked before the count can reach zero, so no settlement reads
+        // the drained count as settled.
+        if std::thread::panicking() {
+            self.0.unconfirmed.store(true, Ordering::SeqCst);
+        }
         if self.0.count.fetch_sub(1, Ordering::SeqCst) == 1 {
             self.0.settled.notify_waiters();
         }
@@ -81,6 +90,18 @@ pub struct Caller {
     /// Its requests run under this scope; closing it closes them all.
     scope: Lifecycle,
     permits: Arc<Permits>,
+    /// The broker's own sticky flag (`Inner::unconfirmed`).
+    broker_unconfirmed: Arc<AtomicBool>,
+}
+
+impl Caller {
+    /// A request of this caller ended without its process confirmed exited:
+    /// whatever it was may still admit nested launches, so neither this
+    /// caller's settlement nor the broker's shutdown may claim it settled.
+    pub fn exit_unconfirmed(&self) {
+        self.permits.unconfirmed.store(true, Ordering::SeqCst);
+        self.broker_unconfirmed.store(true, Ordering::SeqCst);
+    }
 }
 
 pub type Executor = Arc<
@@ -99,6 +120,9 @@ struct Inner {
     active: AtomicUsize,
     /// Set on shutdown: transport I/O (handshakes, replies) stops at once.
     closing: tokio::sync::watch::Sender<bool>,
+    /// Some request ended without its process confirmed exited, or its task
+    /// panicked. Sticky for the broker's life.
+    unconfirmed: Arc<AtomicBool>,
 }
 
 /// What a run needs of the broker: where it listens, and registration.
@@ -151,16 +175,18 @@ impl Settlement {
             }
         };
         tokio::time::timeout(SETTLE, drained).await.is_ok()
+            && !permits.unconfirmed.load(Ordering::SeqCst)
     }
 
-    /// Wait without a bound, for a fence to clear on: only a positive
-    /// settlement clears it.
-    pub async fn settled(&self) {
+    /// Wait without a bound, for a fence to clear on. True only for a
+    /// positive settlement: a drained count after an unconfirmed exit is not
+    /// one, and its fence stays for the operator.
+    pub async fn settled(&self) -> bool {
         let permits = &self.0.permits;
         loop {
             let notified = permits.settled.notified();
             if permits.count.load(Ordering::SeqCst) == 0 {
-                return;
+                return !permits.unconfirmed.load(Ordering::SeqCst);
             }
             notified.await;
         }
@@ -213,6 +239,7 @@ impl Handle {
             run_id: run_id.clone(),
             scope,
             permits: Arc::new(Permits::default()),
+            broker_unconfirmed: Arc::clone(&self.0.unconfirmed),
         });
         lock(&self.0.runs).insert(keeper_pid, Arc::clone(&caller));
         (
@@ -351,6 +378,7 @@ impl Broker {
             pending: AtomicUsize::new(0),
             active: AtomicUsize::new(0),
             closing: tokio::sync::watch::channel(false).0,
+            unconfirmed: Arc::default(),
         }));
         let conns = Arc::new(tokio::sync::Mutex::new(tokio::task::JoinSet::new()));
         let accept = tokio::spawn(accept_loop(
@@ -372,19 +400,25 @@ impl Broker {
 
     /// Close admission for everything brokered, in one transition, and wait
     /// (bounded) for what is running to end its turn and be recorded.
-    /// Returns false when something had not settled in time.
+    /// True only when every request drained in time and each one's process
+    /// was confirmed exited: then nothing relayed can still admit a launch.
     pub async fn shutdown(self) -> bool {
         close(&self.handle.0.scope);
         self.handle.0.closing.send_replace(true);
         self.accept.abort();
         let conns = Arc::clone(&self.conns);
+        let unconfirmed = Arc::clone(&self.handle.0.unconfirmed);
         let drained = async move {
             let mut conns = conns.lock().await;
-            while conns.join_next().await.is_some() {}
+            while let Some(joined) = conns.join_next().await {
+                if joined.is_err() {
+                    unconfirmed.store(true, Ordering::SeqCst);
+                }
+            }
         };
-        let settled = tokio::time::timeout(SETTLE, drained).await.is_ok();
+        let drained = tokio::time::timeout(SETTLE, drained).await.is_ok();
         let _ = std::fs::remove_file(&self.handle.0.path);
-        settled
+        drained && !self.handle.0.unconfirmed.load(Ordering::SeqCst)
     }
 }
 
@@ -430,7 +464,11 @@ async fn accept_loop(
             continue;
         };
         let mut set = conns.lock().await;
-        while set.try_join_next().is_some() {}
+        while let Some(joined) = set.try_join_next() {
+            if joined.is_err() {
+                handle.0.unconfirmed.store(true, Ordering::SeqCst);
+            }
+        }
         set.spawn(serve(conn, handle.clone(), Arc::clone(&exec)));
     }
 }
@@ -463,6 +501,14 @@ async fn authenticate(handle: &Handle, sender: OwnedFd) -> Result<Arc<Caller>, S
     })
     .await
     .map_err(|e| format!("authentication failed: {e}"))?
+}
+
+/// Aborts its task when dropped.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// Decrements a counter when dropped.
@@ -587,7 +633,26 @@ async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, exec: Executor) {
         )
         .await;
     };
-    let run = exec(request, Arc::clone(&caller), scope.clone());
+    // On a task of its own, so a panic in it is seen here, as an exit nobody
+    // confirmed, rather than unwinding this task past its permit. Aborted
+    // if this task is.
+    let run = AbortOnDrop(tokio::spawn(exec(
+        request,
+        Arc::clone(&caller),
+        scope.clone(),
+    )));
+    let run = async {
+        let mut run = run;
+        match (&mut run.0).await {
+            Ok(reply) => reply,
+            Err(_) => {
+                caller.exit_unconfirmed();
+                Reply::refused(
+                    "the relayed command's task failed; its process may still be running",
+                )
+            }
+        }
+    };
     tokio::pin!(run);
     let mut gone = false;
     let result = loop {

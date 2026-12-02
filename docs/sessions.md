@@ -21,6 +21,11 @@ this one, so it can't move `hrafnar`'s storage. The directory holds:
   full prompt and response; `audit-private/` for private projects
 - **`incidents/`**: the forensic bundles `hrafnar incidents` lists
 - **`inflight/`**: markers for runs happening right now
+- **`launches/`**: each launch's receipt, end and journal, which
+  `hrafnar sessions --launch` reads (`hrafnar man tree`); `journal-private/`
+  for private projects
+- **`fences/`**: sessions `hrafnar message` refuses until a run of them is
+  confirmed over (`hrafnar man message`)
 - **`teardowns.jsonl`**: the teardown log, `teardowns-private.jsonl` for
   private projects
 
@@ -114,9 +119,9 @@ recorded response. It is marked `(recovered final answer from transcript)`
 when the two differ. A completed transcript with no final answer gets a note
 that the turn produced no conclusion, and the recorded response follows it.
 
-`--json` prints the session as one JSON object instead, and `--run RUN_ID`
-shows one invocation. Both, and how nested runs are linked, are in
-`hrafnar man tree`.
+`--json` prints the session as one JSON object instead, `--run RUN_ID`
+shows one invocation, and `--launch LAUNCH_ID` one launch. All three, and how
+nested runs are linked, are in `hrafnar man tree`.
 
 ## Listing incidents
 
@@ -168,6 +173,7 @@ The fields of a row are:
 - **`run_id`**: the invocation, the node a nested run's parent names
 - **`parent_run`**: the invocation that ran this command from inside its
   session, absent for a command you typed
+- **`launch`**: the launch the invocation belongs to
 - **`operator_prompt`**, **`assembled_prompt`**: the two prompts
 - **`response`**, **`error`**: the answer, or why there was none
 - **`digest`**: the flat run summary: exit, capture, turns and token usage.

@@ -34,6 +34,12 @@ pub(crate) struct AuditEntry {
     pub run_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run: Option<String>,
+    /// The launch the invocation belongs to, as in the session log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<String>,
+    /// What the harness reported serving, as in the session log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<String>,
 }
 
 pub(crate) fn log_result(
@@ -70,6 +76,8 @@ pub(crate) fn log_result(
         kind: Some(row.kind.clone()),
         run_id: row.run_id.clone(),
         parent_run: row.parent_run.clone(),
+        launch: row.launch.clone(),
+        served_model: row.served_model.clone(),
     };
 
     let line = match serde_json::to_string(&entry) {

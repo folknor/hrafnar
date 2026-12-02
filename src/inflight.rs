@@ -203,15 +203,29 @@ pub(crate) fn is_safe_session_id(id: &str) -> bool {
 pub struct Reservation {
     path: PathBuf,
     markers: std::sync::Mutex<Vec<PathBuf>>,
+    /// The session of every marker registered, kept after the markers are
+    /// removed: the sessions this invocation ran in, which a panicked launch
+    /// must fence (`crate::launches`).
+    sessions: std::sync::Mutex<Vec<String>>,
 }
 impl Reservation {
     pub(crate) fn register(&self, guard: &Guard) {
-        if let Some((path, _)) = &guard.0 {
+        if let Some((path, marker)) = &guard.0 {
             self.markers
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .push(path.clone());
+            self.sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(marker.session_id.clone());
         }
+    }
+    pub(crate) fn sessions(&self) -> Vec<String> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
     }
     /// Only paths exclusively created by this invocation are ours to remove.
     /// Called after receipt publication, or by the last reservation owner.
@@ -255,6 +269,7 @@ pub(crate) fn reserve(
     let reservation = Reservation {
         path,
         markers: std::sync::Mutex::new(Vec::new()),
+        sessions: std::sync::Mutex::new(Vec::new()),
     };
     for extension in ["result", "result.tmp"] {
         match std::fs::symlink_metadata(dir.join(format!("{}.{extension}", id.as_str()))) {

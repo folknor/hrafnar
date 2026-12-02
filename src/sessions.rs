@@ -184,6 +184,10 @@ pub struct SessionRow {
     /// `crate::broker::RelayContext`). Absent for a command typed by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run: Option<String>,
+    /// The launch (`crate::launches`) this invocation belongs to. Absent on
+    /// older rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<String>,
     /// `token_command` when this attempt authenticated claude with the global
     /// `claude_token_command` (the fact, never the token). On a session's
     /// `run` row it is also the session's launch policy: messages and resumes
@@ -195,6 +199,47 @@ pub struct SessionRow {
 
 /// Historical call sites use this name; there is only one wire representation.
 pub type SessionRecord = SessionRow;
+
+impl SessionRow {
+    /// A row with every fact empty, for a record built from what little a
+    /// panicked launch knew (`crate::launches`).
+    pub fn blank() -> Self {
+        Self {
+            timestamp: crate::audit::chrono_now(),
+            epoch_secs: Some(crate::harness::now_epoch_secs()),
+            project: String::new(),
+            hostname: crate::config::hostname(),
+            audit_id: String::new(),
+            harness: String::new(),
+            archetype: String::new(),
+            session_id: String::new(),
+            kind: SessionKind::Run,
+            profile_origin: None,
+            model: None,
+            effort: None,
+            env_keys: Vec::new(),
+            sandbox: None,
+            harness_sandbox: None,
+            writable_roots: Vec::new(),
+            operator_prompt: String::new(),
+            assembled_prompt: String::new(),
+            response: None,
+            error: None,
+            hrafnar_version: env!("CARGO_PKG_VERSION").to_owned(),
+            served_model: None,
+            cost_usd: None,
+            grok_trust: None,
+            leftovers: None,
+            digest: None,
+            codex_home: None,
+            claude_config_dir: None,
+            run_id: None,
+            parent_run: None,
+            launch: None,
+            credential: None,
+        }
+    }
+}
 
 fn deserialize_epoch_secs<'de, D>(deserializer: D) -> std::result::Result<Option<u64>, D::Error>
 where

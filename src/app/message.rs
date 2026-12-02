@@ -69,10 +69,13 @@ struct MessageTarget {
 
 /// A snapshot to compare with a newly loaded target after interruption. Keeping
 /// this distinct from launch policy prevents reusing the first filesystem check.
+/// Privacy is part of it: the launch's journal is routed by it before the
+/// interrupt, and the rows written after must go to the same family.
 #[derive(PartialEq, Eq)]
 struct TargetIdentity {
     root: project::ProjectRoot,
     audit: Option<crate::data::AuditId>,
+    private: bool,
 }
 
 impl MessageTarget {
@@ -80,7 +83,16 @@ impl MessageTarget {
         Ok(TargetIdentity {
             root: self.config.require_project_root()?.clone(),
             audit: self.config.audit.id.clone(),
+            private: self.config.audit.private,
         })
+    }
+
+    fn family(&self) -> crate::data::LogFamily {
+        if self.config.audit.private {
+            crate::data::LogFamily::Private
+        } else {
+            crate::data::LogFamily::Public
+        }
     }
 }
 
@@ -174,6 +186,7 @@ pub(super) async fn run_message(
     selector: Option<&str>,
     started: std::time::Instant,
     lifecycle: &crate::supervisor::Lifecycle,
+    launch: Option<&crate::launches::Launch>,
 ) -> Result<crate::exit::CommandExit> {
     // Reject unsafe executable identities before locks or interruption. Rows
     // remain permissive historical evidence and are not changed on disk.
@@ -239,6 +252,15 @@ pub(super) async fn run_message(
         return Ok(crate::exit::CommandExit::Success);
     }
     let expected = target.identity()?;
+    // The target is verified; before any interrupt, so the launch's journal
+    // names what it is about to change.
+    if let Some(launch) = launch {
+        launch.resolve(
+            target.family(),
+            target.config.require_project_root()?.as_path(),
+            Some(session_id),
+        )?;
+    }
     if let Some(marker) = marker.filter(|_| !dry_run) {
         // Its owner is gone and its processes are still being torn down: a
         // turn launched now would run beside them.
@@ -262,7 +284,13 @@ pub(super) async fn run_message(
         } else {
             eprintln!("session {session_id} has a turn in flight; interrupting it first");
         }
+        if let Some(launch) = launch {
+            launch.interrupting(session_id, &marker.run_id)?;
+        }
         let outcome = interrupt_cmd::interrupt_observed(session_id, &marker, None).await?;
+        if let Some(launch) = launch {
+            launch.interrupted(session_id, outcome.interrupted);
+        }
         snapshot = sessions::query::Snapshot::read();
         if !outcome.interrupted {
             eprintln!(
@@ -401,6 +429,9 @@ pub(super) async fn run_message(
     let data = crate::data::DataDir::process().clone();
     // A resumed session calls `hrafnar` like a fresh one, on every turn.
     let broker = super::brokered::start(&data, lifecycle);
+    if let (Some(launch), Some(_)) = (launch, &broker) {
+        launch.serving();
+    }
     // Prompt/profile settings are inherited; the current stall safety setting is honoured.
     let mut harness_runtime = harness::HarnessRuntime::from_config(
         lifecycle.clone(),
@@ -410,6 +441,7 @@ pub(super) async fn run_message(
         &scope,
     );
     harness_runtime.broker = broker.as_ref().map(crate::broker::Broker::handle);
+    harness_runtime.launch = launch.cloned();
 
     // Permissions, model and effort are inherited from the session's own last
     // recorded run rather than defaulted (see `InheritedSettings::from_record`). Each is
@@ -445,7 +477,12 @@ pub(super) async fn run_message(
         root: project_root.clone(),
     };
     let (launched_tx, launched_rx) = tokio::sync::oneshot::channel();
-    let invoke = harness::invoke(spec, Some(launched_tx), &harness_runtime, None);
+    // On a task of its own, so a panic in it is caught here and reconciled
+    // (`crate::launches`) rather than unwinding past what it still owes.
+    let invoke = {
+        let runtime = harness_runtime.clone();
+        tokio::spawn(async move { harness::invoke(spec, Some(launched_tx), &runtime, None).await })
+    };
     tokio::pin!(invoke);
 
     // Release the lock as soon as the process is spawned. `launched_rx` also
@@ -455,7 +492,7 @@ pub(super) async fn run_message(
     // The session's launch lock goes at the same moment: once the harness has
     // spawned, its in-flight marker exists, so a later message to this session
     // sees the turn in flight.
-    let result = tokio::select! {
+    let joined = tokio::select! {
         result = &mut invoke => {
             drop(lock_file);
             drop(launch_lock);
@@ -480,13 +517,29 @@ pub(super) async fn run_message(
         operator_prompt: stdin_instructions.clone(),
         // A message relayed from a session is a turn that session delegated.
         parent_run: crate::broker::relay_context().parent_run.clone(),
+        launch: launch.cloned(),
     };
-    let recorded = ctx.record_message(&result, &stdin_instructions);
-    let _ = ctx.publish(&result, &result, recorded);
+    let result = match joined {
+        Ok(result) => {
+            let recorded = ctx.record_message(&result, &stdin_instructions);
+            let _ = ctx.publish(&result, &result, recorded);
+            result
+        }
+        Err(err) => {
+            let why = format!("task panicked: {err}");
+            ctx.reconcile_panic(harness_name, &why, &stdin_instructions);
+            let mut result = super::panicked_result(harness_name, &why);
+            result.run_id = launch.and_then(|l| l.run_ids().pop());
+            result
+        }
+    };
     // The invocation already settled the nested runs it asked for; this
     // closes the broker and catches any request that outlived a failed one.
     if let Some(broker) = broker {
-        broker.shutdown().await;
+        let settled = broker.shutdown().await;
+        if let Some(launch) = launch {
+            launch.set_settled(settled);
+        }
     }
 
     if result

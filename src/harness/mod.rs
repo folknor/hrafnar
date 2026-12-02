@@ -229,7 +229,7 @@ pub async fn invoke(
     let mut invocation_runtime = runtime.clone();
     invocation_runtime.predecessor = predecessor;
     invocation_runtime.run_id = crate::sessions::handoff::RunId::default();
-    let reservation_error =
+    let mut reservation_error =
         match crate::inflight::reserve(&invocation_runtime.data, &invocation_runtime.run_id) {
             Ok(reservation) => {
                 invocation_runtime.reservation = reservation.map(std::sync::Arc::new);
@@ -240,6 +240,22 @@ pub async fn invoke(
                 Some(anyhow::anyhow!("cannot reserve invocation markers: {e}"))
             }
         };
+    // Admitted to its launch once reserved, before anything of it can be
+    // observed or spawned (`crate::launches`): an attempt its launch cannot
+    // name must not run. A reservation failure admits nothing.
+    if reservation_error.is_none()
+        && let Some(owner) = &invocation_runtime.launch
+        && let Err(e) = owner.attempt(
+            &invocation_runtime.run_id,
+            invocation_runtime.predecessor.as_ref(),
+            &launch.start,
+            invocation_runtime.reservation.clone(),
+        )
+    {
+        reservation_error = Some(anyhow::anyhow!(
+            "not launched: could not record the attempt in its launch: {e}"
+        ));
+    }
     let runtime = &invocation_runtime;
     let harness = launch.harness;
     let selection = &launch.settings.selection;
@@ -466,13 +482,23 @@ async fn settle_nested(runtime: &HarnessRuntime, result: &mut HarnessResult) {
     else {
         return;
     };
-    crate::broker::fence::raise(&runtime.data, &session);
+    let run = runtime.run_id.clone();
+    let reason = crate::broker::fence::Reason::Nested;
+    if let Err(e) = crate::broker::fence::raise(&runtime.data, &session, &run, reason) {
+        eprintln!(
+            "warning: session {}: could not fence it while its nested runs settle: {e}",
+            session.as_str()
+        );
+    }
     let data = runtime.data.clone();
     tokio::spawn(async move {
         for settlement in &pending {
-            settlement.settled().await;
+            // An exit nobody confirmed leaves the fence for the operator.
+            if !settlement.settled().await {
+                return;
+            }
         }
-        crate::broker::fence::clear(&data, &session);
+        crate::broker::fence::clear(&data, &session, &run, reason);
     });
 }
 

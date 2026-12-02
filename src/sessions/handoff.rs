@@ -30,6 +30,11 @@ impl RunId {
         &self.0
     }
 }
+impl std::fmt::Display for RunId {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
 
 pub const PROTOCOL: u32 = 1;
 #[derive(Serialize, Deserialize)]

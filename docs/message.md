@@ -31,6 +31,10 @@ be messaged.
 `hrafnar message --dry-run` checks the session and project, prints the message
 and sends nothing.
 
+A message is a launch, like a run: `--launch-id ID` names it, and
+`hrafnar sessions --launch ID` shows what it did, including the turn it
+interrupted (`hrafnar man tree`).
+
 ## Interrupting without a message
 
 `hrafnar interrupt ID` ends a codex, claude or maki turn without sending
@@ -107,12 +111,17 @@ A session whose earlier `hrafnar` died while its processes were still being
 torn down shows as `[cleanup pending]` in `hrafnar sessions`. `hrafnar`
 refuses messages and interrupts to it until the teardown ends.
 
-A session whose last turn ran `hrafnar` commands (see `hrafnar man run`)
-that weren't confirmed finished is refused too. While the `hrafnar` that
-ran the turn is still waiting for them, the refusal says so; retry once it
-exits. If that `hrafnar` is gone, the refusal names a file: check that
-nothing those commands started is still running in the project, remove the
-file, and send the message again.
+A session is also refused when a run of it may not have ended cleanly:
+
+- its last turn ran `hrafnar` commands (see `hrafnar man run`) that weren't
+  confirmed finished. While the `hrafnar` that ran the turn is still waiting
+  for them, the refusal says so; retry once it exits.
+- the `hrafnar` running one of its turns failed internally (a panic), so
+  nothing confirmed that turn's teardown.
+
+When nothing will clear the refusal on its own, it names a file: check that
+nothing the session's runs started is still running in the project, remove
+the file, and send the message again.
 
 ## Cold sessions
 
