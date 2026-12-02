@@ -174,13 +174,21 @@ pub async fn run() -> Result<CommandExit> {
     }
     let seal = admit(&cli)?;
     let result = dispatch(&cli, started, seal.as_ref().map(|s| &s.0)).await;
-    // Every way out but a forced exit seals the launch: a refusal, an error
-    // and a finished run here, a panic in the guard's drop.
+    // Every way out but a forced exit decides the launch's claims and seals
+    // it: a refusal, an error and a finished run here, a panic in the guard's
+    // drop. A claim decided already (a finished run) stays decided.
     if let Some(seal) = seal {
+        seal.0.release_claims();
+        let launch = seal.0.clone();
         seal.finish(match &result {
             Ok(exit) => exit.code(),
             Err(_) => CommandExit::Failed.code(),
         });
+        // Read once the seal's winner is fixed: a forced exit that took it
+        // decides this command's status, never what it finished with.
+        if let Some(code) = launch.forced_exit() {
+            return Ok(CommandExit::from_code(code));
+        }
     }
     result
 }
@@ -219,7 +227,7 @@ async fn dispatch(
     // Installed once, process-wide, and before any harness can be spawned; see
     // `supervisor::install_signal_supervisor` for why it cannot be per-run.
     let lifecycle = crate::supervisor::Lifecycle::default();
-    crate::supervisor::install_signal_supervisor(lifecycle.clone());
+    crate::supervisor::install_signal_supervisor(lifecycle.clone(), launch.cloned());
 
     // Refused before the registry is read, so `interrupt -C typo <ID>` reports
     // the misuse rather than a lookup failure. These commands are host-wide or
@@ -512,7 +520,10 @@ async fn dispatch(
             launch.set_settled(settled);
         }
     }
-    harness::print_result(&result);
+    // Every receipt is published and the broker is down: decide the claims,
+    // so the result says whether the session can be continued.
+    let blocked = launch.and_then(crate::launches::Launch::release_claims);
+    harness::print_result(&result, blocked.as_deref());
     let left_running = print_left_running(&lifecycle);
 
     println!("\nruntime: {}", format_runtime(started.elapsed()));

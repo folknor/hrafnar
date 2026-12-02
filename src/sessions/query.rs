@@ -88,10 +88,24 @@ pub enum State<'a> {
     Unknown,
 }
 impl Observation {
+    /// A marker whose exact run has already published its receipt is no
+    /// steering target, whatever is left of it on disk (removal follows the
+    /// receipt and may fail): it is dropped before anything is classified, so
+    /// it can neither be interrupted again nor make the session ambiguous.
+    /// What follows such a run is its launch's claim (`crate::claims`).
     pub fn capture(data_root: Option<&std::path::Path>) -> Self {
+        let data = crate::data::DataDir::from_override(data_root);
+        let mut live = crate::inflight::read_live(data_root);
+        live.retain(|m| {
+            crate::sessions::handoff::RunId::try_from(m.run_id.clone())
+                .ok()
+                .is_none_or(|run| {
+                    !matches!(crate::sessions::handoff::read(&data, &run), Ok(Some(_)))
+                })
+        });
         Self {
-            live: crate::inflight::read_live(data_root),
-            queued: crate::inflight::pending_launches(data_root),
+            live,
+            queued: crate::claims::held_sessions(&data),
         }
     }
     pub fn state<'a>(&'a self, id: &str, snapshot: &'a Snapshot) -> State<'a> {

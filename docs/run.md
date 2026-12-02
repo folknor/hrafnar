@@ -100,7 +100,8 @@ A run prints these, in order:
    permission gate refused a tool call, and for any run that didn't end
    cleanly. `hrafnar --help` lists its fields.
 4. The response.
-5. For an interrupted run, the `hrafnar message` command that continues it.
+5. For an interrupted run, the `hrafnar message` command that continues it,
+   or, when the session can't be continued (`hrafnar man message`), why not.
 6. Anything the run left running (see `hrafnar man failures`).
 7. A `runtime:` line.
 
@@ -159,11 +160,16 @@ this way is recorded like any other.
 
 When a session's turn ends, the `hrafnar` commands it started end too:
 they get a SIGINT, as Ctrl-C would send, which ends their turns and
-records them. They are recorded before the turn itself is. One that hasn't
-finished within about a minute and a half is torn down; if that can't be
-confirmed, the turn exits 3 and `hrafnar message` refuses the session until
-it is (see `hrafnar man message`). Killing a nested `hrafnar` ends its
+records them. They are recorded before the turn itself is. A command counts
+as finished only once it has confirmed that everything it started is over.
+One that hasn't within about a minute and a half is torn down; then the
+turn exits 3 and `hrafnar message` refuses the session until you have
+checked it (see `hrafnar man message`). Killing a nested `hrafnar` ends its
 command the same way.
+
+A session can't message or interrupt its own turn, or the turn of a session
+that started it: that turn can't end before the command does. Such a
+command is refused.
 
 Calls nest at most four levels deep, with at most eight running at once
 under one top-level `hrafnar`, so agents starting agents can't run away. A

@@ -18,8 +18,8 @@
 //!   `HarnessResult`, with one adapter per wire protocol (`claude_compat` for
 //!   claude and maki, `codex`, `grok`)
 //! - **Containment**: `contained`, `keeper`, `supervisor`, `process`, `report`
-//! - **State**: `data`, `sessions`, `launches`, `inflight`, `audit`, `incident`,
-//!   `transcript`, `lock`, `fsutil`
+//! - **State**: `data`, `sessions`, `launches`, `claims`, `inflight`, `audit`,
+//!   `incident`, `transcript`, `lock`, `fsutil`
 //! - **Shared policy**: `writable_roots`, `git_watch`, `watchdog`, `timings`,
 //!   `prompt`, `input`, `ids`
 //!
@@ -46,6 +46,10 @@
 //!   `contained::spawn`: runs, auto-resumes, grok wakes, messages and the
 //!   incident version probe alike. A run is over only once its keeper has
 //!   proved its process tree empty.
+//! - **A session is continued only under its launch's claim** (`claims`),
+//!   taken before anything can advance it and lifted only on positive
+//!   evidence that everything the launch started is over and recorded.
+//!   Markers and receipts describe runs; they never authorize a turn.
 //! - **Every runner drives the one lifecycle.** An adapter keeps its own
 //!   argv, stream decoding, recovery and classification, and calls
 //!   `harness::lifecycle` for the steps whose order matters.
@@ -73,6 +77,7 @@
 pub mod app;
 pub mod audit;
 pub mod broker;
+pub mod claims;
 pub mod cli;
 pub mod config;
 pub mod config_cmd;

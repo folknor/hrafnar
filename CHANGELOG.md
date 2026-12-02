@@ -10,9 +10,19 @@ output. Each entry says what to do if you relied on the old behaviour.
 - **`hrafnar` works from inside a session.** A session `hrafnar` launched
   can run any `hrafnar` command, on any turn: the outer `hrafnar` runs it
   outside the session's sandbox, exactly as typed, and prints the result
-  (`hrafnar man run`). `hrafnar message` refuses a session whose last
-  turn's `hrafnar` commands were not confirmed finished
-  (`hrafnar man message`).
+  (`hrafnar man run`). A session can't message or interrupt its own turn,
+  or the turn of a session that started it; such a command is refused.
+- **A session is continued only once its last run is confirmed over.**
+  `hrafnar message` refuses a session until the `hrafnar` that last ran it
+  has confirmed that everything the run started was torn down, every
+  `hrafnar` command it ran finished, and its records were written. A session
+  that never got that confirmation, because something survived, a nested
+  command was not confirmed finished, a record failed, or its `hrafnar`
+  panicked or was killed, stays refused, naming a file to remove once you
+  have checked nothing of it is still running. A run's output and
+  `hrafnar interrupt` say so in place of the continuation command
+  (`hrafnar man message`). After a first SIGINT or SIGTERM, `hrafnar` ends
+  its turns and then finishes the command; a second signal exits at once.
 - **Nested runs know their parent.** Every recorded invocation carries a
   `run_id`, and one started from inside a session carries the `parent_run`
   of the invocation that ran it, in the session log and the audit log.
@@ -27,9 +37,7 @@ output. Each entry says what to do if you relied on the old behaviour.
   of each, and the launches they relayed, recursively, with `complete`
   once nothing more can join the tree; `--json` prints it as one object
   (`hrafnar man tree`). Rows carry their `launch`, and the session and run
-  JSON views now include `served_model`. A message to a session whose last
-  run died in a `hrafnar` panic is refused until you check it
-  (`hrafnar man message`).
+  JSON views now include `served_model`.
 - **Claude runs record their digest and transcript.** A claude run now
   records exit, capture, turns and usage on every turn, a clean answer
   included, and prints them above the answer as codex runs do. Its row

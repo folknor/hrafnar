@@ -389,7 +389,14 @@ impl Drop for Unrecorded {
 ///
 /// `SIGKILL` cannot be caught, so a stop that sends only that still loses the
 /// row. The keepers see their control pipes close and tear down regardless.
-pub fn install_signal_supervisor(lifecycle: Lifecycle) {
+///
+/// A command that is a launch (`crate::launches`) is then let finish: it
+/// shuts its broker down, decides its claims, prints its result and seals.
+/// Exiting before that would leave its sessions claimed by a gone owner and
+/// its seal missing, which refuses its sessions and leaves the launch that
+/// relayed it unsettled, for nothing more than an ordinary stop. A further
+/// signal forces the exit: the seal, if nobody has begun it, says unsettled.
+pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::launches::Launch>) {
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
     tokio::spawn(async move {
@@ -415,6 +422,7 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle) {
             libc::SIGTERM
         });
         lifecycle.request_stop();
+        let mut forced = false;
         let unrecorded = || lifecycle.unrecorded();
         if unrecorded() > 0 {
             eprintln!(
@@ -432,7 +440,7 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle) {
                 () = tokio::time::sleep(crate::timings::GRACEFUL_STOP) => {
                     eprintln!("a turn did not end in time; tearing down what is left");
                 }
-                _ = next_signal() => {}
+                _ = next_signal() => forced = true,
             }
         }
         // Admission is closed; request teardown of every registered keeper.
@@ -460,7 +468,46 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle) {
         tokio::select! {
             () = drained => {}
             () = tokio::time::sleep(bound) => {}
-            _ = next_signal() => {}
+            _ = next_signal() => forced = true,
+        }
+        if let Some(launch) = &launch {
+            let forced_seal = || async {
+                // Either this writes the unsettled seal, or the main flow is
+                // already writing its own; one small file either way, so it
+                // gets `SEAL_WRITE` and no longer: a stuck filesystem must
+                // not defeat a forced exit. A seal that never lands reads as
+                // unsettled.
+                // A detached thread, not a blocking task: runtime shutdown
+                // waits for blocking tasks, so a stalled write there would
+                // hold the exit it was meant to bound.
+                // Reserved here, synchronously, so the main flow can release
+                // nothing from this moment; only the write is detached.
+                let reserved = launch.reserve_forced(exit.code());
+                let forced = launch.clone();
+                let code = exit.code();
+                let (tx, rx) = tokio::sync::oneshot::channel();
+                let _ = std::thread::Builder::new()
+                    .name("forced-seal".into())
+                    .spawn(move || {
+                        if reserved {
+                            forced.write_forced_seal(code);
+                        }
+                        let _ = tx.send(());
+                    });
+                let landed = async {
+                    let _ = rx.await;
+                    launch.wait_sealed().await;
+                };
+                let _ = tokio::time::timeout(crate::timings::SEAL_WRITE, landed).await;
+            };
+            if forced {
+                forced_seal().await;
+            } else {
+                tokio::select! {
+                    () = launch.wait_sealed() => {}
+                    _ = next_signal() => forced_seal().await,
+                }
+            }
         }
         for line in crate::report::report_lines(&lifecycle.unresolved()) {
             eprintln!("{line}");

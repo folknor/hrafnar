@@ -192,7 +192,22 @@ pub(super) async fn run_grok(
     let grok = &prepared.grok;
     let mut run = first;
     let mut wakes = 0;
+    // A fresh run's id, minted or echoed, is bound to the launch before a
+    // wake resumes it (`crate::claims`). One that cannot be is never woken.
+    let fresh = sid != session_id || matches!(session, SessionStart::Fresh { .. });
+    let bound = match (&runtime.launch, fresh) {
+        (Some(owner), true) => owner.bind_fresh(&sid),
+        _ => Ok(()),
+    };
+    let unbound = bound.is_err();
+    if let Err(reason) = bound {
+        eprintln!("grok: {reason}");
+        run.out.digest = Some(wake_failure(&mut run.out, reason));
+    }
     loop {
+        if unbound {
+            break;
+        }
         // Fail closed: a run whose results cannot be checked is not a run
         // whose results were seen.
         let pending = match grok.wake_check(&sid) {
@@ -218,6 +233,14 @@ pub(super) async fn run_grok(
         // admission gate if stop arrives after this check.
         if runtime.lifecycle.stop_requested() {
             let reason = "grok wake-up not launched: hrafnar was signalled to stop".to_string();
+            eprintln!("grok: {reason}");
+            run.out.digest = Some(wake_failure(&mut run.out, reason));
+            break;
+        }
+        // A wake resumes the same session: never beside processes or nested
+        // runs the turns so far left unconfirmed.
+        if let Err(why) = super::settled_so_far(runtime).await {
+            let reason = format!("grok wake-up not launched: {why}");
             eprintln!("grok: {reason}");
             run.out.digest = Some(wake_failure(&mut run.out, reason));
             break;

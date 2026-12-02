@@ -74,6 +74,10 @@ async fn relay(
         // anything in the request, so whatever it records names its parent
         // run, and in the same store as that parent.
         .env(broker::PARENT_ENV, caller.run_id.as_str());
+    let (runs, launches) = broker::lineage_for(caller);
+    command
+        .env(broker::ANCESTOR_RUNS_ENV, runs)
+        .env(broker::ANCESTOR_LAUNCHES_ENV, launches);
     match data_base {
         Some(base) => command.env(broker::DATA_ENV, base),
         None => command.env_remove(broker::DATA_ENV),

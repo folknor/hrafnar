@@ -155,7 +155,19 @@ impl RecordCtx {
         let audit_written = audit::log_result(&self.data, &self.scope, &row);
         // A manual failed launch did not warm the cache. Automatic recovery is
         // already an established invocation and retains its historical row policy.
-        let sidecar_owed = sidecar && result.session_id.is_some();
+        // A row is what lets a session be continued, so it is written only
+        // under the launch's claim (`crate::claims`): a session that could not
+        // be claimed gets no row, and cannot be continued at all.
+        let claimed = match (&self.launch, result.session_id.as_deref()) {
+            (Some(launch), Some(sid)) if sidecar => launch.may_record(sid).map_err(|why| {
+                eprintln!("warning: not recording session {sid}: {why}");
+            }),
+            _ => Ok(()),
+        };
+        // A row owed but refused for want of a claim is a row not written,
+        // never a skip: the launch's verdict must not read it as recorded.
+        let unclaimable = sidecar && result.session_id.is_some() && claimed.is_err();
+        let sidecar_owed = sidecar && result.session_id.is_some() && claimed.is_ok();
         if let Some(launch) = &self.launch {
             launch.settle(run, Obligation::Audit, done(audit_written));
             if sidecar_owed {
@@ -166,6 +178,8 @@ impl RecordCtx {
         if let Some(launch) = &self.launch {
             let state = if sidecar_owed {
                 done(sidecar_written)
+            } else if unclaimable {
+                State::Failed
             } else {
                 State::Skipped
             };
@@ -369,6 +383,7 @@ impl TaskOutcome {
             prerecorded: 0,
         }
     }
+    #[cfg(test)]
     fn result(&self) -> &harness::HarnessResult {
         &self.invocations[self.selected].result
     }
@@ -634,7 +649,15 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             None,
         )
         .await;
-    let outcome = match after_run(&first) {
+    let mut verdict = after_run(&first);
+    // An id the launch could not bind is never resumed (`crate::claims`):
+    // vetoed here, before the recovery is admitted at all.
+    if let AfterRun::AutoResume { session, .. } = &verdict
+        && ctx.launch.as_ref().is_some_and(|l| l.unbindable(session))
+    {
+        verdict = AfterRun::Report;
+    }
+    let outcome = match verdict {
         AfterRun::Report => TaskOutcome::single(first, launch.spec.prompt.clone()),
         AfterRun::Interrupted => {
             eprintln!("{prov} run interrupted - not auto-resuming");
@@ -683,19 +706,10 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
     // Pending markers stay discoverable across the recovery/recording gap.
     // The second marker names its direct predecessor so new messages can
     // target recovery, while existing waiters retain the original run ID.
+    // A graceful stop lets the command finish and print its result, hint
+    // included, once its claims are decided (`supervisor`), so nothing is
+    // printed early here.
     ctx.record_task(&outcome);
-    // During graceful stop, the supervisor waits for interruptible turns'
-    // recording guards, then may exit before normal result printing. Emit this
-    // interrupted session's continuation hint here. This notification snapshot
-    // controls the hint only; it is not an admission check.
-    if launch.runtime.lifecycle.stop_requested()
-        && let (Some(sid), Some(true)) = (
-            outcome.result().session_id.as_deref(),
-            outcome_of(outcome.result()).map(harness::Outcome::interrupted),
-        )
-    {
-        eprintln!("{}", harness::resume_hint(prov, sid));
-    }
     outcome
 }
 

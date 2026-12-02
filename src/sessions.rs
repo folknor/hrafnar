@@ -254,6 +254,40 @@ pub fn read_all() -> Vec<SessionRecord> {
     read_all_in(crate::data::DataDir::process())
 }
 
+/// Whether any row of either sidecar log may name `session_id`, for binding
+/// a fresh id (`crate::launches`). Strict where `read_all_in` is lenient: a
+/// log it cannot read is an error, and a line that does not parse counts
+/// when the quoted id appears anywhere in it.
+pub fn may_have_row(data: &crate::data::DataDir, session_id: &str) -> std::io::Result<bool> {
+    let quoted = serde_json::Value::from(session_id).to_string();
+    for family in [
+        crate::data::LogFamily::Public,
+        crate::data::LogFamily::Private,
+    ] {
+        let Some(path) = data.sessions(family) else {
+            continue;
+        };
+        let content = match crate::fsutil::read_jsonl(&path) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        for line in content.split(|byte| *byte == b'\n') {
+            if line.iter().all(u8::is_ascii_whitespace) {
+                continue;
+            }
+            let names = match serde_json::from_slice::<serde_json::Value>(line) {
+                Ok(row) => row.get("session_id").and_then(|v| v.as_str()) == Some(session_id),
+                Err(_) => line.windows(quoted.len()).any(|w| w == quoted.as_bytes()),
+            };
+            if names {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub fn read_all_in(data: &crate::data::DataDir) -> Vec<SessionRecord> {
     let mut out = Vec::new();
     for family in [

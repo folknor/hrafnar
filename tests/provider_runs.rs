@@ -269,6 +269,7 @@ fn fast_runtime(scratch: &Scratch) -> HarnessRuntime {
         broker: None,
         depth: 0,
         settlements: std::sync::Arc::default(),
+        evidence: hrafnar::contained::Evidence::default(),
         launch: None,
         run_id: hrafnar::sessions::handoff::RunId::default(),
         reservation: None,

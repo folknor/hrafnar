@@ -36,8 +36,13 @@
 //! and readers treat a marker whose owner is gone as stale rather than as a
 //! live turn - unless the run's keeper is still alive, tearing down what the
 //! run started, in which case the marker reads as cleanup pending until it is
-//! not. Invocation namespace reservation failures refuse before launching;
-//! marker updates after admission are best-effort visibility hints.
+//! not. Invocation namespace reservation failures refuse before launching.
+//!
+//! Markers say what is running and which run to interrupt; they gate nothing.
+//! A reclaimed marker is no evidence that its run's processes are over, so
+//! whether a session may be continued is decided by its claim
+//! (`crate::claims`), which no reader ever reclaims. Marker writes after
+//! admission are best-effort visibility.
 
 // Markers, requests and launch locks deliberately share this store. The lock
 // protocol is operator-owned; splitting just markers/requests would divide the
@@ -74,6 +79,9 @@ pub struct Marker {
     pub protocol: u32,
     pub phase: Phase,
     pub predecessor: Option<crate::sessions::handoff::RunId>,
+    /// The launch the run belongs to, whose claim gates the session after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub launch: Option<String>,
 }
 // Old active markers remain visible. Their duplicate child_pid is readiness
 // evidence only when it names the keeper, never a second signal identity.
@@ -98,6 +106,8 @@ struct MarkerWire {
     phase: Phase,
     #[serde(default)]
     predecessor: Option<crate::sessions::handoff::RunId>,
+    #[serde(default)]
+    launch: Option<String>,
     #[serde(default)]
     pid: Option<u32>,
     #[serde(default)]
@@ -147,6 +157,7 @@ impl TryFrom<MarkerWire> for Marker {
             protocol: w.protocol,
             phase: w.phase,
             predecessor: w.predecessor,
+            launch: w.launch,
         })
     }
 }
@@ -458,6 +469,7 @@ fn mark_checked(
         predecessor: predecessor.cloned(),
         run_id: run_id.as_str().to_owned(),
         protocol: crate::sessions::handoff::PROTOCOL,
+        launch: crate::launches::current().map(|id| id.as_str().to_owned()),
     };
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
@@ -556,135 +568,72 @@ pub fn live_marker(session_id: &str, data_root: Option<&Path>) -> Option<Live> {
     matching.next().is_none().then_some(first)
 }
 
-/// Held by `hrafnar message` from before it checks whether the session has a turn
-/// in flight until its own run has launched - by which point that run's
-/// in-flight marker exists (every runner writes it before spawning when the
-/// session id is known). Released by dropping it.
-///
-/// Without it, two messages to one idle session would both see no turn in
-/// flight and both launch a turn on the same session at once: codex's session
-/// lock fails the second, but claude has none, so both run. And a message
-/// waiting behind the global lock would be invisible to every other verb, with
-/// no marker until it launched; holding this lock is what `hrafnar sessions`
-/// shows as `[queued]`. With it, a second message waits for the first to
-/// launch, then finds its marker and interrupts it, as `hrafnar message`
-/// promises. The whole sequence is in `reference/steering.md`.
+/// A session's launch lock, held for one short admission transaction:
+/// observing its markers and claims and, when it is free, writing a claim
+/// (`crate::claims`). Never held across a wait: the run a waiter waits for
+/// may need the same lock to record and release. Released by dropping it.
 pub struct LaunchLock {
     /// Held only so the lock lives as long as this value: closing it releases
     /// the `flock`.
     _file: std::fs::File,
 }
 
-/// How long a launch lock file may sit unused before `lock_session_launch`
-/// removes it. "Unused" is judged by modification time, which taking an
-/// `flock` does not update, so every open and every acquisition touches the
-/// file; and a file whose lock is held right now is never removed, whatever
-/// its age. Removing one in use would split the session's messages across two
-/// files, each holding a lock on its own.
-const LAUNCH_LOCK_MAX_AGE: std::time::Duration = std::time::Duration::from_secs(24 * 60 * 60);
-
-/// Path of `session_id`'s launch lock, beside its marker.
-fn launch_lock_path(session_id: &str, data_root: Option<&Path>) -> Option<PathBuf> {
-    if !is_safe_session_id(session_id) {
-        return None;
-    }
-    Some(dir(data_root)?.join(format!("{session_id}.launch")))
+/// Take `session_id`'s launch lock (`SESSION.launch` beside its markers).
+/// Blocking, but only ever briefly, since every holder only reads and writes
+/// a few small files.
+///
+/// The file is never removed. Unlinking a lock file races with taking it: a
+/// remover that found it free, and an acquirer that locked the old inode
+/// before the unlink, leave a later acquirer creating and locking a new
+/// inode, and both believe they hold the session. One stable inode per
+/// session is the price, a few bytes each.
+pub fn lock_session(session_id: &str, data: &crate::data::DataDir) -> std::io::Result<LaunchLock> {
+    open_session_lock(session_id, data, false)
+        .map(|lock| lock.expect("a blocking flock returns held"))
 }
 
-/// Take `session_id`'s launch lock, waiting while another message to the same
-/// session holds it. Blocking - call off the async runtime. `Ok(None)` when no
-/// lock can be made (unsafe id, no data dir): the message then proceeds
-/// unserialised rather than failing.
-pub fn lock_session_launch(
+/// `lock_session` without waiting: `None` while another holds it, so an
+/// async caller can retry and stay cancellable.
+pub fn try_lock_session(
     session_id: &str,
-    data_root: Option<&Path>,
+    data: &crate::data::DataDir,
+) -> std::io::Result<Option<LaunchLock>> {
+    open_session_lock(session_id, data, true)
+}
+
+fn open_session_lock(
+    session_id: &str,
+    data: &crate::data::DataDir,
+    nonblocking: bool,
 ) -> std::io::Result<Option<LaunchLock>> {
     use std::os::unix::io::AsRawFd;
-    let Some(path) = launch_lock_path(session_id, data_root) else {
-        return Ok(None);
-    };
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-        remove_stale_launch_locks(parent, &path);
+    if !is_safe_session_id(session_id) {
+        return Err(std::io::Error::other("session id is not a safe filename"));
     }
+    let dir = data
+        .inflight()
+        .ok_or_else(|| std::io::Error::other("no data directory"))?;
+    std::fs::create_dir_all(&dir)?;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&path)?;
-    // Touched on open (so a waiter's file is recent) and again on acquiring;
-    // see `LAUNCH_LOCK_MAX_AGE`. Best-effort: an untouched file is still a lock.
-    let _ = file.set_modified(std::time::SystemTime::now());
+        .open(dir.join(format!("{session_id}.launch")))?;
+    let operation = if nonblocking {
+        libc::LOCK_EX | libc::LOCK_NB
+    } else {
+        libc::LOCK_EX
+    };
     // SAFETY: flock on a descriptor we own; released when the file is closed.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
-        eprintln!("waiting for another message to session {session_id} to launch...");
-        // SAFETY: as above.
-        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-            return Err(std::io::Error::last_os_error());
+    if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
+        let e = std::io::Error::last_os_error();
+        if nonblocking && e.kind() == std::io::ErrorKind::WouldBlock {
+            return Ok(None);
         }
-        let _ = file.set_modified(std::time::SystemTime::now());
+        return Err(e);
     }
     Ok(Some(LaunchLock { _file: file }))
-}
-
-/// Whether the lock file at `path` is held by anyone right now.
-fn launch_lock_held(path: &Path) -> bool {
-    use std::os::unix::io::AsRawFd;
-    let Ok(file) = std::fs::File::open(path) else {
-        return false;
-    };
-    // SAFETY: flock on a descriptor we own. A lock taken here is released when
-    // `file` drops at the end of this function.
-    let taken = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0;
-    !taken
-}
-
-/// Session ids whose launch lock is held right now: messages waiting to launch,
-/// which have no in-flight marker yet. For `hrafnar sessions`.
-pub fn pending_launches(data_root: Option<&Path>) -> Vec<String> {
-    let Some(dir) = dir(data_root) else {
-        return Vec::new();
-    };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
-    };
-    entries
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("launch"))
-        .filter(|p| launch_lock_held(p))
-        .filter_map(|p| p.file_stem().and_then(|s| s.to_str()).map(String::from))
-        .collect()
-}
-
-/// Whether a message to `session_id` holds its launch lock right now: one is
-/// waiting to launch, so the session is about to have a turn in flight.
-pub fn launch_pending(session_id: &str, data_root: Option<&Path>) -> bool {
-    launch_lock_path(session_id, data_root).is_some_and(|path| launch_lock_held(&path))
-}
-
-/// Remove launch lock files nobody has used in `LAUNCH_LOCK_MAX_AGE`, so the
-/// directory does not collect one per session ever messaged. Best-effort.
-fn remove_stale_launch_locks(dir: &Path, keep: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path == keep || path.extension().and_then(|e| e.to_str()) != Some("launch") {
-            continue;
-        }
-        let old = entry
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.elapsed().ok())
-            .is_some_and(|age| age > LAUNCH_LOCK_MAX_AGE);
-        if old && !launch_lock_held(&path) {
-            let _ = std::fs::remove_file(path);
-        }
-    }
 }
 
 /// Is `session_id`'s interrupt request still waiting for its run to consume it?
@@ -814,70 +763,16 @@ mod tests {
     }
 
     #[test]
-    fn a_held_launch_lock_is_seen_as_a_pending_message() {
+    fn a_second_admission_waits_for_the_first_on_one_stable_file() {
         let root = scratch_root();
-        let sid = "019fefb0-227c-7c83-a398-380011b8e66c";
-        assert!(!launch_pending(sid, Some(&root)), "nothing waiting yet");
-        let lock = lock_session_launch(sid, Some(&root))
-            .expect("lock")
-            .expect("a safe id gets a lock");
-        assert!(
-            launch_pending(sid, Some(&root)),
-            "a held lock means a message is waiting to launch"
-        );
-        drop(lock);
-        assert!(
-            !launch_pending(sid, Some(&root)),
-            "released once the message has launched"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn cleanup_never_removes_a_held_launch_lock_however_old() {
-        // flock does not touch mtime, so age alone cannot tell a held lock from
-        // an abandoned one. Removing a held one would let a later message to
-        // that session lock a fresh file and launch beside the holder.
-        let root = scratch_root();
-        let held_sid = "019fefb0-227c-7c83-a398-380011b8e66e";
-        let held = lock_session_launch(held_sid, Some(&root))
-            .expect("lock")
-            .expect("lock");
-        let held_path = launch_lock_path(held_sid, Some(&root)).expect("path");
-        let two_days_ago = std::time::SystemTime::now() - 2 * LAUNCH_LOCK_MAX_AGE;
-        std::fs::File::options()
-            .write(true)
-            .open(&held_path)
-            .and_then(|f| f.set_modified(two_days_ago))
-            .expect("age the file");
-        // Another session's message runs the cleanup.
-        drop(lock_session_launch(
-            "019fefb0-227c-7c83-a398-380011b8e66f",
-            Some(&root),
-        ));
-        assert!(held_path.exists(), "a held lock survives cleanup");
-        // Released and old, it goes.
-        drop(held);
-        drop(lock_session_launch(
-            "019fefb0-227c-7c83-a398-380011b8e670",
-            Some(&root),
-        ));
-        assert!(!held_path.exists(), "an abandoned old lock is removed");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn a_second_launch_waits_for_the_first() {
-        let root = scratch_root();
+        let data = crate::data::DataDir::at(root.clone());
         let sid = "019fefb0-227c-7c83-a398-380011b8e66d";
-        let first = lock_session_launch(sid, Some(&root))
-            .expect("lock")
-            .expect("lock");
+        let first = lock_session(sid, &data).expect("lock");
         let (tx, rx) = std::sync::mpsc::channel();
         let waiter = {
-            let root = root.clone();
+            let data = data.clone();
             std::thread::spawn(move || {
-                let second = lock_session_launch(sid, Some(&root)).expect("lock");
+                let second = lock_session(sid, &data).expect("lock");
                 tx.send(()).expect("send");
                 drop(second);
             })
@@ -885,12 +780,19 @@ mod tests {
         assert!(
             rx.recv_timeout(std::time::Duration::from_millis(200))
                 .is_err(),
-            "the second message must not launch while the first holds the lock"
+            "the second admission must wait for the first"
         );
         drop(first);
         rx.recv_timeout(std::time::Duration::from_secs(5))
-            .expect("the second proceeds once the first has launched");
+            .expect("the second proceeds once the first is done");
         waiter.join().expect("join");
+        assert!(
+            data.inflight()
+                .expect("dir")
+                .join(format!("{sid}.launch"))
+                .exists(),
+            "the lock file stays, so its inode never changes"
+        );
         let _ = std::fs::remove_dir_all(&root);
     }
 
@@ -915,6 +817,7 @@ mod tests {
                 predecessor: None,
                 run_id: sid.to_string(),
                 keeper: keeper.and_then(|p| crate::process::ProcessIdentity::recorded(p, start)),
+                launch: None,
             };
             let path = dir(Some(&root)).expect("dir").join(format!("{sid}.json"));
             std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");

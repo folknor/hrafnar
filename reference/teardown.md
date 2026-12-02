@@ -122,8 +122,16 @@ keeper to tear down. It appends its outcome to `teardowns.jsonl`
 best-effort; nothing reads that log back. An outcome that reached the events
 pipe in the moment before `hrafnar` died is in neither place. While such a
 keeper is still tearing down, the marker reads as cleanup pending and
-`hrafnar message` and `hrafnar interrupt` refuse the session; once the keeper
-is gone that protection ends.
+`hrafnar message` and `hrafnar interrupt` refuse the session. Once the keeper
+is gone the marker is reclaimed, but the session stays refused: its launch's
+claim (`claims`), whose owner is now gone without having confirmed the
+teardown, refuses until the operator removes it. A keeper's death does not
+prove its tree was emptied, and the orphan log is not read back.
+
+Inside a live `hrafnar`, every keeper an invocation admits is an obligation
+until its verdict arrives (`contained::Evidence`); a keeper that never got
+`g` forked nothing and counts as clean. The invocation's verdict, not the
+rendered leftovers, is what its launch's claim is released on.
 
 ## What stays outside every tree
 

@@ -99,7 +99,9 @@ fn the_tree_holds_attempts_outcomes_and_committed_children_only() {
         .expect("dir")
         .join("ghost");
     std::fs::write(ghost, "").expect("candidate");
-    parent.seal(1);
+    // Both attempts saw their keepers end clean.
+    parent.verdict(&first, Ok(()), Vec::new());
+    parent.verdict(&second, Ok(()), Vec::new());
 
     let view = tree(&data, parent.id()).expect("tree");
     assert_eq!(view.project.as_deref(), Some("/p"));
@@ -118,8 +120,14 @@ fn the_tree_holds_attempts_outcomes_and_committed_children_only() {
     );
     assert_eq!(b.predecessor.as_deref(), Some(first.as_str()));
     assert_eq!(b.children[0].launch, late.id().as_str());
-    assert!(!view.complete, "a child launch is still open");
+    assert!(
+        !view.complete,
+        "the parent and a child launch are still open"
+    );
     late.seal(0);
+    // Sealed only once its children are: a seal made while one was open
+    // could not certify the subtree, and would never read complete.
+    parent.seal(1);
     assert!(
         !tree(&data, parent.id()).expect("tree").complete,
         "the second attempt has no outcome"
@@ -167,12 +175,15 @@ fn an_unsettled_seal_is_never_complete() {
 }
 
 #[test]
-fn a_panic_records_each_owed_attempt_fences_and_wakes_waiters_with_a_refusal() {
+fn a_panic_records_each_owed_attempt_keeps_its_claim_and_wakes_waiters_with_a_refusal() {
     let (root, data) = scratch();
     let launch = Launch::admit(&data, None, Verb::Message, None).expect("admit");
     launch
         .resolve(LogFamily::Private, Path::new("/p"), Some("sess"))
         .expect("resolve");
+    let sid = crate::harness::SessionId::parse("sess").expect("id");
+    // Claimed before the resume could launch, as `Run::spawn` does.
+    launch.claim(&sid).expect("claim");
     let run = RunId::default();
     let reservation = crate::inflight::reserve(&data, &run)
         .expect("reserve")
@@ -200,14 +211,18 @@ fn a_panic_records_each_owed_attempt_fences_and_wakes_waiters_with_a_refusal() {
             "task panicked: boom".to_owned()
         )]
     );
-    // The waiter gets a receipt it will refuse, and the session is fenced
-    // before it.
+    // The waiter gets a receipt it will refuse, and the claim is kept: the
+    // attempt never reported its teardown.
     let receipt = handoff::read(&data, &run)
         .expect("read")
         .expect("published");
     assert!(!receipt.sidecar_written && receipt.final_session.is_none());
-    let sid = crate::harness::SessionId::parse("sess").expect("id");
-    assert!(crate::broker::fence::check(&data, &sid).is_some());
+    let why = launch.release_claims().expect("kept");
+    assert!(why.contains("panic"), "{why}");
+    assert!(matches!(
+        crate::claims::observe(&data, &sid, None),
+        crate::claims::Seen::Refused(_)
+    ));
     // The journal, in the private family, says what happened.
     let view = tree(&data, launch.id()).expect("tree");
     let a = &view.attempts[0];
@@ -259,10 +274,18 @@ fn an_attempt_with_no_outcome_keeps_the_tree_incomplete() {
     launch
         .resolve(LogFamily::Public, Path::new("/p"), None)
         .expect("resolve");
-    launch
-        .attempt(&RunId::default(), None, &fresh(), None)
-        .expect("attempt");
+    let run = RunId::default();
+    launch.attempt(&run, None, &fresh(), None).expect("attempt");
+    // Its processes are confirmed over, so the seal certifies: what keeps
+    // the tree incomplete is the missing outcome alone.
+    launch.verdict(&run, Ok(()), Vec::new());
     launch.seal(0);
+    assert!(
+        read_seal(&data, launch.id())
+            .expect("read")
+            .expect("sealed")
+            .certifies()
+    );
     assert!(!tree(&data, launch.id()).expect("tree").complete);
     let _ = std::fs::remove_dir_all(root);
 }
@@ -293,10 +316,156 @@ fn a_handoff_already_published_before_the_panic_is_not_republished() {
     launch.reconcile_panic("boom", &|_| panic!("nothing owed"));
     let view = tree(&data, launch.id()).expect("tree");
     assert_eq!(view.attempts[0].handoff, Some(State::Done));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// An attempt that ran in session `s`, fully recorded.
+fn recorded_attempt(launch: &Launch, sid: &crate::harness::SessionId) -> RunId {
+    launch
+        .resolve(LogFamily::Public, Path::new("/p"), None)
+        .expect("resolve");
+    launch.claim(sid).expect("claim");
+    let run = RunId::default();
+    launch.attempt(&run, None, &fresh(), None).expect("attempt");
+    launch.settle(Some(&run), Obligation::Audit, State::Done);
+    launch.settle(Some(&run), Obligation::Sidecar, State::Done);
+    launch.settle(Some(&run), Obligation::Handoff, State::Done);
+    run
+}
+
+#[test]
+fn claims_lift_only_on_a_clean_recorded_launch() {
+    let (root, data) = scratch();
     let sid = crate::harness::SessionId::parse("s").expect("id");
+    let clean = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    let run = recorded_attempt(&clean, &sid);
+    clean.verdict(&run, Ok(()), Vec::new());
+    assert_eq!(clean.release_claims(), None);
+    assert!(matches!(
+        crate::claims::observe(&data, &sid, None),
+        crate::claims::Seen::Free
+    ));
+
+    // Survivors: kept, and the reason is what refuses the next message.
+    let dirty = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    let run = recorded_attempt(&dirty, &sid);
+    dirty.verdict(&run, Err("a keeper left survivors".into()), Vec::new());
+    let why = dirty.release_claims().expect("kept");
+    assert!(why.contains("survivors"), "{why}");
+    match crate::claims::observe(&data, &sid, None) {
+        crate::claims::Seen::Refused(why) => assert!(why.contains("survivors"), "{why}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    let _ = std::fs::remove_dir_all(&root);
+
+    // Clean teardown, but its row never landed: kept all the same.
+    let (root, data) = scratch();
+    let unrecorded = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    let run = recorded_attempt(&unrecorded, &sid);
+    unrecorded.settle(Some(&run), Obligation::Sidecar, State::Failed);
+    unrecorded.verdict(&run, Ok(()), Vec::new());
+    let why = unrecorded.release_claims().expect("kept");
+    assert!(why.contains("not recorded"), "{why}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_fresh_id_that_is_already_recorded_is_never_bound() {
+    let (root, data) = scratch();
+    let launch = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    let scope = crate::data::LogScope::new(
+        crate::data::AuditId::from_record("audit").expect("id"),
+        false,
+    );
+    let mut old = row(&RunId::default(), "old");
+    old.project = "/p".into();
+    assert!(crate::sessions::append(&data, &scope, &old));
+    let err = launch.bind_fresh("old").expect_err("already recorded");
+    assert!(err.contains("already recorded"), "{err}");
+    assert!(launch.may_record("old").is_err(), "and never recorded");
+    let sid = crate::harness::SessionId::parse("old").expect("id");
+    assert!(launch.claim(&sid).is_err(), "nor resumed");
+    launch.bind_fresh("new").expect("a new id binds");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_child_launch_settles_its_parent_only_when_certified_or_empty() {
+    let (root, data) = scratch();
+    let parent = RunId::default();
+    assert!(children_settled(&data, std::slice::from_ref(&parent)));
+    // Admitted, owner alive, no seal: open.
+    let child = Launch::admit(&data, None, Verb::Message, Some(&parent)).expect("child");
+    assert!(!children_settled(&data, std::slice::from_ref(&parent)));
+    child.seal(0);
     assert!(
-        crate::broker::fence::check(&data, &sid).is_none(),
-        "a handoff that landed needs no fence"
+        children_settled(&data, std::slice::from_ref(&parent)),
+        "sealed with nothing started: certified"
+    );
+    // A seal of the old schema certified only the broker.
+    let legacy = Launch::admit(&data, None, Verb::Run, Some(&parent)).expect("child");
+    let seal = Seal {
+        schema: 1,
+        exit_code: 0,
+        settled: true,
+        ended_epoch: 0,
+    };
+    publish_new(
+        &ids_dir(&data)
+            .expect("dir")
+            .join(format!("{}.end", legacy.id().as_str())),
+        &serde_json::to_vec(&seal).expect("encode"),
+    )
+    .expect("legacy seal");
+    assert!(!children_settled(&data, std::slice::from_ref(&parent)));
+    let _ = std::fs::remove_dir_all(root);
+
+    // An owner gone without sealing: settled only if it journaled nothing.
+    let (root, data) = scratch();
+    let me = std::process::id();
+    let start = crate::process::stat_ppid_start(me).map(|(_, s)| s);
+    let gone = |data: &DataDir, journal: bool| {
+        let id = LaunchId::mint();
+        let edge = children_dir(data, parent.as_str()).expect("dir");
+        std::fs::create_dir_all(&edge).expect("mkdir");
+        std::fs::write(edge.join(id.as_str()), "").expect("edge");
+        let receipt = Receipt {
+            schema: SCHEMA,
+            launch: id.clone(),
+            verb: Verb::Message,
+            hostname: "h".into(),
+            // Our pid with another start time: a reused pid, so gone.
+            owner: crate::process::ProcessIdentity::recorded(me, start.map(|s| s + 1))
+                .expect("owner"),
+            started_epoch: 0,
+            parent_run: Some(parent.as_str().to_owned()),
+        };
+        publish_new(
+            &ids_dir(data).expect("dir").join(id.as_str()),
+            &serde_json::to_vec(&receipt).expect("encode"),
+        )
+        .expect("receipt");
+        if journal {
+            let path = journal_path(data, LogFamily::Public, &id).expect("path");
+            let event = Event::Attempt {
+                run_id: RunId::default().as_str().to_owned(),
+                predecessor: None,
+                start: "resume".into(),
+                session: None,
+            };
+            crate::fsutil::append_jsonl(&path, &serde_json::to_vec(&event).expect("encode"))
+                .expect("journal");
+        }
+    };
+    gone(&data, false);
+    assert!(
+        children_settled(&data, std::slice::from_ref(&parent)),
+        "reaped having run no attempt: settled"
+    );
+    gone(&data, true);
+    assert!(
+        !children_settled(&data, std::slice::from_ref(&parent)),
+        "reaped mid-attempt without a seal: not settled"
     );
     let _ = std::fs::remove_dir_all(root);
 }

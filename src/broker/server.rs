@@ -87,6 +87,9 @@ pub struct Caller {
     /// The invocation that registered: the parent every command it relays
     /// records. Known at registration, before the harness can call.
     pub run_id: crate::sessions::handoff::RunId,
+    /// The run this invocation recovers, if any: its handoff waits on this
+    /// one, so it is part of the relayed command's lineage too.
+    pub predecessor: Option<crate::sessions::handoff::RunId>,
     /// Its requests run under this scope; closing it closes them all.
     scope: Lifecycle,
     permits: Arc<Permits>,
@@ -178,18 +181,11 @@ impl Settlement {
             && !permits.unconfirmed.load(Ordering::SeqCst)
     }
 
-    /// Wait without a bound, for a fence to clear on. True only for a
-    /// positive settlement: a drained count after an unconfirmed exit is not
-    /// one, and its fence stays for the operator.
-    pub async fn settled(&self) -> bool {
+    /// Whether every request this caller made has settled positively, as it
+    /// stands now. A drained count after an unconfirmed exit is not one.
+    pub fn settled_now(&self) -> bool {
         let permits = &self.0.permits;
-        loop {
-            let notified = permits.settled.notified();
-            if permits.count.load(Ordering::SeqCst) == 0 {
-                return !permits.unconfirmed.load(Ordering::SeqCst);
-            }
-            notified.await;
-        }
+        permits.count.load(Ordering::SeqCst) == 0 && !permits.unconfirmed.load(Ordering::SeqCst)
     }
 }
 
@@ -224,6 +220,7 @@ impl Handle {
         keeper_pid: u32,
         depth: u32,
         run_id: &crate::sessions::handoff::RunId,
+        predecessor: Option<&crate::sessions::handoff::RunId>,
         lifecycle: &Lifecycle,
     ) -> (Admission, Settlement) {
         // A brokered run's requests nest under its own request scope, so
@@ -237,6 +234,7 @@ impl Handle {
         let caller = Arc::new(Caller {
             depth,
             run_id: run_id.clone(),
+            predecessor: predecessor.cloned(),
             scope,
             permits: Arc::new(Permits::default()),
             broker_unconfirmed: Arc::clone(&self.0.unconfirmed),

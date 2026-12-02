@@ -16,7 +16,9 @@ pub struct Rendered {
     pub stderr: String,
 }
 
-pub fn render_result(result: &HarnessResult) -> Rendered {
+/// `blocked` is why the session may not be continued, once the launch decided
+/// its claims (`crate::claims`): then no continuation command is printed.
+pub fn render_result(result: &HarnessResult, blocked: Option<&str>) -> Rendered {
     let mut stdout = String::new();
     let mut stderr = String::new();
     match &result.output {
@@ -35,20 +37,55 @@ pub fn render_result(result: &HarnessResult) -> Rendered {
                 None => {}
             }
             let _ = writeln!(stdout, "{}", turn.text);
-            if let (Some(sid), true) = (result.session_id.as_deref(), turn.outcome.interrupted()) {
-                let _ = writeln!(stdout, "\n{}", resume_hint(result.harness, sid));
+            match (
+                result.session_id.as_deref(),
+                turn.outcome.interrupted(),
+                blocked,
+            ) {
+                (Some(sid), true, None) => {
+                    let _ = writeln!(stdout, "\n{}", resume_hint(result.harness, sid));
+                }
+                (Some(sid), true, Some(why)) => {
+                    let _ = writeln!(stdout, "\n{}", blocked_hint(sid, why));
+                }
+                // An answer stands, but the session it ran in is refused:
+                // say so, or the next message is the first to find out.
+                (Some(sid), false, Some(why)) => {
+                    let _ = writeln!(
+                        stdout,
+                        "\nsession {sid} cannot be continued until this is resolved: {why}"
+                    );
+                }
+                (None, _, Some(why)) => {
+                    let _ = writeln!(
+                        stdout,
+                        "\nthe session this ran in cannot be continued until this is resolved: \
+                         {why}"
+                    );
+                }
+                _ => {}
             }
         }
         Err(err) => {
             let _ = writeln!(stderr, "--- {} ---", result.harness);
             let _ = writeln!(stderr, "error: {err}");
+            if let Some(why) = blocked {
+                let session = result
+                    .session_id
+                    .as_deref()
+                    .map_or_else(|| "the session".to_owned(), |sid| format!("session {sid}"));
+                let _ = writeln!(
+                    stderr,
+                    "{session} cannot be continued until this is resolved: {why}"
+                );
+            }
         }
     }
     Rendered { stdout, stderr }
 }
 
-pub fn print_result(result: &HarnessResult) {
-    let rendered = render_result(result);
+pub fn print_result(result: &HarnessResult, blocked: Option<&str>) {
+    let rendered = render_result(result, blocked);
     print!("{}", rendered.stdout);
     eprint!("{}", rendered.stderr);
 }
@@ -60,6 +97,15 @@ pub fn resume_hint(harness: Harness, session_id: &str) -> String {
     format!(
         "interrupted - continue within {cutoff}m with:\n  \
          echo \"<message>\" | hrafnar message {session_id}"
+    )
+}
+
+/// Why an interrupted session cannot be continued yet: shared by the run's
+/// own output and `hrafnar interrupt`.
+pub fn blocked_hint(session_id: &str, why: &str) -> String {
+    format!(
+        "interrupted - but session {session_id} cannot be continued until this is \
+         resolved: {why}"
     )
 }
 

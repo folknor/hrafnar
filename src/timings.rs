@@ -128,10 +128,22 @@ pub const INTERRUPT_POLL: Duration = Duration::from_millis(500);
 /// How long `hrafnar interrupt` waits for a run in flight to offer its pid - which
 /// it does once the harness has printed its first output, a second or two after
 /// launch. `hrafnar message` meets this window every time a second message
-/// follows a first: its launch lock hands over the moment the first run
-/// spawns. Past this the harness is taken to be stuck before output, and the
-/// interrupt refused.
+/// follows a first: it interrupts the first as soon as its marker is up, a
+/// moment after it was admitted. Past this the harness is taken to be stuck
+/// before output, and the interrupt refused.
 pub const INTERRUPT_PID_WAIT: Duration = Duration::from_secs(60);
+
+/// How long `hrafnar message` and `hrafnar interrupt` wait on a session held
+/// by another live launch with no run in flight (`crate::claims`): a message
+/// about to launch, or a launch finishing up after its last run, which takes
+/// as long as its broker's shutdown at most. Past it the call refuses and
+/// leaves the claim alone; a launch that is stuck should cost that call, not
+/// wedge steering.
+pub const CLAIM_WAIT: Duration = Duration::from_secs(150);
+
+/// How long a forced exit lets a seal already being written finish: one small
+/// file, so this only guards against a stuck filesystem.
+pub const SEAL_WRITE: Duration = Duration::from_secs(5);
 
 /// How often `hrafnar interrupt` looks for that pid.
 pub const INTERRUPT_PID_POLL: Duration = Duration::from_millis(100);

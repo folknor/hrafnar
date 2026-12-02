@@ -36,7 +36,7 @@ pub use model::ModelSpec;
 pub use outcome::{
     Answer, AuthFailure, EndedBy, Outcome, StatusFacts, Termination, Turn, WatchdogTermination,
 };
-pub use output::{Rendered, print_result, render_result, resume_hint};
+pub use output::{Rendered, blocked_hint, print_result, render_result, resume_hint};
 pub use permissions::Permissions;
 pub use result::{
     CodexForensics, Denials, Digest, DigestSummary, HarnessForensics, HarnessResult, Served, Usage,
@@ -268,6 +268,11 @@ pub async fn invoke(
         .uses_claude_token()
         .then_some(claude_token::CREDENTIAL_TOKEN_COMMAND);
     if permissions.harness() != harness || selection_check.is_err() || reservation_error.is_some() {
+        if reservation_error.is_none()
+            && let Some(owner) = &runtime.launch
+        {
+            owner.launched_nothing(&runtime.run_id);
+        }
         return HarnessResult {
             credential,
             run_id: reservation_error.is_none().then(|| runtime.run_id.clone()),
@@ -315,9 +320,11 @@ pub async fn invoke(
                 .map(prepare::Prepared::Grok),
         },
     };
-    // This invocation settles the broker registrations its own runs make.
+    // This invocation settles the broker registrations its own runs make, and
+    // answers for the keepers they admit.
     let mut own_runtime = runtime.clone();
     own_runtime.settlements = std::sync::Arc::default();
+    own_runtime.evidence = crate::contained::Evidence::default();
     let runtime = &own_runtime;
     let derives = plan.derives();
     let resumes_profile = plan.uses_recorded_roots();
@@ -443,17 +450,46 @@ pub async fn invoke(
     if let Some(prepared) = prepared {
         prepared.record(&mut result);
     }
-    settle_nested(runtime, &mut result).await;
+    let nested = settle_nested(runtime, &mut result).await;
+    // What every keeper of this invocation established, on `Err` too, where
+    // the runner's own verdict was lost: the vetoes on recovery and retry
+    // read `leftovers`, so an unconfirmed teardown must show there.
+    let teardown = runtime.evidence.verdict();
+    if let Err(why) = &teardown
+        && result.leftovers.is_clean()
+    {
+        result.leftovers.unknown = Some(why.clone());
+    }
+    if let Some(owner) = &runtime.launch {
+        // A fresh run's id is bound before anything reuses or records it.
+        if matches!(launch.start, SessionStart::Fresh { .. })
+            && let Some(sid) = result.session_id.clone()
+            && let Err(why) = owner.bind_fresh(&sid)
+        {
+            eprintln!("warning: {why}; the session will not be recorded or resumed");
+            if let Ok(turn) = result.output.as_mut()
+                && turn.outcome.unverified.is_none()
+            {
+                turn.outcome.unverified = Some(why);
+            }
+        }
+        owner.verdict(&runtime.run_id, teardown, nested);
+    }
     result
 }
 
 /// Wait, bounded, for every nested run this invocation's harness asked the
 /// broker for to be recorded, whatever became of the invocation itself: this
-/// is what lets its handoff, an auto-resume or a retry follow it safely.
-/// Runs that do not settle in time are reported as an unconfirmed teardown,
-/// which blocks auto-resume and sets the exit status, and fence the session
-/// (`crate::broker::fence`) until they do.
-async fn settle_nested(runtime: &HarnessRuntime, result: &mut HarnessResult) {
+/// is what lets its handoff, an auto-resume or a retry follow it safely. A
+/// nested run is settled only when its relay was reaped and the launch it
+/// made is confirmed over (`launches::children_settled`). Runs that do not
+/// settle in time are reported as an unconfirmed teardown, which blocks
+/// auto-resume and sets the exit status, and are returned for the launch to
+/// check again before it decides its claims.
+async fn settle_nested(
+    runtime: &HarnessRuntime,
+    result: &mut HarnessResult,
+) -> Vec<crate::broker::Settlement> {
     let settlements = std::mem::take(
         &mut *runtime
             .settlements
@@ -466,40 +502,35 @@ async fn settle_nested(runtime: &HarnessRuntime, result: &mut HarnessResult) {
             pending.push(settlement);
         }
     }
-    if pending.is_empty() {
-        return;
+    let children =
+        crate::launches::children_settled(&runtime.data, std::slice::from_ref(&runtime.run_id));
+    if pending.is_empty() && children {
+        return pending;
     }
     result.leftovers.unknown.get_or_insert_with(|| {
-        format!(
-            "{} nested run(s) this turn started were not confirmed settled",
-            pending.len()
-        )
+        "nested runs this turn started were not confirmed settled".to_string()
     });
-    let Some(session) = result
-        .session_id
-        .as_deref()
-        .and_then(|s| SessionId::parse(s).ok())
-    else {
-        return;
-    };
-    let run = runtime.run_id.clone();
-    let reason = crate::broker::fence::Reason::Nested;
-    if let Err(e) = crate::broker::fence::raise(&runtime.data, &session, &run, reason) {
-        eprintln!(
-            "warning: session {}: could not fence it while its nested runs settle: {e}",
-            session.as_str()
-        );
-    }
-    let data = runtime.data.clone();
-    tokio::spawn(async move {
-        for settlement in &pending {
-            // An exit nobody confirmed leaves the fence for the operator.
-            if !settlement.settled().await {
-                return;
-            }
+    pending
+}
+
+/// Whether everything an invocation has started so far is confirmed over:
+/// the gate before grok wakes the same session again inside one invocation.
+pub(crate) async fn settled_so_far(runtime: &HarnessRuntime) -> Result<(), String> {
+    runtime.evidence.verdict()?;
+    let settlements = runtime
+        .settlements
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .clone();
+    for settlement in settlements {
+        if !settlement.settle().await {
+            return Err("nested runs the previous turn started were not confirmed settled".into());
         }
-        crate::broker::fence::clear(&data, &session, &run, reason);
-    });
+    }
+    if !crate::launches::children_settled(&runtime.data, std::slice::from_ref(&runtime.run_id)) {
+        return Err("nested runs the previous turn started were not confirmed settled".into());
+    }
+    Ok(())
 }
 
 /// Warn about git metadata a run changed. Advisory: names paths and the kind

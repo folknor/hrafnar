@@ -345,6 +345,60 @@ async fn read_event_stream<R: tokio::io::AsyncBufRead + Unpin>(
     }
 }
 
+/// What one invocation's keepers established, for its verdict
+/// (`crate::launches`): every keeper admitted under it is an obligation from
+/// the moment it is spawned until its teardown verdict, so a keeper nobody saw
+/// end counts against it and never reads clean. Kept apart from the rendered
+/// `Leftovers` an adapter merges and scrubs.
+#[derive(Clone, Default)]
+pub struct Evidence(Arc<Mutex<EvidenceState>>);
+
+#[derive(Default)]
+struct EvidenceState {
+    pending: usize,
+    unclean: Vec<String>,
+}
+
+impl Evidence {
+    fn admit(&self) {
+        self.lock().pending += 1;
+    }
+
+    fn resolve(&self, label: &str, leftovers: &Leftovers, launched: bool) {
+        let mut state = self.lock();
+        state.pending = state.pending.saturating_sub(1);
+        // A keeper that never got `go` forks nothing (`keeper`), whatever
+        // became of it.
+        if launched && !leftovers.is_clean() {
+            state
+                .unclean
+                .push(format!("{label} did not tear down cleanly"));
+        }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, EvidenceState> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Clean only when every keeper admitted under it reported a clean
+    /// teardown, or never launched.
+    pub fn verdict(&self) -> std::result::Result<(), String> {
+        let state = self.lock();
+        if state.pending > 0 {
+            return Err(format!(
+                "{} keeper(s) never reported their teardown",
+                state.pending
+            ));
+        }
+        match state.unclean.as_slice() {
+            [] => Ok(()),
+            reasons => Err(reasons.join("; ")),
+        }
+    }
+}
+
 /// A harness running under its keeper. Use it as the harness's `Child`:
 /// take its pipes from `child`, wait with `wait`, then `finish`.
 pub struct Contained {
@@ -362,6 +416,9 @@ pub struct Contained {
     exited: tokio::sync::watch::Receiver<bool>,
     label: String,
     finished: bool,
+    /// Whether `go` was sent: the moment the harness may exist.
+    launched: Arc<std::sync::atomic::AtomicBool>,
+    evidence: Option<Evidence>,
 }
 
 /// Launch `harness` under a keeper. The keeper starts nothing until `go`, so
@@ -379,6 +436,7 @@ pub fn spawn(
     settings: &Settings,
     label: &str,
     orphan_log: Option<PathBuf>,
+    evidence: Option<&Evidence>,
 ) -> Result<Contained> {
     let launcher = keeper::Launcher::new(
         &settings.keeper,
@@ -419,6 +477,9 @@ pub fn spawn(
     let (exited_tx, exited_rx) = tokio::sync::watch::channel(false);
     let collected = Arc::new(Mutex::new(Events::default()));
     let events = tokio::spawn(read_events(events_r, tx, exited_tx, Arc::clone(&collected)));
+    if let Some(evidence) = evidence {
+        evidence.admit();
+    }
     Ok(Contained {
         child,
         keeper_pid,
@@ -431,6 +492,8 @@ pub fn spawn(
         exited: exited_rx,
         label: label.to_string(),
         finished: false,
+        launched: Arc::default(),
+        evidence: evidence.cloned(),
     })
 }
 
@@ -472,8 +535,17 @@ impl Contained {
         // Under the admission lock: a stop that has closed this domain wins
         // over a keeper that was admitted before it (`Lifecycle::admit_go`).
         let control = Arc::clone(&self.control);
-        self.lifecycle
-            .admit_go(|| control.send(keeper::Control::Go.byte()))?;
+        let launched = Arc::clone(&self.launched);
+        // Marked inside the admission lock, from the write itself: a one-byte
+        // write either delivered `g` or wrote nothing, so a failed send left
+        // a keeper that forks nothing.
+        self.lifecycle.admit_go(|| {
+            let sent = control.send(keeper::Control::Go.byte());
+            if sent.is_ok() {
+                launched.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            sent
+        })?;
         let rx = self
             .spawned
             .take()
@@ -492,6 +564,10 @@ impl Contained {
         match self.go().await {
             Ok(_) => Ok(self),
             Err(e) => {
+                // A keeper refused its `g` (admission closed) is still
+                // waiting for one; told to terminate, it reports a clean
+                // empty teardown and exits.
+                self.terminate();
                 let status = self.wait().await;
                 self.finish(&status).await;
                 Err(e)
@@ -582,8 +658,19 @@ impl Contained {
             &self.control,
             &finished.leftovers,
         );
+        self.resolve(&finished.leftovers);
         self.finished = true;
         finished
+    }
+
+    fn resolve(&self, leftovers: &Leftovers) {
+        if let Some(evidence) = &self.evidence {
+            evidence.resolve(
+                &self.label,
+                leftovers,
+                self.launched.load(std::sync::atomic::Ordering::SeqCst),
+            );
+        }
     }
 }
 
@@ -607,12 +694,14 @@ impl Drop for Contained {
             "the run ended before its teardown was confirmed",
         ));
         let finished = events.finished(&abandoned);
+        drop(events);
         self.lifecycle.complete(
             &self.label,
             self.keeper_pid,
             &self.control,
             &finished.leftovers,
         );
+        self.resolve(&finished.leftovers);
     }
 }
 

@@ -767,6 +767,7 @@ async fn run_codex_json(
             &command.program,
             &command.leading_args,
             &runtime.teardown,
+            Some(&runtime.evidence),
         )
         .await;
         leftovers.merge(probe_leftovers);

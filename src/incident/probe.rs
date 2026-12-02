@@ -9,6 +9,7 @@ pub async fn version_probe(
     binary: &str,
     leading_args: &[String],
     settings: &Settings,
+    evidence: Option<&crate::contained::Evidence>,
 ) -> (Option<String>, Leftovers) {
     let cwd = match std::env::current_dir() {
         Ok(cwd) => cwd,
@@ -36,6 +37,7 @@ pub async fn version_probe(
         settings,
         &label,
         None,
+        evidence,
     ) {
         Ok(c) => c,
         Err(_) => return (None, Leftovers::default()),

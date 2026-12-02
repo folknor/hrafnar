@@ -24,8 +24,9 @@ this one, so it can't move `hrafnar`'s storage. The directory holds:
 - **`launches/`**: each launch's receipt, end and journal, which
   `hrafnar sessions --launch` reads (`hrafnar man tree`); `journal-private/`
   for private projects
-- **`fences/`**: sessions `hrafnar message` refuses until a run of them is
-  confirmed over (`hrafnar man message`)
+- **`fences/`**: each session's claims: which `hrafnar` holds it, and the
+  sessions `hrafnar message` refuses until you check them
+  (`hrafnar man message`)
 - **`teardowns.jsonl`**: the teardown log, `teardowns-private.jsonl` for
   private projects
 
@@ -80,9 +81,10 @@ would look like an idle session showing its previous answer. The entries are:
   been torn down and `hrafnar` is still recording the result
 - **`[cleanup pending] HARNESS / ...`**: the `hrafnar` process that owned the
   run is gone, but its processes are still being torn down
-- **`[queued] message waiting to launch`**: a `hrafnar message` holds the
-  session but hasn't launched yet, usually because it is waiting for the
-  host-wide launch lock
+- **`[queued] message waiting to launch`**: a `hrafnar` holds the session
+  with no turn in flight: a message that hasn't launched yet, usually
+  because it is waiting for the host-wide launch lock, or a run finishing up
+  after its turn
 - **`[ambiguous] session: ID / ...`**: more than one live run was observed
   for the session; retry shortly rather than picking one
 

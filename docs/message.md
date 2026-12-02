@@ -38,10 +38,16 @@ interrupted (`hrafnar man tree`).
 ## Interrupting without a message
 
 `hrafnar interrupt ID` ends a codex, claude or maki turn without sending
-anything. It waits for the run to record its session, then prints the
-`hrafnar message` command that continues it. A run that is already recording
-its result gets no signal; `hrafnar interrupt` waits for that handoff instead.
-The interrupted run exits 1, like any run that produced no answer.
+anything. It waits for the run to record its session and for its `hrafnar`
+to confirm everything the run started is over, then prints the
+`hrafnar message` command that continues it, or why the session can't be
+continued yet. A run that is already recording its result gets no signal;
+`hrafnar interrupt` waits for that handoff instead. The interrupted run exits
+1, like any run that produced no answer.
+
+Neither command can steer a turn it is itself running inside of: a session
+can't message or interrupt its own turn, or a turn of a session that started
+it, since that turn can't end before the command does. Both refuse instead.
 
 If the run in flight was started by a `hrafnar` build that can't hand off its
 result, both commands refuse before signalling it. Wait for that run to
@@ -54,13 +60,14 @@ stopping or killing the `hrafnar` process. A signal to the process works in
 stages:
 
 1. The first SIGINT or SIGTERM ends its codex, claude and maki turns the way
-   `hrafnar interrupt` does, and records them within a bounded wait.
-2. A second signal tears the runs down at once, which can lose their records.
-3. A third exits without waiting for the teardown to report.
+   `hrafnar interrupt` does, records them within a bounded wait, tears down
+   what is left, and then lets the command finish and print its result.
+2. A further signal exits without waiting. The sessions it was running stay
+   refused until you check them, as under "Which sessions can be messaged".
 
-SIGKILL loses the record, though what the runs started is still torn down.
-Grok turns aren't ended gracefully at any stage. A session without a record
-can't be continued at all.
+SIGKILL loses the record and leaves the sessions refused, though what the
+runs started is still torn down. Grok turns aren't ended gracefully at any
+stage. A session without a record can't be continued at all.
 
 ## What a message inherits
 
@@ -111,17 +118,22 @@ A session whose earlier `hrafnar` died while its processes were still being
 torn down shows as `[cleanup pending]` in `hrafnar sessions`. `hrafnar`
 refuses messages and interrupts to it until the teardown ends.
 
-A session is also refused when a run of it may not have ended cleanly:
+Every `hrafnar` that may advance a session holds it from before its turn
+starts until it has confirmed that everything the turn started is over and
+recorded. While it holds the session, a message waits for it, up to a few
+minutes. A session stays refused when that confirmation never came:
 
+- something its last turn started survived teardown, or its teardown could
+  not be confirmed
 - its last turn ran `hrafnar` commands (see `hrafnar man run`) that weren't
-  confirmed finished. While the `hrafnar` that ran the turn is still waiting
-  for them, the refusal says so; retry once it exits.
-- the `hrafnar` running one of its turns failed internally (a panic), so
-  nothing confirmed that turn's teardown.
+  confirmed finished
+- its session record or handoff could not be written
+- the `hrafnar` running the turn failed internally (a panic), or was killed
+  before it could confirm anything
 
-When nothing will clear the refusal on its own, it names a file: check that
-nothing the session's runs started is still running in the project, remove
-the file, and send the message again.
+The refusal says which, and names a file: check that nothing the session's
+runs started is still running in the project, remove the file, and send the
+message again.
 
 ## Cold sessions
 
@@ -146,18 +158,22 @@ established, and what is left.
 
 ## Several messages at once
 
-`hrafnar` serialises messages to one session up to their launch. A second
-message waits until the first has launched, then finds the first one's turn
-in flight:
+`hrafnar` admits one message to a session at a time. A second message waits
+until the first has launched, then finds the first one's turn in flight:
 
 - on codex, claude or maki it interrupts that turn
 - on grok it is refused
-- if the first turn has already finished, it continues the session
+- if the first turn has already finished, it continues the session once the
+  first message is done with it
 
-While a message waits behind the host-wide launch lock, `hrafnar sessions`
-shows it as `[queued]`. A message that arrives after the first launched but
-before the harness has reported its process waits briefly rather than
-failing.
+A message interrupts at most one turn. If yet another turn starts on the
+session while it waits, it is refused rather than interrupting that one too;
+retry it.
+
+While a message holds a session it hasn't launched on yet, for instance
+behind the host-wide launch lock, `hrafnar sessions` shows it as `[queued]`.
+A message that arrives after the first launched but before the harness has
+reported its process waits briefly rather than failing.
 
 ## Exit status
 

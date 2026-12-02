@@ -518,6 +518,15 @@ impl Run {
         // `hrafnar` killed before consuming it) is not aimed at this one, and
         // would mark this run as interrupted. A fresh session is new.
         if let SessionStart::Resume(id) = session {
+            // A resume may advance a session that already has a row, so its
+            // launch claims it before anything can launch: a message, an
+            // automatic recovery, a grok wake (`crate::claims`). Its own
+            // claim already, for all but the first.
+            if let Some(launch) = &runtime.launch {
+                launch
+                    .claim(id)
+                    .map_err(|why| anyhow::anyhow!("not launched: {why}"))?;
+            }
             let _ = crate::inflight::take_interrupt_request_in(id.as_str(), &runtime.data);
         }
         // After lease checks and stale-request consumption, avoid remaining
@@ -540,6 +549,7 @@ impl Run {
             &runtime.teardown,
             &label(harness, lease.session().as_deref()),
             runtime.data.orphan_log(runtime.log_family),
+            Some(&runtime.evidence),
         )?;
         // Before `go`, so a marker whose owner dies mid-run says who is
         // cleaning up.
@@ -551,6 +561,7 @@ impl Run {
                 contained.pid(),
                 runtime.depth,
                 &runtime.run_id,
+                runtime.predecessor.as_ref(),
                 &runtime.lifecycle,
             );
             // The invocation settles it, whatever becomes of this run.

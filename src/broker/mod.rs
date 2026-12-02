@@ -21,14 +21,16 @@
 //! - `wire`: the packets.
 //! - `server`: the listener the outer hrafnar serves, and run registration.
 //! - `client`: what a nested `hrafnar` becomes.
-//! - `fence`: a session whose relayed commands were not confirmed settled.
+//!
+//! A relayed command also learns its lineage (`RelayContext`): a steering
+//! command that would wait on a run it runs inside of refuses instead, since
+//! that run cannot hand off before the command exits.
 //!
 //! The transport is a `SOCK_SEQPACKET` socket. hrafnar runs codex with
 //! network enabled at both sandbox levels (`harness::codex` says why), so
 //! codex installs no seccomp filter that would block `connect` from inside.
 
 pub mod client;
-pub mod fence;
 pub mod peer;
 pub mod server;
 pub mod wire;
@@ -55,6 +57,12 @@ pub const PARENT_ENV: &str = "HRAFNAR_PARENT_RUN";
 /// when the inherited `XDG_DATA_HOME` or `HOME` is relative to another cwd.
 pub const DATA_ENV: &str = "HRAFNAR_RELAY_DATA";
 
+/// Every run above a relayed command, and every run whose handoff waits on
+/// one of them (a recovered run's predecessor), comma-separated.
+pub const ANCESTOR_RUNS_ENV: &str = "HRAFNAR_ANCESTOR_RUNS";
+/// Every launch above a relayed command, comma-separated.
+pub const ANCESTOR_LAUNCHES_ENV: &str = "HRAFNAR_ANCESTOR_LAUNCHES";
+
 /// What the broker told a relayed `hrafnar` about where it came from.
 #[derive(Clone, Debug, Default)]
 pub struct RelayContext {
@@ -63,6 +71,51 @@ pub struct RelayContext {
     /// registration, never taken from anything the requesting agent sent.
     pub parent_run: Option<crate::sessions::handoff::RunId>,
     pub data_base: Option<std::path::PathBuf>,
+    /// The runs and launches this command runs inside of. A steering command
+    /// may never wait on one of them: their turn cannot end, and their
+    /// handoff cannot be published, before this command has exited.
+    pub ancestor_runs: Vec<crate::sessions::handoff::RunId>,
+    pub ancestor_launches: Vec<crate::launches::LaunchId>,
+}
+
+impl RelayContext {
+    /// Whether steering run `run` (recovering `predecessor`, of `launch`), or
+    /// waiting on it, would wait on this command itself.
+    pub fn cycle(&self, run: &str, predecessor: Option<&str>, launch: Option<&str>) -> bool {
+        self.ancestor_runs
+            .iter()
+            .any(|r| r.as_str() == run || Some(r.as_str()) == predecessor)
+            || launch.is_some_and(|l| self.ancestor_launches.iter().any(|a| a.as_str() == l))
+    }
+
+    /// Whether a claim by `launch` belongs to a command this one runs inside.
+    pub fn claim_cycle(&self, launch: &str) -> bool {
+        self.ancestor_launches.iter().any(|a| a.as_str() == launch)
+    }
+}
+
+/// The lineage to hand a command relayed for `caller`: this process's own,
+/// then the caller's run (and the run it recovers), then this launch.
+pub fn lineage_for(caller: &Caller) -> (String, String) {
+    let own = relay_context();
+    let mut runs: Vec<&str> = own
+        .ancestor_runs
+        .iter()
+        .map(crate::sessions::handoff::RunId::as_str)
+        .collect();
+    runs.push(caller.run_id.as_str());
+    if let Some(p) = &caller.predecessor {
+        runs.push(p.as_str());
+    }
+    let mut launches: Vec<&str> = own
+        .ancestor_launches
+        .iter()
+        .map(crate::launches::LaunchId::as_str)
+        .collect();
+    if let Some(id) = crate::launches::current() {
+        launches.push(id.as_str());
+    }
+    (runs.join(","), launches.join(","))
 }
 
 static RELAY: std::sync::OnceLock<RelayContext> = std::sync::OnceLock::new();
@@ -85,9 +138,30 @@ pub fn capture_relay_context() {
     let data_base = take(DATA_ENV)
         .map(std::path::PathBuf::from)
         .filter(|p| p.is_absolute());
+    let list = |name: &str| -> Vec<String> {
+        take(name)
+            .and_then(|v| v.into_string().ok())
+            .map(|v| {
+                v.split(',')
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let ancestor_runs = list(ANCESTOR_RUNS_ENV)
+        .into_iter()
+        .filter_map(|v| crate::sessions::handoff::RunId::try_from(v).ok())
+        .collect();
+    let ancestor_launches = list(ANCESTOR_LAUNCHES_ENV)
+        .into_iter()
+        .filter_map(|v| crate::launches::LaunchId::try_from(v).ok())
+        .collect();
     let _ = RELAY.set(RelayContext {
         parent_run,
         data_base,
+        ancestor_runs,
+        ancestor_launches,
     });
 }
 
@@ -95,4 +169,36 @@ pub fn capture_relay_context() {
 /// or this process was not relayed.
 pub fn relay_context() -> &'static RelayContext {
     RELAY.get_or_init(RelayContext::default)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_command_never_waits_on_a_run_or_launch_it_runs_inside() {
+        let parent = crate::sessions::handoff::RunId::default();
+        let recovered = crate::sessions::handoff::RunId::default();
+        let launch = crate::launches::LaunchId::mint();
+        let context = RelayContext {
+            ancestor_runs: vec![parent.clone(), recovered.clone()],
+            ancestor_launches: vec![launch.clone()],
+            ..RelayContext::default()
+        };
+        assert!(context.cycle(parent.as_str(), None, None), "its own parent");
+        assert!(
+            context.cycle("replacement", Some(recovered.as_str()), None),
+            "the recovery of a run above it"
+        );
+        assert!(
+            context.cycle("other", None, Some(launch.as_str())),
+            "any run of a launch above it"
+        );
+        assert!(context.claim_cycle(launch.as_str()));
+        assert!(!context.cycle("unrelated", None, Some("elsewhere")));
+        assert!(
+            !RelayContext::default().cycle(parent.as_str(), None, None),
+            "a command typed by hand runs inside nothing"
+        );
+    }
 }

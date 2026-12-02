@@ -40,13 +40,22 @@ use crate::sessions::{handoff, query};
 
 pub async fn run(session_id: &str) -> Result<()> {
     let outcome = interrupt(session_id, None).await?;
+    if !outcome.recorded {
+        let why = continuation(session_id, outcome.launch.as_deref())
+            .await
+            .map_or_else(String::new, |why| format!("\n  {why}"));
+        bail!("{}{why}", unrecorded_message(session_id));
+    }
     println!("session: {session_id}");
     println!("project: {}", outcome.project);
     if outcome.interrupted {
-        println!(
-            "{}",
-            crate::harness::resume_hint(outcome.harness, session_id)
-        );
+        match continuation(session_id, outcome.launch.as_deref()).await {
+            None => println!(
+                "{}",
+                crate::harness::resume_hint(outcome.harness, session_id)
+            ),
+            Some(why) => println!("{}", crate::harness::blocked_hint(session_id, &why)),
+        }
     } else {
         // The run finished before the signal took effect; its answer is in the
         // owner's output.
@@ -58,12 +67,66 @@ pub async fn run(session_id: &str) -> Result<()> {
     Ok(())
 }
 
+/// Whether the session can be continued once the interrupted run's launch
+/// has decided its claim (`crate::claims`): `None` when it can, otherwise
+/// why not. Waits, bounded, while that launch still holds it; a claim of any
+/// other launch is a later turn and not this run's verdict.
+async fn continuation(session_id: &str, launch: Option<&str>) -> Option<String> {
+    let sid = crate::harness::SessionId::parse(session_id).ok()?;
+    let data = crate::data::DataDir::process();
+    let deadline = std::time::Instant::now() + crate::timings::CLAIM_WAIT;
+    loop {
+        let held = match launch {
+            // Only that launch's own claim is this run's verdict.
+            Some(launch) => match crate::claims::own(data, &sid, launch) {
+                crate::claims::Own::Released => return None,
+                crate::claims::Own::Refused(why) => return Some(why),
+                crate::claims::Own::Held => launch.to_owned(),
+            },
+            // A marker from a build that did not name its launch.
+            None => match crate::claims::observe(data, &sid, None) {
+                crate::claims::Seen::Free | crate::claims::Seen::Held { .. } => return None,
+                crate::claims::Seen::Refused(why) => return Some(why),
+            },
+        };
+        if std::time::Instant::now() >= deadline {
+            return Some(format!(
+                "launch {held} is still finishing with it; see `hrafnar sessions {session_id}`"
+            ));
+        }
+        tokio::time::sleep(crate::timings::INTERRUPT_POLL).await;
+    }
+}
+
+/// Why a run's handoff authorizes nothing: it recorded no row for the
+/// session. Shared with `hrafnar message`.
+pub fn unrecorded_message(session_id: &str) -> String {
+    format!(
+        "session {session_id}: the run finished without a recorded handoff for this session; \
+         inspect its owner's output"
+    )
+}
+
+/// Why a command refuses to steer a run it is itself running inside of.
+pub fn cycle_message(session_id: &str) -> String {
+    format!(
+        "session {session_id}: its turn is the one running this command (or runs it further \
+         up), so it cannot be interrupted or waited for from here: it cannot end until this \
+         command has. Nothing was sent."
+    )
+}
+
 /// What became of the captured invocation, after its durable handoff.
 #[derive(Debug)]
 pub struct Outcome {
     pub interrupted: bool,
     pub project: String,
     pub harness: crate::harness::Harness,
+    /// The launch the run belonged to, whose claim decides what follows.
+    pub launch: Option<String>,
+    /// The run recorded a row for this session, so its turn can be
+    /// continued at all.
+    pub recorded: bool,
 }
 
 /// Target one observed invocation, never a row position or a replacement run.
@@ -97,6 +160,14 @@ pub(crate) async fn interrupt_observed(
     let data = crate::data::DataDir::from_override(data_root);
     let empty = query::Snapshot::empty();
     let pending = marker.phase == crate::inflight::Phase::HandoffPending;
+    // Before any signal or wait, for `message` and `interrupt` alike.
+    if crate::broker::relay_context().cycle(
+        &marker.run_id,
+        marker.predecessor.as_ref().map(handoff::RunId::as_str),
+        marker.launch.as_deref(),
+    ) {
+        bail!("{}", cycle_message(session_id));
+    }
     if marker.cleanup_pending() {
         bail!("{}", cleanup_pending_message(session_id, marker));
     }
@@ -123,7 +194,7 @@ pub(crate) async fn interrupt_observed(
     let deadline = std::time::Instant::now() + crate::timings::INTERRUPT_PID_WAIT;
     while !current.signal_ready {
         if let Some(done) = handoff::read(&data, &run_id)? {
-            return handoff_outcome(session_id, marker, harness, &done);
+            return Ok(handoff_outcome(session_id, marker, harness, &done));
         }
         let observed = query::Observation::capture(data_root);
         match observed.state(session_id, &empty) {
@@ -188,16 +259,14 @@ fn handoff_outcome(
     marker: &crate::inflight::Live,
     harness: crate::harness::Harness,
     done: &handoff::Handoff,
-) -> Result<Outcome> {
-    anyhow::ensure!(
-        done.sidecar_written && done.final_session.as_deref() == Some(session_id),
-        "session {session_id}: the run finished without a recorded handoff for this session; inspect its owner's output"
-    );
-    Ok(Outcome {
+) -> Outcome {
+    Outcome {
         interrupted: done.interrupted,
         project: marker.project.clone(),
         harness,
-    })
+        launch: marker.launch.clone(),
+        recorded: done.sidecar_written && done.final_session.as_deref() == Some(session_id),
+    }
 }
 async fn wait_handoff(
     session_id: &str,
@@ -208,13 +277,13 @@ async fn wait_handoff(
 ) -> Result<Outcome> {
     loop {
         if let Some(done) = handoff::read(data, run_id)? {
-            return handoff_outcome(session_id, marker, harness, &done);
+            return Ok(handoff_outcome(session_id, marker, harness, &done));
         }
         if marker.owner.is_gone() {
             // Publication may race the liveness observation. A final read is
             // mandatory before declaring the handoff incomplete.
             if let Some(done) = handoff::read(data, run_id)? {
-                return handoff_outcome(session_id, marker, harness, &done);
+                return Ok(handoff_outcome(session_id, marker, harness, &done));
             }
             bail!(
                 "the owning hrafnar (pid {}) exited without recording a handoff for session {session_id}",

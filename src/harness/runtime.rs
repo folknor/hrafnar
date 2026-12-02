@@ -99,6 +99,9 @@ pub struct HarnessRuntime {
     /// `invoke` settles before it returns: a command this invocation's
     /// harness relayed is recorded before the invocation's own handoff.
     pub settlements: std::sync::Arc<std::sync::Mutex<Vec<crate::broker::Settlement>>>,
+    /// Every keeper this invocation's runs admitted, and what each one's
+    /// teardown established. Fresh per invocation, like `settlements`.
+    pub evidence: crate::contained::Evidence,
     /// The launch every invocation through this runtime is admitted to
     /// (`crate::launches`). `None` in tests that drive runners directly.
     pub launch: Option<crate::launches::Launch>,
@@ -161,6 +164,7 @@ impl HarnessRuntime {
             broker: None,
             depth: crate::broker::own_depth(),
             settlements: std::sync::Arc::default(),
+            evidence: crate::contained::Evidence::default(),
             launch: None,
         }
     }

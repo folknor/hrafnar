@@ -194,19 +194,6 @@ pub(super) async fn run_message(
     // Read before interrupting anything: a missing message must not cost the
     // turn in flight.
     let instructions = input::read_stdin()?;
-    // Held from before the in-flight check until this message's run has
-    // launched (see `inflight::LaunchLock`): a second message to the session
-    // waits here, then finds this one's turn in flight and interrupts it,
-    // instead of both launching on one idle session. Blocking, so off the
-    // async runtime.
-    let launch_lock = if dry_run {
-        None
-    } else {
-        let sid = session_id.to_string();
-        tokio::task::spawn_blocking(move || inflight::lock_session_launch(&sid, None))
-            .await
-            .map_err(|e| anyhow::anyhow!("launch lock task failed: {e}"))??
-    };
     // Read on a dry run too: the marker can name the project (a fresh run
     // still in flight has no row yet) or contradict the row, and a preview
     // that skipped it would pass what the real message refuses.
@@ -261,52 +248,24 @@ pub(super) async fn run_message(
             Some(session_id),
         )?;
     }
-    if let Some(marker) = marker.filter(|_| !dry_run) {
-        // Its owner is gone and its processes are still being torn down: a
-        // turn launched now would run beside them.
-        if marker.cleanup_pending() {
-            bail!(
-                "{}",
-                interrupt_cmd::cleanup_pending_message(session_id, &marker)
-            );
+    if !dry_run {
+        let Some(launch) = launch else {
+            bail!("a message that is sent is a launch");
+        };
+        // Until this launch holds the session's claim, interrupting at most
+        // one turn on the way. Stop-aware: a relayed message whose caller
+        // ended unwinds here and seals, rather than waiting on anything.
+        let mut stop = lifecycle.subscribe();
+        tokio::select! {
+            steered = steer(session_id, &validated_id, launch, expected.root.as_path()) => steered?,
+            _ = stop.wait_for(|s| *s) => bail!("hrafnar was signalled to stop; nothing was sent"),
         }
-        if marker.phase == inflight::Phase::Running
-            && !interrupt_cmd::interruptible(&marker.harness)
-        {
-            bail!(
-                "session {session_id} has a {} turn in flight, which cannot be interrupted\n  \
-                 send the message once it has finished",
-                marker.harness
-            );
-        }
-        if marker.phase == inflight::Phase::HandoffPending {
-            eprintln!("session {session_id} is being recorded; waiting for its handoff");
-        } else {
-            eprintln!("session {session_id} has a turn in flight; interrupting it first");
-        }
-        if let Some(launch) = launch {
-            launch.interrupting(session_id, &marker.run_id)?;
-        }
-        let outcome = interrupt_cmd::interrupt_observed(session_id, &marker, None).await?;
-        if let Some(launch) = launch {
-            launch.interrupted(session_id, outcome.interrupted);
-        }
+        // Read only now: whatever ran before was recorded before its claim
+        // was lifted, and nothing can advance the session while ours stands.
         snapshot = sessions::query::Snapshot::read();
-        if !outcome.interrupted {
-            eprintln!(
-                "the turn finished before the interrupt took effect - its answer is in \
-                 `hrafnar sessions {session_id}`"
-            );
-        }
     }
     // Looked up once and reused by the cache-age gate and inheritance below.
     let (record, harness_name) = resume_record(session_id, snapshot.latest(session_id).cloned())?;
-    // After any interrupt and handoff wait, before anything launches: a turn
-    // whose nested runs were never confirmed settled fences the session, so
-    // its next turn cannot run beside them (`broker::fence`).
-    if let Some(why) = crate::broker::fence::check(crate::data::DataDir::process(), &validated_id) {
-        bail!("{why}");
-    }
     eprintln!("harness: {harness_name} (from the session record)");
     let archetype = record.archetype.as_str();
 
@@ -489,18 +448,13 @@ pub(super) async fn run_message(
     // resolves (as an error) if the sender is dropped without sending, i.e. the
     // spawn failed - which is equally a reason to stop holding the lock. The
     // `invoke` arm covers a harness that returns before signalling at all.
-    // The session's launch lock goes at the same moment: once the harness has
-    // spawned, its in-flight marker exists, so a later message to this session
-    // sees the turn in flight.
     let joined = tokio::select! {
         result = &mut invoke => {
             drop(lock_file);
-            drop(launch_lock);
             result
         }
         _ = launched_rx => {
             drop(lock_file);
-            drop(launch_lock);
             invoke.await
         }
     };
@@ -541,6 +495,9 @@ pub(super) async fn run_message(
             launch.set_settled(settled);
         }
     }
+    // Every receipt is published and the broker is down: decide the claims,
+    // so the result says whether the session can be continued.
+    let blocked = launch.and_then(crate::launches::Launch::release_claims);
 
     if result
         .output
@@ -554,7 +511,7 @@ pub(super) async fn run_message(
              session started with [_defaults].claude_token_command gets the token up front."
         );
     }
-    harness::print_result(&result);
+    harness::print_result(&result, blocked.as_deref());
     let left_running = print_left_running(lifecycle);
     println!("\nruntime: {}", format_runtime(started.elapsed()));
 
@@ -566,6 +523,165 @@ pub(super) async fn run_message(
         run_failed(&result),
         left_running,
     ))
+}
+
+/// What one admission transaction found.
+enum Step {
+    /// The claim is ours: the session may be continued.
+    Claimed,
+    /// A run of the session is in flight or being recorded.
+    Run(Box<inflight::Live>),
+    /// Another live launch holds the session without a run in flight: one
+    /// about to launch, or one deciding its claim after its last run.
+    Held { launch: String, owner: u32 },
+}
+
+/// Steer `session_id` until this launch holds its claim (`crate::claims`).
+///
+/// Each step is one short transaction under the session's launch lock, never
+/// held across a wait: the run a message waits for may need that lock to
+/// record and release. Exactly one of these per step:
+///
+/// - a run in flight: interrupt it, or wait for its handoff when it is
+///   already being recorded. A message acts on at most one run; seeing a
+///   different one afterwards (another message got in first) refuses rather
+///   than signalling a second turn, though the recovery of the run it
+///   already acted on is waited for.
+/// - a live launch holding the claim with no run: wait, bounded.
+/// - a claim that will never lift, or unreadable state: refuse.
+/// - no claim: take it.
+///
+/// Before any wait, a run or claim belonging to a command this one runs
+/// inside of refuses (`broker::RelayContext`): it cannot hand off until this
+/// command has exited.
+async fn steer(
+    session_id: &str,
+    sid: &harness::SessionId,
+    launch: &crate::launches::Launch,
+    project: &std::path::Path,
+) -> Result<()> {
+    let data = crate::data::DataDir::process().clone();
+    let lineage = crate::broker::relay_context();
+    let mut acted: Option<String> = None;
+    let mut held_since: Option<std::time::Instant> = None;
+    loop {
+        let step = {
+            // Taken without blocking, so a stop can always cancel the wait.
+            let Some(_lock) = inflight::try_lock_session(session_id, &data)? else {
+                tokio::time::sleep(crate::timings::INTERRUPT_PID_POLL).await;
+                continue;
+            };
+            let observation = sessions::query::Observation::capture(None);
+            let empty = sessions::query::Snapshot::empty();
+            match observation.state(session_id, &empty) {
+                sessions::query::State::Ambiguous => {
+                    bail!("session {session_id}: ambiguous live-run observation; retry shortly")
+                }
+                sessions::query::State::CleanupPending(m) => {
+                    bail!("{}", interrupt_cmd::cleanup_pending_message(session_id, m))
+                }
+                sessions::query::State::InFlight(m) | sessions::query::State::HandoffPending(m) => {
+                    Step::Run(Box::new(m.clone()))
+                }
+                _ => match crate::claims::observe(&data, sid, Some(launch.id().as_str())) {
+                    crate::claims::Seen::Free => {
+                        launch.claim_locked(sid).map_err(|e| {
+                            anyhow::anyhow!("session {session_id}: could not claim it: {e}")
+                        })?;
+                        Step::Claimed
+                    }
+                    crate::claims::Seen::Held { launch, owner } => Step::Held { launch, owner },
+                    crate::claims::Seen::Refused(why) => bail!("{why}"),
+                },
+            }
+        };
+        match step {
+            Step::Claimed => return Ok(()),
+            Step::Run(marker) => {
+                // Validated before anything is signalled: the run seen now
+                // need not be the one whose project was checked at the start.
+                if !crate::project::same_project(&marker.project, project) {
+                    bail!(
+                        "session {session_id}: its turn in flight runs in {}, not {}\n  \
+                         Nothing was interrupted or sent.",
+                        marker.project,
+                        project.display()
+                    );
+                }
+                if lineage.cycle(
+                    &marker.run_id,
+                    marker
+                        .predecessor
+                        .as_ref()
+                        .map(crate::sessions::handoff::RunId::as_str),
+                    marker.launch.as_deref(),
+                ) {
+                    bail!("{}", interrupt_cmd::cycle_message(session_id));
+                }
+                held_since = None;
+                if let Some(done) = &acted {
+                    if marker
+                        .predecessor
+                        .as_ref()
+                        .map(crate::sessions::handoff::RunId::as_str)
+                        == Some(done.as_str())
+                    {
+                        tokio::time::sleep(crate::timings::INTERRUPT_POLL).await;
+                        continue;
+                    }
+                    bail!(
+                        "session {session_id}: another turn started on it while this message \
+                         waited; nothing was sent. Retry to interrupt that one."
+                    );
+                }
+                if marker.phase == inflight::Phase::Running
+                    && !interrupt_cmd::interruptible(&marker.harness)
+                {
+                    bail!(
+                        "session {session_id} has a {} turn in flight, which cannot be interrupted\n  \
+                         send the message once it has finished",
+                        marker.harness
+                    );
+                }
+                if marker.phase == inflight::Phase::HandoffPending {
+                    eprintln!("session {session_id} is being recorded; waiting for its handoff");
+                } else {
+                    eprintln!("session {session_id} has a turn in flight; interrupting it first");
+                }
+                launch.interrupting(session_id, &marker.run_id)?;
+                let outcome = interrupt_cmd::interrupt_observed(session_id, &marker, None).await?;
+                launch.interrupted(session_id, outcome.interrupted);
+                if !outcome.recorded {
+                    bail!("{}", interrupt_cmd::unrecorded_message(session_id));
+                }
+                if !outcome.interrupted {
+                    eprintln!(
+                        "the turn finished before the interrupt took effect - its answer is in \
+                         `hrafnar sessions {session_id}`"
+                    );
+                }
+                acted = Some(marker.run_id.clone());
+            }
+            Step::Held {
+                launch: other,
+                owner,
+            } => {
+                if lineage.claim_cycle(&other) {
+                    bail!("{}", interrupt_cmd::cycle_message(session_id));
+                }
+                let since = *held_since.get_or_insert_with(std::time::Instant::now);
+                if since.elapsed() > crate::timings::CLAIM_WAIT {
+                    bail!(
+                        "session {session_id} is held by launch {other} (hrafnar pid {owner}), \
+                         which has not finished with it in {}s; nothing was sent. Retry once it \
+                         has.",
+                        crate::timings::CLAIM_WAIT.as_secs()
+                    );
+                }
+                tokio::time::sleep(crate::timings::INTERRUPT_POLL).await;
+            }
+        }
+    }
 }
 
 #[cfg(test)]

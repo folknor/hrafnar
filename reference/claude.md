@@ -60,8 +60,9 @@ claude installs its handler kills it with nothing printed, so the keeper's
 pid is offered for signalling only after `init`.
 
 Claude has no session lock of its own: two turns on one idle session both
-run. The per-session launch lock in `inflight` is the only thing that
-serialises `hrafnar message` calls to a claude session.
+run. The session's claim (`claims`), taken under the per-session launch
+lock, is the only thing that serialises `hrafnar message` calls to a claude
+session.
 
 Verified end to end through `hrafnar`:
 

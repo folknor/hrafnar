@@ -38,6 +38,19 @@ use crate::data::{DataDir, LogFamily};
 use crate::sessions::handoff::{self, RunId};
 
 pub const SCHEMA: u32 = 1;
+/// The seal's own schema. A seal of schema 1 certified only that the broker
+/// shut down; it never counts as settled.
+pub const SEAL_SCHEMA: u32 = 2;
+
+/// This process's launch: a `hrafnar` process is at most one launch, and the
+/// markers its runs write name it, so a steering command can find the claim
+/// that gates the session after the run.
+static CURRENT: std::sync::OnceLock<LaunchId> = std::sync::OnceLock::new();
+
+/// This process's launch id, once admitted.
+pub fn current() -> Option<&'static LaunchId> {
+    CURRENT.get()
+}
 
 /// A launch's id: the same syntax as a run id, single-use for ever.
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -97,10 +110,20 @@ pub struct Receipt {
 pub struct Seal {
     pub schema: u32,
     pub exit_code: i32,
-    /// No further attempt of this launch can be admitted, and every command
-    /// its attempts relayed was confirmed to have exited.
+    /// No further attempt of this launch can be admitted, every keeper it
+    /// started reported a clean teardown, and everything its attempts
+    /// relayed is confirmed over, recursively. Independent of whether its
+    /// claims were released: a recording failure blocks a session without
+    /// meaning anything is still running.
     pub settled: bool,
     pub ended_epoch: u64,
+}
+
+impl Seal {
+    /// Whether this seal certifies its launch's subtree over.
+    pub fn certifies(&self) -> bool {
+        self.schema == SEAL_SCHEMA && self.settled
+    }
 }
 
 /// What became of one write an attempt owes.
@@ -252,6 +275,19 @@ pub struct Attempt {
     payload: Option<handoff::Handoff>,
     /// The result, once the attempt returned to its recorder.
     result: Option<AttemptFacts>,
+    /// What its invocation established about its processes, once it
+    /// returned (`harness::invoke`). Absent means nobody saw them end.
+    verdict: Option<Verdict>,
+}
+
+/// What one invocation established about everything it started.
+#[derive(Clone)]
+struct Verdict {
+    /// Every keeper it admitted reported a clean teardown, or never launched.
+    teardown: Result<(), String>,
+    /// Nested runs not yet confirmed settled when it returned. Rechecked when
+    /// the launch decides its claims, by which time its broker has shut down.
+    nested: Vec<crate::broker::Settlement>,
 }
 
 /// Enough of an attempt's result to record it after a panic: its whole row,
@@ -269,6 +305,28 @@ struct Inner {
     family: Mutex<Option<LogFamily>>,
     attempts: Mutex<Vec<Attempt>>,
     settled: Mutex<Settlement>,
+    /// Every session this launch claimed (`crate::claims`).
+    claims: Mutex<Vec<crate::harness::SessionId>>,
+    /// Ids a fresh attempt produced that could not be bound: never recorded.
+    unbindable: Mutex<std::collections::HashSet<String>>,
+    /// The one terminal publisher (`Launch::seal`).
+    terminal: Mutex<Terminal>,
+    sealed: tokio::sync::watch::Sender<bool>,
+    /// Why the claims were kept, once decided.
+    blocked: Mutex<Option<Option<String>>>,
+    /// The launch's task panicked (`reconcile_panic`).
+    panicked: std::sync::atomic::AtomicBool,
+    /// The status a forced exit reserved (`reserve_forced`).
+    forced_exit: std::sync::atomic::AtomicI32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Terminal {
+    Open,
+    Publishing,
+    /// A forced exit took the seal: nothing may release a claim after it.
+    Forced,
+    Done,
 }
 
 /// Whether the commands this launch's sessions relayed are confirmed over.
@@ -337,13 +395,222 @@ impl Launch {
             }
             Err(e) => anyhow::bail!("could not record the launch: {e}. Nothing was run."),
         }
+        let _ = CURRENT.set(id.clone());
         Ok(Launch(Arc::new(Inner {
             data: data.clone(),
             id,
             family: Mutex::new(None),
             attempts: Mutex::new(Vec::new()),
             settled: Mutex::new(Settlement::NoBroker),
+            claims: Mutex::new(Vec::new()),
+            unbindable: Mutex::new(std::collections::HashSet::new()),
+            terminal: Mutex::new(Terminal::Open),
+            sealed: tokio::sync::watch::channel(false).0,
+            blocked: Mutex::new(None),
+            panicked: std::sync::atomic::AtomicBool::new(false),
+            forced_exit: std::sync::atomic::AtomicI32::new(0),
         })))
+    }
+
+    /// Claim `session` before an attempt may advance it (`crate::claims`):
+    /// before `go` of a resume, and before its first sidecar row.
+    pub fn claim(&self, session: &crate::harness::SessionId) -> Result<(), String> {
+        if lock(&self.0.unbindable).contains(session.as_str()) {
+            return Err(format!(
+                "session {} could not be bound to this launch",
+                session.as_str()
+            ));
+        }
+        crate::claims::claim(&self.0.data, session, self.0.id.as_str())?;
+        let mut claims = lock(&self.0.claims);
+        if !claims.contains(session) {
+            claims.push(session.clone());
+        }
+        Ok(())
+    }
+
+    /// Write this launch's claim on `session`, which the caller found free
+    /// under the session lock it holds.
+    pub fn claim_locked(&self, session: &crate::harness::SessionId) -> std::io::Result<()> {
+        crate::claims::write_locked(&self.0.data, session, self.0.id.as_str())?;
+        let mut claims = lock(&self.0.claims);
+        if !claims.contains(session) {
+            claims.push(session.clone());
+        }
+        Ok(())
+    }
+
+    /// Bind an id a fresh attempt produced, before its first reuse or row:
+    /// it must be new (no row of it exists) and claimable. One that is not
+    /// is never recorded and never resumed by this launch.
+    pub fn bind_fresh(&self, session: &str) -> Result<(), String> {
+        let bound = crate::harness::SessionId::parse(session)
+            .map_err(|e| format!("invalid session id {session:?}: {e}"))
+            .and_then(|id| {
+                // Under the session lock, with the claim: every row is
+                // written under a claim, so none can appear in between.
+                let data = &self.0.data;
+                crate::claims::claim_if(data, &id, self.0.id.as_str(), || {
+                    match crate::sessions::may_have_row(data, session) {
+                        Ok(false) => Ok(()),
+                        Ok(true) => Err(format!(
+                            "session {session} was reported for a fresh run but is already \
+                             recorded"
+                        )),
+                        Err(e) => Err(format!(
+                            "session {session}: could not check that it is new: {e}"
+                        )),
+                    }
+                })?;
+                let mut claims = lock(&self.0.claims);
+                if !claims.contains(&id) {
+                    claims.push(id);
+                }
+                Ok(())
+            });
+        if bound.is_err() {
+            lock(&self.0.unbindable).insert(session.to_owned());
+        }
+        bound
+    }
+
+    /// Whether `session` is an id this launch could not bind: never to be
+    /// resumed by it, an automatic recovery included.
+    pub fn unbindable(&self, session: &str) -> bool {
+        lock(&self.0.unbindable).contains(session)
+    }
+
+    /// The invocation for `run_id` launched nothing: nothing of it can still
+    /// be running.
+    pub fn launched_nothing(&self, run_id: &RunId) {
+        self.verdict(run_id, Ok(()), Vec::new());
+    }
+
+    /// Whether a sidecar row for `session` may be written: the session is
+    /// claimed by this launch, claiming it now if need be.
+    pub fn may_record(&self, session: &str) -> Result<(), String> {
+        let id = crate::harness::SessionId::parse(session)
+            .map_err(|e| format!("invalid session id {session:?}: {e}"))?;
+        self.claim(&id)
+    }
+
+    /// What one invocation established about its processes.
+    pub fn verdict(
+        &self,
+        run_id: &RunId,
+        teardown: Result<(), String>,
+        nested: Vec<crate::broker::Settlement>,
+    ) {
+        self.with_attempt(run_id.as_str(), |a| {
+            a.verdict = Some(Verdict { teardown, nested });
+        });
+    }
+
+    /// Whether everything this launch started is confirmed over: every
+    /// attempt's keepers, and its nested runs as they stand now.
+    fn processes_over(&self) -> Result<(), String> {
+        let attempts = lock(&self.0.attempts);
+        for a in attempts.iter() {
+            let Some(verdict) = &a.verdict else {
+                return Err(format!(
+                    "run {} ended before its teardown was confirmed",
+                    a.run_id
+                ));
+            };
+            verdict
+                .teardown
+                .clone()
+                .map_err(|why| format!("run {}: {why}", a.run_id))?;
+            if verdict.nested.iter().any(|s| !s.settled_now())
+                || !children_settled(&self.0.data, std::slice::from_ref(&a.run_id))
+            {
+                return Err(format!(
+                    "run {}: nested runs it started were not confirmed settled",
+                    a.run_id
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether every write the launch owed for a session landed.
+    fn recorded(&self) -> Result<(), String> {
+        let owed = |s: State| matches!(s, State::Done | State::Skipped | State::FailureReceipt);
+        for a in lock(&self.0.attempts).iter() {
+            if !owed(a.audit) {
+                return Err(format!("run {}: its audit row was not recorded", a.run_id));
+            }
+            if !owed(a.sidecar) {
+                return Err(format!(
+                    "run {}: its session row was not recorded",
+                    a.run_id
+                ));
+            }
+            if !owed(a.handoff) {
+                return Err(format!("run {}: its handoff was not published", a.run_id));
+            }
+        }
+        Ok(())
+    }
+
+    /// Decide every claim: lifted only when everything the launch started
+    /// is over and recorded, otherwise kept as blocked with why. Call once,
+    /// after the last receipt and the broker's shutdown. Returns why the
+    /// claims were kept, if they were.
+    pub fn release_claims(&self) -> Option<String> {
+        if let Some(decided) = lock(&self.0.blocked).clone() {
+            return decided;
+        }
+        // Held for the whole decision: a forced exit either came first and
+        // the claims stay as they are, held by an owner about to be gone,
+        // which refuses; or it waits until they are decided.
+        let terminal = lock(&self.0.terminal);
+        if *terminal == Terminal::Forced {
+            return Some("hrafnar was forced to exit".into());
+        }
+        let unbindable: Vec<String> = lock(&self.0.unbindable).iter().cloned().collect();
+        // A panic lost what its attempts still owed: nothing they saw can
+        // stand in for a positive verdict, a clean teardown included.
+        let panicked = if self.0.panicked.load(std::sync::atomic::Ordering::SeqCst) {
+            Err("hrafnar failed internally (a panic) before it could confirm the run".to_owned())
+        } else {
+            Ok(())
+        };
+        let verdict = panicked
+            .and_then(|()| self.processes_over())
+            .and_then(|()| self.recorded())
+            .and_then(|()| match unbindable.as_slice() {
+                [] => Ok(()),
+                ids => Err(format!(
+                    "session {} could not be bound to its run, so it was not recorded",
+                    ids.join(", ")
+                )),
+            });
+        let claims = lock(&self.0.claims).clone();
+        let mut kept = verdict.clone().err();
+        for session in &claims {
+            let id = self.0.id.as_str();
+            let result = match &verdict {
+                Ok(()) => crate::claims::release(&self.0.data, session, id),
+                Err(why) => crate::claims::block(&self.0.data, session, id, why),
+            };
+            if let Err(e) = result {
+                eprintln!(
+                    "warning: session {}: could not update its claim ({e}); it stays refused",
+                    session.as_str()
+                );
+                kept.get_or_insert_with(|| format!("its claim could not be updated: {e}"));
+            }
+        }
+        *lock(&self.0.blocked) = Some(kept.clone());
+        drop(terminal);
+        kept
+    }
+
+    /// Why this launch's sessions may not be continued, once
+    /// `release_claims` decided; `None` when they may, or before.
+    pub fn blocked(&self) -> Option<String> {
+        lock(&self.0.blocked).clone().flatten()
     }
 
     pub fn id(&self) -> &LaunchId {
@@ -450,6 +717,7 @@ impl Launch {
             handoff: State::NotAttempted,
             payload: None,
             result: None,
+            verdict: None,
         });
         Ok(())
     }
@@ -509,7 +777,7 @@ impl Launch {
     pub fn begin(&self, run_id: Option<&RunId>, obligation: Obligation) {
         if let Some(run_id) = run_id {
             self.with_attempt(run_id.as_str(), |a| {
-                *slot(a, obligation) = State::InProgress
+                *slot(a, obligation) = State::InProgress;
             });
         }
     }
@@ -565,16 +833,98 @@ impl Launch {
         };
     }
 
-    /// Publish the seal. A launch that never served a broker had nothing to
-    /// settle; one whose broker never shut down cannot say.
+    /// Take the one right to publish the seal. False when it is taken.
+    fn take_terminal(&self, forced: bool) -> bool {
+        let mut terminal = lock(&self.0.terminal);
+        if *terminal != Terminal::Open {
+            return false;
+        }
+        *terminal = if forced {
+            Terminal::Forced
+        } else {
+            Terminal::Publishing
+        };
+        true
+    }
+
+    fn end_terminal(&self) {
+        let mut terminal = lock(&self.0.terminal);
+        if *terminal == Terminal::Publishing {
+            *terminal = Terminal::Done;
+        }
+        self.0.sealed.send_replace(true);
+    }
+
+    /// Publish the seal, once: the first caller decides it. A launch that
+    /// never served a broker had nothing relayed to settle; one whose broker
+    /// never shut down cannot say; and either way every keeper and nested run
+    /// it started must be confirmed over.
     pub fn seal(&self, exit_code: i32) {
-        let settled = match *lock(&self.0.settled) {
+        if !self.take_terminal(false) {
+            return;
+        }
+        let broker = match *lock(&self.0.settled) {
             Settlement::NoBroker => true,
             Settlement::Serving => false,
             Settlement::Shutdown(settled) => settled,
         };
+        self.publish_seal(exit_code, broker && self.processes_over().is_ok());
+        self.end_terminal();
+    }
+
+    /// A forced exit: seal as unsettled if nobody has begun to, and report
+    /// whether this call did. Never waits on a seal in progress.
+    pub fn seal_forced(&self, exit_code: i32) -> bool {
+        if !self.reserve_forced(exit_code) {
+            return false;
+        }
+        self.write_forced_seal(exit_code);
+        true
+    }
+
+    /// Take the seal for a forced exit, at once: from here nothing releases
+    /// a claim or publishes another seal. Never blocks: the terminal is held
+    /// while the main flow decides its claims, which does file I/O, and a
+    /// forced exit must not wait on a stuck filesystem. Held, or taken,
+    /// means the main flow owns the outcome.
+    pub fn reserve_forced(&self, exit_code: i32) -> bool {
+        let mut terminal = match self.0.terminal.try_lock() {
+            Ok(terminal) => terminal,
+            Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return false,
+        };
+        if *terminal != Terminal::Open {
+            return false;
+        }
+        *terminal = Terminal::Forced;
+        self.0
+            .forced_exit
+            .store(exit_code, std::sync::atomic::Ordering::SeqCst);
+        true
+    }
+
+    /// The exit status a forced exit reserved, which the command must exit
+    /// with rather than its own: its claims and seal say it was forced.
+    pub fn forced_exit(&self) -> Option<i32> {
+        (*lock(&self.0.terminal) == Terminal::Forced)
+            .then(|| self.0.forced_exit.load(std::sync::atomic::Ordering::SeqCst))
+    }
+
+    /// Write the unsettled seal a successful `reserve_forced` owes.
+    pub fn write_forced_seal(&self, exit_code: i32) {
+        self.publish_seal(exit_code, false);
+        self.end_terminal();
+    }
+
+    /// Wait until the seal has been published, or its publication failed.
+    pub async fn wait_sealed(&self) {
+        let mut sealed = self.0.sealed.subscribe();
+        let _ = sealed.wait_for(|s| *s).await;
+    }
+
+    fn publish_seal(&self, exit_code: i32, settled: bool) {
         let seal = Seal {
-            schema: SCHEMA,
+            schema: SEAL_SCHEMA,
             exit_code,
             settled,
             ended_epoch: crate::harness::now_epoch_secs(),
@@ -602,11 +952,14 @@ impl Launch {
     /// landed. Returns each attempt's run id and session for the caller's
     /// report.
     ///
-    /// An attempt whose handoff is owed is fenced before anything is
-    /// published (`crate::broker::fence`), and its reservation is leaked, so
-    /// its markers stay until the crash path reclaims them on positive
-    /// evidence. Nothing here releases a session for another turn.
+    /// An attempt whose handoff is owed gets one, and its reservation is
+    /// leaked, so its markers stay while this process lives. Nothing here
+    /// releases a session for another turn: its claim does not lift without
+    /// the attempt's verdict, which a panicked attempt never has.
     pub fn reconcile_panic(&self, why: &str, record: &Recorder<'_>) {
+        self.0
+            .panicked
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut attempts = std::mem::take(&mut *lock(&self.0.attempts));
         for attempt in &mut attempts {
             self.reconcile_one(attempt, why, record);
@@ -709,51 +1062,13 @@ impl Launch {
         if a.handoff != State::NotAttempted {
             return;
         }
-        // Owed. Fence every session the attempt touched, before anything
-        // wakes a waiter: release needs positive evidence, not this.
-        let mut sessions: Vec<String> = a
-            .reservation
-            .as_ref()
-            .map(|r| r.sessions())
-            .unwrap_or_default();
-        for s in a
-            .requested_session
-            .iter()
-            .chain(a.result.as_ref().and_then(|r| r.session_id.as_ref()))
-        {
-            if !sessions.contains(s) {
-                sessions.push(s.clone());
-            }
-        }
-        // Every session is tried, whatever an earlier one did.
-        let fenced = sessions.iter().fold(true, |all, s| {
-            let Ok(id) = crate::harness::SessionId::parse(s) else {
-                return all;
-            };
-            all & match crate::broker::fence::raise(
-                &self.0.data,
-                &id,
-                &run,
-                crate::broker::fence::Reason::Panic,
-            ) {
-                Ok(()) => true,
-                Err(e) => {
-                    eprintln!("warning: session {s}: could not fence it after a panic: {e}");
-                    false
-                }
-            }
-        });
-        // The markers stay: the reservation is never completed or dropped by
-        // this process.
+        // Owed. Whatever session the attempt may have advanced is claimed
+        // already (a resume before `go`, a fresh id before its row), and the
+        // attempt has no verdict, so `release_claims` keeps every claim:
+        // the receipt below authorizes nothing. The markers stay too: the
+        // reservation is never completed or dropped by this process.
         if let Some(reservation) = a.reservation.take() {
             std::mem::forget(reservation);
-        }
-        if !fenced {
-            // No gate, so no receipt either: waiters keep waiting on the
-            // markers, which outlive this process only as long as its keeper.
-            a.handoff = State::Failed;
-            self.disposition(&run, Obligation::Handoff, State::Failed);
-            return;
         }
         let (receipt, state) = match a.payload.take() {
             Some(payload) => (payload, State::Done),
@@ -820,6 +1135,73 @@ fn journal_row(row: &crate::sessions::SessionRow) -> crate::sessions::SessionRow
     row.assembled_prompt = String::new();
     row.response = None;
     row
+}
+
+/// Whether every launch relayed from one of `runs` is confirmed over: sealed
+/// with a certified subtree, or its owner gone and its journal, read cleanly,
+/// holding no attempt (an attempt is journaled before anything of it can
+/// spawn, so none means it ran nothing). A relayed command that admitted no
+/// launch at all ran nothing either. Anything unreadable is not over.
+pub fn children_settled(data: &DataDir, runs: &[RunId]) -> bool {
+    runs.iter().all(|run| {
+        let Some(dir) = children_dir(data, run.as_str()) else {
+            return false;
+        };
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+            Err(_) => return false,
+        };
+        entries.into_iter().all(|entry| {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Some(child) = entry
+                .file_name()
+                .to_str()
+                .and_then(|s| LaunchId::try_from(s.to_owned()).ok())
+            else {
+                return true;
+            };
+            match read_receipt(data, &child) {
+                // A candidate never committed, or one under another parent.
+                Ok(None) => true,
+                Ok(Some(r)) if r.parent_run.as_deref() != Some(run.as_str()) => true,
+                Ok(Some(r)) => match read_seal(data, &child) {
+                    Ok(Some(seal)) => seal.certifies(),
+                    Ok(None) => {
+                        r.owner.presence() == crate::process::Presence::Gone
+                            && journal_attempts(data, &child) == Some(0)
+                    }
+                    Err(_) => false,
+                },
+                Err(_) => false,
+            }
+        })
+    })
+}
+
+/// How many attempts a launch journaled, or `None` when its journal cannot
+/// be read cleanly.
+fn journal_attempts(data: &DataDir, id: &LaunchId) -> Option<usize> {
+    let mut attempts = 0;
+    for family in [LogFamily::Public, LogFamily::Private] {
+        let path = journal_path(data, family, id)?;
+        match crate::fsutil::read_jsonl(&path) {
+            Ok(bytes) => {
+                for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                    match serde_json::from_slice::<Event>(line) {
+                        Ok(Event::Attempt { .. }) => attempts += 1,
+                        Ok(_) => {}
+                        Err(_) => return None,
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return None,
+        }
+    }
+    Some(attempts)
 }
 
 // ---- The query ----------------------------------------------------------
@@ -1039,7 +1421,7 @@ fn view(data: &DataDir, receipt: Receipt, depth: usize) -> LaunchView {
     }
     // Every attempt must have its outcome: one whose line was never written
     // ended unseen, whatever the session log says.
-    let mut complete = end.as_ref().is_some_and(|e| e.settled)
+    let mut complete = end.as_ref().is_some_and(Seal::certifies)
         && unreadable.is_empty()
         && attempts.iter().all(|a| a.recorded);
     for attempt in &mut attempts {
