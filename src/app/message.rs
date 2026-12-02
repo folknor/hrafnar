@@ -258,7 +258,22 @@ pub(super) async fn run_message(
         let mut stop = lifecycle.subscribe();
         tokio::select! {
             steered = steer(session_id, &validated_id, launch, expected.root.as_path()) => steered?,
-            _ = stop.wait_for(|s| *s) => bail!("hrafnar was signalled to stop; nothing was sent"),
+            _ = stop.wait_for(|s| *s) => {
+                // A relayed message is stopped when the turn it was sent from
+                // ends. If that turn was interrupted by the very session this
+                // message steers, the two sessions steered each other at once
+                // and neither message lands. Resolving that would need a
+                // cross-process wait-for graph; saying so loudly is enough.
+                if crate::broker::relay_context().parent_run.is_some() {
+                    bail!(
+                        "NOT SENT: the turn this message was sent from ended before it \
+                         reached session {session_id}. If {session_id} was steering this \
+                         session at the same moment, the two interrupted each other and \
+                         neither message was delivered; send it again from one side only."
+                    );
+                }
+                bail!("hrafnar was signalled to stop; nothing was sent")
+            }
         }
         // Read only now: whatever ran before was recorded before its claim
         // was lifted, and nothing can advance the session while ours stands.

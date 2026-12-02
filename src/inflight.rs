@@ -573,20 +573,31 @@ pub fn live_marker(session_id: &str, data_root: Option<&Path>) -> Option<Live> {
 /// (`crate::claims`). Never held across a wait: the run a waiter waits for
 /// may need the same lock to record and release. Released by dropping it.
 pub struct LaunchLock {
-    /// Held only so the lock lives as long as this value: closing it releases
-    /// the `flock`.
+    /// Closing it releases the `flock`.
     _file: std::fs::File,
+    path: PathBuf,
+}
+
+impl Drop for LaunchLock {
+    /// Unlink the file while the lock is still held, then close it. Safe
+    /// because only a holder that verified the path names its inode ever
+    /// unlinks, and every acquirer re-verifies after locking: one that
+    /// locked this inode before the unlink sees it gone and retries.
+    fn drop(&mut self) {
+        // `_file` is closed after this body, so the unlink happens under the lock.
+        let _ = std::fs::remove_file(&self.path);
+    }
 }
 
 /// Take `session_id`'s launch lock (`SESSION.launch` beside its markers).
 /// Blocking, but only ever briefly, since every holder only reads and writes
 /// a few small files.
 ///
-/// The file is never removed. Unlinking a lock file races with taking it: a
-/// remover that found it free, and an acquirer that locked the old inode
-/// before the unlink, leave a later acquirer creating and locking a new
-/// inode, and both believe they hold the session. One stable inode per
-/// session is the price, a few bytes each.
+/// The holder unlinks the file on release, so none accumulate. That is only
+/// safe because an acquirer, after locking, checks that the path still names
+/// the inode it locked and retries if not: otherwise one that locked the old
+/// inode before the unlink and a later one that created a new inode would
+/// both believe they hold the session.
 pub fn lock_session(session_id: &str, data: &crate::data::DataDir) -> std::io::Result<LaunchLock> {
     open_session_lock(session_id, data, false)
         .map(|lock| lock.expect("a blocking flock returns held"))
@@ -613,27 +624,41 @@ fn open_session_lock(
     let dir = data
         .inflight()
         .ok_or_else(|| std::io::Error::other("no data directory"))?;
+    use std::os::unix::fs::MetadataExt;
     std::fs::create_dir_all(&dir)?;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(dir.join(format!("{session_id}.launch")))?;
+    let path = dir.join(format!("{session_id}.launch"));
     let operation = if nonblocking {
         libc::LOCK_EX | libc::LOCK_NB
     } else {
         libc::LOCK_EX
     };
-    // SAFETY: flock on a descriptor we own; released when the file is closed.
-    if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
-        let e = std::io::Error::last_os_error();
-        if nonblocking && e.kind() == std::io::ErrorKind::WouldBlock {
-            return Ok(None);
+    loop {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)?;
+        // SAFETY: flock on a descriptor we own; released when the file is closed.
+        if unsafe { libc::flock(file.as_raw_fd(), operation) } != 0 {
+            let e = std::io::Error::last_os_error();
+            if nonblocking && e.kind() == std::io::ErrorKind::WouldBlock {
+                return Ok(None);
+            }
+            return Err(e);
         }
-        return Err(e);
+        // A previous holder may have unlinked the inode we locked: then the
+        // path is gone or names a newer inode, and holding ours means nothing.
+        let held = file.metadata()?;
+        match std::fs::metadata(&path) {
+            Ok(now) if now.dev() == held.dev() && now.ino() == held.ino() => {
+                return Ok(Some(LaunchLock { _file: file, path }));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
     }
-    Ok(Some(LaunchLock { _file: file }))
 }
 
 /// Is `session_id`'s interrupt request still waiting for its run to consume it?
@@ -787,12 +812,40 @@ mod tests {
             .expect("the second proceeds once the first is done");
         waiter.join().expect("join");
         assert!(
-            data.inflight()
+            !data
+                .inflight()
                 .expect("dir")
                 .join(format!("{sid}.launch"))
                 .exists(),
-            "the lock file stays, so its inode never changes"
+            "the last holder collects the lock file"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn launch_lock_stays_exclusive_while_holders_unlink_it() {
+        let root = scratch_root();
+        let data = crate::data::DataDir::at(root.clone());
+        let sid = "lk2";
+        let inside = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workers: Vec<_> = (0..8)
+            .map(|_| {
+                let data = data.clone();
+                let inside = std::sync::Arc::clone(&inside);
+                std::thread::spawn(move || {
+                    for _ in 0..200 {
+                        let lock = lock_session(sid, &data).expect("lock");
+                        let n = inside.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        assert_eq!(n, 0, "two holders at once");
+                        inside.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        drop(lock);
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().expect("join");
+        }
         let _ = std::fs::remove_dir_all(&root);
     }
 

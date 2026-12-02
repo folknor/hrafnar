@@ -45,9 +45,9 @@ party:
   target, whatever is left of it on disk.
 
 The **launch lock** is `<session>.launch` beside the marker. It is held only
-for one short admission transaction, never across a wait, and never
-unlinked: removing a lock file races with taking it and can leave two
-holders on different inodes.
+for one short admission transaction, never across a wait. Its holder unlinks
+it on release, still holding it, and an acquirer that finds the path no
+longer names the inode it locked retries.
 
 ## Why the claim is raised first
 
@@ -163,4 +163,6 @@ resumed by that launch, so nothing can continue it.
   that of a session it touched cleanly.
 - Two sessions that steer each other from inside their turns at once both get
   interrupted, and both commands refuse or are stopped; nothing is left
-  refused by a command that ran no attempt.
+  refused by a command that ran no attempt. A relayed message stopped this
+  way says it was not sent and names mutual steering as the likely cause,
+  rather than resolving it.
