@@ -435,9 +435,21 @@ pub enum Command {
         #[arg(long, value_name = "LAUNCH_ID", conflicts_with_all = ["id", "all", "run"])]
         launch: Option<String>,
 
-        /// Print the session, run or launch as one JSON object instead of text
-        #[arg(long, conflicts_with = "all")]
+        /// Print the session, run, launch or usage report as one JSON object
+        /// instead of text
+        #[arg(long)]
         json: bool,
+
+        /// Report what recorded claude invocations spent: tokens and reported
+        /// cost per model, invocations and turns per profile. A message counts
+        /// toward the profile its session was started under
+        #[arg(long, conflicts_with_all = ["id", "run", "launch"])]
+        usage: bool,
+
+        /// With --usage, only invocations that completed within this window:
+        /// a number and a unit, d, h, m or s (7d, 12h)
+        #[arg(long, value_name = "DURATION", requires = "usage")]
+        since: Option<String>,
 
         /// List sessions across all projects, not just the current one
         #[arg(long, conflicts_with = "id")]
@@ -529,6 +541,8 @@ fn project_refusals() -> String {
             json: false,
             all: true,
             limit: 20,
+            usage: false,
+            since: None,
         },
         Command::Sessions {
             id: None,
@@ -537,6 +551,8 @@ fn project_refusals() -> String {
             json: false,
             all: false,
             limit: 20,
+            usage: false,
+            since: None,
         },
     ]
     .iter()

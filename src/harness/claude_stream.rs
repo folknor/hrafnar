@@ -77,6 +77,7 @@ pub(super) struct ClaudeMetrics {
     models: std::collections::BTreeSet<String>,
     cost_usd: Option<f64>,
     auth: AuthEvidence,
+    ledger: LedgerEvidence,
     pub(super) denials: Denials,
     /// `tool_use_id`s already counted, so a refusal reported twice (a later
     /// `result` repeating an earlier one's list) is counted once.
@@ -197,6 +198,61 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Claude's per-result usage deltas, and how much of the run they cover
+/// (`UsageLedger::complete`).
+#[derive(Default, Clone)]
+struct LedgerEvidence {
+    models: std::collections::BTreeMap<String, crate::harness::ModelUsage>,
+    /// Result events seen, and how many carried a delta.
+    results: u32,
+    deltas: u32,
+    /// The `result_index` the next result must carry.
+    next_index: u64,
+    /// A result's index was missing, out of sequence or repeated, or a result
+    /// could not be read as one.
+    gap: bool,
+    /// Indexes already counted, so a repeated result is counted once.
+    seen: std::collections::BTreeSet<u64>,
+    /// An event other than a result came after the last result: work whose
+    /// usage no result has stated.
+    after_result: bool,
+}
+
+/// One model's entry in `model_usage_since_last_result`. The core counters
+/// are required: an entry without them is unreadable, not zero.
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ModelDelta {
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_input_tokens: u64,
+    cache_creation_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_ephemeral5m_input_tokens: u64,
+    #[serde(default)]
+    cache_creation_ephemeral1h_input_tokens: u64,
+    #[serde(rename = "costUSD", default)]
+    cost_usd: Option<f64>,
+    /// `"unknown"` when claude had no price for the model.
+    #[serde(default)]
+    cost_basis: Option<String>,
+}
+
+impl ModelDelta {
+    fn usage(&self) -> crate::harness::ModelUsage {
+        crate::harness::ModelUsage {
+            input: self.input_tokens,
+            cache_read: self.cache_read_input_tokens,
+            cache_write: self.cache_creation_input_tokens,
+            cache_write_5m: self.cache_creation_ephemeral5m_input_tokens,
+            cache_write_1h: self.cache_creation_ephemeral1h_input_tokens,
+            output: self.output_tokens,
+            cost_usd: self.cost_usd.unwrap_or_default(),
+            cost_unknown: self.cost_usd.is_none() || self.cost_basis.as_deref() == Some("unknown"),
+        }
+    }
+}
+
 /// What the stream showed about a credential failure, for deciding whether the
 /// prompt may be resent. Observed on claude 2.1.330 for an expired, unrefreshable
 /// login: `system` hook and `init` events, then one main-agent `assistant`
@@ -263,6 +319,20 @@ struct ClaudeMetricEvent {
     #[serde(rename = "modelUsage")]
     model_usage: Option<serde_json::Map<String, serde_json::Value>>,
     total_cost_usd: Option<f64>,
+}
+
+/// The ledger's own reading of a claude `result`, decoded apart from every
+/// other field, so an unrelated field claude changes cannot drop a delta
+/// silently, and a delta it cannot read marks the ledger partial.
+#[derive(serde::Deserialize)]
+struct LedgerEvent {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    result_index: Option<u64>,
+    /// This process's usage since its previous result, per model.
+    #[serde(default)]
+    model_usage_since_last_result: Option<std::collections::BTreeMap<String, ModelDelta>>,
 }
 
 #[derive(Default, serde::Deserialize)]
@@ -360,6 +430,9 @@ impl ClaudeMetrics {
             self.record_activity(line);
         }
         self.record_denials(line);
+        if self.dialect == Dialect::Claude {
+            self.record_ledger(line);
+        }
         let Ok(event) = serde_json::from_slice::<ClaudeMetricEvent>(line) else {
             return;
         };
@@ -386,9 +459,77 @@ impl ClaudeMetrics {
             self.models
                 .extend(model_usage.into_iter().map(|(name, _)| name));
         }
-        if let Some(cost) = self.dialect.reported_cost(event.total_cost_usd) {
+        // claude's own total is the session's, restored spend included on a
+        // resume, so claude's cost comes from the ledger alone.
+        if self.dialect == Dialect::Maki
+            && let Some(cost) = self.dialect.reported_cost(event.total_cost_usd)
+        {
             self.cost_usd = Some(self.cost_usd.unwrap_or_default() + cost);
         }
+    }
+
+    fn record_ledger(&mut self, line: &[u8]) {
+        let ledger = &mut self.ledger;
+        let event = match serde_json::from_slice::<LedgerEvent>(line) {
+            Ok(event) => event,
+            Err(_) => {
+                // A result it cannot read hides a delta; anything else that
+                // is unreadable is the stream's to report (`skipped`).
+                if serde_json::from_slice::<serde_json::Value>(line)
+                    .is_ok_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("result"))
+                {
+                    ledger.results += 1;
+                    ledger.gap = true;
+                    ledger.after_result = false;
+                }
+                return;
+            }
+        };
+        if event.kind != "result" {
+            if ledger.results > 0 {
+                ledger.after_result = true;
+            }
+            return;
+        }
+        ledger.results += 1;
+        ledger.after_result = false;
+        if event.result_index != Some(ledger.next_index) {
+            ledger.gap = true;
+        }
+        // A repeated result is counted once: summing it twice would inflate a
+        // figure the report gives as a lower bound.
+        if let Some(index) = event.result_index
+            && !ledger.seen.insert(index)
+        {
+            ledger.gap = true;
+            return;
+        }
+        ledger.next_index = event.result_index.map_or(ledger.next_index, |i| i + 1);
+        let Some(delta) = &event.model_usage_since_last_result else {
+            return;
+        };
+        ledger.deltas += 1;
+        for (model, usage) in delta {
+            ledger
+                .models
+                .entry(model.clone())
+                .or_default()
+                .add(&usage.usage());
+        }
+    }
+
+    /// The invocation's ledger: `None` when no result carried a delta.
+    /// Interruption is the adapter's to add (`UsageLedger::complete`).
+    fn ledger(&self) -> Option<crate::harness::UsageLedger> {
+        let l = &self.ledger;
+        (l.deltas > 0).then(|| crate::harness::UsageLedger {
+            complete: l.deltas == l.results
+                && !l.gap
+                && !l.after_result
+                && self.auth.eof
+                && !self.auth.skipped,
+            models: l.models.clone(),
+        })
     }
 
     /// Count each refused call once, by `tool_use_id` where the stream gave
@@ -405,7 +546,14 @@ impl ClaudeMetrics {
     }
 
     pub(super) fn served(&self) -> Served {
-        Served::new(self.models.iter().cloned(), self.cost_usd)
+        let ledger = self.ledger();
+        let cost = match self.dialect {
+            Dialect::Claude => ledger.as_ref().map(crate::harness::UsageLedger::cost_usd),
+            Dialect::Maki => self.cost_usd,
+        };
+        let mut served = Served::new(self.models.iter().cloned(), cost);
+        served.ledger = ledger;
+        served
     }
 }
 

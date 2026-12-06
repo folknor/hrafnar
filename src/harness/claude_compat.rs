@@ -365,7 +365,7 @@ pub(super) async fn run_claude_compat(
         .lock()
         .map(|metrics| metrics.clone())
         .unwrap_or_default();
-    let served = metrics.served();
+    let mut served = metrics.served();
     let auth_failure = metrics.auth_failure();
     let turns = metrics.turns;
     let usage = metrics.usage;
@@ -477,6 +477,14 @@ pub(super) async fn run_claude_compat(
         None
     };
     let outcome = settle(outcome).auth(auth);
+    // A run that was stopped, signalled or ended badly may have spent more
+    // than its last result stated. Read from the termination evidence, not
+    // the outcome: an earlier answer wins the outcome over a later kill.
+    if (interrupt_requested || stopped_by_signal || !status.success() || outcome.interrupted())
+        && let Some(ledger) = served.ledger.as_mut()
+    {
+        ledger.complete = false;
+    }
     let text = if outcome.interrupted() && text.trim().is_empty() {
         outcome.placeholder(harness)
     } else {
@@ -546,6 +554,8 @@ fn summarize_output(dialect: Dialect, stdout: &str) -> ClaudeMetrics {
     for line in stdout.lines() {
         metrics.record_line(line.as_bytes());
     }
+    // The whole stream, read to its end.
+    metrics.eof();
     metrics
 }
 

@@ -131,6 +131,7 @@ impl RecordCtx {
             // An attempt refused before it did any work leaves no session
             // row (`record_as`), so a refused token sets no policy there.
             credential: result.credential.map(str::to_owned),
+            usage_ledger: result.served.ledger.clone(),
         }
     }
 

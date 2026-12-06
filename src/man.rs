@@ -72,6 +72,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/sessions.md"),
     },
     Topic {
+        name: "usage",
+        summary: "hrafnar sessions --usage: what claude runs spent, per profile and model",
+        path: "docs/usage.md",
+        content: include_str!("../docs/usage.md"),
+    },
+    Topic {
         name: "tree",
         summary: "nested runs: which run started which, and --json for a job's tree",
         path: "docs/tree.md",

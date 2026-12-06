@@ -45,8 +45,19 @@ output. Each entry says what to do if you relied on the old behaviour.
   transcript path. A run that never reported its totals shows
   `usage: unreported` and records `usage_unreported` instead of zeros.
 
+- **Claude spend, per invocation and per profile.** Every claude row
+  records a `usage_ledger`: what that invocation spent per model, cache
+  writes split into the 5-minute and 1-hour cache, and reported cost.
+  `hrafnar sessions --usage [--since 7d] [--all] [--json]` sums it per
+  profile and model, a message counting toward the profile its session was
+  started under. `hrafnar sessions ID` shows each invocation's spend.
+
 ### Changed
 
+- **A claude row's `cost_usd` is that invocation's own spend.** It was
+  claude's `total_cost_usd`, which on a message includes everything the
+  session spent before it. Older rows keep the old figure; `--usage` leaves
+  them out of its totals and counts them as without a ledger.
 - **A claude launch with `CLAUDE_CONFIG_DIR` set is refused**, whether the
   profile's `env` or `hrafnar`'s own environment sets it: a later
   `hrafnar message` could not find the session. Unset it.

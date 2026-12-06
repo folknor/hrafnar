@@ -14,6 +14,7 @@ mod brokered;
 mod history;
 mod launch;
 mod message;
+mod usage;
 
 use history::{run_incidents, run_launch_show, run_run_show, run_session_show, run_sessions};
 use launch::{Launch, RecordCtx, run_launch};
@@ -281,7 +282,16 @@ async fn dispatch(
             json,
             all,
             limit,
+            usage,
+            since,
         }) => {
+            if *usage {
+                usage::run_usage(*all, since.as_deref(), *json, selector)?;
+                return Ok(CommandExit::Success);
+            }
+            if *json && *all {
+                bail!("--json shows one session, run or launch, or the --usage report");
+            }
             match (id, run, shown) {
                 (_, _, Some(shown)) => run_launch_show(shown, *json)?,
                 (_, Some(run), None) => run_run_show(run, *json, selector)?,

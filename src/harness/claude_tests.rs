@@ -86,8 +86,11 @@ async fn claude_output_past_the_cap_keeps_its_final_result_and_middle_metrics() 
         metrics.served().model_label().as_deref(),
         Some("claude-opus-5-5,claude-sonnet-4")
     );
-    let cost = metrics.served().cost_usd.expect("cost");
-    assert!((cost - 0.31126).abs() < 1e-12);
+    assert_eq!(
+        metrics.served().cost_usd,
+        None,
+        "claude's cost comes from its usage deltas, which these results lack"
+    );
 }
 
 #[test]
@@ -254,22 +257,92 @@ fn claude_usage_and_served_are_read_from_the_result() {
     assert_eq!(usage.output, 149);
     assert_eq!(
         super::claude_served(CLAUDE_OK),
-        super::Served::new(["claude-opus-5-5".to_string()], Some(0.21126))
+        super::Served::new(["claude-opus-5-5".to_string()], None),
+        "total_cost_usd is the session's, not this invocation's"
     );
     assert_eq!(super::claude_usage("not json").0, 0);
 }
 
+/// A result carrying claude's per-result usage delta, as claude 2.1.337
+/// prints it (`scripts/claude_result_usage.sh`).
+fn delta_result(index: u64, model: &str, cost: f64, write_1h: u64) -> String {
+    format!(
+        r#"{{"type":"result","result_index":{index},"total_cost_usd":9.99,"modelUsage":{{"{model}":{{}}}},"model_usage_since_last_result":{{"{model}":{{"inputTokens":2,"outputTokens":4,"cacheReadInputTokens":10,"cacheCreationInputTokens":{write_1h},"cacheCreationEphemeral5mInputTokens":0,"cacheCreationEphemeral1hInputTokens":{write_1h},"costUSD":{cost}}}}}}}"#
+    )
+}
+
 #[test]
 fn claude_served_models_and_cost_sum_every_result() {
-    let second = r#"{"type":"result","modelUsage":{"claude-sonnet-4":{}},"total_cost_usd":0.05}"#;
-    let stdout = claude_stream(&[CLAUDE_OK, second]);
+    let first = delta_result(0, "claude-opus-5-5", 0.25, 100);
+    let second = delta_result(1, "claude-sonnet-4", 0.05, 7);
+    let stdout = claude_stream(&[CLAUDE_INIT, &first, &second]);
     let served = super::claude_served(&stdout);
     assert_eq!(
         served.model_label().as_deref(),
         Some("claude-opus-5-5,claude-sonnet-4")
     );
     let cost = served.cost_usd.expect("cost");
-    assert!((cost - 0.26126).abs() < 1e-12);
+    assert!(
+        (cost - 0.30).abs() < 1e-12,
+        "the deltas, never total_cost_usd: {cost}"
+    );
+    let ledger = served.ledger.expect("ledger");
+    assert!(ledger.complete);
+    let opus = &ledger.models["claude-opus-5-5"];
+    assert_eq!(
+        (
+            opus.input,
+            opus.cache_read,
+            opus.cache_write,
+            opus.cache_write_1h,
+            opus.output
+        ),
+        (2, 10, 100, 100, 4)
+    );
+    assert_eq!(ledger.models["claude-sonnet-4"].cache_write_1h, 7);
+}
+
+#[test]
+fn a_claude_ledger_with_a_gap_or_unstated_work_is_partial() {
+    let first = delta_result(0, "m", 0.1, 1);
+    let skipped = delta_result(2, "m", 0.1, 1);
+    let gap = super::claude_served(&claude_stream(&[&first, &skipped]));
+    assert!(!gap.ledger.expect("ledger").complete, "index 1 is missing");
+    let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#;
+    let after = super::claude_served(&claude_stream(&[&first, tool]));
+    assert!(
+        !after.ledger.expect("ledger").complete,
+        "work after the last result went unstated"
+    );
+    let without = super::claude_served(&claude_stream(&[&first, CLAUDE_OK]));
+    assert!(
+        !without.ledger.expect("ledger").complete,
+        "a result without its delta"
+    );
+    assert!(
+        super::claude_served(CLAUDE_OK).ledger.is_none(),
+        "no delta at all: no ledger"
+    );
+}
+
+#[test]
+fn a_repeated_or_unreadable_claude_delta_is_never_counted_twice_or_as_zero() {
+    let first = delta_result(0, "m", 0.1, 1);
+    let repeated = super::claude_served(&claude_stream(&[&first, &first]));
+    let ledger = repeated.ledger.expect("ledger");
+    assert!(!ledger.complete);
+    assert!(
+        (ledger.cost_usd() - 0.1).abs() < 1e-12,
+        "the repeat is counted once: {}",
+        ledger.cost_usd()
+    );
+    // A model entry without its token counters is unreadable, not zero.
+    let broken = r#"{"type":"result","result_index":1,"model_usage_since_last_result":{"m":{}}}"#;
+    let unread = super::claude_served(&claude_stream(&[&first, broken]));
+    assert!(!unread.ledger.expect("ledger").complete);
+    let unpriced = first.replace(r#""costUSD":0.1"#, r#""costUSD":0,"costBasis":"unknown""#);
+    let unpriced = super::claude_served(&claude_stream(&[&unpriced]));
+    assert!(unpriced.ledger.expect("ledger").models["m"].cost_unknown);
 }
 
 #[test]
@@ -551,9 +624,9 @@ fn maki_zero_cost_is_unknown_and_no_served_model_is_invented() {
     let priced = zero.replace(r#""total_cost_usd":0.0"#, r#""total_cost_usd":0.25"#);
     let metrics = super::summarize_output(Dialect::Maki, &priced);
     assert_eq!(metrics.served().cost_usd, Some(0.25));
-    // claude's zero is a real zero.
+    // claude's cost comes from its usage deltas alone, which this lacks.
     let metrics = super::summarize_output(Dialect::Claude, &zero);
-    assert_eq!(metrics.served().cost_usd, Some(0.0));
+    assert_eq!(metrics.served().cost_usd, None);
 }
 
 #[test]

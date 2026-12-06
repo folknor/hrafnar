@@ -103,6 +103,7 @@ output has:
   inside another session
 - one `nested:` line for each run the session's turns started
 - the run digest, when one was recorded
+- for a claude session, what each of its invocations spent, oldest first
 - the transcript, for codex and claude sessions
 - the response, or the error when there was no response
 
@@ -123,7 +124,8 @@ that the turn produced no conclusion, and the recorded response follows it.
 
 `--json` prints the session as one JSON object instead, `--run RUN_ID`
 shows one invocation, and `--launch LAUNCH_ID` one launch. All three, and how
-nested runs are linked, are in `hrafnar man tree`.
+nested runs are linked, are in `hrafnar man tree`. What claude sessions
+spent, and `hrafnar sessions --usage`, are in `hrafnar man usage`.
 
 ## Listing incidents
 
@@ -185,7 +187,14 @@ The fields of a row are:
   counts the tool calls claude's or maki's permission gate refused, and
   `denied` describes the first few
 - **`served_model`**, **`cost_usd`**, **`grok_trust`**, **`leftovers`**:
-  what the harness reported serving, and what the run left running
+  what the harness reported serving, and what the run left running. For
+  claude, `cost_usd` is the sum of `usage_ledger`, this invocation's own
+  spend
+- **`usage_ledger`**: claude only. What the invocation spent, per model:
+  `input` (uncached only), `cache_read`, `cache_write`, `cache_write_5m`,
+  `cache_write_1h`, `output` and `cost_usd`. `complete` is false when the
+  run was interrupted or some of its usage went unreported. The digest's
+  token usage is the main agent's; the ledger also counts subagents
 - **`credential`**: `token_command` on every row of a claude session created
   with a token from the global `claude_token_command`
 - **`hrafnar_version`**: the `hrafnar` version that wrote the row

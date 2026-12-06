@@ -1,0 +1,406 @@
+//! What claude invocations spent: `hrafnar sessions --usage`, and the
+//! per-invocation lines `hrafnar sessions ID` shows.
+//!
+//! The source is each row's `usage_ledger` (`harness::UsageLedger`), so the
+//! report covers recorded session invocations only: an attempt that left no
+//! session row (a refused login before any work, a failed automatic resume)
+//! is in the audit log, not here. Tokens and reported cost are per model, the
+//! model that incurred them; invocation and turn counts are per profile, since
+//! one invocation can spend on several models and the ledger does not say
+//! which of them served the main loop's turns.
+//!
+//! A message carries no profile of its own, so it is charged to the profile
+//! of the `run` row that opened its session: the question answered is what
+//! sessions started under a profile cost, continuations included. The opener
+//! is resolved over every row of the session before any time filter, so a
+//! message inside the window still finds an opener outside it.
+
+use std::collections::BTreeMap;
+
+use anyhow::{Result, bail};
+
+use crate::harness::{ModelUsage, UsageLedger};
+use crate::{config, project, sessions};
+
+/// Totals for one profile.
+#[derive(Default, serde::Serialize)]
+struct ProfileUsage {
+    invocations: u64,
+    turns: u64,
+    /// Invocations whose turn count was never reported.
+    turns_unreported: u64,
+    /// Invocations with no ledger: older rows, or no result stated its usage.
+    without_ledger: u64,
+    /// Invocations whose ledger is partial: later usage went unstated.
+    partial: u64,
+    models: BTreeMap<String, ModelTotals>,
+}
+
+#[derive(Default, serde::Serialize)]
+struct ModelTotals {
+    /// In claude's units: `input` is uncached input only.
+    #[serde(flatten)]
+    usage: ModelUsage,
+    /// Every input token, cache reads and writes included.
+    total_input: u64,
+    /// Cache writes claude put in neither TTL.
+    cache_write_unclassified: u64,
+    /// Invocations that spent on this model.
+    invocations: u64,
+    /// Some of them had a partial ledger: the totals are a lower bound.
+    partial: bool,
+}
+
+#[derive(Default, serde::Serialize)]
+struct Report {
+    /// `--since`, in seconds, when given.
+    since_secs: Option<u64>,
+    all_projects: bool,
+    profiles: BTreeMap<String, ProfileUsage>,
+    /// Rows with no completion time, left out because `--since` was given.
+    undated_excluded: u64,
+}
+
+/// `7d`, `12h`, `30m` or `45s`: a window back from now.
+pub(super) fn parse_since(text: &str) -> Result<std::time::Duration> {
+    let text = text.trim();
+    let parsed = [("d", 86_400), ("h", 3_600), ("m", 60), ("s", 1)]
+        .into_iter()
+        .find_map(|(unit, secs)| {
+            let n = text.strip_suffix(unit)?.parse::<u64>().ok()?;
+            Some(n.saturating_mul(secs))
+        });
+    let Some(secs) = parsed else {
+        bail!("--since {text}: give a number and a unit, d, h, m or s (7d, 12h)");
+    };
+    Ok(std::time::Duration::from_secs(secs))
+}
+
+/// The profile a session's spend is charged to.
+fn opener_label(session: &sessions::query::Session<'_>) -> String {
+    let runs: Vec<_> = session
+        .rows
+        .iter()
+        .filter(|r| r.kind == sessions::SessionKind::Run)
+        .collect();
+    match runs.as_slice() {
+        [] => "(no opener recorded)".to_owned(),
+        [run] => match &run.profile_origin {
+            Some(origin) => format!("{} ({})", origin.table, origin.layer),
+            None => "(opened without a profile)".to_owned(),
+        },
+        _ => "(ambiguous opener)".to_owned(),
+    }
+}
+
+fn build(
+    snapshot: &sessions::query::Snapshot,
+    in_scope: impl Fn(&str) -> bool,
+    cutoff: Option<u64>,
+) -> Report {
+    let mut report = Report::default();
+    for session in snapshot.sessions() {
+        let label = opener_label(&session);
+        for row in &session.rows {
+            if row.harness != crate::harness::Harness::Claude.as_str() || !in_scope(&row.project) {
+                continue;
+            }
+            if let Some(cutoff) = cutoff {
+                match row.epoch_secs {
+                    None => {
+                        report.undated_excluded += 1;
+                        continue;
+                    }
+                    Some(epoch) if epoch < cutoff => continue,
+                    Some(_) => {}
+                }
+            }
+            add_row(report.profiles.entry(label.clone()).or_default(), row);
+        }
+    }
+    report
+}
+
+fn add_row(profile: &mut ProfileUsage, row: &sessions::SessionRow) {
+    profile.invocations += 1;
+    match &row.digest {
+        Some(d) if !d.usage_unreported => profile.turns += u64::from(d.turns),
+        _ => profile.turns_unreported += 1,
+    }
+    let Some(ledger) = &row.usage_ledger else {
+        profile.without_ledger += 1;
+        return;
+    };
+    if !ledger.complete {
+        profile.partial += 1;
+    }
+    for (model, usage) in &ledger.models {
+        let totals = profile.models.entry(model.clone()).or_default();
+        totals.usage.add(usage);
+        totals.total_input = totals.usage.total_input();
+        totals.cache_write_unclassified = unclassified(&totals.usage);
+        totals.invocations += 1;
+        totals.partial |= !ledger.complete;
+    }
+}
+
+/// `hrafnar sessions --usage`.
+pub(super) fn run_usage(
+    all: bool,
+    since: Option<&str>,
+    json: bool,
+    selector: Option<&str>,
+) -> Result<()> {
+    let window = since.map(parse_since).transpose()?;
+    let root = if all {
+        None
+    } else {
+        let sel = project::select(selector)?;
+        Some(match config::project_root(&sel)? {
+            Some(root) => root.to_path_buf(),
+            None => sel.dir().to_path_buf(),
+        })
+    };
+    let cutoff = window.map(|w| crate::harness::now_epoch_secs().saturating_sub(w.as_secs()));
+    let snapshot = sessions::query::Snapshot::read();
+    let mut report = build(
+        &snapshot,
+        |p| {
+            root.as_ref()
+                .is_none_or(|root| project::same_project(p, root))
+        },
+        cutoff,
+    );
+    report.since_secs = window.map(|w| w.as_secs());
+    report.all_projects = all;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    print!("{}", render(&report, root.as_deref(), since));
+    Ok(())
+}
+
+fn render(report: &Report, root: Option<&std::path::Path>, since: Option<&str>) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let scope = match root {
+        Some(root) => format!("in {}", root.display()),
+        None => "across all projects".to_owned(),
+    };
+    let window = since.map(|s| format!(", last {s}")).unwrap_or_default();
+    let _ = writeln!(
+        out,
+        "claude usage of recorded session invocations {scope}{window}"
+    );
+    let _ = writeln!(
+        out,
+        "input counts cache reads and writes; cost is as claude reported it"
+    );
+    if report.profiles.is_empty() {
+        let _ = writeln!(out, "(none)");
+    }
+    for (label, p) in &report.profiles {
+        let _ = writeln!(out, "\n{label}");
+        let mut counts = format!("  {} invocations, {} turns", p.invocations, p.turns);
+        for (n, what) in [
+            (p.turns_unreported, "with turns unreported"),
+            (p.without_ledger, "without a usage ledger"),
+            (p.partial, "with a partial ledger"),
+        ] {
+            if n > 0 {
+                let _ = write!(counts, ", {n} {what}");
+            }
+        }
+        let _ = writeln!(out, "{counts}");
+        for (model, t) in &p.models {
+            let _ = writeln!(
+                out,
+                "  {model}{}: {}",
+                if t.partial { " (partial)" } else { "" },
+                usage_text(&t.usage)
+            );
+        }
+    }
+    if report.undated_excluded > 0 {
+        let _ = writeln!(
+            out,
+            "\n{} invocations with no completion time left out of the window",
+            report.undated_excluded
+        );
+    }
+    out
+}
+
+fn unclassified(u: &ModelUsage) -> u64 {
+    u.cache_write
+        .saturating_sub(u.cache_write_5m + u.cache_write_1h)
+}
+
+/// One model's usage on one line.
+fn usage_text(u: &ModelUsage) -> String {
+    let unclassified = unclassified(u);
+    let mut line = format!(
+        "input {} (cache read {}, cache write {}: 5m {}, 1h {}",
+        u.total_input(),
+        u.cache_read,
+        u.cache_write,
+        u.cache_write_5m,
+        u.cache_write_1h
+    );
+    if unclassified > 0 {
+        line.push_str(&format!(", unclassified {unclassified}"));
+    }
+    line.push_str(&format!(
+        "), output {}, reported cost ${:.4}{}",
+        u.output,
+        u.cost_usd,
+        if u.cost_unknown { " or more" } else { "" }
+    ));
+    line
+}
+
+/// The usage lines for each invocation of a session, oldest first: what
+/// `hrafnar sessions ID` shows beside the latest digest, so an opener's spend
+/// stays visible after a message.
+pub(super) fn invocation_lines(rows: &[&sessions::SessionRow]) -> Vec<String> {
+    rows.iter()
+        .map(|row| {
+            let head = format!("{} {}", row.timestamp, row.kind);
+            match &row.usage_ledger {
+                // Written before the ledger: its cost was claude's session
+                // total, which on a message includes earlier spend.
+                None => match row.cost_usd {
+                    Some(cost) => format!(
+                        "{head}: no usage ledger; recorded cost ${cost:.4}, which may \
+                         include the session's earlier spend"
+                    ),
+                    None => format!("{head}: no usage ledger"),
+                },
+                Some(ledger) => ledger_line(&head, ledger),
+            }
+        })
+        .collect()
+}
+
+fn ledger_line(head: &str, ledger: &UsageLedger) -> String {
+    let partial = if ledger.complete { "" } else { " (partial)" };
+    let models: Vec<String> = ledger
+        .models
+        .iter()
+        .map(|(model, usage)| format!("{model}: {}", usage_text(usage)))
+        .collect();
+    if models.is_empty() {
+        let none = if ledger.complete {
+            "nothing spent"
+        } else {
+            "no spend observed"
+        };
+        return format!("{head}{partial}: {none}");
+    }
+    format!("{head}{partial}: {}", models.join("; "))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn row(
+        session: &str,
+        kind: sessions::SessionKind,
+        epoch: Option<u64>,
+        profile: Option<&str>,
+        ledger: Option<UsageLedger>,
+    ) -> sessions::SessionRow {
+        let mut row = sessions::SessionRow::blank();
+        row.session_id = session.to_owned();
+        row.harness = "claude".to_owned();
+        row.project = "/p".to_owned();
+        row.kind = kind;
+        row.epoch_secs = epoch;
+        row.profile_origin = profile.map(|table| crate::harness::ProfileOrigin {
+            layer: "global".to_owned(),
+            table: table.to_owned(),
+        });
+        row.usage_ledger = ledger;
+        row
+    }
+
+    fn ledger(model: &str, cost: f64, complete: bool) -> UsageLedger {
+        UsageLedger {
+            complete,
+            models: BTreeMap::from([(
+                model.to_owned(),
+                ModelUsage {
+                    input: 1,
+                    cache_read: 2,
+                    cache_write: 10,
+                    cache_write_1h: 10,
+                    output: 3,
+                    cost_usd: cost,
+                    ..ModelUsage::default()
+                },
+            )]),
+        }
+    }
+
+    #[test]
+    fn a_message_is_charged_to_its_openers_profile_even_when_the_opener_is_out_of_window() {
+        let snapshot = sessions::query::Snapshot {
+            rows: vec![
+                row(
+                    "s",
+                    sessions::SessionKind::Run,
+                    Some(100),
+                    Some("[profiles.p.claude]"),
+                    Some(ledger("opus", 1.0, true)),
+                ),
+                row(
+                    "s",
+                    sessions::SessionKind::Resume,
+                    Some(1_000),
+                    None,
+                    Some(ledger("opus", 0.25, false)),
+                ),
+                row("t", sessions::SessionKind::Resume, None, None, None),
+            ],
+        };
+        let report = build(&snapshot, |_| true, Some(500));
+        let p = &report.profiles["[profiles.p.claude] (global)"];
+        assert_eq!(p.invocations, 1, "only the message is in the window");
+        assert_eq!(p.partial, 1);
+        let opus = &p.models["opus"];
+        assert!((opus.usage.cost_usd - 0.25).abs() < 1e-12);
+        assert!(opus.partial);
+        assert_eq!(report.undated_excluded, 1);
+        assert!(
+            !report.profiles.contains_key("(no opener recorded)"),
+            "the undated row was left out, not charged"
+        );
+    }
+
+    #[test]
+    fn without_a_window_every_invocation_counts_and_unknowns_are_named() {
+        let snapshot = sessions::query::Snapshot {
+            rows: vec![
+                row("a", sessions::SessionKind::Run, Some(1), Some("[x]"), None),
+                row("a", sessions::SessionKind::Run, Some(2), Some("[y]"), None),
+                row("b", sessions::SessionKind::Resume, None, None, None),
+            ],
+        };
+        let report = build(&snapshot, |_| true, None);
+        assert_eq!(report.profiles["(ambiguous opener)"].invocations, 2);
+        assert_eq!(report.profiles["(ambiguous opener)"].without_ledger, 2);
+        assert_eq!(report.profiles["(no opener recorded)"].invocations, 1);
+    }
+
+    #[test]
+    fn since_takes_a_number_and_a_unit() {
+        assert_eq!(parse_since("7d").expect("d").as_secs(), 7 * 86_400);
+        assert_eq!(parse_since("12h").expect("h").as_secs(), 12 * 3_600);
+        assert!(parse_since("7").is_err());
+        assert!(parse_since("d").is_err());
+        assert!(parse_since("1w").is_err());
+        assert!(parse_since("7é").is_err(), "no panic on a multibyte unit");
+    }
+}

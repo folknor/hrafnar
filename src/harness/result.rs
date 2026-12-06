@@ -376,7 +376,69 @@ pub struct Served {
     /// on another model would add a second). A set, so order and duplicates
     /// are settled by construction; joined only when recorded (`model_label`).
     models: std::collections::BTreeSet<String>,
+    /// For claude, the ledger's reported cost (`UsageLedger::cost_usd`),
+    /// never `total_cost_usd`: a resumed claude restores the session's
+    /// earlier spend into that, so it is not this invocation's.
     pub cost_usd: Option<f64>,
+    /// Claude only: what this invocation spent, per model.
+    pub ledger: Option<UsageLedger>,
+}
+
+/// What one claude invocation spent, per model that incurred it, summed from
+/// each `result` event's `model_usage_since_last_result`: claude's count of
+/// this process's usage since its previous result, subagents and auxiliary
+/// calls included, restored `--resume` spend excluded. Distinct in scope from
+/// the digest's usage, which is the main loop's (`result.usage`).
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct UsageLedger {
+    /// Every result carried its delta, their `result_index`es ran from 0
+    /// without a gap, the whole stream was read and readable, nothing ran
+    /// after the last result, and the run was not interrupted. Otherwise the
+    /// models below are what was observed, and later usage went unstated.
+    pub complete: bool,
+    pub models: std::collections::BTreeMap<String, ModelUsage>,
+}
+
+/// One model's part of a `UsageLedger`, in claude's units: `input` is the
+/// uncached input only. Cache writes split by TTL where claude classified
+/// them; `cache_write` minus both is unclassified.
+#[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct ModelUsage {
+    pub input: u64,
+    pub cache_read: u64,
+    pub cache_write: u64,
+    pub cache_write_5m: u64,
+    pub cache_write_1h: u64,
+    pub output: u64,
+    pub cost_usd: f64,
+    /// A contribution carried no `costUSD`: `cost_usd` is a lower bound.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cost_unknown: bool,
+}
+
+impl ModelUsage {
+    /// Input of every kind: uncached, cache reads and cache writes.
+    pub fn total_input(&self) -> u64 {
+        self.input + self.cache_read + self.cache_write
+    }
+
+    pub fn add(&mut self, other: &ModelUsage) {
+        self.input += other.input;
+        self.cache_read += other.cache_read;
+        self.cache_write += other.cache_write;
+        self.cache_write_5m += other.cache_write_5m;
+        self.cache_write_1h += other.cache_write_1h;
+        self.output += other.output;
+        self.cost_usd += other.cost_usd;
+        self.cost_unknown |= other.cost_unknown;
+    }
+}
+
+impl UsageLedger {
+    /// The reported cost of the whole invocation.
+    pub fn cost_usd(&self) -> f64 {
+        self.models.values().map(|m| m.cost_usd).sum()
+    }
 }
 
 impl Served {
@@ -384,6 +446,7 @@ impl Served {
         Self {
             models: models.into_iter().collect(),
             cost_usd,
+            ledger: None,
         }
     }
 
@@ -397,6 +460,14 @@ impl Served {
                 .map(|m| m.replace(secret, with))
                 .collect(),
             cost_usd: self.cost_usd,
+            ledger: self.ledger.map(|ledger| UsageLedger {
+                complete: ledger.complete,
+                models: ledger
+                    .models
+                    .into_iter()
+                    .map(|(m, usage)| (m.replace(secret, with), usage))
+                    .collect(),
+            }),
         }
     }
 
@@ -417,6 +488,16 @@ impl Served {
         self.models.extend(other.models);
         self.cost_usd = match (self.cost_usd, other.cost_usd) {
             (Some(a), Some(b)) => Some(a + b),
+            (a, b) => a.or(b),
+        };
+        self.ledger = match (self.ledger.take(), other.ledger) {
+            (Some(mut a), Some(b)) => {
+                a.complete &= b.complete;
+                for (model, usage) in b.models {
+                    a.models.entry(model).or_default().add(&usage);
+                }
+                Some(a)
+            }
             (a, b) => a.or(b),
         };
     }

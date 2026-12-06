@@ -188,13 +188,17 @@ pub struct SessionRow {
     /// older rows.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<String>,
-    /// `token_command` when this attempt authenticated claude with the global
-    /// `claude_token_command` (the fact, never the token). On a session's
-    /// `run` row it is also the session's launch policy: messages and resumes
-    /// of that session fetch the token up front. Absent on older rows, which
-    /// therefore carry no such policy.
+    /// `token_command` on every row of a claude session created with a token
+    /// from the global `claude_token_command` (the fact, never the token):
+    /// the session's credential source, which a message to it continues on
+    /// (`harness::claude_token::CREDENTIAL_TOKEN_COMMAND`). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// Claude: what this invocation spent, per model (`harness::UsageLedger`).
+    /// Absent for other harnesses, on older rows, and when no result stated
+    /// its usage. `cost_usd` is its sum when present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage_ledger: Option<crate::harness::UsageLedger>,
 }
 
 /// Historical call sites use this name; there is only one wire representation.
@@ -237,6 +241,7 @@ impl SessionRow {
             parent_run: None,
             launch: None,
             credential: None,
+            usage_ledger: None,
         }
     }
 }

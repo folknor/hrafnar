@@ -135,6 +135,34 @@ each is spread over `app::launch`, the session log and the adapter:
   session keeps its recorded source. Nothing proves claude will accept the
   token: a rejection after the interrupt is reported, never replayed.
 
+### Usage and cost
+
+Each `result` event of a `claude -p` stream carries three overlapping
+accounts; `scripts/claude_result_usage.sh` prints a live one. `usage` is the
+main loop's, `modelUsage` and `total_cost_usd` are the process's, and a
+resumed claude restores the session's earlier spend into them, so a
+message's row would carry its whole session's cost.
+`model_usage_since_last_result` is claude's own count of this process's
+usage since its previous result
+(or since start), per model, subagents and auxiliary calls included,
+restored spend excluded; `result_index` numbers the results. Claude 2.1.337
+defines it in its embedded schema, marked internal.
+
+`ClaudeMetrics` builds the row's `usage_ledger` from those deltas alone and
+takes claude's `cost_usd` from it; the digest keeps `usage`, labelled as the
+main loop's. The ledger is complete only when every result carried a
+readable delta, the indexes ran from 0 without a gap or repeat (a repeat is
+counted once), the stream was read whole with nothing after the last result,
+and the process was neither interrupted, stopped, signalled nor exited
+non-zero, judged from the termination evidence rather than the outcome (an
+earlier answer wins the outcome over a later kill): a killed turn's
+completed calls are never stated. The ledger is decoded apart from every
+other field, and a model entry without its token counters is unreadable,
+not zero. `costBasis: "unknown"` marks a model's cost unknown. Cache writes
+come as a total and a 5m/1h split, which can fall short of the total when
+claude did not classify a write. maki has no delta field; its cost is
+`total_cost_usd`, per process.
+
 The token is redacted by name in incident bundles like any `*TOKEN*`
 variable. The keeper redacts it from every process record it emits, using
 the child's own secret-named environment values, so its orphan log is

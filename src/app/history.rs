@@ -135,6 +135,16 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
                         .collect(),
                 })
                 .collect(),
+            spend: records
+                .iter()
+                .map(|row| SpendView {
+                    timestamp: &row.timestamp,
+                    kind: row.kind.to_string(),
+                    run_id: row.run_id.as_deref(),
+                    cost_usd: row.cost_usd,
+                    usage_ledger: row.usage_ledger.as_ref(),
+                })
+                .collect(),
         };
         println!("{}", serde_json::to_string_pretty(&view)?);
         return Ok(());
@@ -180,6 +190,12 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
 
     if let Some(ref d) = latest.digest {
         harness::print_digest_summary(d);
+    }
+    if latest.harness == harness::Harness::Claude.as_str() {
+        println!("spend per invocation:");
+        for line in super::usage::invocation_lines(records) {
+            println!("  {line}");
+        }
     }
 
     artifacts.print();
@@ -382,6 +398,17 @@ struct SessionView<'a> {
     response: Option<&'a str>,
     error: Option<&'a str>,
     invocations: Vec<InvocationView<'a>>,
+    /// What each recorded invocation of the session spent, oldest first.
+    spend: Vec<SpendView<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct SpendView<'a> {
+    timestamp: &'a str,
+    kind: String,
+    run_id: Option<&'a str>,
+    cost_usd: Option<f64>,
+    usage_ledger: Option<&'a harness::UsageLedger>,
 }
 
 /// `hrafnar sessions` - aggregate sidecar records by session_id and print
