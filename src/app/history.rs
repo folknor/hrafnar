@@ -16,18 +16,16 @@ pub(super) fn run_incidents(limit: usize) -> Result<()> {
             .as_deref()
             .map(|path| format!(" {}", path.display()))
             .unwrap_or_default();
-        eprintln!(
+        errln!(
             "warning: could not read incident data{path}: {}",
             failure.message
         );
     }
     if listing.incidents.is_empty() {
         if listing.failures.is_empty() {
-            eprintln!(
-                "no incident bundles recorded (none of your codex runs have looked suspicious)"
-            );
+            errln!("no incident bundles recorded (none of your codex runs have looked suspicious)");
         } else {
-            eprintln!("no readable incident bundles found");
+            errln!("no readable incident bundles found");
         }
         return Ok(());
     }
@@ -49,11 +47,12 @@ pub(super) fn run_incidents(limit: usize) -> Result<()> {
             .map(|v| format!("  [{v}]"))
             .unwrap_or_default();
         let sid = m.session_id.as_deref().unwrap_or("no-session");
-        println!(
+        outln!(
             "{}  {} {sid}  exit={exit}{sig}  {verdict}{ver}",
-            m.timestamp, m.harness
+            m.timestamp,
+            m.harness
         );
-        println!("       {}", inc.dir.display());
+        outln!("       {}", inc.dir.display());
     }
     Ok(())
 }
@@ -146,7 +145,7 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
                 })
                 .collect(),
         };
-        println!("{}", serde_json::to_string_pretty(&view)?);
+        outln!("{}", serde_json::to_string_pretty(&view)?);
         return Ok(());
     }
 
@@ -158,33 +157,33 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
         None => "at an unknown time".to_string(),
     };
 
-    println!("session: {session_id}");
-    println!(
+    outln!("session: {session_id}");
+    outln!(
         "harness: {} / archetype: {} ({}) / {} touch(es), last {last}",
         latest.harness,
         latest.archetype,
         latest.kind,
         records.len()
     );
-    println!("project: {}", latest.project);
+    outln!("project: {}", latest.project);
     if let Some(ref model) = latest.model {
-        println!("model: {model}");
+        outln!("model: {model}");
     }
     if let Some(ref effort) = latest.effort {
-        println!("effort: {effort}");
+        outln!("effort: {effort}");
     }
     if let Some(ref sandbox) = latest.sandbox {
-        println!("sandbox: {sandbox}");
+        outln!("sandbox: {sandbox}");
     }
     for root in &latest.writable_roots {
-        println!("writable root: {root}");
+        outln!("writable root: {root}");
     }
     if let Some(parent) = &parent {
-        println!("parent: {}", parent.line());
+        outln!("parent: {}", parent.line());
     }
     for node in &invocations {
         for child in index.children(&node.run_id) {
-            println!("nested: {}", ChildView::of(child).line());
+            outln!("nested: {}", ChildView::of(child).line());
         }
     }
 
@@ -192,25 +191,25 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
         harness::print_digest_summary(d);
     }
     if latest.harness == harness::Harness::Claude.as_str() {
-        println!("spend per invocation:");
+        outln!("spend per invocation:");
         for line in super::usage::invocation_lines(records) {
-            println!("  {line}");
+            outln!("  {line}");
         }
     }
 
     artifacts.print();
     let recovered = artifacts.final_answer();
-    println!("--- response ---");
+    outln!("--- response ---");
     match (recovered, &latest.response, &latest.error) {
         (Some(fa), sidecar, _) => {
             if sidecar.as_deref() != Some(fa) {
-                println!("(recovered final answer from transcript)");
+                outln!("(recovered final answer from transcript)");
             }
-            println!("{fa}");
+            outln!("{fa}");
         }
-        (None, Some(r), _) => println!("{r}"),
-        (None, None, Some(e)) => println!("(no response) error: {e}"),
-        (None, None, None) => println!("(no response recorded)"),
+        (None, Some(r), _) => outln!("{r}"),
+        (None, None, Some(e)) => outln!("(no response) error: {e}"),
+        (None, None, None) => outln!("(no response recorded)"),
     }
     Ok(())
 }
@@ -249,11 +248,11 @@ pub(super) fn run_run_show(run_id: &str, json: bool, selector: Option<&str>) -> 
             parent,
             children,
         };
-        println!("{}", serde_json::to_string_pretty(&view)?);
+        outln!("{}", serde_json::to_string_pretty(&view)?);
         return Ok(());
     }
-    println!("run: {run_id}");
-    println!(
+    outln!("run: {run_id}");
+    outln!(
         "harness: {} / {} / recorded in the {}",
         node.harness,
         node.kind.as_deref().unwrap_or("unknown kind"),
@@ -263,24 +262,24 @@ pub(super) fn run_run_show(run_id: &str, json: bool, selector: Option<&str>) -> 
         }
     );
     match &node.session {
-        Some(session) => println!("session: {session}"),
-        None => println!("session: (none)"),
+        Some(session) => outln!("session: {session}"),
+        None => outln!("session: (none)"),
     }
-    println!("project: {}", node.project);
+    outln!("project: {}", node.project);
     if let Some(parent) = &parent {
-        println!("parent: {}", parent.line());
+        outln!("parent: {}", parent.line());
     }
     for child in &children {
-        println!("nested: {}", child.line());
+        outln!("nested: {}", child.line());
     }
     if let Some(d) = &node.digest {
         harness::print_digest_summary(d);
     }
-    println!("--- response ---");
+    outln!("--- response ---");
     match (&node.response, &node.error) {
-        (Some(r), _) => println!("{r}"),
-        (None, Some(e)) => println!("(no response) error: {e}"),
-        (None, None) => println!("(no response recorded)"),
+        (Some(r), _) => outln!("{r}"),
+        (None, Some(e)) => outln!("(no response) error: {e}"),
+        (None, None) => outln!("(no response recorded)"),
     }
     Ok(())
 }
@@ -292,7 +291,7 @@ pub(super) fn run_launch_show(launch: &str, json: bool) -> Result<()> {
     let id = crate::launches::LaunchId::try_from(launch.to_owned())?;
     let view = crate::launches::tree(crate::data::DataDir::process(), &id)?;
     if json {
-        println!("{}", serde_json::to_string_pretty(&view)?);
+        outln!("{}", serde_json::to_string_pretty(&view)?);
     } else {
         crate::launches::print(&view);
     }
@@ -477,7 +476,7 @@ pub(super) fn run_sessions(
                     .iter()
                     .any(|m| m.session_id == id && in_filter(&m.project))
                 {
-                    println!(
+                    outln!(
                         "[ambiguous] session: {id} / multiple live-run observations; retry shortly"
                     );
                 }
@@ -493,20 +492,20 @@ pub(super) fn run_sessions(
         for m in &live {
             let since = sessions::format_age(now.saturating_sub(m.started_epoch));
             if m.cleanup_pending() {
-                println!(
+                outln!(
                     "[cleanup pending] {} / its hrafnar is gone; processes still being torn down",
                     m.harness
                 );
             } else if m.phase == crate::inflight::Phase::HandoffPending {
-                println!("[recording] {} / waiting for the run handoff", m.harness);
+                outln!("[recording] {} / waiting for the run handoff", m.harness);
             } else {
-                println!("[in flight] {} / turn in flight since {since}", m.harness);
+                outln!("[in flight] {} / turn in flight since {since}", m.harness);
             }
-            println!("       session: {}", m.session_id);
+            outln!("       session: {}", m.session_id);
             if all {
-                println!("       project: {}", m.project);
+                outln!("       project: {}", m.project);
             }
-            println!();
+            outln!();
         }
     }
 
@@ -521,14 +520,19 @@ pub(super) fn run_sessions(
         if project_filter.is_some() && !project.as_deref().is_some_and(in_filter) {
             continue;
         }
-        println!("[queued] message waiting to launch");
-        println!("       session: {sid}");
+        outln!("[queued] message waiting to launch");
+        outln!("       session: {sid}");
         if all && let Some(p) = project {
-            println!("       project: {p}");
+            outln!("       project: {p}");
         }
-        println!();
+        outln!();
     }
 
+    // The reader is gone: the project filter below can canonicalize the path
+    // of every recorded row, slow on a dead mount, for output nobody reads.
+    if !crate::out::stdout_open() {
+        return Ok(());
+    }
     let mut snapshot = snapshot;
     // Labels resolve over every row (one can come from another project), but
     // the project and the selection must hold on the same invocation, as in
@@ -553,12 +557,12 @@ pub(super) fn run_sessions(
 
     if snapshot.rows.is_empty() {
         if selecting {
-            eprintln!("no recorded session has an invocation matching the selection");
+            errln!("no recorded session has an invocation matching the selection");
         } else if live.is_empty() {
             if project_filter.is_some() {
-                eprintln!("no sessions recorded for this project (try --all)");
+                errln!("no sessions recorded for this project (try --all)");
             } else {
-                eprintln!("no sessions recorded");
+                errln!("no sessions recorded");
             }
         }
         return Ok(());
@@ -587,17 +591,20 @@ pub(super) fn run_sessions(
     for row in &rows {
         let age = sessions::Age::at_epoch(row.latest_secs, now);
         let touches_label = if row.touches == 1 { "touch" } else { "touches" };
-        println!(
+        outln!(
             "[{age}] {} / {} ({}) / {} {touches_label}",
-            row.opener.harness, row.opener.archetype, row.opener.kind, row.touches
+            row.opener.harness,
+            row.opener.archetype,
+            row.opener.kind,
+            row.touches
         );
-        println!("       session: {}", row.latest.session_id);
+        outln!("       session: {}", row.latest.session_id);
         let opened = first_line_truncated(&row.opener.operator_prompt, 80);
-        println!("       opened:  {opened}");
+        outln!("       opened:  {opened}");
         if all {
-            println!("       project: {}", row.opener.project);
+            outln!("       project: {}", row.opener.project);
         }
-        println!();
+        outln!();
     }
 
     Ok(())

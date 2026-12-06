@@ -674,7 +674,7 @@ impl Launch {
                 Err(why) => crate::claims::block(&self.0.data, session, id, why),
             };
             if let Err(e) = result {
-                eprintln!(
+                errln!(
                     "warning: session {}: could not update its claim ({e}); it stays refused",
                     session.as_str()
                 );
@@ -738,7 +738,7 @@ impl Launch {
     /// query shows the gap as the absence of that line.
     fn note(&self, event: &Event) {
         if let Err(e) = self.append(event) {
-            eprintln!(
+            errln!(
                 "warning: launch {}: could not record to its journal: {e}",
                 self.0.id
             );
@@ -846,7 +846,7 @@ impl Launch {
         }) {
             Ok(()) => State::Done,
             Err(e) => {
-                eprintln!(
+                errln!(
                     "warning: launch {}: could not record an outcome: {e}",
                     self.0.id
                 );
@@ -1019,11 +1019,9 @@ impl Launch {
                 publish_new(&dir.join(format!("{}.end", self.0.id.as_str())), &bytes)
             });
         if let Err(e) = result {
-            // Fallible on purpose: this runs from a drop during a panic, where
-            // a second panic on a closed stderr would abort.
-            use std::io::Write;
-            let _ = writeln!(
-                std::io::stderr(),
+            // `errln!` never panics, which matters here: this runs from a
+            // drop during a panic, where a second panic would abort.
+            errln!(
                 "warning: launch {}: could not record its end ({e}); it will read as still open",
                 self.0.id
             );
@@ -1129,7 +1127,7 @@ impl Launch {
                             && p.sidecar_written == found.sidecar_written
                     });
                     if !matches {
-                        eprintln!(
+                        errln!(
                             "warning: run {run}: a handoff was published that this launch did not compute"
                         );
                     }
@@ -1138,7 +1136,7 @@ impl Launch {
                 }
                 Ok(None) => a.handoff = State::NotAttempted,
                 Err(e) => {
-                    eprintln!("warning: run {run}: could not read its handoff: {e}");
+                    errln!("warning: run {run}: could not read its handoff: {e}");
                     a.handoff = State::Unknown;
                     self.disposition(&run, Obligation::Handoff, State::Unknown);
                 }
@@ -1171,7 +1169,7 @@ impl Launch {
         let state = match handoff::publish(&self.0.data, &receipt) {
             Ok(()) => state,
             Err(e) => {
-                eprintln!("warning: run {run}: could not publish its handoff: {e}");
+                errln!("warning: run {run}: could not publish its handoff: {e}");
                 State::Failed
             }
         };
@@ -1601,21 +1599,21 @@ fn print_at(view: &LaunchView, depth: usize) {
         Verb::Run => "run",
         Verb::Message => "message",
     };
-    println!("{pad}launch: {} ({verb}, {state})", view.launch);
+    outln!("{pad}launch: {} ({verb}, {state})", view.launch);
     if let Some(end) = &view.end {
-        println!("{pad}  exit: {}", end.exit_code);
+        outln!("{pad}  exit: {}", end.exit_code);
     }
     if let Some(project) = &view.project {
-        println!("{pad}  project: {project}");
+        outln!("{pad}  project: {project}");
     }
     if let Some(parent) = &view.parent_run {
-        println!("{pad}  parent run: {parent}");
+        outln!("{pad}  parent run: {parent}");
     }
     for (key, value) in &view.tags.labels {
-        println!("{pad}  label: {key}={value}");
+        outln!("{pad}  label: {key}={value}");
     }
     if let Some(session) = &view.tags.claude_code_session {
-        println!("{pad}  claude code session: {session}");
+        outln!("{pad}  claude code session: {session}");
     }
     for i in &view.interrupted {
         let effect = match i.effective {
@@ -1623,50 +1621,54 @@ fn print_at(view: &LaunchView, depth: usize) {
             Some(false) => "had already finished",
             None => "outcome not recorded",
         };
-        println!(
+        outln!(
             "{pad}  interrupted run {} of session {} ({effect})",
-            i.run_id, i.session
+            i.run_id,
+            i.session
         );
     }
     for a in &view.attempts {
         let session = a.session.as_deref().unwrap_or("(none)");
         let harness = a.harness.as_deref().unwrap_or("?");
         let kind = a.kind.as_deref().unwrap_or(&a.start);
-        println!(
+        outln!(
             "{pad}  run: {} {harness} {kind} session {session}",
             a.run_id
         );
         if a.panicked {
-            println!("{pad}    the launch panicked before this attempt ended");
+            outln!("{pad}    the launch panicked before this attempt ended");
         } else if !a.recorded {
-            println!("{pad}    no outcome recorded");
+            outln!("{pad}    no outcome recorded");
         }
         if let Some(model) = &a.model {
-            println!("{pad}    model: {model}");
+            outln!("{pad}    model: {model}");
         }
         if let Some(served) = &a.served_model {
-            println!("{pad}    served model: {served}");
+            outln!("{pad}    served model: {served}");
         }
         if let Some(d) = &a.digest {
-            println!(
+            outln!(
                 "{pad}    usage: input={} cached={} output={} reasoning={}",
-                d.input_tokens, d.cached_input_tokens, d.output_tokens, d.reasoning_output_tokens
+                d.input_tokens,
+                d.cached_input_tokens,
+                d.output_tokens,
+                d.reasoning_output_tokens
             );
         }
         if let Some(e) = &a.error {
-            println!("{pad}    error: {e}");
+            outln!("{pad}    error: {e}");
         }
         if let Some(t) = &a.transcript
             && let Some(path) = &t.path
         {
-            println!("{pad}    transcript (whole session): {path}");
+            outln!("{pad}    transcript (whole session): {path}");
         }
         for child in &a.children {
             print_at(child, depth + 2);
         }
     }
     for u in &view.unreadable {
-        println!("{pad}  unreadable: {u}");
+        outln!("{pad}  unreadable: {u}");
     }
 }
 

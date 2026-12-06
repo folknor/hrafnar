@@ -31,7 +31,7 @@ pub(super) fn push_root(
         .components()
         .any(|c| c == std::path::Component::ParentDir)
     {
-        eprintln!(
+        errln!(
             "warning: ignoring writable root containing '..': {}",
             path.display()
         );
@@ -45,7 +45,7 @@ pub(super) fn push_root(
     // `~/.ssh`, and `hrafnar`'s own logs. A grant that contains the workspace is
     // never the narrow thing this module promises.
     if cwd.starts_with(path) {
-        eprintln!(
+        errln!(
             "warning: ignoring writable root that contains the workspace: {}",
             path.display()
         );
@@ -65,7 +65,7 @@ pub(super) fn push_root(
     // Refuse it here; explicit raw Codex config remains adapter-owned and its
     // renderer can carry escaped controls without changing this grant policy.
     if text.contains(|c: char| c.is_control()) {
-        eprintln!("warning: ignoring writable root containing a control character");
+        errln!("warning: ignoring writable root containing a control character");
         return;
     }
     // A symlink target routinely carries a trailing slash while the env var

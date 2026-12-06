@@ -24,7 +24,7 @@ pub fn derive_with(cwd: &Path, host: &impl Host, profile_roots: &[String]) -> Ve
         };
         let path = PathBuf::from(&expanded);
         if !path.is_absolute() {
-            eprintln!("warning: ignoring relative writable_roots entry: {root}");
+            errln!("warning: ignoring relative writable_roots entry: {root}");
             continue;
         }
         push_root(&mut out, cwd, host, &path, "profile writable_roots");
@@ -48,7 +48,7 @@ fn expand(raw: &str, host: &impl Host) -> Option<String> {
     match crate::project::expand_path(raw, &|key| host.var(key)) {
         Ok(expanded) => Some(expanded),
         Err(error) => {
-            eprintln!("warning: ignoring writable_roots entry {raw}: {error}");
+            errln!("warning: ignoring writable_roots entry {raw}: {error}");
             None
         }
     }

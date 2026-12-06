@@ -35,7 +35,7 @@ pub(super) fn start(data: &crate::data::DataDir, lifecycle: &Lifecycle) -> Optio
     match broker::Broker::start(&dir, lifecycle, exec) {
         Ok(broker) => Some(broker),
         Err(e) => {
-            eprintln!("warning: nested hrafnar calls unavailable for this run: {e}");
+            errln!("warning: nested hrafnar calls unavailable for this run: {e}");
             None
         }
     }

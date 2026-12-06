@@ -22,6 +22,7 @@
 //!   `incident`, `transcript`, `lock`, `fsutil`
 //! - **Shared policy**: `writable_roots`, `git_watch`, `watchdog`, `timings`,
 //!   `prompt`, `input`, `ids`
+//! - **Output**: `out`, the one route to stdout and stderr
 //!
 //! Dependencies point downward: the command layer picks what to run, the
 //! harness layer runs it, containment holds it, and state records it. The
@@ -73,6 +74,10 @@
 //! built binary: `provider_runs.rs` runs each adapter against stub harness
 //! scripts with the real keeper, `keeper.rs` speaks the keeper protocol
 //! directly, and `man.rs` checks the bundled docs against the code.
+
+// First, so its macros are in scope for every module below.
+#[macro_use]
+pub mod out;
 
 pub mod app;
 pub mod audit;

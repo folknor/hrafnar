@@ -193,7 +193,8 @@ reported its process waits briefly rather than failing.
 
 - **0**: the turn produced an answer, or the command was a `--dry-run`
 - **1**: the turn produced no answer, including an interrupted turn, or
-  `hrafnar` failed to verify it
+  `hrafnar` failed to verify it, or its answer could not be written to
+  stdout (`hrafnar man run`)
 - **3**: something the turn started was left running; this outranks 1
 
 `hrafnar` never resumes an interrupted run on its own; `hrafnar man failures`

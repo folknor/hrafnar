@@ -46,20 +46,20 @@ pub async fn run(session_id: &str) -> Result<()> {
             .map_or_else(String::new, |why| format!("\n  {why}"));
         bail!("{}{why}", unrecorded_message(session_id));
     }
-    println!("session: {session_id}");
-    println!("project: {}", outcome.project);
+    outln!("session: {session_id}");
+    outln!("project: {}", outcome.project);
     if outcome.interrupted {
         match continuation(session_id, outcome.launch.as_deref()).await {
-            None => println!(
+            None => outln!(
                 "{}",
                 crate::harness::resume_hint(outcome.harness, session_id)
             ),
-            Some(why) => println!("{}", crate::harness::blocked_hint(session_id, &why)),
+            Some(why) => outln!("{}", crate::harness::blocked_hint(session_id, &why)),
         }
     } else {
         // The run finished before the signal took effect; its answer is in the
         // owner's output.
-        println!(
+        outln!(
             "the run ended before the interrupt took effect - see its output, or \
              `hrafnar sessions {session_id}`"
         );
@@ -245,9 +245,9 @@ pub(crate) async fn interrupt_observed(
     // Exact request paths make even a late request harmless to later runs.
     marker.request(&data)?;
     if let Err(e) = pinned.signal(libc::SIGINT) {
-        eprintln!("keeper signal failed ({e}); waiting for this run's handoff");
+        errln!("keeper signal failed ({e}); waiting for this run's handoff");
     } else {
-        eprintln!(
+        errln!(
             "interrupt sent to {harness} through its keeper (pid {}); waiting for the run to wind down",
             keeper.pid()
         );

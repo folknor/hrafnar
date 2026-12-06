@@ -5,7 +5,6 @@
 //! the client simply dies, its socket closes, and the broker stops the run it
 //! asked for, which ends its turn and records it.
 
-use std::io::Write as _;
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::Path;
 
@@ -53,15 +52,10 @@ pub fn run(path: &Path, hello: Hello, prompt: &str) -> anyhow::Result<i32> {
             );
         }
         match serde_json::from_slice(&buf[..n])? {
-            ServerPacket::Stdout(text) => {
-                let mut out = std::io::stdout().lock();
-                let _ = out.write_all(text.as_bytes());
-                let _ = out.flush();
-            }
-            ServerPacket::Stderr(text) => {
-                let mut err = std::io::stderr().lock();
-                let _ = err.write_all(text.as_bytes());
-            }
+            // A closed or failed stdout ends delivery, not the loop: the
+            // relayed command's status still arrives in its `Exit` packet.
+            ServerPacket::Stdout(text) => crate::out::stdout(&text),
+            ServerPacket::Stderr(text) => crate::out::stderr(&text),
             ServerPacket::Exit(code) => return Ok(code),
         }
     }

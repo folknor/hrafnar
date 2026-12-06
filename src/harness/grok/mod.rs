@@ -201,7 +201,7 @@ pub(super) async fn run_grok(
     };
     let unbound = bound.is_err();
     if let Err(reason) = bound {
-        eprintln!("grok: {reason}");
+        errln!("grok: {reason}");
         run.out.digest = Some(wake_failure(&mut run.out, reason));
     }
     loop {
@@ -215,7 +215,7 @@ pub(super) async fn run_grok(
             state::WakeCheck::Unread(pending) => pending,
             state::WakeCheck::Unverifiable(reason) => {
                 let reason = format!("could not verify grok's background results: {reason}");
-                eprintln!("grok: {reason}");
+                errln!("grok: {reason}");
                 run.out.digest = Some(wake_failure(&mut run.out, reason));
                 break;
             }
@@ -233,7 +233,7 @@ pub(super) async fn run_grok(
         // admission gate if stop arrives after this check.
         if runtime.lifecycle.stop_requested() {
             let reason = "grok wake-up not launched: hrafnar was signalled to stop".to_string();
-            eprintln!("grok: {reason}");
+            errln!("grok: {reason}");
             run.out.digest = Some(wake_failure(&mut run.out, reason));
             break;
         }
@@ -241,7 +241,7 @@ pub(super) async fn run_grok(
         // runs the turns so far left unconfirmed.
         if let Err(why) = super::settled_so_far(runtime).await {
             let reason = format!("grok wake-up not launched: {why}");
-            eprintln!("grok: {reason}");
+            errln!("grok: {reason}");
             run.out.digest = Some(wake_failure(&mut run.out, reason));
             break;
         }
@@ -251,12 +251,12 @@ pub(super) async fn run_grok(
                 "grok still had unread background results after {GROK_MAX_WAKES} wake-ups: {}",
                 names.join(", ")
             );
-            eprintln!("grok: {reason} - giving up on session {sid}");
+            errln!("grok: {reason} - giving up on session {sid}");
             run.out.digest = Some(wake_failure(&mut run.out, reason));
             break;
         }
         wakes += 1;
-        eprintln!(
+        errln!(
             "grok: session {sid} ended its turn with unread background results ({}) - \
              resuming it with them (wake {wakes}/{GROK_MAX_WAKES})",
             names.join(", ")
@@ -296,7 +296,7 @@ pub(super) async fn run_grok(
                 // Keep what the run already has: `invoke` drops the session id
                 // on `Err`, which would cost the sidecar row and any resume.
                 let reason = format!("wake-up turn for session {sid} failed: {e:#}");
-                eprintln!("grok: {reason}");
+                errln!("grok: {reason}");
                 run.out.digest = Some(wake_failure(&mut run.out, reason));
                 break;
             }
@@ -550,7 +550,7 @@ async fn run_grok_turn(
     // turn that happened not to edit, and the next run would be untrusted.
     if trust {
         for line in state::trust_failures(&stderr) {
-            eprintln!("warning: grok --trust: {line}");
+            errln!("warning: grok --trust: {line}");
         }
     }
     // A fresh run reports grok's echoed ID or the UUID we requested, so a
@@ -855,7 +855,7 @@ fn prepare_grok_write(
     let mut prepared = GrokPrepared::default();
     let (key, trust) = grok.check_trust(project_root)?;
     if trust == state::Trust::Undecided {
-        eprintln!(
+        errln!(
             "grok: trusting {} permanently in {} - a write run's edits are cancelled in \
              an untrusted folder; grok will also run this repo's .grok MCP/LSP config \
              without asking from now on",
@@ -870,7 +870,7 @@ fn prepare_grok_write(
     // Recreated on resume if someone deleted it: the name pins the exact set,
     // so recreating it grants nothing the session did not already have.
     if grok.ensure_profile(roots)? {
-        eprintln!(
+        errln!(
             "grok: created sandbox profile `{name}` in {} (writable roots: {})",
             grok.home.join("sandbox.toml").display(),
             if roots.paths().is_empty() {
@@ -965,7 +965,7 @@ impl Prepared {
         if let Some(key) = &self.trust_grant {
             match self.grok.observe_trust(root) {
                 Ok((current, _)) if current != *key => {
-                    eprintln!(
+                    errln!(
                         "warning: grok trust key changed from {} to {} - no durable grant recorded",
                         key.display(),
                         current.display()
@@ -976,20 +976,20 @@ impl Prepared {
                         self.verified_grant = Some(key.to_string_lossy().into_owned());
                     }
                     state::Trust::Declined => {
-                        eprintln!(
+                        errln!(
                             "warning: grok folder {} is explicitly untrusted - no durable grant recorded",
                             key.display()
                         );
                     }
                     state::Trust::Undecided => {
-                        eprintln!(
+                        errln!(
                             "warning: grok --trust did not durably trust {} - the next write run there will try again",
                             key.display()
                         );
                     }
                 },
                 Err(e) => {
-                    eprintln!(
+                    errln!(
                         "warning: could not verify grok trust for {}: {e:#} - no durable grant recorded",
                         key.display()
                     );

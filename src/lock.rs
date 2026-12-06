@@ -65,7 +65,7 @@ pub fn acquire_blocking(file: &File) -> Result<()> {
     // Held through another open of the lock file: another hrafnar starting a
     // harness, or in the spacing after it started one. Said as observed, and
     // nothing more: the holder is not known, and several can come and go.
-    eprintln!(
+    errln!(
         "Waiting for the hrafnar launch lock (hrafnar launches on this host take it in turn, \
          each holding it for up to {}s after starting its harness)...",
         crate::timings::LAUNCH_SPACING.as_secs()
@@ -81,7 +81,7 @@ pub fn acquire_blocking(file: &File) -> Result<()> {
     }
 
     let elapsed = start.elapsed();
-    eprintln!(
+    errln!(
         "Acquired the hrafnar launch lock after waiting {:.1}s",
         elapsed.as_secs_f64()
     );

@@ -164,35 +164,35 @@ impl SessionArtifacts {
             Self::Codex(transcript::Lookup::Found(t)) => {
                 super::codex::forensics::print_transcript(t);
                 if t.task_complete && t.final_answer.is_none() {
-                    println!("note: rollout has no final answer - the turn produced no conclusion");
+                    outln!("note: rollout has no final answer - the turn produced no conclusion");
                 }
             }
             Self::Codex(transcript::Lookup::Absent) => {
-                println!("transcript: (not found under the resolved CODEX_HOME)");
+                outln!("transcript: (not found under the resolved CODEX_HOME)");
             }
             Self::Codex(transcript::Lookup::Unreadable(error)) => {
-                println!("transcript: (unreadable: {error})");
+                outln!("transcript: (unreadable: {error})");
             }
             Self::Codex(transcript::Lookup::UnknownHome) => {
-                println!("transcript: (Codex home could not be resolved)");
+                outln!("transcript: (Codex home could not be resolved)");
             }
             Self::Claude(transcript::ClaudeTranscript::Found(path)) => {
-                println!("transcript: {}", path.display());
+                outln!("transcript: {}", path.display());
             }
             Self::Claude(transcript::ClaudeTranscript::Absent) => {
-                println!("transcript: (not found under the claude config directory)");
+                outln!("transcript: (not found under the claude config directory)");
             }
             Self::Claude(transcript::ClaudeTranscript::Ambiguous(paths)) => {
-                println!("transcript: (ambiguous, {} matches)", paths.len());
+                outln!("transcript: (ambiguous, {} matches)", paths.len());
                 for path in paths {
-                    println!("  {}", path.display());
+                    outln!("  {}", path.display());
                 }
             }
             Self::Claude(transcript::ClaudeTranscript::Unreadable(error)) => {
-                println!("transcript: (unreadable: {error})");
+                outln!("transcript: (unreadable: {error})");
             }
             Self::Claude(transcript::ClaudeTranscript::UnknownHome) => {
-                println!("transcript: (claude config directory could not be resolved)");
+                outln!("transcript: (claude config directory could not be resolved)");
             }
             Self::None => {}
         }

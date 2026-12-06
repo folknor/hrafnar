@@ -425,7 +425,7 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
         let mut forced = false;
         let unrecorded = || lifecycle.unrecorded();
         if unrecorded() > 0 {
-            eprintln!(
+            errln!(
                 "\n{name}: ending {} turn(s) so their sessions stay resumable \
                  (signal again to kill instead)",
                 unrecorded()
@@ -438,7 +438,7 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
             tokio::select! {
                 () = graceful => {}
                 () = tokio::time::sleep(crate::timings::GRACEFUL_STOP) => {
-                    eprintln!("a turn did not end in time; tearing down what is left");
+                    errln!("a turn did not end in time; tearing down what is left");
                 }
                 _ = next_signal() => forced = true,
             }
@@ -448,7 +448,7 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
         // completion or report unresolved teardown.
         let told = lifecycle.terminate_all();
         if told > 0 {
-            eprintln!("\n{name}: tearing down {told} running harness(es)");
+            errln!("\n{name}: tearing down {told} running harness(es)");
         }
         let bound = lifecycle
             .0
@@ -510,10 +510,10 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
             }
         }
         for line in crate::report::report_lines(&lifecycle.unresolved()) {
-            eprintln!("{line}");
+            errln!("{line}");
         }
         for pid in lifecycle.live_keepers() {
-            eprintln!(
+            errln!(
                 "teardown still in progress under keeper pid {pid}; its outcome is unknown, \
                  and processes it started may still be running"
             );

@@ -18,7 +18,7 @@ fn main() -> std::process::ExitCode {
         // The form `fn main() -> anyhow::Result<()>` printed, kept so an
         // error reads as it always has.
         Err(e) => {
-            eprintln!("Error: {e:?}");
+            hrafnar::errln!("Error: {e:?}");
             hrafnar::exit::CommandExit::Failed.into()
         }
     }

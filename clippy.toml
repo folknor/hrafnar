@@ -1,0 +1,4 @@
+disallowed-methods = [
+    { path = "std::io::stdout", reason = "write through crate::out, which handles a closed pipe" },
+    { path = "std::io::stderr", reason = "write through crate::out, which handles a closed pipe" },
+]

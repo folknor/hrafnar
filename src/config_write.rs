@@ -136,11 +136,11 @@ pub fn init(sel: &Selection) -> Result<()> {
     std::fs::write(&path, content)
         .map_err(|e| anyhow::anyhow!("failed to write {CONFIG_FILENAME}: {e}"))?;
 
-    println!("Created {}", path.display());
-    println!();
-    println!("Next steps:");
-    println!("  1. Run `hrafnar list` to see what the global config already provides");
-    println!("  2. Run: echo \"check for issues\" | hrafnar -p <profile>");
+    outln!("Created {}", path.display());
+    outln!();
+    outln!("Next steps:");
+    outln!("  1. Run `hrafnar list` to see what the global config already provides");
+    outln!("  2. Run: echo \"check for issues\" | hrafnar -p <profile>");
     Ok(())
 }
 

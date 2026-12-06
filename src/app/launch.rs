@@ -169,7 +169,7 @@ impl RecordCtx {
         // be claimed gets no row, and cannot be continued at all.
         let claimed = match (&self.launch, result.session_id.as_deref()) {
             (Some(launch), Some(sid)) if sidecar => launch.may_record(sid).map_err(|why| {
-                eprintln!("warning: not recording session {sid}: {why}");
+                errln!("warning: not recording session {sid}: {why}");
             }),
             _ => Ok(()),
         };
@@ -274,7 +274,7 @@ impl RecordCtx {
                 true
             }
             Err(e) => {
-                eprintln!("warning: failed to publish run handoff: {e}");
+                errln!("warning: failed to publish run handoff: {e}");
                 false
             }
         };
@@ -544,7 +544,7 @@ async fn claude_auth_retry(
 ) -> Result<TaskOutcome, Box<harness::HarnessResult>> {
     let prov = launch.spec.harness;
     let Some(auth) = outcome_of(&first).and_then(|o| o.auth) else {
-        eprintln!("{prov} ended the turn without a final answer: {why}");
+        errln!("{prov} ended the turn without a final answer: {why}");
         return Err(Box::new(first));
     };
     let hint = if launch.runtime.claude_token.is_none() {
@@ -577,11 +577,11 @@ async fn claude_auth_retry(
         None
     };
     if let Some(hint) = hint {
-        eprintln!("{prov} ended the turn without a final answer: {why}");
-        eprintln!("{hint}");
+        errln!("{prov} ended the turn without a final answer: {why}");
+        errln!("{hint}");
         return Err(Box::new(first));
     }
-    eprintln!(
+    errln!(
         "claude's own login was refused before it did any work ({why}). With \
          claude_token_command configured this is routine: attempting recovery as a new session \
          with its token."
@@ -597,7 +597,7 @@ async fn claude_auth_retry(
     };
     // Audited either way; only a published receipt lets the retry go on.
     if !ctx.settle_abandoned(&first, &launch.spec.prompt) {
-        eprintln!(
+        errln!(
             "not retrying: the failed attempt could not be audited, or its handoff could not be published"
         );
         return Ok(settled(first));
@@ -605,15 +605,13 @@ async fn claude_auth_retry(
     let token = match launch.runtime.fetch_claude_token().await {
         Some(Ok(token)) => token,
         Some(Err(why)) => {
-            eprintln!(
-                "claude could not authenticate, and claude_token_command gave no token: {why}"
-            );
+            errln!("claude could not authenticate, and claude_token_command gave no token: {why}");
             return Ok(settled(first));
         }
         None => return Ok(settled(first)),
     };
     if launch.runtime.lifecycle.stop_requested() {
-        eprintln!("hrafnar is stopping; not retrying.");
+        errln!("hrafnar is stopping; not retrying.");
         return Ok(settled(first));
     }
     let spec = harness::LaunchSpec {
@@ -640,7 +638,7 @@ async fn claude_auth_retry(
     let lock = match lock {
         Ok(lock) => lock,
         Err(e) => {
-            eprintln!("not retrying: could not take the launch lock: {e}");
+            errln!("not retrying: could not take the launch lock: {e}");
             return Ok(settled(first));
         }
     };
@@ -661,7 +659,7 @@ async fn claude_auth_retry(
             drop(lock);
             // Only an acknowledged spawn: a dropped sender means it never ran.
             if started.is_ok() {
-                eprintln!("replacement claude started, with the token from claude_token_command");
+                errln!("replacement claude started, with the token from claude_token_command");
             }
             invoke.await
         }
@@ -713,11 +711,11 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
     let outcome = match verdict {
         AfterRun::Report => TaskOutcome::single(first, launch.spec.prompt.clone()),
         AfterRun::Interrupted => {
-            eprintln!("{prov} run interrupted - not auto-resuming");
+            errln!("{prov} run interrupted - not auto-resuming");
             TaskOutcome::single(first, launch.spec.prompt.clone())
         }
         AfterRun::LeftRunning => {
-            eprintln!(
+            errln!(
                 "{prov} run died without a final answer; not auto-resuming - processes \
                  it started survived teardown, or its teardown could not be confirmed"
             );
@@ -726,9 +724,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
         AfterRun::StatedFailure(why) => match claude_auth_retry(&launch, &ctx, first, &why).await {
             Ok(outcome) => outcome,
             Err(first) => {
-                eprintln!(
-                    "not auto-resuming - {prov} stated a reason, so a retry would hit it again"
-                );
+                errln!("not auto-resuming - {prov} stated a reason, so a retry would hit it again");
                 TaskOutcome::single(*first, launch.spec.prompt.clone())
             }
         },
@@ -736,7 +732,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             session: sid,
             nudge,
         } => {
-            eprintln!("{prov} session {sid} died without a final answer - auto-resuming once");
+            errln!("{prov} session {sid} died without a final answer - auto-resuming once");
             ctx.note_outcome(&first, sessions::SessionKind::Run, &launch.spec.prompt);
             let second = launch
                 .invoke(

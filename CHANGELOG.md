@@ -95,6 +95,11 @@ output. Each entry says what to do if you relied on the old behaviour.
   The lock lines read `Waiting for the hrafnar launch lock` and `Acquired
   the hrafnar launch lock after waiting Xs`, and a recoverable login
   failure is printed as routine recovery rather than as a bare error.
+- **A closed or failing stdout no longer panics.** `hrafnar sessions | head`
+  and the like exit with the command's own status. A stdout that fails
+  outright, a full disk say, turns a success into exit 1, and the launch is
+  sealed with that status; the run itself was recorded, so read it with
+  `hrafnar sessions ID` rather than sending it again.
 
 ### Renamed
 

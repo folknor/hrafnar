@@ -50,7 +50,7 @@ pub enum View {
 pub fn run(sel: &config::Selection, view: View) -> Result<()> {
     let cfg = config::load_optional(sel)?;
     let avail = &crate::harness::is_available;
-    print!(
+    out!(
         "{}",
         match view {
             View::Terse => render_list(&cfg, avail),

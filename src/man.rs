@@ -15,8 +15,6 @@
 //! link into - and refer to each other only as complete `hrafnar man <topic>`
 //! commands, which the tests below resolve.
 
-use std::io::Write;
-
 struct Topic {
     name: &'static str,
     summary: &'static str,
@@ -103,7 +101,7 @@ pub fn run(topic: Option<&str>) -> crate::exit::CommandExit {
     match TOPICS.iter().find(|t| t.name == name) {
         Some(t) => write_stdout(t.content),
         None => {
-            eprintln!("error: no man topic '{name}'\n\n{}", index());
+            errln!("error: no man topic '{name}'\n\n{}", index());
             crate::exit::CommandExit::Failed
         }
     }
@@ -118,18 +116,10 @@ fn index() -> String {
     out
 }
 
-/// A closed pipe (`| head`) is a clean exit; any other write failure fails the
-/// command, since the reader did not get the document.
+/// A write failure other than a closed pipe fails the command (`crate::out`).
 fn write_stdout(text: &str) -> crate::exit::CommandExit {
-    let mut out = std::io::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        Ok(()) => crate::exit::CommandExit::Success,
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => crate::exit::CommandExit::Success,
-        Err(e) => {
-            eprintln!("error: writing the topic failed: {e}");
-            crate::exit::CommandExit::Failed
-        }
-    }
+    out!("{text}");
+    crate::exit::CommandExit::Success
 }
 
 #[cfg(test)]

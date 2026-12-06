@@ -125,7 +125,7 @@ impl Source for CodexRollout {
                     }
                     crate::transcript::Lookup::Unreadable(error) => {
                         if self.unreadable_session.as_deref() != Some(session_id.as_str()) {
-                            eprintln!(
+                            errln!(
                                 "warning: rollout search for codex session {session_id} is unreadable: {error}"
                             );
                             self.unreadable_session = Some(session_id);

@@ -273,7 +273,7 @@ async fn prepare(
             .map_err(|e| anyhow::anyhow!("claude_token_command task failed: {e}"))?;
         match fetched {
             Ok(token) => {
-                eprintln!("credential: claude_token_command (inherited from the session record)");
+                errln!("credential: claude_token_command (inherited from the session record)");
                 Some(token)
             }
             Err(why) => bail!(
@@ -413,12 +413,12 @@ pub(super) async fn run_message(
     if dry_run && record.is_none() {
         // Only a marker so far: nothing to inherit or age-check yet, so the
         // preview is the message itself.
-        eprintln!("session: {session_id} (turn in flight, not yet recorded)");
-        eprintln!(
+        errln!("session: {session_id} (turn in flight, not yet recorded)");
+        errln!(
             "project: {}",
             target.config.require_project_root()?.as_path().display()
         );
-        println!("{instructions}");
+        outln!("{instructions}");
         return Ok(crate::exit::CommandExit::Success);
     }
     let expected = target.identity()?;
@@ -487,7 +487,7 @@ pub(super) async fn run_message(
     }
     // Looked up once and reused by the cache-age gate and inheritance below.
     let (record, harness_name) = resume_record(session_id, snapshot.latest(session_id).cloned())?;
-    eprintln!("harness: {harness_name} (from the session record)");
+    errln!("harness: {harness_name} (from the session record)");
     let archetype = record.archetype.as_str();
 
     let stdin_instructions = instructions;
@@ -513,9 +513,9 @@ pub(super) async fn run_message(
     }
 
     if dry_run {
-        eprintln!("session: {session_id}");
-        eprintln!("archetype: {archetype}");
-        println!("{stdin_instructions}");
+        errln!("session: {session_id}");
+        errln!("archetype: {archetype}");
+        outln!("{stdin_instructions}");
         return Ok(crate::exit::CommandExit::Success);
     }
 
@@ -559,7 +559,7 @@ pub(super) async fn run_message(
                  Start a fresh run with restated context instead."
             );
         }
-        eprintln!("session last touched {age}");
+        errln!("session last touched {age}");
     }
 
     // Global lock: serialize the *launch* against other `hrafnar` invocations,
@@ -620,21 +620,21 @@ pub(super) async fn run_message(
         .as_ref()
         .and_then(harness::Permissions::selector)
     {
-        eprintln!("sandbox: {level} (inherited from the session record)");
+        errln!("sandbox: {level} (inherited from the session record)");
     }
     if let Some(ref m) = inherited.model {
-        eprintln!("model: {m} (inherited from the session record)");
+        errln!("model: {m} (inherited from the session record)");
     }
     if let Some(ref e) = inherited.effort {
-        eprintln!("effort: {e} (inherited from the session record)");
+        errln!("effort: {e} (inherited from the session record)");
     }
     if let Some(ttl) = inherited.prompt_cache_ttl {
-        eprintln!("prompt cache ttl: {ttl} (inherited from the session record)");
+        errln!("prompt cache ttl: {ttl} (inherited from the session record)");
         // The age gate allows a continuation well past a 5-minute cache.
         if ttl == harness::PromptCacheTtl::FiveMinutes
             && age.elapsed_secs().is_some_and(|secs| secs > 5 * 60)
         {
-            eprintln!(
+            errln!(
                 "the session's 5-minute prompt cache has likely expired: its prefix may be \
                  written to the cache again, at the 5-minute rate"
             );
@@ -734,7 +734,7 @@ pub(super) async fn run_message(
         } else {
             ""
         };
-        eprintln!(
+        errln!(
             "claude could not authenticate, so the message got no answer. {ended}A message is \
              never resent: the prompt may already be in the session's transcript. Fix claude's \
              credential, check `hrafnar sessions {session_id}`, then send a message that either \
@@ -745,7 +745,7 @@ pub(super) async fn run_message(
     }
     harness::print_result(&result, blocked.as_deref());
     let left_running = print_left_running(lifecycle);
-    println!("\nruntime: {}", format_runtime(started.elapsed()));
+    outln!("\nruntime: {}", format_runtime(started.elapsed()));
 
     // A stalled or dead resume comes back as `Ok` (so its session id, digest and
     // incident survive), but it is a failure for exit-code purposes - exiting 0
@@ -905,9 +905,9 @@ async fn steer(
                     );
                 }
                 if marker.phase == inflight::Phase::HandoffPending {
-                    eprintln!("session {session_id} is being recorded; waiting for its handoff");
+                    errln!("session {session_id} is being recorded; waiting for its handoff");
                 } else {
-                    eprintln!("session {session_id} has a turn in flight; interrupting it first");
+                    errln!("session {session_id} has a turn in flight; interrupting it first");
                 }
                 launch.interrupting(session_id, &marker.run_id)?;
                 let outcome = interrupt_cmd::interrupt_observed(session_id, &marker, None).await?;
@@ -917,7 +917,7 @@ async fn steer(
                     bail!("{}", interrupt_cmd::unrecorded_message(session_id));
                 }
                 if !outcome.interrupted {
-                    eprintln!(
+                    errln!(
                         "the turn finished before the interrupt took effect - its answer is in \
                          `hrafnar sessions {session_id}`"
                     );

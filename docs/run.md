@@ -137,7 +137,10 @@ it:
   running. A dry run also exits 0.
 - **1**: the run produced no answer, or `hrafnar` could not verify the
   answer. This covers a run that died, stalled, stated a failure or was
-  interrupted, and any error before launch.
+  interrupted, and any error before launch. It also covers an answer that
+  could not be written to stdout, a full disk say: the turn ran and was
+  recorded, so read it with `hrafnar sessions ID` rather than sending it
+  again. A reader that closes the pipe early (`| head`) changes nothing.
 - **2**: invalid arguments, or bare `hrafnar` with nothing on stdin.
 - **3**: something the run started was left running, or its teardown could
   not be confirmed. This outranks 1, because those processes may still be

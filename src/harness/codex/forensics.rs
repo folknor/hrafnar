@@ -66,7 +66,7 @@ impl CodexForensics {
 pub(crate) fn print_transcript(t: &crate::transcript::TranscriptSummary) {
     let mut out = String::new();
     render_transcript(&mut out, t);
-    print!("{out}");
+    out!("{out}");
 }
 
 fn render_transcript(out: &mut String, t: &crate::transcript::TranscriptSummary) {

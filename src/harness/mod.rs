@@ -214,7 +214,7 @@ async fn collect_reader(
         // Abort requests cancellation; joining also waits for any synchronous
         // chunk processing and its fact publication to finish before snapshot.
         let _ = handle.await;
-        eprintln!(
+        errln!(
             "warning: {what} was still open {}s after the process was reaped \
              (something inherited the pipe); using the {} bytes captured so far",
             grace.as_secs(),
@@ -379,7 +379,7 @@ pub async fn invoke(
             "profile config override"
         };
         for line in announcement_lines(harness, other, granted_roots, root_paths) {
-            eprintln!("{line}");
+            errln!("{line}");
         }
     }
     // A workspace-write run that ends up with nothing outside the workspace is
@@ -389,7 +389,7 @@ pub async fn invoke(
     // here is what let 40 consecutive runs record no roots unnoticed while every
     // build inside them died at a lock outside the sandbox.
     if derives && setup.is_ok() && plan.lacks_build_roots() {
-        eprintln!(
+        errln!(
             "warning: workspace-write run with no writable roots outside the \
              workspace - a build needing one (the build lock, the cargo home, \
              or a shared target directory) will fail read-only. Declare it with \
@@ -498,7 +498,7 @@ pub async fn invoke(
             && let Some(sid) = result.session_id.clone()
             && let Err(why) = owner.bind_fresh(&sid)
         {
-            eprintln!("warning: {why}; the session will not be recorded or resumed");
+            errln!("warning: {why}; the session will not be recorded or resumed");
             if let Ok(turn) = result.output.as_mut()
                 && turn.outcome.unverified.is_none()
             {
@@ -571,13 +571,13 @@ fn report_git_changes(harness: Harness, changes: &[String]) {
     if changes.is_empty() {
         return;
     }
-    eprintln!(
+    errln!(
         "warning: {harness}: git metadata that git may execute from changed while \
          this run was live, by it or by anything else, or could not be checked - \
          inspect before running git in this repository:"
     );
     for line in changes {
-        eprintln!("  {line}");
+        errln!("  {line}");
     }
 }
 

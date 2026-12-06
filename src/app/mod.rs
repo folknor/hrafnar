@@ -60,14 +60,14 @@ fn resolve_archetype_arg(flag: Option<&str>, legacy: Option<&str>) -> Result<Opt
         }
         (Some(a), None) => Ok(Some(a.to_string())),
         (None, Some("bare")) => {
-            eprintln!("warning: `hrafnar bare` is now plain `hrafnar` - no -a means no archetype");
+            errln!("warning: `hrafnar bare` is now plain `hrafnar` - no -a means no archetype");
             Ok(None)
         }
         // The name is not echoed back: this runs before the config is loaded,
         // so a typo would be recommended verbatim (`use hrafnar -a secruity`).
         // The unknown-archetype error that follows lists what is configured.
         (None, Some(positional)) => {
-            eprintln!("warning: the archetype is now a flag - use `hrafnar -a <name>`");
+            errln!("warning: the archetype is now a flag - use `hrafnar -a <name>`");
             Ok(Some(positional.to_string()))
         }
         (None, None) => Ok(None),
@@ -155,11 +155,11 @@ fn admit(cli: &Cli) -> Result<Option<SealOnDrop>> {
         crate::broker::relay_context().parent_run.as_ref(),
         tags,
     )?;
-    // Guarded from the receipt on, so even this line panicking on a closed
-    // stderr leaves the launch sealed.
+    // Guarded from the receipt on, so a panic anywhere after it leaves the
+    // launch sealed.
     let seal = SealOnDrop(launch, false);
     if minted {
-        eprintln!("launch: {}", seal.0.id());
+        errln!("launch: {}", seal.0.id());
     }
     Ok(Some(seal))
 }
@@ -174,7 +174,10 @@ pub async fn run() -> Result<CommandExit> {
     // that launched it (`crate::broker`). Before the signal supervisor, so a
     // killed client just dies and the broker stops what it asked for.
     if let Some(exit) = nested(&cli)? {
-        return Ok(exit);
+        // No seal here: the launch belongs to the hrafnar that relayed this.
+        let (result, undelivered) = crate::out::settle(Ok(exit));
+        report_undelivered(undelivered);
+        return result;
     }
     if !matches!(cli.command, Some(cli::Command::Man { .. })) {
         // Resolve once before any command work; no filesystem effects.
@@ -182,6 +185,9 @@ pub async fn run() -> Result<CommandExit> {
     }
     let seal = admit(&cli)?;
     let result = dispatch(&cli, started, seal.as_ref().map(|s| &s.0)).await;
+    // What reached stdout is part of the status the launch is sealed with: a
+    // success whose output was lost seals as the failure it exits with.
+    let (result, undelivered) = crate::out::settle(result);
     // Every way out but a forced exit decides the launch's claims and seals
     // it: a refusal, an error and a finished run here, a panic in the guard's
     // drop. A claim decided already (a finished run) stays decided.
@@ -198,7 +204,15 @@ pub async fn run() -> Result<CommandExit> {
             return Ok(CommandExit::from_code(code));
         }
     }
+    report_undelivered(undelivered);
     result
+}
+
+/// After the seal, so a stderr nobody drains cannot hold up the record.
+fn report_undelivered(error: Option<std::io::Error>) {
+    if let Some(e) = error {
+        errln!("error: writing to stdout failed: {e}");
+    }
 }
 
 /// Seals its launch when dropped by a panic, with the status the process
@@ -267,7 +281,7 @@ async fn dispatch(
             return Ok(CommandExit::Success);
         }
         Some(cli::Command::Config) => {
-            eprintln!("warning: `hrafnar config` is now `hrafnar list --all`");
+            errln!("warning: `hrafnar config` is now `hrafnar list --all`");
             config_cmd::run(&project::select(selector)?, config_cmd::View::All)?;
             return Ok(CommandExit::Success);
         }
@@ -275,7 +289,7 @@ async fn dispatch(
             return run_message(id, *dry_run, selector, started, &lifecycle, launch).await;
         }
         Some(cli::Command::Resume { id, dry_run }) => {
-            eprintln!("warning: `hrafnar resume <ID>` is now `hrafnar message <ID>`");
+            errln!("warning: `hrafnar resume <ID>` is now `hrafnar message <ID>`");
             return run_message(id, *dry_run, selector, started, &lifecycle, launch).await;
         }
         Some(cli::Command::Interrupt { id }) => {
@@ -342,9 +356,9 @@ async fn dispatch(
     // Everything that rode along with it is ignored rather than refused, so a
     // procedure written against the old form keeps working until it is updated.
     if let Some(ref session_id) = cli.session {
-        eprintln!("warning: `--session <ID>` is now `hrafnar message <ID>`");
+        errln!("warning: `--session <ID>` is now `hrafnar message <ID>`");
         if cli.profile.is_some() || cli.harness.is_some() || cli.retired_provider.is_some() {
-            eprintln!(
+            errln!(
                 "warning: --profile/--harness/--provider are ignored on a resume - the \
                  session keeps its own harness and settings"
             );
@@ -399,8 +413,8 @@ async fn dispatch(
     };
 
     if cli.dry_run {
-        eprintln!("config: {}", cfg.searched());
-        eprintln!("hostname: {}", cfg.hostname);
+        errln!("config: {}", cfg.searched());
+        errln!("hostname: {}", cfg.hostname);
     }
 
     let (arch_name, prime) = cfg.select_archetype(archetype_arg)?;
@@ -434,11 +448,11 @@ async fn dispatch(
     // Dry run: print what would be sent and exit. It launches nothing, so a
     // missing harness only warns.
     if cli.dry_run {
-        eprintln!("harness: {prov_name} ({})", definition.table);
+        errln!("harness: {prov_name} ({})", definition.table);
         if !installed {
-            eprintln!("warning: {prov_name} is not installed on this host - a real run would fail");
+            errln!("warning: {prov_name} is not installed on this host - a real run would fail");
         }
-        println!("{assembled}");
+        outln!("{assembled}");
         return Ok(CommandExit::Success);
     }
 
@@ -568,7 +582,7 @@ async fn dispatch(
     harness::print_result(&result, blocked.as_deref());
     let left_running = print_left_running(&lifecycle);
 
-    println!("\nruntime: {}", format_runtime(started.elapsed()));
+    outln!("\nruntime: {}", format_runtime(started.elapsed()));
 
     // A codex run that died without a final answer returns Ok (so its session
     // id + digest survive), but it is a failure for exit-code purposes - a dead
@@ -614,9 +628,9 @@ fn print_left_running(lifecycle: &crate::supervisor::Lifecycle) -> bool {
     if lines.is_empty() {
         return false;
     }
-    println!();
+    outln!();
     for line in &lines {
-        println!("{line}");
+        outln!("{line}");
     }
     true
 }

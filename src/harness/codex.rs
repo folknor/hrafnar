@@ -450,7 +450,7 @@ async fn run_codex_json(
         Scope::From(RolloutOffset(offset))
     });
     if let Some(problem) = baseline_problem {
-        eprintln!(
+        errln!(
             "warning: {problem} for session {}; completion watchdog and transcript recovery \
              are disabled for this run",
             known_session_id
@@ -568,7 +568,7 @@ async fn run_codex_json(
         );
         async move {
             let verdict = watchdog.await;
-            eprintln!("watchdog: {}", verdict.reason);
+            errln!("watchdog: {}", verdict.reason);
             verdict
         }
     };
@@ -682,25 +682,25 @@ async fn run_codex_json(
                 {
                     crate::transcript::Lookup::Found(summary) => Some(summary),
                     crate::transcript::Lookup::Absent => {
-                        eprintln!(
+                        errln!(
                             "warning: rollout for codex session {sid} was not found during recovery"
                         );
                         None
                     }
                     crate::transcript::Lookup::Unreadable(error) => {
-                        eprintln!(
+                        errln!(
                             "warning: rollout for codex session {sid} could not be read during recovery: {error}"
                         );
                         None
                     }
                     crate::transcript::Lookup::UnknownHome => {
-                        eprintln!("warning: Codex home is unknown during transcript recovery");
+                        errln!("warning: Codex home is unknown during transcript recovery");
                         None
                     }
                 }
             }
             (Some(sid), None) => {
-                eprintln!(
+                errln!(
                     "warning: Codex home is unknown for session {sid}; transcript recovery is disabled"
                 );
                 None
@@ -803,7 +803,7 @@ async fn run_codex_json(
         }) {
             crate::incident::BundleWriteOutcome::Written(path) => Some(path),
             crate::incident::BundleWriteOutcome::Unavailable(reason) => {
-                eprintln!("warning: incident bundle was not written: {reason}");
+                errln!("warning: incident bundle was not written: {reason}");
                 None
             }
             crate::incident::BundleWriteOutcome::Incomplete {
@@ -816,13 +816,13 @@ async fn run_codex_json(
                         .as_deref()
                         .map(|path| format!(" {}", path.display()))
                         .unwrap_or_default();
-                    eprintln!(
+                    errln!(
                         "warning: incident bundle write failed{path}: {}",
                         failure.message
                     );
                 }
                 if let Some(directory) = directory {
-                    eprintln!(
+                    errln!(
                         "warning: incomplete incident bundle at {}",
                         directory.display()
                     );

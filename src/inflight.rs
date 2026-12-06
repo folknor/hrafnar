@@ -258,7 +258,7 @@ impl Reservation {
             Ok(()) => false,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
             Err(e) => {
-                eprintln!(
+                errln!(
                     "warning: failed to remove owned marker {}: {e}",
                     path.display()
                 );
@@ -339,7 +339,7 @@ impl Guard {
             marker.phase = Phase::HandoffPending;
             marker.signal_ready = false;
             if let Err(e) = write_marker(&path, &marker) {
-                eprintln!("warning: failed to mark pending handoff: {e}");
+                errln!("warning: failed to mark pending handoff: {e}");
             }
         }
     }
@@ -350,7 +350,7 @@ impl Guard {
         if let Some((path, marker)) = self.0.as_mut() {
             marker.keeper = crate::process::ProcessIdentity::observe(keeper);
             if let Err(e) = write_marker(path, marker) {
-                eprintln!("warning: failed to update inflight marker: {e}");
+                errln!("warning: failed to update inflight marker: {e}");
             }
         }
     }
@@ -358,7 +358,7 @@ impl Guard {
         if let Some((path, marker)) = self.0.as_mut() {
             marker.signal_ready = ready;
             if let Err(e) = write_marker(path, marker) {
-                eprintln!("warning: failed to update inflight marker: {e}");
+                errln!("warning: failed to update inflight marker: {e}");
             }
         }
     }
@@ -423,7 +423,7 @@ pub(crate) fn mark_in(
     data: &crate::data::DataDir,
 ) -> Guard {
     let Ok(id) = crate::harness::SessionId::parse(session_id) else {
-        eprintln!("warning: session id is not a safe filename; skipping in-flight marker");
+        errln!("warning: session id is not a safe filename; skipping in-flight marker");
         return Guard(None, false);
     };
     mark_checked(
@@ -471,7 +471,7 @@ fn mark_checked(
         return Guard(None, false);
     };
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("warning: failed to create inflight dir: {e}");
+        errln!("warning: failed to create inflight dir: {e}");
         return Guard(None, false);
     }
     // Validated above as a bare filename component, so this cannot escape `dir`.
@@ -501,7 +501,7 @@ fn mark_checked(
     {
         Ok(file) => file,
         Err(e) => {
-            eprintln!("warning: failed to create inflight marker: {e}");
+            errln!("warning: failed to create inflight marker: {e}");
             return Guard(None, e.kind() == std::io::ErrorKind::AlreadyExists);
         }
     };
@@ -511,7 +511,7 @@ fn mark_checked(
         .and_then(|()| std::fs::hard_link(&tmp, &path));
     let _ = std::fs::remove_file(tmp);
     if let Err(e) = published {
-        eprintln!("warning: failed to publish inflight marker: {e}");
+        errln!("warning: failed to publish inflight marker: {e}");
         return Guard(None, e.kind() == std::io::ErrorKind::AlreadyExists);
     }
     Guard(Some((path, marker)), false)

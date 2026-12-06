@@ -51,12 +51,12 @@ pub(crate) fn log_result(
     let dir = match data.audit(project_root, scope) {
         Some(d) => d,
         None => {
-            eprintln!("warning: could not determine audit directory (HOME not set)");
+            errln!("warning: could not determine audit directory (HOME not set)");
             return false;
         }
     };
     if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("warning: failed to create audit dir: {e}");
+        errln!("warning: failed to create audit dir: {e}");
         return false;
     }
 
@@ -83,7 +83,7 @@ pub(crate) fn log_result(
     let line = match serde_json::to_string(&entry) {
         Ok(json) => json,
         Err(e) => {
-            eprintln!("warning: failed to serialize audit entry: {e}");
+            errln!("warning: failed to serialize audit entry: {e}");
             return false;
         }
     };
@@ -91,7 +91,7 @@ pub(crate) fn log_result(
     match crate::fsutil::append_jsonl(&path, line.as_bytes()) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("warning: failed to append audit entry: {e}");
+            errln!("warning: failed to append audit entry: {e}");
             false
         }
     }

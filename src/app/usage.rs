@@ -287,10 +287,10 @@ pub(super) fn run_usage(
     report.since_secs = window.map(|w| w.as_secs());
     report.all_projects = all;
     if json {
-        println!("{}", serde_json::to_string_pretty(&report)?);
+        outln!("{}", serde_json::to_string_pretty(&report)?);
         return Ok(());
     }
-    print!("{}", render(&report, root.as_deref(), since));
+    out!("{}", render(&report, root.as_deref(), since));
     Ok(())
 }
 

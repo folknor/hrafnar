@@ -86,8 +86,8 @@ pub fn render_result(result: &HarnessResult, blocked: Option<&str>) -> Rendered 
 
 pub fn print_result(result: &HarnessResult, blocked: Option<&str>) {
     let rendered = render_result(result, blocked);
-    print!("{}", rendered.stdout);
-    eprint!("{}", rendered.stderr);
+    crate::out::stdout(&rendered.stdout);
+    crate::out::stderr(&rendered.stderr);
 }
 
 /// How to continue an interrupted session, and by when - shared by the run's
@@ -161,7 +161,7 @@ pub(crate) fn print_digest_summary(d: &super::DigestSummary) {
     if let Some(ref path) = d.incident_path {
         let _ = writeln!(out, "incident: {path}");
     }
-    print!("{out}");
+    out!("{out}");
 }
 
 fn render_status(

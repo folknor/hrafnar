@@ -324,7 +324,7 @@ pub fn read_all_in(data: &crate::data::DataDir) -> Vec<SessionRecord> {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                eprintln!("warning: failed to read {}: {e}", path.display());
+                errln!("warning: failed to read {}: {e}", path.display());
                 continue;
             }
         };
@@ -334,7 +334,7 @@ pub fn read_all_in(data: &crate::data::DataDir) -> Vec<SessionRecord> {
             }
             match serde_json::from_slice::<SessionRow>(line) {
                 Ok(r) => out.push(r),
-                Err(e) => eprintln!("warning: skipping malformed sessions log line: {e}"),
+                Err(e) => errln!("warning: skipping malformed sessions log line: {e}"),
             }
         }
     }
@@ -377,21 +377,21 @@ pub(crate) fn append(
     let path = match data.sessions(scope.family()) {
         Some(p) => p,
         None => {
-            eprintln!("warning: could not determine sessions log path (HOME not set)");
+            errln!("warning: could not determine sessions log path (HOME not set)");
             return false;
         }
     };
     if let Some(parent) = path.parent()
         && let Err(e) = std::fs::create_dir_all(parent)
     {
-        eprintln!("warning: failed to create sessions log dir: {e}");
+        errln!("warning: failed to create sessions log dir: {e}");
         return false;
     }
 
     let line = match serde_json::to_string(&entry) {
         Ok(json) => json,
         Err(e) => {
-            eprintln!("warning: failed to serialize session entry: {e}");
+            errln!("warning: failed to serialize session entry: {e}");
             return false;
         }
     };
@@ -399,7 +399,7 @@ pub(crate) fn append(
     match crate::fsutil::append_jsonl(&path, line.as_bytes()) {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("warning: failed to append session entry: {e}");
+            errln!("warning: failed to append session entry: {e}");
             false
         }
     }

@@ -42,6 +42,12 @@ unwrap_in_result = "deny"
 ok_expect = "deny"
 unwrap_used = "deny"
 
+# Output: every byte goes through `src/out.rs`, which handles a closed pipe;
+# `clippy.toml` bans the std stream handles the print macros would bypass.
+print_stdout = "deny"
+print_stderr = "deny"
+disallowed_methods = "deny"
+
 # Async safety
 await_holding_lock = "deny"
 await_holding_refcell_ref = "deny"

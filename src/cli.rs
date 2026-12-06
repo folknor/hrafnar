@@ -108,7 +108,10 @@ digest between the session line and the response:
   incident          a forensic bundle for the run (see `hrafnar incidents`)
 The output ends with a `runtime:` line. The exit status is 1 when the run
 produced no answer, including runs that died, stalled or were interrupted, or
-an answer that came with `hrafnar failed`.
+an answer that came with `hrafnar failed`. It is also 1 when an answer could
+not be written to stdout (a full disk, say): the turn ran and was recorded, so
+read it with `hrafnar sessions <ID>` rather than sending it again. A reader
+that closes the pipe early (`| head`) changes nothing.
 
 Every run and message is a launch. Name it with --launch-id <ID> (never used
 before on this host), or read the id hrafnar picks from the first stderr
@@ -317,7 +320,7 @@ impl Cli {
     pub fn parse_checked() -> Self {
         match Self::try_parse_checked(std::env::args_os()) {
             Ok(cli) => cli,
-            Err(e) => e.exit(),
+            Err(e) => crate::out::exit_with_clap(&e),
         }
     }
 
@@ -369,6 +372,9 @@ impl Cli {
         Self::from_arg_matches(&matches).map_err(|e| e.format(&mut cmd))
     }
 
+    /// For a bare `hrafnar`, which exits `Usage` whatever happens to the text,
+    /// so a failed write has no status to change. clap writes it, to keep its
+    /// choice of colour.
     pub fn print_help() {
         let mut cmd = Self::command();
         let _ = cmd.print_help();

@@ -272,7 +272,7 @@ fn codex_git_grant(root: &Path) -> Option<GrantedRoot> {
         };
         // A profile `config` override can still grant it, so this states the
         // automatic decision rather than predicting the commit.
-        eprintln!(
+        errln!(
             "note: codex: the project's git metadata was not granted writable, {why}; \
              git commit needs it"
         );
@@ -347,7 +347,7 @@ impl PermissionPlan {
             NativePermissions::Claude | NativePermissions::Maki => {}
         }
         if policy == RootPolicy::Ignore && !profile_roots.is_empty() {
-            eprintln!(
+            errln!(
                 "warning: profile writable_roots ignored - they apply only to a codex or grok workspace-write profile (this run: {} {})",
                 permissions.harness(),
                 permissions.selector().unwrap_or("unspecified")
