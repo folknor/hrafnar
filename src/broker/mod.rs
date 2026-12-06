@@ -6,10 +6,11 @@
 //! transcript under `~/.claude`), and the sandbox forbids that. So the outer
 //! hrafnar process, which is unsandboxed and alive for the whole run, serves
 //! a broker, and a nested `hrafnar` hands its whole command to it: the
-//! arguments, the working directory and stdin. The broker runs that command
-//! as an ordinary `hrafnar` outside the sandbox and relays its output and
-//! exit status. A nested call is therefore exactly the call the operator
-//! would make: same profiles, sandboxes, roots and environment, any verb.
+//! arguments, the working directory, and its own stdin, stdout and stderr as
+//! descriptors. The broker runs that command as an ordinary `hrafnar` outside
+//! the sandbox on those descriptors and relays its exit status. A nested
+//! call is therefore exactly the call the operator would make: same
+//! profiles, sandboxes, roots and environment, any verb, the same stdio.
 //!
 //! What the broker adds is plumbing, not policy: it identifies which run a
 //! request came from, stamps the relayed command with that run's id so what
@@ -35,7 +36,7 @@ pub mod peer;
 pub mod server;
 pub mod wire;
 
-pub use server::{AbortOnDrop, Admission, Broker, Caller, Executor, Handle, Output, Settlement};
+pub use server::{Admission, Broker, Caller, Executor, Handle, Settlement};
 
 /// The variable carrying how many relayed levels deep a hrafnar process
 /// runs: 0, or unset, for one the operator started.

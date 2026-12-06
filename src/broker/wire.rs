@@ -1,12 +1,14 @@
 //! The broker's packets. One JSON value per `SOCK_SEQPACKET` packet, so a
 //! read is always exactly one message and never part of two.
 //!
-//! The client opens with a `Hello` naming the command (its arguments and
-//! working directory), then sends its stdin in `Prompt` chunks until the byte
-//! count the `Hello` announced is reached. Every client packet is
-//! authenticated on its own (`peer`), so a chunk from a different sender than
-//! the `Hello` ends the connection. The server answers with `Stdout` and
-//! `Stderr` chunks and a final `Exit`.
+//! The client sends one `Hello` naming the command (its arguments and
+//! working directory) and carrying its stdin, stdout and stderr as
+//! descriptors (`SCM_RIGHTS`), which the relayed command then uses as its
+//! own. The `Hello` is authenticated by its sender (`peer`). The server
+//! answers with `Stderr` chunks only for what it has to say itself (a
+//! refusal, a relay failure), and a final `Exit`.
+
+use std::os::fd::OwnedFd;
 
 use serde::{Deserialize, Serialize};
 
@@ -18,10 +20,8 @@ pub const MAX_PACKET: usize = 64 * 1024;
 /// control character sixfold, so the payload stays far below `MAX_PACKET`).
 const CHUNK: usize = 8 * 1024;
 
-/// The largest stdin the broker accepts. Above `hrafnar`'s own limit, so an
-/// oversized input reaches the relayed command and is refused there, with
-/// the same error a direct call gets.
-pub const MAX_PROMPT: usize = 16 << 20;
+/// The descriptors a `Hello` carries: stdin, stdout and stderr, in order.
+pub const STDIO: usize = 3;
 
 /// The command a nested `hrafnar` was called with.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -30,38 +30,33 @@ pub struct Hello {
     pub args: Vec<String>,
     /// Where it was run, so project discovery finds what a direct call would.
     pub cwd: String,
-    /// Whether it reads stdin, which then follows as `Prompt` chunks. A
-    /// command that does not is relayed with no stdin at all.
-    pub stdin: bool,
-    pub prompt_bytes: usize,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ClientPacket {
     Hello(Hello),
-    Prompt(String),
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ServerPacket {
-    Stdout(String),
     Stderr(String),
     Exit(i32),
 }
 
-/// A complete request, as the executor receives it.
-#[derive(Clone, Debug)]
+/// A complete request, as the executor receives it: the command, and the
+/// caller's own stdin, stdout and stderr for it to run with.
+#[derive(Debug)]
 pub struct Request {
     pub hello: Hello,
-    pub prompt: String,
+    pub stdio: [OwnedFd; STDIO],
 }
 
-/// What the executor hands back for the client to print and exit with.
+/// What the executor hands back: what the broker itself has to say, and the
+/// status for the client to exit with.
 #[derive(Debug, Default)]
 pub struct Reply {
-    pub stdout: String,
     pub stderr: String,
     pub code: i32,
 }
@@ -70,17 +65,15 @@ impl Reply {
     /// A refusal: nothing ran, and the reason goes to stderr.
     pub fn refused(why: &str) -> Self {
         Self {
-            stdout: String::new(),
             stderr: format!("error: nested run refused: {why}\n"),
             code: crate::exit::CommandExit::Failed.code(),
         }
     }
 
     pub fn packets(&self) -> Vec<ServerPacket> {
-        let mut out: Vec<ServerPacket> = chunks(&self.stdout)
-            .map(|c| ServerPacket::Stdout(c.to_string()))
+        let mut out: Vec<ServerPacket> = chunks(&self.stderr)
+            .map(|c| ServerPacket::Stderr(c.to_string()))
             .collect();
-        out.extend(chunks(&self.stderr).map(|c| ServerPacket::Stderr(c.to_string())));
         out.push(ServerPacket::Exit(self.code));
         out
     }
@@ -126,24 +119,19 @@ mod tests {
     #[test]
     fn a_worst_case_chunk_fits_one_packet() {
         let text = "\u{0001}".repeat(CHUNK);
-        let packet = encode(&ClientPacket::Prompt(text));
+        let packet = encode(&ServerPacket::Stderr(text));
         assert!(packet.len() <= MAX_PACKET, "{}", packet.len());
     }
 
     #[test]
     fn a_reply_ends_with_its_exit() {
         let reply = Reply {
-            stdout: "out".into(),
             stderr: "err".into(),
             code: 3,
         };
         assert_eq!(
             reply.packets(),
-            vec![
-                ServerPacket::Stdout("out".into()),
-                ServerPacket::Stderr("err".into()),
-                ServerPacket::Exit(3)
-            ]
+            vec![ServerPacket::Stderr("err".into()), ServerPacket::Exit(3)]
         );
     }
 }

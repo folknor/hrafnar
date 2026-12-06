@@ -157,17 +157,27 @@ A session `hrafnar` launched can run `hrafnar` itself: start a run,
 message or interrupt a session, anything you can type. A sandboxed
 session can't start a harness on its own, so the `hrafnar` that launched
 the session runs the command for it, outside the session's sandbox, with
-the same arguments, directory and stdin. Its stdout and stderr reach the
-session as they are written, in the order they arrive; the session's
-`hrafnar` exits with the command's status. The command behaves exactly as
-if you had typed it: the same profiles, sandboxes, writable roots and
-environment, and `-C` works. A run started this way is recorded like any
-other. A session that stops reading holds the command back, as a full pipe
-would.
+the same arguments and directory, on the call's own stdin, stdout and
+stderr: it reads the instructions itself, with the same limits and errors,
+its output arrives as it is written, and a failure to write it is the
+command's own, so its launch records it. The session's `hrafnar` exits
+with the command's status. The command behaves exactly as if you had typed
+it: the same profiles, sandboxes, writable roots and environment, and `-C`
+works. A run started this way is recorded like any other.
+
+The command runs as a job of its own, outside the call's process group,
+with the process settings of the `hrafnar` that launched the session
+rather than the call's: its resource limits and umask. On a terminal with
+`stty tostop` set, writing to it can stop the command where a direct call
+in the foreground would not; harness tool calls have no terminal.
 
 When a session's turn ends, the `hrafnar` commands it started end too:
-they get a SIGINT, as Ctrl-C would send, which ends their turns and
-records them. They are recorded before the turn itself is. A command counts
+their jobs get a SIGINT, as Ctrl-C would send, which ends their turns and
+records them, then SIGTERM and SIGKILL if they do not finish. Once a
+stopped command has exited, whatever is left of its job is killed with it;
+a process that moved itself out of the job survives, as it would a direct
+call. They are recorded before the turn
+itself is. A command counts
 as finished only once it has confirmed that everything it started is over.
 One that hasn't within about a minute and a half is torn down; then the
 turn exits 3 and `hrafnar message` refuses the session until you have

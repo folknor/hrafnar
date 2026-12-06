@@ -56,10 +56,13 @@ fn socklen(n: usize) -> libc::socklen_t {
     libc::socklen_t::try_from(n).expect("a small struct size fits socklen_t")
 }
 
-/// One received packet and the pidfd of the task that sent it.
+/// One received packet, the pidfd of the task that sent it, and any
+/// descriptors it passed (`SCM_RIGHTS`), owned so that whatever the
+/// protocol does not take is closed when the packet drops.
 pub struct Packet {
     pub bytes: Vec<u8>,
     pub sender: OwnedFd,
+    pub fds: Vec<OwnedFd>,
 }
 
 /// Why a packet was not accepted. Every variant refuses the packet; the
@@ -77,13 +80,13 @@ pub enum RecvError {
     Io(io::Error),
 }
 
-/// Receive one packet of at most `max` bytes. Descriptors passed with
-/// `SCM_RIGHTS` are closed unread: the protocol never passes any, and keeping
-/// one would let a caller plant a descriptor in the broker.
+/// Receive one packet of at most `max` bytes. Every descriptor that arrived
+/// is owned before any check can refuse the packet, so a refused one closes
+/// them all; they are close-on-exec, so none leaks into a child by accident.
 pub fn recv_packet(fd: RawFd, max: usize) -> Result<Packet, RecvError> {
     let mut buf = vec![0u8; max];
-    // Room for the pidfd plus a few stray descriptors to close, aligned for
-    // cmsghdr.
+    // Room for the pidfd plus the stdio a request passes and more, aligned
+    // for cmsghdr. A packet whose control data does not fit is refused.
     let mut control = [0u64; 32];
     let mut iov = libc::iovec {
         iov_base: buf.as_mut_ptr().cast(),
@@ -105,7 +108,7 @@ pub fn recv_packet(fd: RawFd, max: usize) -> Result<Packet, RecvError> {
             RecvError::Io(err)
         });
     }
-    let sender = take_control(&msg);
+    let (sender, fds) = take_control(&msg);
     if n == 0 {
         // A zero-length read is end of stream: the protocol never sends an
         // empty packet.
@@ -121,13 +124,18 @@ pub fn recv_packet(fd: RawFd, max: usize) -> Result<Packet, RecvError> {
         return Err(RecvError::NoCredentials);
     };
     buf.truncate(n.unsigned_abs());
-    Ok(Packet { bytes: buf, sender })
+    Ok(Packet {
+        bytes: buf,
+        sender,
+        fds,
+    })
 }
 
-/// The sender pidfd from a received header, closing every other descriptor
-/// the control data carried.
-fn take_control(msg: &libc::msghdr) -> Option<OwnedFd> {
+/// The sender pidfd and the passed descriptors from a received header, every
+/// one owned at once. A second pidfd is closed.
+fn take_control(msg: &libc::msghdr) -> (Option<OwnedFd>, Vec<OwnedFd>) {
     let mut sender = None;
+    let mut fds = Vec::new();
     // SAFETY: walking the control buffer recvmsg filled, with the libc
     // macros that bound every step by msg_controllen.
     unsafe {
@@ -136,23 +144,25 @@ fn take_control(msg: &libc::msghdr) -> Option<OwnedFd> {
             let header = &*cmsg;
             let data = libc::CMSG_DATA(cmsg);
             let payload = header.cmsg_len as usize - (data as usize - cmsg as usize);
-            let fds = payload / size_of::<RawFd>();
+            let count = payload / size_of::<RawFd>();
             if header.cmsg_level == libc::SOL_SOCKET
                 && (header.cmsg_type == SCM_PIDFD || header.cmsg_type == libc::SCM_RIGHTS)
             {
-                for i in 0..fds {
+                for i in 0..count {
                     let raw = std::ptr::read_unaligned(data.cast::<RawFd>().add(i));
                     let owned = OwnedFd::from_raw_fd(raw);
-                    if header.cmsg_type == SCM_PIDFD && sender.is_none() {
+                    if header.cmsg_type == libc::SCM_RIGHTS {
+                        fds.push(owned);
+                    } else if sender.is_none() {
                         sender = Some(owned);
                     }
-                    // Anything else drops, and closes, here.
+                    // A second pidfd drops, and closes, here.
                 }
             }
             cmsg = libc::CMSG_NXTHDR(msg, cmsg);
         }
     }
-    sender
+    (sender, fds)
 }
 
 /// The pid a pidfd refers to, in this process's pid namespace, or `None` once

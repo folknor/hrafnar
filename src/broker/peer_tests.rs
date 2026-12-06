@@ -1,4 +1,5 @@
 use super::*;
+use std::os::fd::AsFd;
 
 fn seqpacket_pair() -> (OwnedFd, OwnedFd) {
     let mut fds = [0 as RawFd; 2];
@@ -102,37 +103,37 @@ fn a_packet_sent_by_a_forked_child_names_the_child() {
     unsafe { libc::waitpid(i32::try_from(child).expect("pid"), &raw mut status, 0) };
 }
 
-/// Descriptors smuggled with SCM_RIGHTS are closed, not kept, and do not
-/// displace the sender's pidfd.
+/// Descriptors passed with SCM_RIGHTS arrive with the packet, in order, and
+/// do not displace the sender's pidfd.
 #[test]
-fn passed_descriptors_are_closed_and_the_pidfd_still_arrives() {
+fn passed_descriptors_arrive_beside_the_pidfd() {
     let (server, client) = seqpacket_pair();
     pass_pidfds(server.as_raw_fd()).expect("SO_PASSPIDFD");
-    let (planted, _keep) = seqpacket_pair();
-    let bytes = b"with a planted fd";
-    let mut iov = libc::iovec {
-        iov_base: bytes.as_ptr().cast_mut().cast(),
-        iov_len: bytes.len(),
-    };
-    let mut control = [0u64; 4];
-    // SAFETY: building one SCM_RIGHTS cmsg in a local, aligned buffer.
-    unsafe {
-        let mut msg: libc::msghdr = std::mem::zeroed();
-        msg.msg_iov = &raw mut iov;
-        msg.msg_iovlen = 1;
-        msg.msg_control = control.as_mut_ptr().cast();
-        msg.msg_controllen = libc::CMSG_SPACE(4) as usize;
-        let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
-        (*cmsg).cmsg_level = libc::SOL_SOCKET;
-        (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-        (*cmsg).cmsg_len = libc::CMSG_LEN(4) as usize;
-        std::ptr::write_unaligned(libc::CMSG_DATA(cmsg).cast::<RawFd>(), planted.as_raw_fd());
-        let n = libc::sendmsg(client.as_raw_fd(), &raw const msg, 0);
-        assert!(n > 0, "sendmsg: {}", io::Error::last_os_error());
-    }
+    let (first, _keep_first) = seqpacket_pair();
+    let (second, _keep_second) = seqpacket_pair();
+    let bytes = b"with two fds";
+    crate::broker::server::send_with_fds(&client, bytes, &[first.as_fd(), second.as_fd()])
+        .expect("sendmsg");
     let packet = recv_packet(server.as_raw_fd(), 64).expect("packet");
     assert_eq!(packet.bytes, bytes);
     assert_eq!(pidfd_pid(&packet.sender), Some(own_pid()));
+    assert_eq!(packet.fds.len(), 2);
+    for fd in &packet.fds {
+        // SAFETY: F_GETFD on a descriptor we own.
+        let flags = unsafe { libc::fcntl(fd.as_raw_fd(), libc::F_GETFD) };
+        assert!(
+            flags & libc::FD_CLOEXEC != 0,
+            "passed descriptors are close-on-exec"
+        );
+    }
+    let inode = |fd: std::os::fd::BorrowedFd<'_>| {
+        std::fs::metadata(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+            .expect("fd")
+            .ino()
+    };
+    use std::os::unix::fs::MetadataExt;
+    assert_eq!(inode(packet.fds[0].as_fd()), inode(first.as_fd()));
+    assert_eq!(inode(packet.fds[1].as_fd()), inode(second.as_fd()));
 }
 
 /// The walk ends at the first registered keeper above the sender. Here the

@@ -32,7 +32,7 @@ use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 
 use super::peer::{self, Step};
-use super::wire::{self, ClientPacket, Reply, Request, ServerPacket};
+use super::wire::{self, ClientPacket, Reply, Request};
 use crate::supervisor::Lifecycle;
 
 /// How deep brokered runs may nest below the operator's run.
@@ -107,49 +107,14 @@ impl Caller {
     }
 }
 
-/// Runs a request. Output the command produces while it runs goes to the
-/// `Output` channel as `Stdout` and `Stderr` packets, forwarded to the client
-/// as they arrive; the `Reply` carries what comes after (a refusal or a
-/// relay diagnostic) and the exit status.
+/// Runs a request. The command writes to the caller's own stdio, passed in
+/// the request; the `Reply` carries only what the broker has to add (a
+/// relay failure) and the exit status.
 pub type Executor = Arc<
-    dyn Fn(Request, Arc<Caller>, Lifecycle, Output) -> Pin<Box<dyn Future<Output = Reply> + Send>>
+    dyn Fn(Request, Arc<Caller>, Lifecycle) -> Pin<Box<dyn Future<Output = Reply> + Send>>
         + Send
         + Sync,
 >;
-
-/// Where a running request sends its output. Bounded, so a client that
-/// stops reading holds the command back the way a full pipe would.
-pub type Output = tokio::sync::mpsc::Sender<ServerPacket>;
-
-/// Output packets queued between a request and its client.
-const OUTPUT_QUEUE: usize = 16;
-
-/// Forwards a request's output to its client: `true` once every packet was
-/// sent and the request's senders are gone, `false` if a send failed.
-type Forward<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
-
-fn forward(
-    conn: &AsyncFd<OwnedFd>,
-    mut output: tokio::sync::mpsc::Receiver<ServerPacket>,
-) -> Forward<'_> {
-    Box::pin(async move {
-        while let Some(packet) = output.recv().await {
-            if send(conn, &wire::encode(&packet)).await.is_err() {
-                return false;
-            }
-        }
-        true
-    })
-}
-
-/// Polls a forwarder that is still running; pending forever once it is not,
-/// so its `select!` branch can stay guarded by `is_some`.
-async fn drive(forward: &mut Option<Forward<'_>>) -> bool {
-    match forward.as_mut() {
-        Some(f) => f.await,
-        None => std::future::pending().await,
-    }
-}
 
 struct Inner {
     path: PathBuf,
@@ -382,6 +347,54 @@ pub(super) fn send_raw(fd: &OwnedFd, bytes: &[u8]) -> io::Result<()> {
     }
 }
 
+/// Send one packet passing `fds` with it (`SCM_RIGHTS`), never raising
+/// SIGPIPE. The receiver gets its own copies; ours stay open.
+pub(crate) fn send_with_fds(
+    fd: &OwnedFd,
+    bytes: &[u8],
+    fds: &[std::os::fd::BorrowedFd<'_>],
+) -> io::Result<()> {
+    let raw: Vec<std::os::fd::RawFd> = fds.iter().map(AsRawFd::as_raw_fd).collect();
+    let payload = size_of_val(raw.as_slice());
+    let payload_len = u32::try_from(payload).map_err(io::Error::other)?;
+    // Aligned for cmsghdr, sized for the header and the descriptors.
+    // SAFETY: CMSG_SPACE only computes a size.
+    let space = unsafe { libc::CMSG_SPACE(payload_len) } as usize;
+    let mut control = vec![0u64; space.div_ceil(size_of::<u64>())];
+    let mut iov = libc::iovec {
+        iov_base: bytes.as_ptr().cast_mut().cast(),
+        iov_len: bytes.len(),
+    };
+    // SAFETY: zeroed msghdr is a valid empty header; fields set below.
+    let mut msg: libc::msghdr = unsafe { std::mem::zeroed() };
+    msg.msg_iov = &raw mut iov;
+    msg.msg_iovlen = 1;
+    if !raw.is_empty() {
+        msg.msg_control = control.as_mut_ptr().cast();
+        msg.msg_controllen = space;
+        // SAFETY: the control buffer holds one header of CMSG_SPACE(payload)
+        // bytes, aligned for cmsghdr; the descriptors are copied into it.
+        unsafe {
+            let cmsg = libc::CMSG_FIRSTHDR(&raw const msg);
+            (*cmsg).cmsg_level = libc::SOL_SOCKET;
+            (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+            (*cmsg).cmsg_len = libc::CMSG_LEN(payload_len) as usize;
+            std::ptr::copy_nonoverlapping(
+                raw.as_ptr(),
+                libc::CMSG_DATA(cmsg).cast::<std::os::fd::RawFd>(),
+                raw.len(),
+            );
+        }
+    }
+    // SAFETY: msg points at live buffers for the duration of the call.
+    let n = unsafe { libc::sendmsg(fd.as_raw_fd(), &raw const msg, libc::MSG_NOSIGNAL) };
+    if n < 0 {
+        Err(io::Error::last_os_error())
+    } else {
+        Ok(())
+    }
+}
+
 impl Broker {
     /// Listen in `dir`, created private if missing, serving requests through
     /// `exec` in scopes under `lifecycle`.
@@ -540,7 +553,7 @@ async fn authenticate(handle: &Handle, sender: OwnedFd) -> Result<Arc<Caller>, S
 }
 
 /// Aborts its task when dropped.
-pub struct AbortOnDrop<T>(pub tokio::task::JoinHandle<T>);
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
@@ -566,31 +579,18 @@ async fn handshake(
     conn: &AsyncFd<OwnedFd>,
     handle: &Handle,
 ) -> Result<(Request, Arc<Caller>), String> {
-    let first = recv(conn).await.map_err(|e| format!("{e:?}"))?;
-    let caller = authenticate(handle, first.sender).await?;
-    let hello = match serde_json::from_slice(&first.bytes) {
+    // The descriptors the hello passed are owned by `packet` from here on, so
+    // every refusal below closes them before the reply is sent.
+    let packet = recv(conn).await.map_err(|e| format!("{e:?}"))?;
+    let caller = authenticate(handle, packet.sender).await?;
+    let hello = match serde_json::from_slice(&packet.bytes) {
         Ok(ClientPacket::Hello(hello)) => hello,
         _ => return Err("the request did not start with a hello".into()),
     };
-    if hello.prompt_bytes > wire::MAX_PROMPT {
-        return Err("the prompt is too large".into());
-    }
-    let mut prompt = String::with_capacity(hello.prompt_bytes);
-    while prompt.len() < hello.prompt_bytes {
-        let packet = recv(conn).await.map_err(|e| format!("{e:?}"))?;
-        let sender = authenticate(handle, packet.sender).await?;
-        if !Arc::ptr_eq(&sender, &caller) {
-            return Err("a prompt chunk came from another run".into());
-        }
-        match serde_json::from_slice(&packet.bytes) {
-            Ok(ClientPacket::Prompt(chunk)) => prompt.push_str(&chunk),
-            _ => return Err("expected a prompt chunk".into()),
-        }
-    }
-    if prompt.len() != hello.prompt_bytes {
-        return Err("the prompt was longer than announced".into());
-    }
-    Ok((Request { hello, prompt }, caller))
+    let Ok(stdio) = <[OwnedFd; wire::STDIO]>::try_from(packet.fds) else {
+        return Err("the hello did not pass stdin, stdout and stderr".into());
+    };
+    Ok((Request { hello, stdio }, caller))
 }
 
 /// Resolves once the client has gone: its socket closed or failed.
@@ -605,24 +605,7 @@ async fn closing(handle: &Handle) {
 }
 
 async fn reply(conn: &AsyncFd<OwnedFd>, handle: &Handle, reply: &Reply) {
-    finish(conn, handle, None, reply).await;
-}
-
-/// The end of a connection, under one deadline: the rest of the request's
-/// output if a forwarder is still running, then the reply, then the client
-/// closing.
-async fn finish(
-    conn: &AsyncFd<OwnedFd>,
-    handle: &Handle,
-    forward: Option<Forward<'_>>,
-    reply: &Reply,
-) {
     let sent = async {
-        if let Some(forward) = forward
-            && !forward.await
-        {
-            return;
-        }
         for packet in reply.packets() {
             if send(conn, &wire::encode(&packet)).await.is_err() {
                 return;
@@ -630,7 +613,7 @@ async fn finish(
         }
         // Wait for the client to close first. Closing a Unix socket with
         // packets still unread resets the peer, which would turn a refusal
-        // sent before the prompt was read into ECONNRESET at the client.
+        // into ECONNRESET at the client.
         closed(conn).await;
     };
     tokio::select! {
@@ -659,13 +642,17 @@ async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, exec: Executor) {
             .await;
         }
     };
+    // A refused request drops the caller's stdio before replying, so the
+    // broker never holds the caller's pipes while it waits on the client.
     if caller.depth >= MAX_DEPTH {
+        drop(request);
         let why = format!("nested runs may go {MAX_DEPTH} levels deep");
         return reply(&conn, &handle, &Reply::refused(&why)).await;
     }
     let active = Count::take(&handle.0.active);
     if handle.0.active.load(Ordering::SeqCst) > MAX_ACTIVE {
         drop(active);
+        drop(request);
         let why = format!("{MAX_ACTIVE} nested runs are already running");
         return reply(&conn, &handle, &Reply::refused(&why)).await;
     }
@@ -679,6 +666,7 @@ async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, exec: Executor) {
         permits.count.fetch_add(1, Ordering::SeqCst);
         Permit(Arc::clone(&permits))
     }) else {
+        drop(request);
         return reply(
             &conn,
             &handle,
@@ -689,12 +677,10 @@ async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, exec: Executor) {
     // On a task of its own, so a panic in it is seen here, as an exit nobody
     // confirmed, rather than unwinding this task past its permit. Aborted
     // if this task is.
-    let (output, received) = tokio::sync::mpsc::channel(OUTPUT_QUEUE);
     let run = AbortOnDrop(tokio::spawn(exec(
         request,
         Arc::clone(&caller),
         scope.clone(),
-        output,
     )));
     let run = async {
         let mut run = run;
@@ -709,31 +695,14 @@ async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, exec: Executor) {
         }
     };
     tokio::pin!(run);
-    enum Event {
-        Done(Reply),
-        Gone,
-        Forwarded(bool),
-    }
-    // Output is forwarded alongside the run, never instead of watching it:
-    // a client that stops reading holds back the output, not the settlement.
-    let mut forwarder = Some(forward(&conn, received));
     let mut gone = false;
     let result = loop {
-        let event = tokio::select! {
-            result = &mut run => Event::Done(result),
-            () = closed(&conn), if !gone => Event::Gone,
-            sent = drive(&mut forwarder), if forwarder.is_some() => Event::Forwarded(sent),
-        };
-        match event {
-            Event::Done(result) => break result,
-            // Every sender is gone and every packet sent.
-            Event::Forwarded(true) => forwarder = None,
-            // The client is gone: end the turn so it is recorded, and let
-            // the run finish. Dropping the forwarder drops the receiver, so
-            // the run's output is discarded rather than queued for nobody.
-            Event::Gone | Event::Forwarded(false) => {
+        tokio::select! {
+            result = &mut run => break result,
+            () = closed(&conn), if !gone => {
+                // The client is gone: end the turn so it is recorded, and
+                // let the run finish; nothing waits for the reply.
                 gone = true;
-                forwarder = None;
                 close(&scope);
             }
         }
@@ -743,7 +712,7 @@ async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, exec: Executor) {
     drop(permit);
     drop(active);
     if !gone {
-        finish(&conn, &handle, forwarder, &result).await;
+        reply(&conn, &handle, &result).await;
     }
 }
 

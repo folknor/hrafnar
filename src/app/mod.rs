@@ -78,36 +78,43 @@ fn resolve_archetype_arg(flag: Option<&str>, legacy: Option<&str>) -> Result<Opt
 /// harness itself (`crate::broker` says why). The whole command goes to the
 /// hrafnar that launched the session, which runs it exactly as typed and
 /// relays the result. `None` outside such a session.
-fn nested(cli: &Cli) -> Result<Option<CommandExit>> {
-    use std::io::{IsTerminal, Read};
+fn nested() -> Result<Option<CommandExit>> {
     let Some(path) = std::env::var_os(crate::broker::client::ENV).filter(|p| !p.is_empty()) else {
         return Ok(None);
     };
-    // Only the commands that read stdin get it, raw: the relayed hrafnar
-    // applies its own limits and errors. Reading it for any other command
-    // could wait forever on a pipe nobody closes.
-    let reads_stdin = cli.session.is_some()
-        || matches!(
-            cli.command,
-            None | Some(cli::Command::Message { .. } | cli::Command::Resume { .. })
-        );
-    let mut prompt = String::new();
-    if reads_stdin && !std::io::stdin().is_terminal() {
-        std::io::stdin()
-            .take(crate::broker::wire::MAX_PROMPT as u64)
-            .read_to_string(&mut prompt)?;
-    }
     let hello = crate::broker::wire::Hello {
         args: std::env::args_os()
             .skip(1)
             .map(|a| a.to_string_lossy().into_owned())
             .collect(),
         cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
-        stdin: reads_stdin,
-        prompt_bytes: prompt.len(),
     };
-    let code = crate::broker::client::run(std::path::Path::new(&path), hello, &prompt)?;
+    // The relayed command gets this process's own stdio and reads, writes
+    // and fails on it exactly as a direct call would. Borrowed by number:
+    // nothing is printed through them here (`crate::out` owns that).
+    // SAFETY: fds 0, 1 and 2 stay open for the life of the process.
+    let stdio = unsafe { [0, 1, 2].map(|fd| std::os::fd::BorrowedFd::borrow_raw(fd)) };
+    let conn = crate::broker::client::request(std::path::Path::new(&path), &hello, stdio)?;
+    // The command holds stdin now. Keeping a copy here would keep a writer
+    // blocked after the command stopped reading, instead of seeing EPIPE.
+    release_stdin();
+    let code = crate::broker::client::outcome(&conn)?;
     Ok(Some(CommandExit::from_code(code)))
+}
+
+/// Close this process's copy of its stdin: point fd 0 at /dev/null, or,
+/// failing that, close it outright. Nothing here reads stdin again.
+fn release_stdin() {
+    use std::os::fd::AsRawFd;
+    let replaced = std::fs::File::open("/dev/null").is_ok_and(|null| {
+        // SAFETY: dup2 onto fd 0, which this process owns; `null` stays
+        // owned by the File and closes on drop.
+        unsafe { libc::dup2(null.as_raw_fd(), 0) == 0 }
+    });
+    if !replaced {
+        // SAFETY: closing fd 0, which this process owns and no longer uses.
+        unsafe { libc::close(0) };
+    }
 }
 
 /// Whether this command launches a harness, and so is a launch
@@ -173,7 +180,7 @@ pub async fn run() -> Result<CommandExit> {
     // Inside a session hrafnar launched: launches go through the hrafnar
     // that launched it (`crate::broker`). Before the signal supervisor, so a
     // killed client just dies and the broker stops what it asked for.
-    if let Some(exit) = nested(&cli)? {
+    if let Some(exit) = nested()? {
         // No seal here: the launch belongs to the hrafnar that relayed this.
         let (result, undelivered) = crate::out::settle(Ok(exit));
         report_undelivered(undelivered);
