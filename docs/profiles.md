@@ -130,7 +130,16 @@ every harness:
 - **`env`**: environment variables set for the harness process. They override
   the defaults `hrafnar` sets, except `PWD`, which is always the project root
   the harness runs in. `hrafnar list --all` shows only their names, since
-  values can be secrets.
+  values can be secrets. A message to the session runs without them.
+- **`prompt_cache_ttl`**: claude only, `"5m"` or `"1h"`: how long claude's
+  prompt cache keeps what this run writes to it. A 1-hour write costs more
+  than a 5-minute one, and pays off only when the session is read again
+  after more than five minutes. `hrafnar` sets it for the run and for every
+  message to the session, over any value in its own environment, and
+  records it. `env.CLAUDE_CODE_PROMPT_CACHE_TTL` set to one of the same
+  values counts as this setting; setting both is an error. Unset, claude
+  uses whatever its environment says, or its own default. What it changed
+  shows in `hrafnar sessions --usage`.
 
 ### Codex model and effort precedence
 
@@ -159,6 +168,8 @@ Each row below is an error a profile can produce at load or launch:
 | `unknown section` naming a host | A `[HOST.HARNESS.NAME]` table | Move the profiles to `[profiles.NAME.HARNESS]` |
 | `does not honour 'FIELD'` | The entry's harness ignores that field | Remove the field and configure the harness itself |
 | `writable_roots are not honoured at this sandbox level` | Roots on a level other than `workspace-write` | Remove the roots or set that level |
+| `'prompt_cache_ttl' is a claude setting` | The TTL on another harness's entry | Remove it from that entry |
+| `set the prompt cache TTL once` | Both `prompt_cache_ttl` and `env.CLAUDE_CODE_PROMPT_CACHE_TTL` | Keep one |
 | `config override 'KEY' must be a string` | The last raw `model` or `model_reasoning_effort` isn't a string | Quote its value or remove it |
 | `defined in both` | The project redefines a global profile | Rename the project's profile |
 | `has no HARNESS entry` | `--harness` names a harness the profile lacks | Pick one of the listed harnesses |

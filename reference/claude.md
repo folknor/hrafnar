@@ -163,6 +163,19 @@ come as a total and a 5m/1h split, which can fall short of the total when
 claude did not classify a write. maki has no delta field; its cost is
 `total_cost_usd`, per process.
 
+### Prompt cache TTL
+
+claude reads `CLAUDE_CODE_PROMPT_CACHE_TTL` (`5m`, `1h`) per process, so it
+applies to a `--resume` as to a fresh run; `scripts/claude_cache_ttl.sh`
+checks that the resulting writes land in the matching `cache_creation`
+bucket. A profile's `prompt_cache_ttl` (or that variable in its env, read as
+the same setting) becomes `RunSettings::prompt_cache_ttl`, set in the child
+env over the profile env and the inherited environment, recorded on the row,
+and restored by `InheritedSettings`, since a message carries no profile env.
+The message age gate stays at 55 minutes whatever the TTL: a row's time is
+when the run ended, not when it last touched the cache, so a TTL-sized gate
+would still admit cold resumes while refusing routine follow-ups.
+
 The token is redacted by name in incident bundles like any `*TOKEN*`
 variable. The keeper redacts it from every process record it emits, using
 the child's own secret-named environment values, so its orphan log is

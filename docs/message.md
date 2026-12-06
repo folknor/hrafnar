@@ -85,6 +85,8 @@ for it, and `hrafnar` announces each one as it starts:
 - for codex, the `CODEX_HOME` the session was stored under
 - for claude, the `claude_token_command` credential, when the session was
   created with one
+- for claude, the profile's `prompt_cache_ttl`, over any value in the
+  message's own environment
 
 A maki session records no effort. Maki resumes at the thinking level its own
 config sets, else the one it last used anywhere on the host, not necessarily
@@ -153,10 +155,14 @@ refuses a session idle too long:
 | grok | 55 minutes ago |
 | maki | 55 minutes ago |
 
-These are refusal thresholds, not a promise that the cache is warm before
-them. Every turn that ran resets the session's clock, whether or not it
-produced an answer, because reprocessing the session warms the cache either
-way. A record with no usable timestamp is never refused as cold.
+These are continuation limits, sized to each harness's default cache
+lifetime, not a promise that the cache is warm before them. A claude session
+on a 5-minute `prompt_cache_ttl` is held to the same limit: past five
+minutes its prefix may be written to the cache again, at the 5-minute rate,
+and the message says so. Every turn that ran resets the session's clock,
+whether or not it produced an answer, because reprocessing the session warms
+the cache either way. A record with no usable timestamp is never refused as
+cold.
 
 When `hrafnar` refuses a cold session, start a fresh run. Restate in its
 instructions what the new session needs to know: the question, what has been

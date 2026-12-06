@@ -22,6 +22,22 @@ impl Profile {
             }
             Harness::Codex | Harness::Grok => {}
         }
+        if self.prompt_cache_ttl.is_some() {
+            if harness != Harness::Claude {
+                bail!("'prompt_cache_ttl' is a claude setting; {harness} has none");
+            }
+            if self
+                .env
+                .as_ref()
+                .is_some_and(|env| env.contains_key(crate::harness::PromptCacheTtl::VAR))
+            {
+                bail!(
+                    "set the prompt cache TTL once: 'prompt_cache_ttl' and env.{} are the \
+                     same setting",
+                    crate::harness::PromptCacheTtl::VAR
+                );
+            }
+        }
         if !self.writable_roots.is_empty()
             && !Permissions::profile(harness, self.sandbox.as_ref()).accepts_profile_roots()
         {
@@ -85,6 +101,46 @@ mod tests {
                 assert!(error.contains("remove"), "{error}");
             }
         }
+    }
+
+    #[test]
+    fn prompt_cache_ttl_is_claudes_and_set_once() {
+        for harness in ["codex", "grok", "maki"] {
+            let error = parse_file(
+                &format!("[profiles.t.{harness}]\nprompt_cache_ttl = '5m'"),
+                "s.toml",
+                Layer::Global,
+            )
+            .expect_err("claude only")
+            .to_string();
+            assert!(error.contains("claude setting"), "{error}");
+        }
+        let both = "[profiles.t.claude]\nprompt_cache_ttl = '5m'\n\
+                    env = { CLAUDE_CODE_PROMPT_CACHE_TTL = '1h' }";
+        let error = parse_file(both, "s.toml", Layer::Global)
+            .expect_err("two spellings")
+            .to_string();
+        assert!(error.contains("once"), "{error}");
+        assert!(
+            parse_file(
+                "[profiles.t.claude]\nprompt_cache_ttl = '2h'",
+                "s.toml",
+                Layer::Global
+            )
+            .is_err(),
+            "only 5m and 1h"
+        );
+        let file = parse_file(
+            "[profiles.t.claude]\nenv = { CLAUDE_CODE_PROMPT_CACHE_TTL = '5m' }",
+            "s.toml",
+            Layer::Global,
+        )
+        .expect("the env spelling loads");
+        assert_eq!(
+            file.profiles["t"].entries[&Harness::Claude].prompt_cache_ttl(),
+            Some(crate::harness::PromptCacheTtl::FiveMinutes),
+            "and is read as the setting, so messages carry it"
+        );
     }
 
     #[test]

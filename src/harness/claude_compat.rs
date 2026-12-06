@@ -221,17 +221,28 @@ pub(super) async fn run_claude_compat(
     let harness = dialect.harness();
     let session = &launch.start;
     let selection = &launch.settings.selection;
-    // The token goes in last, over the profile's env: it exists only because
-    // the child's own credential was already found wanting.
-    let with_token = launch.settings.claude_token.as_ref().map(|token| {
+    // Over the profile's env, and over this process's environment, which the
+    // child otherwise inherits: the prompt cache TTL, a launch policy carried
+    // to every message, and the token last, which exists only because the
+    // child's own credential was already found wanting.
+    let ttl = launch
+        .settings
+        .prompt_cache_ttl
+        .filter(|_| dialect == Dialect::Claude);
+    let overlaid = (ttl.is_some() || launch.settings.claude_token.is_some()).then(|| {
         let mut env = launch.settings.env.clone().unwrap_or_default();
-        env.insert(
-            super::claude_token::TOKEN_VAR.to_string(),
-            token.value().to_string(),
-        );
+        if let Some(ttl) = ttl {
+            env.insert(super::PromptCacheTtl::VAR.to_string(), ttl.to_string());
+        }
+        if let Some(token) = &launch.settings.claude_token {
+            env.insert(
+                super::claude_token::TOKEN_VAR.to_string(),
+                token.value().to_string(),
+            );
+        }
         env
     });
-    let env = with_token.as_ref().or(launch.settings.env.as_ref());
+    let env = overlaid.as_ref().or(launch.settings.env.as_ref());
     let prompt = launch.prompt.as_str();
     let project_root = launch.root.as_path();
 

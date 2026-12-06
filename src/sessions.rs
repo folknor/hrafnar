@@ -199,6 +199,11 @@ pub struct SessionRow {
     /// its usage. `cost_usd` is its sum when present.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage_ledger: Option<crate::harness::UsageLedger>,
+    /// Claude: the prompt cache TTL hrafnar set for this invocation, from the
+    /// profile or, on a message, from the session's latest row. Absent when
+    /// none was set: the child then ran on whatever its environment carried.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_ttl: Option<crate::harness::PromptCacheTtl>,
 }
 
 /// Historical call sites use this name; there is only one wire representation.
@@ -242,6 +247,7 @@ impl SessionRow {
             launch: None,
             credential: None,
             usage_ledger: None,
+            prompt_cache_ttl: None,
         }
     }
 }

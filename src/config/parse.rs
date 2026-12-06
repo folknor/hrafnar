@@ -146,6 +146,7 @@ const ENTRY_KEYS: &[&str] = &[
     "env",
     "config",
     "writable_roots",
+    "prompt_cache_ttl",
 ];
 
 /// `[profiles.<name>]` tables: an optional `comment` and one entry per

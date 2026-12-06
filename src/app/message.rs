@@ -535,18 +535,26 @@ pub(super) async fn run_message(
         );
     }
 
-    // Cache-age gate. The sidecar tells us how long it's been since the session
-    // last ended; past the harness's cutoff (`Harness::stale_cutoff`: 27 min
-    // for codex, whose prompt cache lasts ~30 min, ~55 min otherwise) the cache
-    // is cold, and resuming means reprocessing the whole session prefix at full
-    // cost. Resuming is the *warm* follow-up path, so a cold resume is refused:
-    // do a fresh run with restated context instead. A row with no usable
-    // timestamp leaves the age unknown, and the resume proceeds rather than blocks.
+    // Continuation limit. The sidecar tells us how long it's been since the
+    // session last ended; past the harness's cutoff (`Harness::stale_cutoff`:
+    // 27 min for codex, whose prompt cache lasts ~30 min, ~55 min otherwise,
+    // sized to claude's default 1-hour cache) its cache has expired, and
+    // resuming means reprocessing the whole session prefix at full cost.
+    // Resuming is the *warm* follow-up path, so such a resume is refused: do a
+    // fresh run with restated context instead. A row with no usable timestamp
+    // leaves the age unknown, and the resume proceeds rather than blocks.
+    //
+    // A claude session on a 5-minute prompt cache is not refused sooner: the
+    // row's time is when the run ended, not when it last touched the cache,
+    // so a tighter gate would still admit cold resumes while refusing the
+    // routine follow-ups worth sending. The message says when a rewrite is
+    // likely instead.
     let age = sessions::Age::since_epoch(record.epoch_secs);
     if let Some(elapsed) = age.elapsed_secs() {
         if elapsed > harness_name.stale_cutoff().as_secs() {
             bail!(
-                "session last touched {age} - its prompt cache is cold.\n  \
+                "session last touched {age} - past the continuation limit for {harness_name}, \
+                 sized to its prompt cache's lifetime.\n  \
                  Resuming would reprocess the whole session prefix at full cost.\n  \
                  Start a fresh run with restated context instead."
             );
@@ -619,6 +627,18 @@ pub(super) async fn run_message(
     }
     if let Some(ref e) = inherited.effort {
         eprintln!("effort: {e} (inherited from the session record)");
+    }
+    if let Some(ttl) = inherited.prompt_cache_ttl {
+        eprintln!("prompt cache ttl: {ttl} (inherited from the session record)");
+        // The age gate allows a continuation well past a 5-minute cache.
+        if ttl == harness::PromptCacheTtl::FiveMinutes
+            && age.elapsed_secs().is_some_and(|secs| secs > 5 * 60)
+        {
+            eprintln!(
+                "the session's 5-minute prompt cache has likely expired: its prefix may be \
+                 written to the cache again, at the 5-minute rate"
+            );
+        }
     }
 
     // A session created under a profile CODEX_HOME must resume against that

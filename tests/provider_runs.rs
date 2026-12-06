@@ -3036,6 +3036,7 @@ fi
                 env: Some(env),
                 config,
                 writable_roots: vec![external.to_string_lossy().into_owned()],
+                prompt_cache_ttl: None,
             },
         ),
         prompt: "prompt with spaces\nand a second line".into(),

@@ -1,0 +1,140 @@
+//! A claude profile's `prompt_cache_ttl` reaches claude on the fresh run and on
+//! every `hrafnar message` to its session, over an opposite value in the
+//! environment `hrafnar` runs in: a message carries no profile env, so the
+//! value travels on the session record. Run as child processes, the real
+//! command end to end, in a home, config, data and temp directory of its own.
+
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static SCRATCH_ID: AtomicUsize = AtomicUsize::new(0);
+
+fn scratch() -> std::path::PathBuf {
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    loop {
+        let id = SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("claude-cache-ttl-{}-{id}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("scratch dir: {err}"),
+        }
+    }
+}
+
+/// A claude that answers, and appends the TTL it was given to `seen`.
+fn stub(seen: &std::path::Path) -> String {
+    format!(
+        r#"#!/bin/sh
+cat > /dev/null
+printf '%s\n' "${{CLAUDE_CODE_PROMPT_CACHE_TTL:-unset}}" >> '{}'
+SID=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session-id" ] || [ "$prev" = "--resume" ]; then SID="$a"; fi
+  prev="$a"
+done
+printf '%s\n' "{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$SID\"}}"
+printf '%s\n' "{{\"type\":\"result\",\"is_error\":false,\"session_id\":\"$SID\",\"num_turns\":1,\"result\":\"DONE\"}}"
+"#,
+        seen.display()
+    )
+}
+
+struct Env {
+    root: std::path::PathBuf,
+    project: std::path::PathBuf,
+    path: String,
+}
+
+impl Env {
+    fn hrafnar(&self, args: &[&str]) -> std::process::Output {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hrafnar"))
+            .args(args)
+            .current_dir(&self.project)
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("TMPDIR", self.root.join("tmp"))
+            .env("PATH", &self.path)
+            // The opposite of the profile's, which must not win.
+            .env("CLAUDE_CODE_PROMPT_CACHE_TTL", "1h")
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("HRAFNAR_BROKER")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("hrafnar runs");
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().expect("stdin");
+            stdin.write_all(b"go on").expect("prompt");
+        }
+        child.wait_with_output().expect("hrafnar exits")
+    }
+}
+
+#[test]
+fn a_profiles_prompt_cache_ttl_reaches_every_message_over_the_environment() {
+    let root = scratch();
+    for dir in ["home", "config/hrafnar", "bin", "project", "tmp"] {
+        std::fs::create_dir_all(root.join(dir)).expect("scratch dir");
+    }
+    std::fs::write(
+        root.join("config/hrafnar/config.toml"),
+        "[_defaults]\nprofile = \"p\"\n\
+         [profiles.p]\nclaude = { model = \"sonnet\", prompt_cache_ttl = \"5m\" }\n",
+    )
+    .expect("global config");
+    let project = root.join("project");
+    std::fs::write(project.join(".hrafnar.toml"), "").expect("project config");
+    let seen = root.join("seen");
+    let claude = root.join("bin/claude");
+    std::fs::write(&claude, stub(&seen)).expect("stub");
+    let mut perms = std::fs::metadata(&claude).expect("stub").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&claude, perms).expect("chmod");
+    let env = Env {
+        path: format!(
+            "{}:{}",
+            root.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        ),
+        root: root.clone(),
+        project,
+    };
+
+    let fresh = env.hrafnar(&["--harness", "claude"]);
+    let stdout = String::from_utf8_lossy(&fresh.stdout);
+    let stderr = String::from_utf8_lossy(&fresh.stderr);
+    let session = stdout
+        .lines()
+        .chain(stderr.lines())
+        .find_map(|l| l.strip_prefix("session: "))
+        .unwrap_or_else(|| panic!("a session id\nstdout: {stdout}\nstderr: {stderr}"))
+        .trim()
+        .to_owned();
+    for _ in 0..2 {
+        let message = env.hrafnar(&["message", &session]);
+        let stderr = String::from_utf8_lossy(&message.stderr);
+        assert!(
+            message.status.success(),
+            "message failed\nstdout: {}\nstderr: {stderr}",
+            String::from_utf8_lossy(&message.stdout)
+        );
+        assert!(
+            stderr.contains("prompt cache ttl: 5m (inherited from the session record)"),
+            "{stderr}"
+        );
+    }
+    let seen = std::fs::read_to_string(&seen).expect("the stub ran");
+    assert_eq!(
+        seen.lines().collect::<Vec<_>>(),
+        ["5m", "5m", "5m"],
+        "the fresh run and both messages ran on the profile's TTL"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}

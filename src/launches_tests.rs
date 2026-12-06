@@ -23,6 +23,7 @@ fn row(run: &RunId, session: &str) -> crate::sessions::SessionRow {
 fn result(run: &RunId, session: &str) -> crate::harness::HarnessResult {
     crate::harness::HarnessResult {
         credential: None,
+        prompt_cache_ttl: None,
         run_id: Some(run.clone()),
         _reservation: None,
         harness: crate::harness::Harness::Codex,

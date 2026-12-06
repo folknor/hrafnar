@@ -554,6 +554,7 @@ async fn dispatch(
 fn panicked_result(harness: harness::Harness, why: &str) -> harness::HarnessResult {
     harness::HarnessResult {
         credential: None,
+        prompt_cache_ttl: None,
         run_id: None,
         _reservation: None,
         harness,

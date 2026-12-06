@@ -52,8 +52,18 @@ output. Each entry says what to do if you relied on the old behaviour.
   profile and model, a message counting toward the profile its session was
   started under. `hrafnar sessions ID` shows each invocation's spend.
 
+- **`prompt_cache_ttl` on claude profile entries**, `"5m"` or `"1h"`. It is
+  set for the run and for every message to the session, over the message's
+  own environment, and recorded on each row. A profile that set
+  `env.CLAUDE_CODE_PROMPT_CACHE_TTL` to one of those values gets the same,
+  so its messages no longer revert; setting both is refused.
+
 ### Changed
 
+- **A refused cold session is described as past the continuation limit**,
+  sized to the harness's default prompt cache lifetime. A message to a
+  claude session on a 5-minute cache says when its prefix may be written
+  again.
 - **A claude row's `cost_usd` is that invocation's own spend.** It was
   claude's `total_cost_usd`, which on a message includes everything the
   session spent before it. Older rows keep the old figure; `--usage` leaves

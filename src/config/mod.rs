@@ -192,6 +192,26 @@ pub struct Profile {
     /// profile serve hosts with different layouts.
     #[serde(default)]
     pub writable_roots: Vec<String>,
+    /// Claude only: the prompt cache TTL, `"5m"` or `"1h"`, which hrafnar
+    /// sets on every launch and on every message to the session
+    /// (`harness::PromptCacheTtl`). The same value written as
+    /// `env.CLAUDE_CODE_PROMPT_CACHE_TTL` is read as this setting; both
+    /// together is an error.
+    pub prompt_cache_ttl: Option<crate::harness::PromptCacheTtl>,
+}
+
+impl Profile {
+    /// The prompt cache TTL this entry asks for: the setting, or the same
+    /// value written in its env, so an entry that sets it the older way is
+    /// also carried to its messages.
+    pub fn prompt_cache_ttl(&self) -> Option<crate::harness::PromptCacheTtl> {
+        self.prompt_cache_ttl.or_else(|| {
+            self.env
+                .as_ref()
+                .and_then(|env| env.get(crate::harness::PromptCacheTtl::VAR))
+                .and_then(|v| crate::harness::PromptCacheTtl::parse(v))
+        })
+    }
 }
 
 /// One config file, parsed and checked on its own but not yet resolved against

@@ -190,6 +190,8 @@ The fields of a row are:
   what the harness reported serving, and what the run left running. For
   claude, `cost_usd` is the sum of `usage_ledger`, this invocation's own
   spend
+- **`prompt_cache_ttl`**: claude only, the prompt cache TTL `hrafnar` set,
+  absent when none was
 - **`usage_ledger`**: claude only. What the invocation spent, per model:
   `input` (uncached only), `cache_read`, `cache_write`, `cache_write_5m`,
   `cache_write_1h`, `output` and `cost_usd`. `complete` is false when the

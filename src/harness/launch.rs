@@ -12,6 +12,46 @@ pub struct ProfileOrigin {
     pub table: String,
 }
 
+/// Claude's prompt cache TTL, set through `CLAUDE_CODE_PROMPT_CACHE_TTL`
+/// (claude reads it per process, so a resume takes it as a fresh run does;
+/// `scripts/claude_cache_ttl.sh` checks claude honours it). A launch policy,
+/// like model and effort: recorded on every row and inherited by a message,
+/// because a message carries no profile env and would otherwise revert to
+/// whatever its own environment says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PromptCacheTtl {
+    #[serde(rename = "5m")]
+    FiveMinutes,
+    #[serde(rename = "1h")]
+    OneHour,
+}
+
+impl PromptCacheTtl {
+    /// The variable claude reads it from.
+    pub const VAR: &'static str = "CLAUDE_CODE_PROMPT_CACHE_TTL";
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::FiveMinutes => "5m",
+            Self::OneHour => "1h",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value.trim() {
+            "5m" => Some(Self::FiveMinutes),
+            "1h" => Some(Self::OneHour),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for PromptCacheTtl {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunSettings {
     pub(super) selection: ModelSpec,
@@ -29,6 +69,9 @@ pub struct RunSettings {
     /// launch that creates such a session, and on every continuation of one
     /// even when the token came from the environment instead.
     pub(super) token_command_session: bool,
+    /// Claude only: the prompt cache TTL hrafnar sets for the child, over
+    /// the profile env and the inherited environment.
+    pub(super) prompt_cache_ttl: Option<PromptCacheTtl>,
 }
 
 impl RunSettings {
@@ -54,6 +97,9 @@ impl RunSettings {
             }),
             claude_token: None,
             token_command_session: false,
+            prompt_cache_ttl: (harness == Harness::Claude)
+                .then(|| profile.prompt_cache_ttl())
+                .flatten(),
         }
     }
 
@@ -79,6 +125,7 @@ impl RunSettings {
             origin: None,
             claude_token: None,
             token_command_session: false,
+            prompt_cache_ttl: inherited.prompt_cache_ttl,
         }
     }
 
@@ -115,6 +162,10 @@ impl RunSettings {
             super::claude_token::CREDENTIAL_LOGIN
         })
     }
+    pub fn prompt_cache_ttl(&self) -> Option<PromptCacheTtl> {
+        self.prompt_cache_ttl
+    }
+
     pub fn env_keys(&self) -> Vec<String> {
         self.env
             .as_ref()
@@ -139,6 +190,7 @@ pub struct InheritedSettings {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub codex_home: Option<String>,
+    pub prompt_cache_ttl: Option<PromptCacheTtl>,
 }
 
 impl InheritedSettings {
@@ -176,6 +228,10 @@ impl InheritedSettings {
                 Harness::Codex => record.codex_home.clone(),
                 Harness::Claude | Harness::Grok | Harness::Maki => None,
             },
+            prompt_cache_ttl: match harness {
+                Harness::Claude => record.prompt_cache_ttl,
+                Harness::Codex | Harness::Grok | Harness::Maki => None,
+            },
         }
     }
 }
@@ -212,6 +268,7 @@ mod tests {
                 env: Some(BTreeMap::from([("SECRET".into(), "secret value".into())])),
                 writable_roots: vec!["/requested".into()],
                 sandbox: Some(config::SandboxLevel::WorkspaceWrite),
+                prompt_cache_ttl: None,
             },
             layer: config::Layer::Global,
             table: "[profiles.deep.codex]".into(),

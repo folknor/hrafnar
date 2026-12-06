@@ -132,6 +132,7 @@ impl RecordCtx {
             // row (`record_as`), so a refused token sets no policy there.
             credential: result.credential.map(str::to_owned),
             usage_ledger: result.served.ledger.clone(),
+            prompt_cache_ttl: result.prompt_cache_ttl,
         }
     }
 
@@ -764,6 +765,7 @@ mod tests {
         };
         harness::HarnessResult {
             credential: None,
+            prompt_cache_ttl: None,
             run_id: None,
             _reservation: None,
             harness: harness::Harness::Codex,
