@@ -8,8 +8,8 @@
 //! operator's environment holds (`XDG_DATA_HOME`, `TMPDIR`, `PATH`) meaning what
 //! it meant before. Hence a `config::Selection` rather than a `chdir`.
 //!
-//! A selector is a **path** when it is spelled like one - `/...`, `./...`,
-//! `../...`, `.`, `..`, `~` or `~/...` - and a **registered name** otherwise.
+//! A selector is a **path** when it is spelled like one (`/...`, `./...`,
+//! `../...`, `.`, `..`, `~` or `~/...`) and a **registered name** otherwise.
 //! Other tilde-prefixed forms are sent to the path expander and rejected, not
 //! looked up as names.
 //! There is no fallback from one to the other: if a name that did not resolve
@@ -27,8 +27,8 @@
 //! "folknor/piners" = "$HOME/src/piners"
 //! ```
 //!
-//! A name matches a key ignoring ASCII case, then - the bz convention for
-//! `owner/name` - the part after a key's last `/`; an ambiguous short name is an
+//! A name matches a key ignoring ASCII case, then (the bz convention for
+//! `owner/name`) the part after a key's last `/`; an ambiguous short name is an
 //! error. A registered path is the project root exactly (`Selection::Exact`); a
 //! path selector is discovered from, as the cwd always has been.
 
@@ -232,7 +232,7 @@ fn env_var(key: &str) -> Option<String> {
 /// Whether a recorded project string names `root`. New rows record canonical
 /// roots; older ones may carry a symlinked spelling, so a recorded path that
 /// still exists is compared canonicalized, and one that is gone by its raw
-/// string - its rows stay listed under the identity they were filed with.
+/// string, so its rows stay listed under the identity they were filed with.
 pub fn same_project(recorded: &str, root: &Path) -> bool {
     let rec = Path::new(recorded);
     // Historical raw equality is intentional; captured ProjectRoot equality
@@ -244,11 +244,11 @@ pub fn same_project(recorded: &str, root: &Path) -> bool {
 ///
 /// The two cases are kept apart because they permit different things, and a
 /// bare directory would lose which one applies. `Discover` is the ambient
-/// rule - walk up to the git root - for the invoking directory and for an
+/// rule (walk up to the git root) for the invoking directory and for an
 /// explicit `-C ./path`. `Exact` is a root that is already known to be the
 /// project, a registered name or a session's recorded root: its config must sit
 /// directly in it. Walking up from one would let a registered or recorded root
-/// whose config had gone adopt an ancestor's - another project's audit id and
+/// whose config had gone adopt an ancestor's: another project's audit id and
 /// privacy setting.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selection {

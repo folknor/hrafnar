@@ -37,7 +37,7 @@ impl FakeHost {
         self.links.insert(PathBuf::from(at), PathBuf::from(to));
         self
     }
-    /// Model a path that *resolves* somewhere other than it is spelled -
+    /// Model a path that *resolves* somewhere other than it is spelled:
     /// the case a purely lexical filter cannot see.
     pub(super) fn resolves(mut self, path: &str, to: &str) -> Self {
         self.canon.insert(PathBuf::from(path), PathBuf::from(to));

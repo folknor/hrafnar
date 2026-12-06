@@ -90,12 +90,12 @@ pub fn print_result(result: &HarnessResult, blocked: Option<&str>) {
     crate::out::stderr(&rendered.stderr);
 }
 
-/// How to continue an interrupted session, and by when - shared by the run's
+/// How to continue an interrupted session, and by when: shared by the run's
 /// own output and `hrafnar interrupt`, so both say the same thing.
 pub fn resume_hint(harness: Harness, session_id: &str) -> String {
     let cutoff = harness.stale_cutoff().as_secs() / 60;
     format!(
-        "interrupted - continue within {cutoff}m with:\n  \
+        "interrupted; continue within {cutoff}m with:\n  \
          echo \"<message>\" | hrafnar message {session_id}"
     )
 }
@@ -104,7 +104,7 @@ pub fn resume_hint(harness: Harness, session_id: &str) -> String {
 /// own output and `hrafnar interrupt`.
 pub fn blocked_hint(session_id: &str, why: &str) -> String {
     format!(
-        "interrupted - but session {session_id} cannot be continued until this is \
+        "interrupted, but session {session_id} cannot be continued until this is \
          resolved: {why}"
     )
 }

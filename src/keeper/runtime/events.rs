@@ -27,9 +27,9 @@ fn redact(cmdline: &str, secret: &str) -> String {
 }
 
 impl Keeper {
-    /// One process record with the child's secret environment values - those
-    /// whose names look secret (`incident::looks_secret`) and are long enough
-    /// to be credentials - removed from its command line. Every process
+    /// One process record with the child's secret environment values removed
+    /// from its command line: those whose names look secret
+    /// (`incident::looks_secret`) and are long enough to be credentials. Every process
     /// record leaving the keeper goes through this.
     pub(super) fn scrub_proc(&self, mut proc_: Proc) -> Proc {
         for (key, value) in &self.spec.launch.env {
@@ -122,7 +122,7 @@ impl Keeper {
     }
 
     /// `hrafnar` is gone, so the outcome goes to the orphan log: one line, one
-    /// write call. Best-effort - nothing reads it back.
+    /// write call. Best-effort: nothing reads it back.
     fn log_orphaned(&self, outcome: &Outcome) {
         let Some(path) = &self.spec.orphan_log else {
             return;

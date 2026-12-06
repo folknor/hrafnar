@@ -3,8 +3,8 @@
 //!
 //! A harness matched as a string with `_ =>` fallbacks lets a new name compile
 //! and quietly fall into every default arm: the wrong sandbox text, the wrong
-//! cutoff, no graceful stop. So it is parsed once where it enters - the config files, the
-//! command line, a session's record - and everything past that point matches
+//! cutoff, no graceful stop. So it is parsed once where it enters (the config files, the
+//! command line, a session's record), and everything past that point matches
 //! on the enum exhaustively, with no wildcard, so adding a variant makes the
 //! compiler list every site that has to decide something about it.
 //!
@@ -72,8 +72,8 @@ impl Harness {
     /// The one answer read by `hrafnar interrupt`, `hrafnar message` and the
     /// signal supervisor's wait for unrecorded runs (`Unrecorded`), so they
     /// cannot disagree. Answering `true` here is a promise the
-    /// runner must keep - offer its keeper's pid, observe the stop channel,
-    /// classify the interruption - and a runner-level test is what shows it
+    /// runner must keep (offer its keeper's pid, observe the stop channel,
+    /// classify the interruption), and a runner-level test is what shows it
     /// does; this only keeps the callers agreeing.
     pub fn interruptible(self) -> bool {
         match self {

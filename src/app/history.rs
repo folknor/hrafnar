@@ -6,7 +6,7 @@ use super::selected_root;
 use crate::sessions::tree;
 use crate::{config, harness, incident, project, sessions};
 
-/// `hrafnar incidents` - list recent forensic bundles (see `incident.rs`) so a
+/// `hrafnar incidents`: list recent forensic bundles (see `incident.rs`) so a
 /// dead run is triageable at a glance instead of buried under the incidents dir.
 pub(super) fn run_incidents(limit: usize) -> Result<()> {
     let listing = incident::list_recent(limit);
@@ -57,10 +57,10 @@ pub(super) fn run_incidents(limit: usize) -> Result<()> {
     Ok(())
 }
 
-/// `hrafnar sessions <id>` - surface one session's artifacts: its digest, the
-/// on-disk codex rollout transcript (the authoritative record), and the final
-/// response. This is the on-demand form of the post-mortem that a suspicious
-/// run prints inline - reachable for any past session by ID.
+/// `hrafnar sessions <id>`: surface one session's artifacts, which are its
+/// digest, the on-disk codex rollout transcript (the authoritative record), and
+/// the final response. This is the on-demand form of the post-mortem that a
+/// suspicious run prints inline, reachable for any past session by ID.
 ///
 /// The session names its own project, so the caller's directory plays no part
 /// and a checkout that has since been deleted still shows. `-C` is an
@@ -227,7 +227,7 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
     Ok(())
 }
 
-/// `hrafnar sessions --run <RUN_ID>` - one invocation: what it recorded, the
+/// `hrafnar sessions --run <RUN_ID>`, one invocation: what it recorded, the
 /// run that relayed it, and the nested runs it relayed. The way down a job's
 /// tree through an attempt that never got a session of its own.
 pub(super) fn run_run_show(run_id: &str, json: bool, selector: Option<&str>) -> Result<()> {
@@ -297,7 +297,7 @@ pub(super) fn run_run_show(run_id: &str, json: bool, selector: Option<&str>) -> 
     Ok(())
 }
 
-/// `hrafnar sessions --launch <LAUNCH_ID>` - one launch and every launch
+/// `hrafnar sessions --launch <LAUNCH_ID>`: one launch and every launch
 /// reachable below it, read from the launch store alone (`crate::launches`).
 /// Not scoped to a project: a launch's children can run in other projects.
 pub(super) fn run_launch_show(launch: &str, json: bool) -> Result<()> {
@@ -423,7 +423,7 @@ struct SpendView<'a> {
     usage_ledger: Option<&'a harness::UsageLedger>,
 }
 
-/// `hrafnar sessions` - aggregate sidecar records by session_id and print
+/// `hrafnar sessions`: aggregate sidecar records by session_id and print
 /// recent sessions with their age, harness, archetype, touch count, and the
 /// prompt that opened them. Filtered to the current project unless `--all`.
 pub(super) fn run_sessions(
@@ -452,7 +452,7 @@ pub(super) fn run_sessions(
 
     // Runs that are happening *right now*. The sidecar is only written when a
     // run returns, so without this a session with a turn in flight is
-    // indistinguishable from an idle one - it shows its previous response and a
+    // indistinguishable from an idle one: it shows its previous response and a
     // touch count that has not moved. During the codex hang that motivated the
     // watchdog, that ambiguity is what made a wedged 10-hour run look like
     // nothing was happening at all.

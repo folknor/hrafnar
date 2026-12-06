@@ -15,7 +15,7 @@ use std::path::Path;
 ///   clobber that `File::create` (which follows symlinks and truncates) allowed;
 /// - mode `0666` lets a second user open the pre-existing lock for the flock
 ///   (subject to umask), instead of failing on a first user's `0644`;
-/// - no truncation - the file's contents are irrelevant to advisory locking, and
+/// - no truncation: the file's contents are irrelevant to advisory locking, and
 ///   truncating would needlessly rewrite whatever is there.
 pub fn open_lock_file(path: &Path) -> Result<File> {
     std::fs::OpenOptions::new()

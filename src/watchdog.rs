@@ -21,7 +21,7 @@ pub struct Timings {
     /// How long observed progress must stay unchanged with *no* answer before
     /// we call the run stalled. `None` disables the stall branch entirely.
     ///
-    /// This one is a timeout, and is named as such deliberately - see the module
+    /// This one is a timeout, and is named as such deliberately; see the module
     /// docs for why the honest name matters.
     pub stall_grace: Option<Duration>,
 }
@@ -56,7 +56,7 @@ pub struct Verdict<E = String> {
     /// digest and in the incident bundle: if the stall branch ever misfires on a
     /// healthy run, this is the number that shows how close the call was.
     pub quiet_secs: u64,
-    /// `type/payload.type` of the last event in the rollout - what codex was
+    /// `type/payload.type` of the last event in the rollout: what codex was
     /// doing when it went quiet.
     pub last_event: Option<E>,
 }

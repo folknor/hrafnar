@@ -36,7 +36,7 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
     // the old behaviour says why it no longer does what it says.
     if table.contains_key("_groups") {
         bail!(
-            "[_groups] in {origin}: archetype groups were removed - a run takes one \
+            "[_groups] in {origin}: archetype groups were removed; a run takes one \
              archetype, so launch one `hrafnar -a <name>` per member instead"
         );
     }
@@ -45,7 +45,7 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
             if d.contains_key(retired) {
                 bail!(
                     "[_defaults].{retired} in {origin}: the harness is chosen from the \
-                     profile now - write `profile = \"<name>\"` naming a [profiles.<name>] \
+                     profile now; write `profile = \"<name>\"` naming a [profiles.<name>] \
                      table, and `prefer = [\"<harness>\", ...]` to order the harnesses a \
                      profile may run on"
                 );
@@ -102,7 +102,7 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
     if let Some(key) = table.keys().next() {
         if let Ok(harness) = key.parse::<Harness>() {
             bail!(
-                "[{key}.*] in {origin}: harness-scoped profile tables were removed - \
+                "[{key}.*] in {origin}: harness-scoped profile tables were removed; \
                  move each [{key}.<name>] to [profiles.<name>.{harness}]"
             );
         }
@@ -120,8 +120,8 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
         }
         if name == BARE && !prime.trim().is_empty() {
             bail!(
-                "archetype 'bare' in {origin} has a prompt, but `bare` means no archetype - \
-                 `hrafnar bare` and `-a bare` ignore it\n  \
+                "archetype 'bare' in {origin} has a prompt, but `bare` means no archetype \
+                 (`hrafnar bare` and `-a bare` ignore it)\n  \
                  Give it an empty prompt (bare = \"\") or rename it."
             );
         }
@@ -170,7 +170,7 @@ fn parse_profiles(
         // advice rather than an unknown-key error for its `model`.
         if fields.contains_key("provider") {
             bail!(
-                "{at}: `provider` was removed - a profile now holds one entry per \
+                "{at}: `provider` was removed; a profile now holds one entry per \
                  harness. Move the settings under {}, naming the harness that \
                  `provider` named.",
                 entry_table("<harness>")
@@ -217,7 +217,7 @@ fn parse_profiles(
         }
         if entries.is_empty() {
             bail!(
-                "{at}: no harness entry - a profile names at least one harness it runs on \
+                "{at}: no harness entry; a profile names at least one harness it runs on \
                  ({}), as {} (`{{}}` for that harness's defaults)",
                 Harness::supported(),
                 entry_table("<harness>")

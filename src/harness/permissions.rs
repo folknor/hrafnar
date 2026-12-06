@@ -348,7 +348,7 @@ impl PermissionPlan {
         }
         if policy == RootPolicy::Ignore && !profile_roots.is_empty() {
             errln!(
-                "warning: profile writable_roots ignored - they apply only to a codex or grok workspace-write profile (this run: {} {})",
+                "warning: profile writable_roots ignored: they apply only to a codex or grok workspace-write profile (this run: {} {})",
                 permissions.harness(),
                 permissions.selector().unwrap_or("unspecified")
             );

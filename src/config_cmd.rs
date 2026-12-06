@@ -9,7 +9,7 @@
 //! `.hrafnar.toml` alone does not say which archetypes, harnesses and profiles
 //! exist: a profile may come from
 //! `~/.config/hrafnar/config.toml`, and which harness it runs on depends on
-//! `[_defaults].prefer` and what this host has installed - so
+//! `[_defaults].prefer` and what this host has installed. So
 //! this command is the single source of truth. It renders what the resolver
 //! produced, i.e. exactly what a run would use; it never re-parses TOML, because
 //! a second reader is a second opinion that can disagree with the one that
@@ -143,18 +143,18 @@ fn write_list(out: &mut String, cfg: &HrafnarConfig, avail: Availability) -> std
         Some(name) => match cfg.resolve_profile(name) {
             None => writeln!(
                 out,
-                "  warning: default profile '{name}' is not defined - a run without -p will fail"
+                "  warning: default profile '{name}' is not defined: a run without -p will fail"
             )?,
             Some(def) if installed(def).is_empty() => writeln!(
                 out,
-                "  warning: default profile '{name}' needs {}, none of which is installed - \
+                "  warning: default profile '{name}' needs {}, none of which is installed: \
                  a run without -p will fail",
                 harness_names(def.harnesses())
             )?,
             Some(def) if plain_pick(cfg, name, def, avail).is_none() => writeln!(
                 out,
                 "  warning: default profile '{name}' has several installed harnesses and \
-                 [_defaults].prefer picks none - a run without -p needs --harness"
+                 [_defaults].prefer picks none: a run without -p needs --harness"
             )?,
             Some(_) => {}
         },
@@ -215,7 +215,7 @@ pub fn render_projects(cfg: &HrafnarConfig) -> String {
     out
 }
 
-/// Env var *names* only - values can carry secrets.
+/// Env var *names* only: values can carry secrets.
 fn env_keys(p: &Profile) -> Vec<&str> {
     p.env
         .as_ref()
@@ -295,7 +295,7 @@ fn write_text(out: &mut String, cfg: &HrafnarConfig, avail: Availability) -> std
     if let Some(harness) = missing_default {
         writeln!(
             out,
-            "  warning: default harness '{harness}' is not installed on this host - \
+            "  warning: default harness '{harness}' is not installed on this host: \
              a run without -p will fail"
         )?;
     }
@@ -377,7 +377,7 @@ fn write_text(out: &mut String, cfg: &HrafnarConfig, avail: Availability) -> std
 
     // Printed on every call because everyone runs `hrafnar list` before using
     // the tool, and an orchestrating agent told to "interrupt the agent" will
-    // otherwise stop its own background task - killing `hrafnar`, not the turn.
+    // otherwise stop its own background task, killing `hrafnar`, not the turn.
     writeln!(out)?;
     writeln!(out, "{}", steering())?;
     Ok(())

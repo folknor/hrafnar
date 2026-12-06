@@ -16,8 +16,8 @@ use crate::{
 /// gets a session ID from is `hrafnar`'s own output, whose run wrote that record.
 /// So there is nothing to ask for: no `--harness`, and no scanning harness
 /// session stores. No record means the session is not one this host's `hrafnar`
-/// created - another host's (whose harness store is not here either), one made
-/// outside `hrafnar`, or a lost log - and that is an error, not a guess.
+/// created: another host's (whose harness store is not here either), one made
+/// outside `hrafnar`, or a lost log. That is an error, not a guess.
 ///
 /// A recorded harness is still parsed, so a row naming a harness this build
 /// does not drive cannot turn into an unrunnable invocation.
@@ -27,7 +27,7 @@ use crate::{
 /// coincide. They stop coinciding if a name that rows already record is ever
 /// given a new integration: rows the earlier one wrote would parse as the new
 /// one. The stale-session gate does
-/// not cover that - rows with no usable epoch bypass it - so re-adding a name
+/// not cover that (rows with no usable epoch bypass it), so re-adding a name
 /// must come with a compatibility check here, a minimum `hrafnar_version` per
 /// harness below which rows are refused, with the crate version bumped past
 /// every build of the old integration (rows record `CARGO_PKG_VERSION`), and
@@ -58,9 +58,9 @@ fn resume_record(
 /// flight, its marker) and `-C` can only confirm it.
 ///
 /// Everything is checked before anything is interrupted: the recorded root
-/// must still exist and hold its `.hrafnar.toml` directly - every recorded run
+/// must still exist and hold its `.hrafnar.toml` directly (every recorded run
 /// required one, so its absence is drift, and walking up instead would adopt an
-/// ancestor's audit id and privacy - and that config must parse. The audit id
+/// ancestor's audit id and privacy), and that config must parse. The audit id
 /// must match the record too: a path alone cannot tell the original checkout
 /// from another project initialized in its place.
 struct MessageTarget {
@@ -149,8 +149,8 @@ fn session_uses_token_command(
     record: &sessions::SessionRecord,
     project_root: &std::path::Path,
 ) -> bool {
-    // Bound to the session this message was validated against - its audit
-    // id, this host - so a row from another host or audit trail sharing the
+    // Bound to the session this message was validated against (its audit
+    // id, this host), so a row from another host or audit trail sharing the
     // data directory cannot opt this continuation into the local command.
     let host = crate::config::hostname();
     // An empty historical id identifies nothing, so it cannot bind a policy.
@@ -292,8 +292,8 @@ async fn prepare(
 }
 
 /// When `id` names no session but is a launch on this host: the session it
-/// runs or recorded, when exactly one is evidenced - a classified turn in
-/// flight of that launch, or a row this host recorded for it - else where to
+/// runs or recorded, when exactly one is evidenced (a classified turn in
+/// flight of that launch, or a row this host recorded for it); else where to
 /// look. A launch id is printed first on a run's output, and the session id
 /// only after the run, so the mix-up is an easy one. Only pointed at, never
 /// followed: whether that session can take a message is `hrafnar message`'s
@@ -573,7 +573,7 @@ pub(super) async fn run_message(
                 );
             }
             bail!(
-                "session last touched {age} - past the continuation limit for {harness_name}, \
+                "session last touched {age}, past the continuation limit for {harness_name}, \
                  sized to its prompt cache's lifetime.\n  \
                  Resuming would reprocess the whole session prefix at full cost.\n  \
                  Start a fresh run with restated context instead."
@@ -597,14 +597,14 @@ pub(super) async fn run_message(
     // harness launches, and a resume launches exactly one thing, so there is
     // nothing left to serialize once it is running. Holding it for the turn's
     // duration meant a single wedged resume froze all `hrafnar` traffic on the
-    // host indefinitely - every later invocation sat waiting on the lock
+    // host indefinitely: every later invocation sat waiting on the lock
     // behind a process that would never return.
     // A hung run should cost you that run, not the tool.
     //
     // It *is* held across the spawn, via the launch handshake: releasing it
     // before calling `invoke` would leave a critical section guarding nothing,
-    // letting every queued resume through to spawn simultaneously - the rate
-    // limiting the lock exists to provide.
+    // letting every queued resume through to spawn simultaneously and defeating the
+    // rate limiting the lock exists to provide.
     // Held to the end, past the sidecar row: see `run_launch`.
     let _unrecorded = lifecycle.unrecorded_for(harness_name);
     let lock_path = std::env::temp_dir().join("hrafnar.lock");
@@ -698,7 +698,7 @@ pub(super) async fn run_message(
 
     // Release the lock as soon as the process is spawned. `launched_rx` also
     // resolves (as an error) if the sender is dropped without sending, i.e. the
-    // spawn failed - which is equally a reason to stop holding the lock. The
+    // spawn failed, which is equally a reason to stop holding the lock. The
     // `invoke` arm covers a harness that returns before signalling at all.
     let joined = tokio::select! {
         result = &mut invoke => {
@@ -775,7 +775,7 @@ pub(super) async fn run_message(
     outln!("\nruntime: {}", format_runtime(started.elapsed()));
 
     // A stalled or dead resume comes back as `Ok` (so its session id, digest and
-    // incident survive), but it is a failure for exit-code purposes - exiting 0
+    // incident survive), but it is a failure for exit-code purposes: exiting 0
     // on a wedged run lies to scripts and CI, as it would on a fresh run.
     // Anything left running outranks it.
     Ok(crate::exit::CommandExit::of_runs(
@@ -945,7 +945,7 @@ async fn steer(
                 }
                 if !outcome.interrupted {
                     errln!(
-                        "the turn finished before the interrupt took effect - its answer is in \
+                        "the turn finished before the interrupt took effect; its answer is in \
                          `hrafnar sessions {session_id}`"
                     );
                 }
@@ -1095,7 +1095,7 @@ mod tests {
         }
     }
 
-    /// A sidecar row, built the way one is actually read back - from JSON, so a
+    /// A sidecar row, built the way one is actually read back: from JSON, so a
     /// field this test forgets is exercised as a missing field rather than as a
     /// compile error the struct literal would have caught.
     fn record(json: serde_json::Value) -> sessions::SessionRecord {

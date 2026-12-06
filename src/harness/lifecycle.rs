@@ -1,8 +1,8 @@
 //! The run lifecycle every harness adapter drives: one place owning the
 //! ordering, so no runner restates it by hand.
 //!
-//! An adapter keeps its own control flow - argv, its stream readers, codex's
-//! rollout baseline and recovery, grok's wake loop, classification - and calls
+//! An adapter keeps its own control flow (argv, its stream readers, codex's
+//! rollout baseline and recovery, grok's wake loop, classification) and calls
 //! into this module for the steps whose order is load-bearing:
 //!
 //! 1. `ProcessSpec`: the exact process to launch, environment layered
@@ -212,7 +212,7 @@ impl Lease {
         }))
     }
 
-    /// A run whose session id is known before launch - every claude and grok
+    /// A run whose session id is known before launch: every claude and grok
     /// run, every resume. The marker goes up now, before the spawn.
     pub fn known(
         session_id: &crate::harness::SessionId,
@@ -395,7 +395,7 @@ impl Lease {
     }
 
     /// Consume the interrupt request aimed at the session this lease holds
-    /// and, when `close`, remove every marker - one transition under the
+    /// and, when `close`, remove every marker, as one transition under the
     /// lease lock, so a session discovered mid-settlement cannot put up a
     /// marker whose request this run then never consumes. The request goes
     /// before the markers; exact requests arriving later are harmless residue.

@@ -18,8 +18,8 @@ impl Grok {
     /// no repo or the repo root is an unsafe root (a dotfiles repo at `$HOME`).
     ///
     /// Used to read the store and to name a grant; grok performs the actual
-    /// write itself. Where it cannot model grok - a grok-managed
-    /// `-w` worktree, resolved through grok's sqlite registry - `check_trust`
+    /// write itself. Where it cannot model grok (a grok-managed
+    /// `-w` worktree, resolved through grok's sqlite registry), `check_trust`
     /// refuses rather than guess, because a wrong key here could let `--trust`
     /// overwrite a declined folder.
     pub(in crate::harness::grok) fn workspace_key(&self, dir: &Path) -> PathBuf {
@@ -56,7 +56,7 @@ pub(in crate::harness::grok) enum Trust {
     Trusted,
     /// No decision recorded: grok would prompt, and `dontAsk` cancels.
     Undecided,
-    /// An explicit `trusted = false` - the operator said no.
+    /// An explicit `trusted = false`: the operator said no.
     Declined,
 }
 
@@ -77,7 +77,7 @@ struct TrustDocument {
 }
 
 /// Parse a trust store the way grok does, whole. `Err` is a store grok would
-/// treat as unreadable - and grok then trusts nothing at all.
+/// treat as unreadable, and grok then trusts nothing at all.
 fn parse_trust(text: &str) -> anyhow::Result<TrustDocument> {
     if text.trim().is_empty() {
         return Ok(TrustDocument {
@@ -103,7 +103,7 @@ impl Grok {
             match std::fs::symlink_metadata(part) {
                 Ok(meta) if meta.file_type().is_symlink() => {
                     return StoreState::Unloadable(anyhow::anyhow!(
-                        "{} is reached through a symlink - grok refuses to load it",
+                        "{} is reached through a symlink; grok refuses to load it",
                         path.display()
                     ));
                 }
@@ -130,7 +130,7 @@ impl Grok {
         match parse_trust(&text) {
             Ok(doc) => StoreState::Loaded(doc),
             Err(e) => StoreState::Unloadable(anyhow::anyhow!(
-                "{e} ({}) - grok would trust nothing; fix the file",
+                "{e} ({}): grok would trust nothing; fix the file",
                 path.display()
             )),
         }
@@ -146,7 +146,7 @@ impl Grok {
     /// different workspace, and an entry below it does not prefix it, so the
     /// only entry that can decide is the one for the key itself. (A
     /// `trusted = false` on a subdirectory therefore does not block a run keyed
-    /// on the repo root - grok never consults it.)
+    /// on the repo root; grok never consults it.)
     fn decision(&self, doc: &TrustDocument, key: &Path) -> Trust {
         if self.unsafe_root(key) {
             return Trust::Undecided;
@@ -165,7 +165,7 @@ impl Grok {
     /// - a store grok cannot parse (it would trust nothing and cancel at the
     ///   first edit), or a symlinked one (grok refuses to load it);
     /// - a grok-managed `-w` worktree, whose key grok resolves through its own
-    ///   registry, which `hrafnar` cannot read - guessing wrong could let the
+    ///   registry, which `hrafnar` cannot read; guessing wrong could let the
     ///   grant land on a declined source repo.
     ///
     /// A missing store is `Undecided`: `--trust` creates it.
@@ -197,7 +197,7 @@ impl Grok {
             .is_some_and(|home| canonical.starts_with(home.join("worktrees")))
         {
             anyhow::bail!(
-                "{} is a grok-managed worktree; hrafnar cannot model its trust key - \
+                "{} is a grok-managed worktree; hrafnar cannot model its trust key; \
                  trust it from grok",
                 dir.display()
             );
@@ -220,7 +220,7 @@ impl Grok {
         let path = self.home.join("trusted_folders.toml");
         if decision == Trust::Declined {
             anyhow::bail!(
-                "{} is explicitly untrusted in {} - hrafnar will not override that; \
+                "{} is explicitly untrusted in {}, and hrafnar will not override that; \
                  change it there if you mean to",
                 key.display(),
                 path.display()
@@ -252,7 +252,7 @@ impl Grok {
 
 /// Lines of grok's stderr that report a failed `--trust` grant. Grok prints
 /// only failures (`folder_trust::report_cli_trust_grant` is silent on success),
-/// and every one of them - `Couldn't save folder trust...`, a refusal reason -
+/// and every one of them (`Couldn't save folder trust...`, a refusal reason)
 /// names "folder trust". A failed grant is otherwise invisible whenever the
 /// turn happens not to edit, and a process-local one means the *next* run is
 /// untrusted again.
@@ -305,7 +305,7 @@ mod tests {
             Trust::Undecided
         );
         // Grok queries with the workspace key, so an entry below it is never
-        // consulted - not even a `false` on the very directory the run is in.
+        // consulted, not even a `false` on the very directory the run is in.
         assert_eq!(
             grok.decision(
                 &store(&[(&root, true), (&src, false)]),
@@ -380,7 +380,7 @@ mod tests {
             "--trust creates the store"
         );
         // The scratch dir lives inside this repo, so grok's key for it is the
-        // repo root - the entries below have to be keyed the same way.
+        // repo root; the entries below have to be keyed the same way.
         let key = grok.workspace_key(&dir);
 
         let declined = format!("[folders.\"{}\"]\ntrusted = false\n", key.display());

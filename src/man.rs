@@ -1,18 +1,18 @@
-//! `hrafnar man [TOPIC]` - the bundled topics behind `--help`.
+//! `hrafnar man [TOPIC]`: the bundled topics behind `--help`.
 //!
 //! `--help` and `hrafnar list` are meant to be enough to drive `hrafnar`; a
 //! topic is for when an agent needs the rule behind what it saw. Each is one
 //! `docs/*.md` file compiled in with `include_str!` and printed raw: markdown
 //! is what an agent reads best, and `hrafnar` prints plain text everywhere.
 //!
-//! A topic is printed whole. There is no section addressing - each topic is
+//! A topic is printed whole. There is no section addressing; each topic is
 //! capped in size instead (`tests::MAX_TOPIC_BYTES`), so one that grows is split into
 //! another topic, and every topic has to be safe to act on alone: a rule and
 //! its exception live in the same file.
 //!
 //! The docs describe observable behaviour. They never link into `reference/`
-//! or by repository path - an installed binary has no checkout to follow the
-//! link into - and refer to each other only as complete `hrafnar man <topic>`
+//! or by repository path (an installed binary has no checkout to follow the
+//! link into) and refer to each other only as complete `hrafnar man <topic>`
 //! commands, which the tests below resolve.
 
 struct Topic {
@@ -179,8 +179,8 @@ mod tests {
         }
     }
 
-    /// A cross-reference is a complete command - `hrafnar man` or `hrafnar man
-    /// <topic>` inside backticks, the one spelling the docs use - and every one
+    /// A cross-reference is a complete command (`hrafnar man` or `hrafnar man
+    /// <topic>` inside backticks, the one spelling the docs use), and every one
     /// must resolve. Anything else around `hrafnar man` is an error, opening
     /// backtick included, so a renamed topic cannot linger in a reference that
     /// no longer works.
@@ -309,8 +309,8 @@ mod tests {
     }
 
     /// Pins the translation each harness receives and that claude records no
-    /// level. It does not prove the harness enforces the level - that is the
-    /// harness tests' and diagnostics' job - only that the table says what
+    /// level. It does not prove the harness enforces the level (that is the
+    /// harness tests' and diagnostics' job), only that the table says what
     /// `hrafnar` passes on.
     /// One column per harness, so a new harness fails this until the table
     /// says what it does with each level.

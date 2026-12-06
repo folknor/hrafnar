@@ -58,7 +58,7 @@ const SYNTHETIC_TURN_PREFIXES: &[&str] =
     &["task-completed-", "bash-completed-", "monitor-completed-"];
 
 /// A background result the model never saw, with everything needed to hand it
-/// over in a prompt - so delivering it does not depend on the model choosing
+/// over in a prompt, so delivering it does not depend on the model choosing
 /// to go and read it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::harness::grok) enum Unread {
@@ -74,7 +74,7 @@ pub(in crate::harness::grok) enum Unread {
     },
     /// Work started in the latest turn that never finished: grok stopped it
     /// at exit (the background wait ran out) or lost it. A later grok process
-    /// can never finish it - its task table starts empty.
+    /// can never finish it: its task table starts empty.
     Unfinished {
         id: WorkId,
         command: Option<String>,
@@ -190,7 +190,7 @@ impl Unread {
 ///
 /// `Err` when the log cannot be trusted: a line that is not valid JSON. Grok
 /// flushes its log before a headless process exits (`unified_log::flush_blocking`),
-/// so a malformed line means something is wrong - and treating it as "nothing
+/// so a malformed line means something is wrong, and treating it as "nothing
 /// unread" would make the guarantee fail open exactly when it cannot be checked.
 pub(in crate::harness::grok) fn unread_background_results(
     updates: &str,
@@ -248,7 +248,7 @@ pub(in crate::harness::grok) fn unread_background_results(
                     };
                     // `will_wake: false` means the model was blocked waiting on
                     // it (`block_waited`) and got it inside its turn. Anything
-                    // else - including a grok that omits the field - is only
+                    // else (including a grok that omits the field) is only
                     // delivered by a later turn, so it must be proven read.
                     if update["will_wake"].as_bool() == Some(false) {
                         finished.push((i, item));
@@ -412,7 +412,7 @@ pub(in crate::harness::grok) fn wake_prompt(unread: &[Unread]) -> String {
     }
     out.push_str(
         "Continue the task you were given from here. Do not end your turn while any command or \
-         subagent you start is still running - wait for it. Read each subagent result before \
+         subagent you start is still running; wait for it. Read each subagent result before \
          ending. Finish with the report the task asked for.",
     );
     out
@@ -693,7 +693,7 @@ mod tests {
     fn work_from_an_earlier_turn_that_never_finished_is_not_woken_forever() {
         // t1 was lost in the first process; the wake turn that followed ended
         // cleanly. A new grok process can never finish t1, so it must not count
-        // again - otherwise every later resume of this session would wake.
+        // again; otherwise every later resume of this session would wake.
         let stale = stream(&[
             update("task_backgrounded", Some("t1")),
             update("turn_completed", None),

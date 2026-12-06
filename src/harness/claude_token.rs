@@ -9,8 +9,8 @@
 //! that is stale, fails after about 30s with "OAuth session expired and could
 //! not be refreshed".
 //!
-//! The command is run lazily - only after a fresh run failed to authenticate,
-//! or before continuing a session that was created with it - so a synced
+//! The command is run lazily (only after a fresh run failed to authenticate,
+//! or before continuing a session that was created with it), so a synced
 //! global config is harmless on hosts that log claude in some other way. The
 //! key is read from the global layer only, because a project file naming a
 //! command would run code from any checkout.
@@ -173,8 +173,8 @@ fn parse_token(out: &[u8]) -> Result<ClaudeToken, String> {
 }
 
 /// Whether the claude child would already have a token: inherited from this
-/// process, or set by the profile. Retrying with the command then cannot help
-/// - it is that token that was refused.
+/// process, or set by the profile. Retrying with the command then cannot help:
+/// it is that token that was refused.
 pub fn env_has_token(profile_env: Option<&std::collections::BTreeMap<String, String>>) -> bool {
     let set = |v: &str| !v.trim().is_empty();
     match profile_env.and_then(|env| env.get(TOKEN_VAR)) {

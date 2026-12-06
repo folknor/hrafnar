@@ -35,7 +35,7 @@ pub(super) fn path_dependency_repos(cwd: &Path, host: &impl Host) -> Vec<PathBuf
 }
 
 /// Every `path` of a dependency entry, found in any table whose key ends in
-/// `dependencies` - which covers `[dependencies]`, the dev and build kinds,
+/// `dependencies`, which covers `[dependencies]`, the dev and build kinds,
 /// `[workspace.dependencies]` and `[target.<cfg>.dependencies]`.
 fn collect_dependency_paths(table: &toml::Table, in_deps: bool, out: &mut Vec<String>) {
     for (key, value) in table {

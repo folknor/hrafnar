@@ -4,12 +4,12 @@
 //!
 //! **Folder trust** (`trusted_folders.toml`). In a folder grok does not trust,
 //! every file edit raises a permission prompt, and under
-//! `--permission-mode dontAsk` that prompt resolves `cancelled` - which ends the
+//! `--permission-mode dontAsk` that prompt resolves `cancelled`, which ends the
 //! whole turn rather than handing a denial back to the model, whatever the
 //! sandbox level (observed, see `reference/grok.md`). A write run therefore
 //! launches with
 //! grok's own (hidden) `--trust` flag, which records the grant under grok's own
-//! key and lock - `hrafnar` does not write this file. What `hrafnar` does here is
+//! key and lock; `hrafnar` does not write this file. What `hrafnar` does here is
 //! read it: to refuse a folder the operator explicitly declined (grok's grant
 //! would overwrite that), to refuse a store grok cannot parse (grok then trusts
 //! nothing, fail-closed), and to explain a cancelled turn.
@@ -59,11 +59,11 @@ pub(in crate::harness) use sandbox::{ProfileName, RootSet};
 pub(super) use trust::{Trust, trust_failures};
 
 /// Grok's environment as the *child* will see it. A profile `env` redirects
-/// only the child, so reading `hrafnar`'s own environment would set up - and
-/// judge trust against - the wrong home: the `CODEX_HOME`/`data_root` trap.
+/// only the child, so reading `hrafnar`'s own environment would set up (and
+/// judge trust against) the wrong home: the `CODEX_HOME`/`data_root` trap.
 #[derive(Debug, Clone)]
 pub(super) struct Grok {
-    /// `GROK_HOME` (profile env, then process), else `<HOME>/.grok` - grok's own
+    /// `GROK_HOME` (profile env, then process), else `<HOME>/.grok`, grok's own
     /// resolution order (`xai-dirs`).
     pub(super) home: PathBuf,
     /// The user's home directory the child sees, canonical; grok never trusts it
@@ -75,7 +75,7 @@ impl Grok {
     /// Resolve from a profile `env` and the process environment. The grok home
     /// must be absolute: grok's trust store refuses a relative one and would
     /// trust nothing. (A symlink anywhere on the path to its files is refused
-    /// where they are used - `check_trust`, `ensure_profile` - because grok
+    /// where they are used (`check_trust`, `ensure_profile`), because grok
     /// refuses to load its trust-boundary files through one.)
     pub(super) fn resolve(env: Option<&BTreeMap<String, String>>) -> anyhow::Result<Self> {
         let var = |name: &str| {
@@ -93,7 +93,7 @@ impl Grok {
         };
         if !home.is_absolute() {
             anyhow::bail!(
-                "GROK_HOME {} is relative - grok refuses a relative home",
+                "GROK_HOME {} is relative; grok refuses a relative home",
                 home.display()
             );
         }
@@ -116,7 +116,7 @@ mod test_support {
     /// Canonicalized, because these tests are about symlinks and the only ones
     /// in play must be the ones a test plants. `target` is itself a symlink on
     /// hosts that keep the build cache on another drive, and the trust-boundary
-    /// check refuses a path with *any* symlinked ancestor - so an unresolved
+    /// check refuses a path with *any* symlinked ancestor, so an unresolved
     /// scratch path would make every store "reached through a symlink" before
     /// a test planted one, failing the suite on those hosts only.
     pub(super) fn scratch() -> PathBuf {

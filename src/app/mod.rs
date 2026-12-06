@@ -60,14 +60,14 @@ fn resolve_archetype_arg(flag: Option<&str>, legacy: Option<&str>) -> Result<Opt
         }
         (Some(a), None) => Ok(Some(a.to_string())),
         (None, Some("bare")) => {
-            errln!("warning: `hrafnar bare` is now plain `hrafnar` - no -a means no archetype");
+            errln!("warning: `hrafnar bare` is now plain `hrafnar`; no -a means no archetype");
             Ok(None)
         }
         // The name is not echoed back: this runs before the config is loaded,
         // so a typo would be recommended verbatim (`use hrafnar -a secruity`).
         // The unknown-archetype error that follows lists what is configured.
         (None, Some(positional)) => {
-            errln!("warning: the archetype is now a flag - use `hrafnar -a <name>`");
+            errln!("warning: the archetype is now a flag; use `hrafnar -a <name>`");
             Ok(Some(positional.to_string()))
         }
         (None, None) => Ok(None),
@@ -244,7 +244,7 @@ async fn dispatch(
 ) -> Result<CommandExit> {
     // Forward SIGINT/SIGTERM to any running codex process groups before exiting.
     // codex runs in its own process group (so we can kill it and its children as
-    // a unit), which means it no longer receives a terminal Ctrl-C implicitly -
+    // a unit), which means it no longer receives a terminal Ctrl-C implicitly;
     // without this, killing `hrafnar` would leave codex running detached.
     // Installed once, process-wide, and before any harness can be spawned; see
     // `supervisor::install_signal_supervisor` for why it cannot be per-run.
@@ -359,7 +359,7 @@ async fn dispatch(
         errln!("warning: `--session <ID>` is now `hrafnar message <ID>`");
         if cli.profile.is_some() || cli.harness.is_some() || cli.retired_provider.is_some() {
             errln!(
-                "warning: --profile/--harness/--provider are ignored on a resume - the \
+                "warning: --profile/--harness/--provider are ignored on a resume; the \
                  session keeps its own harness and settings"
             );
         }
@@ -387,7 +387,7 @@ async fn dispatch(
         resolve_archetype_arg(cli.archetype.as_deref(), cli.legacy_archetype.as_deref())?;
     let archetype_arg = archetype_arg.as_deref();
 
-    // A bare `hrafnar` - no arguments at all and nothing piped in - gets the help
+    // A bare `hrafnar` (no arguments at all and nothing piped in) gets the help
     // text. Read before the config so this works outside a project too. With any
     // flag given the operator meant to run something, so a missing stdin falls
     // through to `read_stdin`'s error, which says what is missing, rather than
@@ -450,7 +450,7 @@ async fn dispatch(
     if cli.dry_run {
         errln!("harness: {prov_name} ({})", definition.table);
         if !installed {
-            errln!("warning: {prov_name} is not installed on this host - a real run would fail");
+            errln!("warning: {prov_name} is not installed on this host; a real run would fail");
         }
         outln!("{assembled}");
         return Ok(CommandExit::Success);
@@ -585,7 +585,7 @@ async fn dispatch(
     outln!("\nruntime: {}", format_runtime(started.elapsed()));
 
     // A codex run that died without a final answer returns Ok (so its session
-    // id + digest survive), but it is a failure for exit-code purposes - a dead
+    // id + digest survive), but it is a failure for exit-code purposes: a dead
     // hrafnar that exits 0 lies to scripts and CI. Leftovers are a separate
     // verdict that outranks it.
     Ok(CommandExit::of_runs(run_failed(&result), left_running))

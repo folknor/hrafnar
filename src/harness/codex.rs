@@ -168,8 +168,8 @@ enum Phase {
 
 /// Name of the codex permissions profile `hrafnar` synthesises for `read-only`.
 ///
-/// Never read from the operator's config - `--ignore-user-config` drops that
-/// file, and the profile is defined entirely by the `-c` overrides below - so
+/// Never read from the operator's config (`--ignore-user-config` drops that
+/// file, and the profile is defined entirely by the `-c` overrides below), so
 /// the name only has to avoid colliding with a built-in (those all start `:`).
 const CODEX_READ_ONLY_PROFILE: &str = "hrafnar-read-only";
 
@@ -182,7 +182,7 @@ const CODEX_READ_ONLY_PROFILE: &str = "hrafnar-read-only";
 /// does: the seccomp filter codex installs when network access is off denies
 /// `bind`, `connect`, `listen`, `accept`, `getsockname`, `getsockopt`,
 /// `setsockopt` and `sendto` outright, and permits `socket()` only for
-/// AF_UNIX - so a unix socket can be created and then used for nothing. That
+/// AF_UNIX, so a unix socket can be created and then used for nothing. That
 /// filter is not scoped to a sandbox level; it is installed whenever the
 /// network policy is `Restricted`, which `read-only` always was.
 ///
@@ -195,7 +195,7 @@ const CODEX_READ_ONLY_PROFILE: &str = "hrafnar-read-only";
 /// no read-only counterpart.
 ///
 /// The one surface that *can* express "read-only filesystem, network enabled"
-/// is codex's named-permissions pipeline - a `[permissions.<id>]` profile
+/// is codex's named-permissions pipeline: a `[permissions.<id>]` profile
 /// extending the built-in `:read-only` with `network.enabled = true`. The
 /// catch is that `resolve_permission_config_syntax` returns `Legacy` the
 /// instant a `sandbox_mode` override is present, and `Legacy` makes
@@ -219,7 +219,7 @@ const CODEX_READ_ONLY_PROFILE: &str = "hrafnar-read-only";
 /// ```
 ///
 /// The middle column is the load-bearing one. It is the same profile with
-/// network left restricted, and it reproduces `--sandbox read-only` exactly -
+/// network left restricted, and it reproduces `--sandbox read-only` exactly,
 /// which is what establishes that dropping the flag does not widen the
 /// filesystem, separately from the network change. `write_cwd` stays `EROFS`
 /// in all three: the guarantee `.hrafnar.toml` advertises for `read-only` is
@@ -231,7 +231,7 @@ const CODEX_READ_ONLY_PROFILE: &str = "hrafnar-read-only";
 /// a read-only run gains is the ability to *reach* something already
 /// listening, plus AF_INET egress.
 ///
-/// Enabling network is as blunt here as it is for `workspace-write` - the
+/// Enabling network is as blunt here as it is for `workspace-write`: the
 /// filter is all-or-nothing and codex exposes no AF_UNIX-only knob on Linux
 /// (`NetworkToml` has `unix_sockets` and `allow_local_binding`, but only
 /// `seatbelt.rs` reads them; the Linux path is `landlock.rs`, where network
@@ -310,7 +310,7 @@ pub(super) async fn run_codex(
         // whose pattern matches *every* parsed segment of a command makes
         // `exec_policy.rs` return `Skip { bypass_sandbox: true }`, which the
         // orchestrator resolves to `SandboxType::None`. On Linux the sandbox is
-        // purely an argv wrapper, so that is not a weakened sandbox - it is no
+        // purely an argv wrapper, so that is not a weakened sandbox; it is no
         // sandbox at all. `approval_policy="never"` does not gate this branch,
         // and `read-only` is exposed exactly as much as `workspace-write`
         // (`unsandboxed_execution_allowed` only tests for deny-*read* entries,
@@ -318,7 +318,7 @@ pub(super) async fn run_codex(
         // `~/.codex/rules/default.rules` carrying `["brokkr","status"]` and
         // `["ln","-s"]`: under `--sandbox read-only`, `ln -s /etc/hostname x`
         // created the link, and `brokkr status` wrote a row into
-        // `~/.local/share/brokkr/history.db` - both outside every writable root.
+        // `~/.local/share/brokkr/history.db`, both outside every writable root.
         // Prefixing one non-allowlisted segment (`echo probe; ...`) made the
         // identical command sandboxed, so enforcement tracks the shape of the
         // command the model happened to type and reads as flaky. Upstream
@@ -346,8 +346,8 @@ pub(super) async fn run_codex(
         // the operator's, and a profile naming a custom `model_provider` must
         // define it in its own `config`.
         "--ignore-user-config".to_string(),
-        // Rollout reasoning items carry `encrypted_content` - sealed server-side
-        // and undecryptable here - and on the default `auto` summary setting
+        // Rollout reasoning items carry `encrypted_content` (sealed server-side
+        // and undecryptable here), and on the default `auto` summary setting
         // their `summary` arrays come back empty, so a rollout records *what* a
         // run did and never *why*, and intent has to be inferred from the
         // command sequence. `detailed` fills the summaries, which `src/transcript.rs` forensics
@@ -368,7 +368,7 @@ pub(super) async fn run_codex(
         args.push(override_arg);
     }
     // A `workspace-write` run gets network access, because without it codex
-    // cannot use **unix domain sockets** - which has nothing to do with the
+    // cannot use **unix domain sockets**, which has nothing to do with the
     // network and everything to do with how the filter is written.
     //
     // The seccomp filter codex installs when network access is off
@@ -454,8 +454,8 @@ async fn run_codex_json(
     let project_root = launch.root.as_path();
     let command = runtime.commands.get(Harness::Codex);
     // Launched under a keeper (`contained::spawn`), which puts codex in a
-    // process group of its own, out of reach of a terminal SIGINT - the signal
-    // supervisor stops runs instead - and tears down everything codex started
+    // process group of its own, out of reach of a terminal SIGINT (the signal
+    // supervisor stops runs instead), and tears down everything codex started
     // (exec-server, unified-exec cells, sandboxed shells in sessions of their
     // own, MCP servers) when the run ends, however it ends.
     let spec = ProcessSpec::new(
@@ -473,14 +473,14 @@ async fn run_codex_json(
     );
     // Size of the rollout transcript *before* this run appends to it. A resume
     // writes into the same file as every earlier turn, so the watchdog needs to
-    // know where this run's events begin - otherwise a previous turn's
+    // know where this run's events begin; otherwise a previous turn's
     // `final_answer` would look like proof that this run had finished, and a
     // quiet mid-turn wedge would be killed as a "stranded completion".
     //
     // A byte offset rather than a timestamp on purpose: rollout timestamps carry
     // milliseconds but our own clock string is second-resolution, so a turn that
     // completed in the same second as this run's launch would slip through a
-    // time-based filter. The offset has no such race - it is exact. Zero for a
+    // time-based filter. The offset has no such race: it is exact. Zero for a
     // fresh run, whose rollout does not exist yet.
     // An unknown baseline becomes Scope::Untrusted, which disables both the watchdog
     // and transcript recovery for this run. It is emphatically not the same as
@@ -610,7 +610,7 @@ async fn run_codex_json(
     //
     // These are spawned rather than joined inline because the wait below has to
     // be interruptible, and because pipe EOF is *not* a reliable completion
-    // signal - see the reaping comment further down.
+    // signal; see the reaping comment further down.
     let evidence = CodexEvidence::new(super::now_epoch_secs());
     let stdout_shared = new_shared_buf();
     let stderr_shared = new_shared_buf();
@@ -677,7 +677,7 @@ async fn run_codex_json(
     let mut leftovers = ended.leftovers;
     // `None` when the keeper could not report it: the digest then shows no
     // exit code, the run reads as suspicious (bundled, transcript read), and
-    // its session and any answer survive - the ledger already fails the
+    // its session and any answer survive; the ledger already fails the
     // command for the unknown teardown.
     let status = ended.status;
 
@@ -710,12 +710,12 @@ async fn run_codex_json(
     let watched_session_id = lease.session();
     let duration_ms = start.elapsed().as_millis();
     // A failed prompt write (e.g. broken pipe because codex exited first) is a
-    // forensic signal, not a fatal error - the digest still reports what ran.
+    // forensic signal, not a fatal error: the digest still reports what ran.
     let stdin_write_error = write_res.err().map(|e| e.to_string());
 
     // Parse the NDJSON stream: session id, streamed final message, turn count,
     // summed usage, and any non-JSON log lines. We do NOT bail on a non-zero
-    // exit here - the whole point of the digest is that a halted or errored run
+    // exit here: the whole point of the digest is that a halted or errored run
     // still yields whatever it produced, with the exit status recorded.
     let stdout = String::from_utf8_lossy(&stdout_buf);
     let rollout::Stream {
@@ -730,7 +730,7 @@ async fn run_codex_json(
 
     // The -o file is written via a path separate from the NDJSON stream, only
     // on a real final message. A non-empty file is thus the authoritative
-    // completed signal - it survives a frozen stream. Its absence means the run
+    // completed signal; it survives a frozen stream. Its absence means the run
     // ended without a final report (crashed, killed, or yielded out).
     let final_from_file = match tokio::fs::read_to_string(&last_msg_path).await {
         Ok(s) => {
@@ -849,9 +849,9 @@ async fn run_codex_json(
     // answered (recovered, or captured with a bad exit), while a claude or grok
     // answer with a bad exit is not. So there is deliberately no
     // `is_incident` on `Outcome`; only the interrupt exclusion is shared.
-    // Dump a full forensic bundle for the same suspicious runs we post-mortem -
-    // stderr (with backtraces), the raw stream, the transcript tail, the exact
-    // argv, and codex's version - so the next death is over-instrumented and
+    // Dump a full forensic bundle for the same suspicious runs we post-mortem:
+    // stderr with its backtraces, the raw stream, the transcript tail, the
+    // exact argv, and codex's version. Then the next death is over-instrumented and
     // diagnosable without a repro, since codex records no reason for a death
     // in its rollout. A stated failure is still bundled; its stated reason
     // becomes the bundle's verdict, so it does not read as a hang.
@@ -871,8 +871,8 @@ async fn run_codex_json(
         match crate::incident::write_bundle(&crate::incident::Incident {
             harness_version: codex_version,
             harness: Harness::Codex,
-            // The process exactly as it was spawned - program, argv, cwd and
-            // every env override, the runner's own included - so the replay
+            // The process exactly as it was spawned (program, argv, cwd and
+            // every env override, the runner's own included), so the replay
             // in meta.json is the spawn by construction.
             process: &spec,
             session_id: session_id.as_deref(),
@@ -950,7 +950,7 @@ async fn run_codex_json(
 
     // Even when no message came back (a hard freeze before any agent_message,
     // the very case forensics exist to explain), return the digest rather than a
-    // bare error - otherwise `invoke` would drop the session id and transcript.
+    // bare error; otherwise `invoke` would drop the session id and transcript.
     let text = final_message.unwrap_or_else(|| {
         let base = outcome.placeholder(Harness::Codex);
         let stderr = String::from_utf8_lossy(&stderr_buf);
@@ -989,7 +989,7 @@ pub(super) fn prepare(launch: &super::LaunchSpec, plan: &mut super::permissions:
 /// Profile overrides are passed after the derived `-c`, so codex takes the last
 /// one and a profile restating this key replaces the derivation entirely. The
 /// last entry wins here for the same reason. Returns `None` when no entry
-/// touches the key, and `Some(vec![])` for an explicit empty override - which is
+/// touches the key, and `Some(vec![])` for an explicit empty override, which is
 /// a real, recordable state, not the absence of one.
 pub(super) fn config_writable_roots_override(config: &[String]) -> Option<Vec<String>> {
     const KEY: &str = "sandbox_workspace_write.writable_roots";

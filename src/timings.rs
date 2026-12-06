@@ -125,7 +125,7 @@ pub const STALE_SESSION_CODEX: Duration = Duration::from_secs(27 * 60);
 /// the resume command is printed.
 pub const INTERRUPT_POLL: Duration = Duration::from_millis(500);
 
-/// How long `hrafnar interrupt` waits for a run in flight to offer its pid - which
+/// How long `hrafnar interrupt` waits for a run in flight to offer its pid, which
 /// it does once the harness has printed its first output, a second or two after
 /// launch. `hrafnar message` meets this window every time a second message
 /// follows a first: it interrupts the first as soon as its marker is up, a

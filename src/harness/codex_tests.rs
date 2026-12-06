@@ -100,7 +100,7 @@ fn a_writable_level_is_passed_as_the_sandbox_flag() {
     );
 }
 
-/// An unrecognised level is passed through verbatim rather than rejected -
+/// An unrecognised level is passed through verbatim rather than rejected:
 /// grok resolves custom profile names, and the harness validates its own
 /// vocabulary with a better error than we could write.
 #[test]

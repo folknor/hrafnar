@@ -133,7 +133,7 @@ fn new_temp_file(tag: &str) -> Result<String> {
     anyhow::bail!("could not create a unique {tag} temp file after 8 tries")
 }
 
-/// Caps on how much harness output we buffer in memory. Generous - real reviews
+/// Caps on how much harness output we buffer in memory. Generous: real reviews
 /// are far under these; the cap only stops a runaway stream from OOMing hrafnar.
 const STDOUT_CAPTURE_CAP: usize = 64 << 20; // 64 MiB
 const STDERR_CAPTURE_CAP: usize = 8 << 20; // 8 MiB
@@ -168,8 +168,8 @@ fn claim_roots_announcement(paths: &[String]) -> bool {
 /// The reader appends as bytes arrive rather than returning at EOF, so the
 /// runner can take whatever has been captured *so far* even if the reader never
 /// finishes. That matters because the drain grace can expire with real output
-/// already in hand - the NDJSON stream, and with it the log lines and the
-/// forensic `stdout.jsonl` - and throwing it away would blind exactly the
+/// already in hand (the NDJSON stream, and with it the log lines and the
+/// forensic `stdout.jsonl`), and throwing it away would blind exactly the
 /// failure this code exists to diagnose.
 type SharedBuf = std::sync::Arc<std::sync::Mutex<Vec<u8>>>;
 
@@ -201,9 +201,9 @@ where
 /// forever.
 ///
 /// Pipe EOF needs *every* holder of the write end to close it, so a reader can
-/// outlive the child. We give it `grace` to finish, then abort it - an aborted
+/// outlive the child. We give it `grace` to finish, then abort it (an aborted
 /// task stops reading, whereas simply dropping the `JoinHandle` would detach it
-/// and leave it running - and take whatever it has buffered either way.
+/// and leave it running), and take whatever it has buffered either way.
 async fn collect_reader(
     mut handle: tokio::task::JoinHandle<()>,
     buf: &SharedBuf,
@@ -226,7 +226,7 @@ async fn collect_reader(
 }
 
 /// Removes a path on drop, so the codex `-o` temp file is cleaned up on every
-/// exit path of the runner - including error returns before the normal read.
+/// exit path of the runner, including error returns before the normal read.
 struct RemoveOnDrop(String);
 
 impl Drop for RemoveOnDrop {
@@ -238,7 +238,7 @@ impl Drop for RemoveOnDrop {
 /// Signals the caller that the harness process has actually been spawned.
 ///
 /// The global lock exists to space out harness *launches*, so it has to be held
-/// until the spawn has happened - releasing it beforehand leaves a critical
+/// until the spawn has happened: releasing it beforehand leaves a critical
 /// section that protects nothing, and lets every queued invocation through to
 /// launch simultaneously. Sending on this (or dropping it, on a failed spawn)
 /// is what tells the caller it is safe to release.
@@ -386,13 +386,13 @@ pub async fn invoke(
     // A workspace-write run that ends up with nothing outside the workspace is
     // usually a stripped environment rather than a workspace that needs nothing
     // (see `writable_roots::derive`, which has a legitimate zero case). It is
-    // therefore a policy warning, not a correctness diagnostic - but silence
+    // therefore a policy warning, not a correctness diagnostic, but silence
     // here is what let 40 consecutive runs record no roots unnoticed while every
     // build inside them died at a lock outside the sandbox.
     if derives && setup.is_ok() && plan.lacks_build_roots() {
         errln!(
             "warning: workspace-write run with no writable roots outside the \
-             workspace - a build needing one (the build lock, the cargo home, \
+             workspace; a build needing one (the build lock, the cargo home, \
              or a shared target directory) will fail read-only. Declare it with \
              `writable_roots` on this profile if so."
         );
@@ -575,7 +575,7 @@ fn report_git_changes(harness: Harness, changes: &[String]) {
     }
     errln!(
         "warning: {harness}: git metadata that git may execute from changed while \
-         this run was live, by it or by anything else, or could not be checked - \
+         this run was live, by it or by anything else, or could not be checked; \
          inspect before running git in this repository:"
     );
     for line in changes {
@@ -601,8 +601,8 @@ fn announcement_lines(
         .iter()
         .map(|path| {
             // A derived root can state why a build needs it; one that arrived
-            // another way - a codex `config` override, or a grok profile root
-            // another project added - cannot, and must not borrow a reason from
+            // another way (a codex `config` override, or a grok profile root
+            // another project added) cannot, and must not borrow a reason from
             // a derivation it did not come from.
             match granted_roots.iter().find(|g| &g.path == path) {
                 Some(grant) => format!("{harness}: writable root {} ({})", grant.path, grant.why),

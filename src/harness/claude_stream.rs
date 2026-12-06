@@ -402,10 +402,10 @@ impl ClaudeMetrics {
             .is_none_or(serde_json::Value::is_null);
         match event.kind.as_str() {
             // Startup, named: the main agent's init and hook events run before
-            // the model is reached. Any other system event - task events
+            // the model is reached. Any other system event (task events
             // (`task_started`, `task_progress`, `task_notification`, which carry
             // `tool_use_id` rather than `parent_tool_use_id`), a subagent's, or
-            // one this list does not know - is treated as work.
+            // one this list does not know) is treated as work.
             "system"
                 if main_agent
                     && matches!(
@@ -613,11 +613,11 @@ fn last_claude_result(stdout: &str) -> Option<&str> {
 #[derive(serde::Deserialize)]
 struct ClaudeResult {
     /// `"result"`. Checked so that some other JSON on stdout is not mistaken
-    /// for a result - every other field here is optional.
+    /// for a result; every other field here is optional.
     #[serde(rename = "type", default)]
     kind: Option<String>,
     /// `"success"` even for an API error (a model claude could not find
-    /// reported `subtype: "success"`, `is_error: true`) - so `is_error`, not
+    /// reported `subtype: "success"`, `is_error: true`), so `is_error`, not
     /// this, decides. Named in the reason when it says something else.
     #[serde(default)]
     subtype: Option<String>,
@@ -691,7 +691,7 @@ pub(super) fn interpret_claude_output(
     stderr: &str,
 ) -> Result<ClaudeOutcome> {
     let harness = dialect.harness();
-    // Why there is no result, for the error message - which is printed and
+    // Why there is no result, for the error message, which is printed and
     // persisted in `audit.jsonl`, so it is bounded and free of terminal
     // escapes (maki colours its error banner unconditionally). stderr is the
     // harness's own account when it gives one. Otherwise only the last line

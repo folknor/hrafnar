@@ -3,7 +3,7 @@
 //!
 //! # Why a verb
 //!
-//! A `codex exec` turn cannot be spoken to while it runs - it reads stdin once,
+//! A `codex exec` turn cannot be spoken to while it runs: it reads stdin once,
 //! listens on nothing, and its session is locked against every other writer
 //! (see `reference/codex.md`). The only way to redirect a long run is to end
 //! the turn and resume the session with a new message. Doing that by hand meant
@@ -16,14 +16,14 @@
 //! # How
 //!
 //! 1. The run's in-flight marker names its keeper's pid (see `keeper`), the
-//!    owning `hrafnar`'s child and leader of its own process group - offered
+//!    owning `hrafnar`'s child and leader of its own process group, offered
 //!    only once the harness has produced output, so the harness is never too
 //!    young to handle the signal (for codex, a node wrapper that would die on
 //!    it).
 //! 2. An interrupt request is written beside the marker *before* the signal, so
 //!    the owning `hrafnar` can tell this apart from a death once codex exits.
 //! 3. `SIGINT` goes to the keeper, which forwards one SIGINT to the harness
-//!    alone, through a pidfd - on a codex npm install the node wrapper, which
+//!    alone, through a pidfd: on a codex npm install the node wrapper, which
 //!    forwards it to the native binary once. Signalling the whole group would
 //!    hand the native binary a second copy. codex answers `SIGINT` with a
 //!    `turn/interrupt`, so the turn ends cleanly and the session lock is freed;
@@ -60,7 +60,7 @@ pub async fn run(session_id: &str) -> Result<()> {
         // The run finished before the signal took effect; its answer is in the
         // owner's output.
         outln!(
-            "the run ended before the interrupt took effect - see its output, or \
+            "the run ended before the interrupt took effect; see its output, or \
              `hrafnar sessions {session_id}`"
         );
     }

@@ -14,7 +14,7 @@ impl Grok {
         let path = self.home.join("sandbox.toml");
         if has_symlink_component(&path) {
             anyhow::bail!(
-                "{} is reached through a symlink - grok refuses to load it, so hrafnar will not write it",
+                "{} is reached through a symlink; grok refuses to load it, so hrafnar will not write it",
                 path.display()
             );
         }
@@ -35,7 +35,7 @@ impl Grok {
 /// variable for more: the one surface that can add a writable path is a named
 /// profile in `~/.grok/sandbox.toml` (or a project `.grok/sandbox.toml`, which
 /// would put a host-specific generated file into every repo). So the roots
-/// `writable_roots` derives - the brokkr lock, the cargo home, a shared target -
+/// `writable_roots` derives (the brokkr lock, the cargo home, a shared target)
 /// reach grok through a profile `hrafnar` creates in the operator's global
 /// sandbox file. Without it a grok build fails at `lock: failed to open lock
 /// file` before compiling, and a model working around that by moving `HOME`
@@ -46,7 +46,7 @@ impl Grok {
 /// union-only (rewriting it to one run's roots would strip a concurrent run's
 /// between the write and that grok starting), and union-only means a root one
 /// project's `.hrafnar.toml` adds becomes writable to every later grok write run
-/// on the host - broader than codex, where each run gets exactly its own roots.
+/// on the host, broader than codex, where each run gets exactly its own roots.
 /// Content-addressed profiles give grok the codex property: a run gets exactly
 /// its set, a profile is created once and never modified, and concurrent runs
 /// with different sets touch different entries. Nothing needs pruning; the
@@ -54,7 +54,7 @@ impl Grok {
 pub(in crate::harness::grok) const PROFILE_PREFIX: &str = "hrafnar-ws-";
 
 const PROFILE_BANNER: &str = "\n# Created by `hrafnar` for grok write runs whose writable roots are exactly\n\
-# the list below (derived per host - brokkr lock, cargo home, shared target -\n\
+# the list below (derived per host: brokkr lock, cargo home, shared target,\n\
 # plus any profile extras). The name is a hash of the list: never edit it;\n\
 # delete the profile and hrafnar recreates it. Other profiles are left alone.\n";
 
@@ -154,11 +154,11 @@ struct SandboxConfig {
 ///
 /// Create-only: an existing profile of that name is checked, never modified.
 /// Its roots must be exactly `roots` and its base `workspace` (or absent, which
-/// grok resolves from `workspace` - `profiles.rs` `resolve`, the `Custom` arm);
+/// grok resolves from `workspace`: `profiles.rs` `resolve`, the `Custom` arm);
 /// anything else means someone edited a content-addressed profile, or two sets
 /// collided, and silently "fixing" it would rewrite the operator's config under
 /// a name that no longer describes it. The result is also refused if grok
-/// itself could not deserialize the whole file - see the module docs.
+/// itself could not deserialize the whole file; see the module docs.
 pub(in crate::harness::grok) fn merge_profile(
     text: &str,
     roots: &RootSet,
@@ -182,7 +182,7 @@ pub(in crate::harness::grok) fn merge_profile(
         let base_ok = matches!(p.extends.as_deref(), None | Some("workspace"));
         if !base_ok || RootSet::new(&p.read_write) != *roots {
             anyhow::bail!(
-                "grok sandbox profile `{name}` does not match the roots it is named for - \
+                "grok sandbox profile `{name}` does not match the roots it is named for: \
                  it was edited; delete it and hrafnar will recreate it"
             );
         }
@@ -243,7 +243,7 @@ mod tests {
         let a_shuffled = roots(&["/home/u/.cargo", "/home/u/.brokkr", "/home/u/.cargo"]);
         assert_eq!(profile_name(&a), profile_name(&a_shuffled));
         assert_eq!(profile_name(&a), "hrafnar-ws-a4924c479efe6e4c");
-        // A different set is a different profile - no widening across sets.
+        // A different set is a different profile: no widening across sets.
         let b = roots(&["/home/u/.brokkr", "/home/u/.cargo", "/srv/fixtures"]);
         assert_ne!(profile_name(&a), profile_name(&b));
         // Pinned: the name must survive toolchain upgrades, or every recorded

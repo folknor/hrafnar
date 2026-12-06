@@ -100,7 +100,7 @@ mod tests {
         let roots = parsed["sandbox_workspace_write"]["writable_roots"]
             .as_array()
             .unwrap_or_else(|| panic!("writable_roots must be an array: {parsed:?}"));
-        // The whole hostile string survives inside each array element, escaped -
+        // The whole hostile string survives inside each array element, escaped;
         // the grants are subdirectories of it, so the quote never escapes the
         // TOML string it is quarantined in.
         assert_eq!(

@@ -91,7 +91,7 @@ pub struct AuditConfig {
 }
 
 /// Defaults under `[_defaults]`. Each field is `Option` so an absent key falls
-/// through to the next layer while a present one - even an empty list - wins.
+/// through to the next layer while a present one, even an empty list, wins.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DefaultsConfig {
     /// The profile used when `-p` is omitted.
@@ -101,8 +101,8 @@ pub struct DefaultsConfig {
     /// failure. `0` disables the check; omitted uses the built-in default
     /// (see `watchdog::Timings`).
     ///
-    /// This is a genuine timeout resting on an *empirical* property of codex -
-    /// that it wakes itself every few minutes and cannot stay silent - so it is
+    /// This is a genuine timeout resting on an *empirical* property of codex
+    /// (that it wakes itself every few minutes and cannot stay silent), so it is
     /// deliberately tunable, and switchable off, in case a future codex changes
     /// cadence. codex-only; claude has no rollout to watch.
     pub stall_timeout_secs: Option<StallTimeout>,
@@ -174,7 +174,7 @@ pub struct Profile {
     pub sandbox: Option<SandboxLevel>,
     pub env: Option<BTreeMap<String, String>>,
     /// Extra codex `-c key=value` overrides, each passed verbatim as its own
-    /// `-c`. Codex-only. Lets a profile force config the CLI doesn't expose - in
+    /// `-c`. Codex-only. Lets a profile force config the CLI doesn't expose: in
     /// particular a custom HTTP-transport harness to dodge the websocket death
     /// path (`model_provider` + `model_providers.<name>`).
     #[serde(default)]
@@ -182,7 +182,7 @@ pub struct Profile {
     /// Extra writable roots for a `workspace-write` run, **added to** the ones
     /// derived from the host (`src/writable_roots/`) rather than replacing
     /// them: the derived set covers what any build needs on this machine, and
-    /// this covers what a particular project needs beyond that - a data
+    /// this covers what a particular project needs beyond that: a data
     /// directory, a sibling checkout, a generated-asset cache.
     ///
     /// Applied to codex workspace-write and fresh grok workspace-write runs.
@@ -244,7 +244,7 @@ pub struct Sourced<T> {
 /// project may add profiles but never redefine a global one (see `resolve`).
 #[derive(Debug, Clone)]
 pub struct ProfileDef {
-    /// Free text for whoever picks a profile - what it is for, when to reach
+    /// Free text for whoever picks a profile: what it is for, when to reach
     /// for it. Never sent to a harness; `hrafnar list` shows it. A field
     /// rather than a TOML comment because the parser discards comments, and
     /// `hrafnar list` renders only what the resolver produced.

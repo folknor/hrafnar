@@ -44,13 +44,13 @@ struct GrokResult {
     session_id: Option<String>,
     /// Grok also prints failures that happen *before* a turn as a typed line on
     /// stdout (`{"type":"error","message":...}`). Every field above is optional,
-    /// so such a line parses cleanly as an all-default result - these two carry
+    /// so such a line parses cleanly as an all-default result; these two carry
     /// the reason that would otherwise be silently discarded.
     #[serde(rename = "type", default)]
     kind: Option<String>,
     #[serde(default)]
     message: Option<String>,
-    /// Not read for its value - only as evidence that grok got as far as
+    /// Not read for its value, only as evidence that grok got as far as
     /// running a turn. See `ran_a_turn`.
     #[serde(rename = "numTurns", alias = "num_turns", default)]
     num_turns: Option<u32>,
@@ -75,12 +75,12 @@ impl GrokResult {
 /// How long `hrafnar` lets a grok shell command run: 20 minutes. Three grok
 /// limits are set from it:
 /// - the auto-background budget (`GROK_FOREGROUND_BLOCK_BUDGET_MS`, default
-///   15s): a command holds the foreground for `min(model's timeout, this)` -
+///   15s): a command holds the foreground for `min(model's timeout, this)`;
 ///   the model's timeout may be up to 10h, since production grok always sends
 ///   `max_timeout_secs` = 10h (`tools/config.rs` `PRODUCTION_MAX_TIMEOUT_SECS`),
 ///   and is 120s when the model sets none;
 /// - the kill cap for a command that *cannot* be backgrounded
-///   (`GROK_MAX_FOREGROUND_BLOCK_MS`, default 5 minutes) - not the normal path,
+///   (`GROK_MAX_FOREGROUND_BLOCK_MS`, default 5 minutes), not the normal path,
 ///   set so that path gets the same allowance rather than a shorter one;
 /// - how long headless grok waits for a backgrounded command after the model's
 ///   turn ends before killing it (`--background-wait-timeout`, default 600s).
@@ -91,7 +91,7 @@ const GROK_COMMAND_WAIT_SECS: u64 = 20 * 60;
 
 /// The one `stopReason` that means `text` is an answer. Anything else
 /// (`cancelled`, `max_tokens`, ...) means `text` is whatever the model happened
-/// to have said when it was cut off - interim commentary, not a result.
+/// to have said when it was cut off: interim commentary, not a result.
 const GROK_OK_STOP: &str = "end_turn";
 
 /// How many times `run_grok` will wake a model for a background result it did
@@ -106,7 +106,7 @@ const GROK_MAX_WAKES: u32 = 10;
 /// started is still running in the background: it waits for the command to
 /// finish, queues a wake-up message for the model, and exits without running
 /// that turn (`headless.rs` has no wake handling). Whether the model waited for
-/// its own command first is its choice, and a wrong choice is silent - a run
+/// its own command first is its choice, and a wrong choice is silent: a run
 /// that looks finished, with the build's result never read and no report. So
 /// the guarantee is enforced here instead of hoped for: after every turn,
 /// grok's own update stream is checked for results the model never saw
@@ -122,7 +122,7 @@ const GROK_MAX_WAKES: u32 = 10;
 /// for: grok's home or update log cannot be read or parsed (fail closed), or
 /// `GROK_MAX_WAKES` is reached (each wake delivers what it names, so the cap
 /// only stops a model that keeps starting new background work). It does not
-/// wake after a stated failure - grok said why the turn ended, and resending
+/// wake after a stated failure: grok said why the turn ended, and resending
 /// buys the same answer (`Outcome::stated_failure`); that outcome already
 /// fails the run. A wake turn that fails to launch keeps the first turn's output and
 /// session id rather than dropping both. Verification and wake failures are
@@ -155,7 +155,7 @@ pub(super) async fn run_grok(
     // grok has no clean way to end a turn, so `hrafnar interrupt` refuses it.
     // What the marker buys is `hrafnar message` seeing the turn in flight and
     // refusing, as its help says, instead of launching a second turn on the
-    // session beside this one - and `hrafnar sessions` showing it. A resume
+    // session beside this one, and `hrafnar sessions` showing it. A resume
     // marks before launch, including fresh caller-minted identities. If the
     // harness echoes a different identity, the lease holds a marker for both
     // through the wakes, each kept current with the turn's keeper. One lease
@@ -251,13 +251,13 @@ pub(super) async fn run_grok(
                 "grok still had unread background results after {GROK_MAX_WAKES} wake-ups: {}",
                 names.join(", ")
             );
-            errln!("grok: {reason} - giving up on session {sid}");
+            errln!("grok: {reason}; giving up on session {sid}");
             run.out.digest = Some(wake_failure(&mut run.out, reason));
             break;
         }
         wakes += 1;
         errln!(
-            "grok: session {sid} ended its turn with unread background results ({}) - \
+            "grok: session {sid} ended its turn with unread background results ({}); \
              resuming it with them (wake {wakes}/{GROK_MAX_WAKES})",
             names.join(", ")
         );
@@ -337,7 +337,7 @@ impl GrokTurn {
     /// rules, which is why this is grok's and not a general `RunOutput`
     /// operation (an automatic recovery has other identity and
     /// outcome rules): the wake's text, outcome and digest replace the
-    /// earlier turn's whole - an outcome is never assembled from two turns -
+    /// earlier turn's whole (an outcome is never assembled from two turns);
     /// the session id stays the first turn's (a wake resumes that session),
     /// counts and usage sum, served models union, costs sum where known, and
     /// every turn's leftovers stay on the run.
@@ -396,7 +396,7 @@ async fn run_grok_turn(
     let project_root = launch.root.as_path();
     selection.validate(Harness::Grok)?;
     session.validate(Harness::Grok)?;
-    // Grok takes no prompt on stdin - `-p` requires a value and `-p -` is read
+    // Grok takes no prompt on stdin: `-p` requires a value and `-p -` is read
     // literally as a one-character prompt. `--prompt-file` is the equivalent
     // escape from shell argument length limits, so the prompt goes via a temp
     // file instead of a pipe.
@@ -435,7 +435,7 @@ async fn run_grok_turn(
     // saved one (`resolve_startup_sandbox`: explicit + saved, different =>
     // `Conflict`), while no flag applies the saved one, so forcing `read-only`
     // there would make every such write session unresumable. Omitting the flag defers to
-    // what the session already had - no trust or root setup happens, because
+    // what the session already had; no trust or root setup happens, because
     // there is nothing recorded to say the session writes.
     if let Some(level) = sandbox {
         args.push("--sandbox".to_string());
@@ -452,7 +452,7 @@ async fn run_grok_turn(
     }
     args.extend_from_slice(selection.args());
     // When the model ends its turn with a command still in the background,
-    // headless grok waits for it - by default only 600s, then kills it
+    // headless grok waits for it, by default only 600s, then kills it
     // (`reap_pending_background_tasks`). Raised to the same wait as a foreground
     // command, so a build the model walked away from still finishes and leaves
     // its output for the wake-up turn `run_grok` then gives the model. Hidden
@@ -464,7 +464,7 @@ async fn run_grok_turn(
     cmd.args(&args).current_dir(project_root);
     // Keep shell commands in the foreground until they finish. Grok moves any
     // command that blocks longer than 15s to the background, and headless `-p`
-    // then only waits for it to *finish* before exiting - it never gives the
+    // then only waits for it to *finish* before exiting; it never gives the
     // model another turn to read the result (`headless.rs`: exits once
     // `pending_bg` is empty). So a model that ends its turn on a build over
     // 15s loses the build's result, and the run looks finished with no
@@ -476,8 +476,8 @@ async fn run_grok_turn(
     // non-backgroundable cap (`GROK_MAX_FOREGROUND_BLOCK_MS`, bash/mod.rs), both
     // to `GROK_COMMAND_WAIT_SECS`. A command then blocks until it exits or hits
     // the timeout the model asked for (120s when it asks for none). That keeps
-    // most commands in the foreground but cannot guarantee it - the model
-    // chooses the timeout - which is why `run_grok` also wakes the model for any
+    // most commands in the foreground but cannot guarantee it (the model
+    // chooses the timeout), which is why `run_grok` also wakes the model for any
     // result it missed. Set before the profile env so a profile can restate
     // either.
     let wait_ms = (GROK_COMMAND_WAIT_SECS * 1000).to_string();
@@ -495,7 +495,7 @@ async fn run_grok_turn(
     );
     // Re-checked immediately before spawn. `check_trust` in preparation and grok's
     // own grant are two separate reads of the store, and grok's grant overwrites
-    // a `trusted = false` - so a "no" recorded between them (by the operator, or
+    // a `trusted = false`, so a "no" recorded between them (by the operator, or
     // another grok) would be overturned. This cannot close that race from
     // outside grok, which offers no "grant unless declined" operation; it
     // shrinks the window from the whole setup to the time grok takes to start.
@@ -554,7 +554,7 @@ async fn run_grok_turn(
     let stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_buf).into_owned();
     // A failed `--trust` grant is printed only to stderr, which is otherwise
-    // read only when interpreting an error - so it would stay invisible on any
+    // read only when interpreting an error, so it would stay invisible on any
     // turn that happened not to edit, and the next run would be untrusted.
     if trust {
         for line in state::trust_failures(&stderr) {
@@ -590,7 +590,7 @@ async fn run_grok_turn(
             leftovers,
             // A real answer from a process that nonetheless exited non-zero is
             // still a real answer, but the status is worth surfacing rather
-            // than discarding - it is the only sign that something went wrong
+            // than discarding: it is the only sign that something went wrong
             // after the turn finished.
             digest: answered_status_digest(status).map(with_usage),
         },
@@ -650,10 +650,10 @@ fn explain_grok_no_answer(
 ) -> String {
     let mut out = reason;
     if let Some(cause) = cause {
-        out.push_str(&format!(" - {cause}"));
+        out.push_str(&format!("; {cause}"));
     }
     if let Some(untrusted) = untrusted {
-        out.push_str(&format!(" - {untrusted}"));
+        out.push_str(&format!("; {untrusted}"));
     }
     out
 }
@@ -707,15 +707,15 @@ struct GrokAnswer {
 ///
 /// Two distinct failures have to stay distinguishable, because the operator's
 /// next move differs. A run that never reached a turn at all (unknown model,
-/// missing session, auth failure) prints a bare message and no result object -
+/// missing session, auth failure) prints a bare message and no result object:
 /// nothing ran, so nothing was spent. A run that reached a turn and was cut off
 /// emits a full result object whose `text` is whatever the model had said at
 /// that moment: interim commentary, not a result. That second shape is exactly
 /// the one that cost so much effort on codex, where it is indistinguishable
 /// from a real answer without going to the rollout; grok labels it itself via
 /// `stopReason`, so this takes it at face value rather than re-deriving it. The
-/// commentary is carried in the error text - it is often the only clue about
-/// what the run was doing - but it never becomes the response.
+/// commentary is carried in the error text (it is often the only clue about
+/// what the run was doing), but it never becomes the response.
 fn interpret_grok_output(stdout: &str, stderr: &str) -> Result<GrokOutcome> {
     let Ok(result) = serde_json::from_str::<GrokResult>(stdout.trim()) else {
         let detail = if stderr.trim().is_empty() {
@@ -735,7 +735,7 @@ fn interpret_grok_output(stdout: &str, stderr: &str) -> Result<GrokOutcome> {
     }
 
     // Nothing here identifies this as a result object, so it is not evidence a
-    // turn ran - treat it like any other pre-turn failure.
+    // turn ran; treat it like any other pre-turn failure.
     if !result.ran_a_turn() {
         let detail = if stderr.trim().is_empty() {
             stdout.trim()
@@ -760,7 +760,7 @@ fn interpret_grok_output(stdout: &str, stderr: &str) -> Result<GrokOutcome> {
             }),
             // Whatever the model had said when it was cut off. Kept because it
             // is all there is and often the only clue about what the run was
-            // doing - the digest, not this text, is what says it is not an
+            // doing; the digest, not this text, is what says it is not an
             // answer.
             text: result.text,
             session_id: result.session_id,
@@ -835,7 +835,7 @@ pub(super) struct GrokPrepared {
 /// Get grok's own config ready for a write run.
 ///
 /// Trust is granted by grok (`--trust`, grok's own key and lock), and only when
-/// the project has no decision yet - a grant is a **permanent**, host-wide
+/// the project has no decision yet: a grant is a **permanent**, host-wide
 /// decision in `trusted_folders.toml`, and it means more than "may edit": grok's
 /// folder trust gates whether the repo's own `.grok` MCP/LSP config may spawn
 /// servers (`trust.rs` module docs), so from then on every grok session there,
@@ -860,7 +860,7 @@ pub(super) struct GrokPrepared {
 ///
 /// Creating a profile is printed, because it edits the operator's file and an
 /// edit nobody saw is the ambient widening the rest of this file refuses; an
-/// existing profile is silent - it was announced when it was made.
+/// existing profile is silent: it was announced when it was made.
 fn prepare_grok_write(
     kind: &GrokWrite,
     project_root: &Path,
@@ -878,7 +878,7 @@ fn prepare_grok_write(
             if roots.profile_name() != *name {
                 anyhow::bail!(
                     "the roots recorded with this session do not match its grok \
-                     sandbox profile `{name}` - start a fresh run"
+                     sandbox profile `{name}`; start a fresh run"
                 );
             }
             Some(name.clone())
@@ -888,7 +888,7 @@ fn prepare_grok_write(
     let (key, trust) = grok.check_trust(project_root)?;
     if trust == state::Trust::Undecided {
         errln!(
-            "grok: trusting {} permanently in {} - a write run's edits are cancelled in \
+            "grok: trusting {} permanently in {}: a write run's edits are cancelled in \
              an untrusted folder; grok will also run this repo's .grok MCP/LSP config \
              without asking from now on",
             key.display(),
@@ -985,7 +985,7 @@ impl Prepared {
         let (current, _) = self.grok.check_trust(root)?;
         if self.trust_grant.as_deref() != Some(current.as_path()) {
             anyhow::bail!(
-                "grok trust key changed before granting trust - refusing launch for {}",
+                "grok trust key changed before granting trust; refusing launch for {}",
                 root.display()
             );
         }
@@ -998,7 +998,7 @@ impl Prepared {
             match self.grok.observe_trust(root) {
                 Ok((current, _)) if current != *key => {
                     errln!(
-                        "warning: grok trust key changed from {} to {} - no durable grant recorded",
+                        "warning: grok trust key changed from {} to {}; no durable grant recorded",
                         key.display(),
                         current.display()
                     );
@@ -1009,20 +1009,20 @@ impl Prepared {
                     }
                     state::Trust::Declined => {
                         errln!(
-                            "warning: grok folder {} is explicitly untrusted - no durable grant recorded",
+                            "warning: grok folder {} is explicitly untrusted; no durable grant recorded",
                             key.display()
                         );
                     }
                     state::Trust::Undecided => {
                         errln!(
-                            "warning: grok --trust did not durably trust {} - the next write run there will try again",
+                            "warning: grok --trust did not durably trust {}; the next write run there will try again",
                             key.display()
                         );
                     }
                 },
                 Err(e) => {
                     errln!(
-                        "warning: could not verify grok trust for {}: {e:#} - no durable grant recorded",
+                        "warning: could not verify grok trust for {}: {e:#}; no durable grant recorded",
                         key.display()
                     );
                 }

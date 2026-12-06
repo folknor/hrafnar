@@ -43,7 +43,7 @@ pub struct Incident<'a> {
     /// any harness process.
     pub harness_version: Option<String>,
     pub session_id: Option<&'a str>,
-    /// The prompt piped on the child's stdin - part of the invocation, so a
+    /// The prompt piped on the child's stdin: part of the invocation, so a
     /// replay is impossible without it.
     pub prompt: &'a str,
     pub exit: crate::process::Exit,
@@ -67,7 +67,7 @@ pub enum IncidentForensics<'a> {
 
 pub use crate::harness::codex::forensics::CodexIncident;
 
-/// Keep the last MiB of the raw NDJSON stream - the death is at the end, and a
+/// Keep the last MiB of the raw NDJSON stream: the death is at the end, and a
 /// long agentic run's stream can be tens of MiB.
 const STDOUT_TAIL_BYTES: usize = 1 << 20;
 const INCIDENT_SCHEMA: u32 = 1;
@@ -93,7 +93,7 @@ pub struct Meta {
     /// A copy-pasteable shell command that reproduces the run: the injected env
     /// prefix, the quoted argv, and `< prompt.txt` (the prompt is piped on
     /// stdin, so it's written alongside as `prompt.txt`). Secret env values are
-    /// shown as `<redacted>` - fill them back in to actually run it.
+    /// shown as `<redacted>`; fill them back in to actually run it.
     pub command: String,
     pub cwd: String,
     pub prompt_bytes: usize,

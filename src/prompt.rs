@@ -3,11 +3,11 @@
 /// (role, read/write intent, "inspect current state") lives in the archetype
 /// prompt itself.
 ///
-/// Special case: an empty prime - a run with no archetype, or an archetype such
-/// as `bare = ""` - whose whole point is that the operator's prompt is the
+/// Special case: an empty prime (a run with no archetype, or an archetype such
+/// as `bare = ""`), whose whole point is that the operator's prompt is the
 /// entire instruction. The separator is dropped rather than applied to nothing,
 /// which would prepend two newlines to a prompt that advertises itself as
-/// carrying no priming. Whitespace-only counts as empty - a prime of `" "`
+/// carrying no priming. Whitespace-only counts as empty: a prime of `" "`
 /// primes exactly as much as `""` does, and the difference is invisible in a
 /// config file.
 ///

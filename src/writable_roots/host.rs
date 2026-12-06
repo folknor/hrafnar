@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 /// Environment and filesystem lookups, injected so the derivation is a pure
-/// function under test - the real host's `CARGO_TARGET_DIR` and `target`
+/// function under test: the real host's `CARGO_TARGET_DIR` and `target`
 /// symlink must not decide whether the suite passes.
 pub trait Host {
     fn var(&self, key: &str) -> Option<String>;

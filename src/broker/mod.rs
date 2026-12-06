@@ -121,8 +121,8 @@ pub fn lineage_for(caller: &Caller) -> (String, String) {
 static RELAY: std::sync::OnceLock<RelayContext> = std::sync::OnceLock::new();
 
 /// Read the relay variables and remove them from the environment, so no
-/// process this `hrafnar` starts - a harness, the claude token command, a
-/// hook - inherits a parent edge that is not its own. Call first thing in
+/// process this `hrafnar` starts (a harness, the claude token command, a
+/// hook) inherits a parent edge that is not its own. Call first thing in
 /// `main`, before any thread exists.
 pub fn capture_relay_context() {
     let take = |name: &str| {

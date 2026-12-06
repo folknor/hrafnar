@@ -164,7 +164,7 @@ impl SessionArtifacts {
             Self::Codex(transcript::Lookup::Found(t)) => {
                 super::codex::forensics::print_transcript(t);
                 if t.task_complete && t.final_answer.is_none() {
-                    outln!("note: rollout has no final answer - the turn produced no conclusion");
+                    outln!("note: rollout has no final answer; the turn produced no conclusion");
                 }
             }
             Self::Codex(transcript::Lookup::Absent) => {

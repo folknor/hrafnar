@@ -172,7 +172,7 @@ about anything it couldn't check:
 
 ```text
 warning: codex: git metadata that git may execute from changed while this
-run was live, by it or by anything else, or could not be checked - inspect
+run was live, by it or by anything else, or could not be checked; inspect
 before running git in this repository:
   /path/to/repo/.git/hooks/pre-commit: added
 ```

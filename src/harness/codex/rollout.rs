@@ -125,7 +125,7 @@ pub(crate) fn fold(content: &str) -> Rollout {
             // aborts it within milliseconds. Observed shape, in order:
             // `task_started`, a `turn_context`, a synthetic `role: "developer"`
             // message whose text is `<turn_aborted>`, then `turn_aborted` with
-            // `reason: "interrupted"` - 46 ms end to end.
+            // `reason: "interrupted"`, 46 ms end to end.
             //
             // Note it is *not* an empty event sequence, so "zero items" cannot
             // be the test. What distinguishes it is the absence of both a

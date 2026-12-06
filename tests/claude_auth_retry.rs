@@ -1,8 +1,8 @@
 //! The claude auth retry through the real command: a fresh run whose claude
 //! login is refused before any work is relaunched as a new session with a
 //! token from `claude_token_command`. Run as a child process, because what is
-//! tested is the launch as a whole - its host launch lock, the retry's own
-//! take of that lock, and what it prints - in a home, config, data directory
+//! tested is the launch as a whole (its host launch lock, the retry's own
+//! take of that lock, and what it prints) in a home, config, data directory
 //! and temp directory (where the lock lives) of its own.
 
 use std::process::{Command, Stdio};

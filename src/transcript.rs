@@ -498,7 +498,7 @@ fn parse(content: &str) -> TranscriptSummary {
 /// override), if any.
 /// Scope restricts the summary to the run's own events. A From offset is the
 /// rollout's size at launch, restricting the
-/// summary to that run's own events - used by recovery so a prior turn's
+/// summary to that run's own events. Recovery uses it so a prior turn's
 /// `final_answer` can never be reported as this run's result. Use WholeFile to
 /// summarize the whole rollout (e.g. `hrafnar sessions <id>`).
 pub fn summarize_session_lookup(
@@ -520,7 +520,7 @@ mod tests {
     use crate::codex_fixtures as fixtures;
 
     // A run that ran one tool to completion, started a second, then hit a
-    // stream_error and never reached task_complete - the frozen-stream case.
+    // stream_error and never reached task_complete: the frozen-stream case.
     const FROZEN: &str = r#"
 {"type":"session_meta","payload":{"originator":"codex_exec","session_id":"abc"}}
 {"type":"event_msg","payload":{"type":"task_started"}}
@@ -580,7 +580,7 @@ mod tests {
     }
 
     // A truncated run: the model emitted an interim commentary message, ran a
-    // final tool, then a real final_answer, and reached task_complete - but the
+    // final tool, then a real final_answer, and reached task_complete, but the
     // exec stream/-o were cut off. The final_answer must be recoverable.
     #[test]
     fn recovers_final_answer_from_transcript() {
@@ -608,7 +608,7 @@ mod tests {
 
     // codex 0.157.0's shape, taken from a real rollout: no `agent_message`
     // event, the answer is an assistant `message` response item (preceded by an
-    // `item_completed` event carrying the same text, which is not read - so
+    // `item_completed` event carrying the same text, which is not read, so
     // here it carries different text, to show it). A commentary-phase assistant
     // message earlier in the turn must not count.
     #[test]
@@ -661,7 +661,7 @@ mod tests {
         assert!(parse(&run).final_answer.is_none());
     }
 
-    // A run that ended on a tool with only commentary - no final answer exists.
+    // A run that ended on a tool with only commentary; no final answer exists.
     #[test]
     fn no_final_answer_when_only_commentary() {
         let run = format!(
@@ -707,8 +707,8 @@ mod tests {
 
     // codex-cli 0.147.0 opens a turn at `codex exec` teardown and aborts it
     // milliseconds later. Transcribed from the field (session 019fefb0), which
-    // is why it includes the `turn_context` and the synthetic developer message
-    // - the phantom is NOT an empty event sequence:
+    // is why it includes the `turn_context` and the synthetic developer message;
+    // the phantom is NOT an empty event sequence:
     //   07:23:23.220  event_msg     task_started   turn_id 67a4fabf-...
     //   07:23:23.228  turn_context  (no payload.type)
     //   07:23:23.265  response_item message        role "developer", <turn_aborted>
@@ -741,7 +741,7 @@ mod tests {
 
     // A real turn cancelled before it emitted any agent message or tool call is
     // a genuine early cancellation. It must NOT be rolled back into the previous
-    // turn's completion - doing so would report a cancelled turn as finished,
+    // turn's completion: doing so would report a cancelled turn as finished,
     // with a stale answer attached.
     #[test]
     fn early_cancelled_turn_with_a_user_message_is_not_a_phantom() {
@@ -770,7 +770,7 @@ mod tests {
         );
     }
 
-    // Same, for a turn cancelled after only reasoning events - no user_message
+    // Same, for a turn cancelled after only reasoning events. No user_message
     // in this rollout at all, so the reasoning is what proves it was real.
     #[test]
     fn turn_cancelled_after_only_reasoning_is_not_a_phantom() {
@@ -820,7 +820,7 @@ mod tests {
 
     // A prior turn completed with a real final_answer; a later resume died
     // before emitting any new event. Scoped to the bytes this run appended,
-    // recovery must NOT surface the stale final_answer as its result - doing so
+    // recovery must NOT surface the stale final_answer as its result: doing so
     // would report someone else's answer, suppress auto-resume, and write the
     // wrong response into the sidecar.
     fn parse_from(rollout: &str, from_offset: Option<u64>) -> TranscriptSummary {

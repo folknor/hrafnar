@@ -287,7 +287,7 @@ impl Outcome {
         self.unverified.is_some() || !self.has_answer()
     }
 
-    /// A stated reason for producing nothing - the one death no retry or wake
+    /// A stated reason for producing nothing: the one death no retry or wake
     /// may touch, because resending buys the same refusal. A reason stated
     /// beside an answer does not veto anything.
     pub fn stated_failure(&self) -> Option<&str> {
@@ -415,8 +415,8 @@ impl Outcome {
                 "recovered: final answer restored from transcript (stream/-o truncated)".into(),
             ),
             Answer::Captured => {}
-            // `task_complete` is not a success signal - it fires on aborted
-            // turns too - so the exit status sets the tone, and a kill by us
+            // `task_complete` is not a success signal (it fires on aborted
+            // turns too), so the exit status sets the tone, and a kill by us
             // is never called a death.
             Answer::None => out.push(
                 if self.stated.is_some() || self.unverified.is_some() {

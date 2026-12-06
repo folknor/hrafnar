@@ -51,7 +51,7 @@ impl std::ops::AddAssign<&Usage> for Usage {
 }
 
 /// The forensic record of a run: process status, counts, and what codex left
-/// on disk. How the run ended is not here - that is the `Outcome` on the
+/// on disk. How the run ended is not here; that is the `Outcome` on the
 /// run's `Turn`, which every decision reads. Codex always builds one; grok and
 /// claude only when the process status is worth keeping.
 #[derive(Default)]
@@ -140,7 +140,7 @@ impl Digest {
 }
 
 /// Flat, serializable projection of a `Digest` for the sidecar and audit logs.
-/// Flattened (no nested transcript) so failures are greppable after the fact -
+/// Flattened (no nested transcript) so failures are greppable after the fact,
 /// e.g. `jq 'select(.digest.captured==false)'`. Without this, a codex run that
 /// exits non-zero mid-shutdown is filed as a clean short `response` and the exit
 /// status is lost. Absent for harnesses without a machine-readable stream.
@@ -366,7 +366,7 @@ pub struct HarnessResult {
     /// The folder grok was asked to trust permanently (`--trust`) for this run,
     /// when it had no trust decision yet. Recorded because the grant outlives
     /// the run and widens every later grok session there (the repo's `.grok`
-    /// MCP/LSP config runs without a prompt) - a change to the operator's
+    /// MCP/LSP config runs without a prompt): a change to the operator's
     /// config that must be findable after the terminal is gone.
     pub grok_trust: Option<String>,
     /// What the run's processes left behind (see `contained`). Recorded in
@@ -375,13 +375,13 @@ pub struct HarnessResult {
     pub leftovers: crate::contained::Leftovers,
 }
 
-/// What a harness reports, after the fact, about what served a run - as
+/// What a harness reports, after the fact, about what served a run, as
 /// opposed to `HarnessResult::model`, which is what we asked for.
 ///
 /// The two are different names, not two spellings of one: grok's `-m grok-4.7`
 /// is served as `grok-4.7-build`, and `-m grok-4.7-build` is refused as an
 /// unknown model id. So this is recorded but **never** inherited by a
-/// `hrafnar resume` - feeding it back to `-m` would fail the launch. Grok and
+/// `hrafnar resume`: feeding it back to `-m` would fail the launch. Grok and
 /// claude report it, from their result objects; empty for codex. It and
 /// `cost_usd` are record-only: the row stores them and nothing reads them back.
 #[derive(Default, Clone, Debug, PartialEq)]

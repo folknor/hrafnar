@@ -124,8 +124,8 @@ impl RecordCtx {
             launch: self.launch.as_ref().map(|l| l.id().as_str().to_owned()),
             // The session's credential source, recorded whatever became of
             // this attempt. Filtering on the outcome lost it whenever the
-            // evidence was cut short - a first turn ended by `hrafnar message`
-            // has no answer - and the message then resumed without the token.
+            // evidence was cut short (a first turn ended by `hrafnar message`
+            // has no answer), and the message then resumed without the token.
             // An attempt refused before it did any work leaves no session
             // row (`record_as`), so a refused token sets no policy there.
             credential: result.credential.map(str::to_owned),
@@ -535,8 +535,8 @@ fn after_auto_resume(
 /// done work a resend would repeat. Not when the child already had a token
 /// (inherited or from the profile): that is the credential that was refused.
 /// Not after a stop. Startup hooks run again, as on any relaunch. The first
-/// attempt is settled - audited, kept out of the sidecar, its receipt
-/// published - before the command runs, so its id stops being a target for
+/// attempt is settled (audited, kept out of the sidecar, its receipt
+/// published) before the command runs, so its id stops being a target for
 /// `hrafnar interrupt` there; a receipt that cannot be published stops the
 /// retry, since waiters on that id would otherwise hang behind it.
 ///
@@ -719,12 +719,12 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
     let outcome = match verdict {
         AfterRun::Report => TaskOutcome::single(first, launch.spec.prompt.clone()),
         AfterRun::Interrupted => {
-            errln!("{prov} run interrupted - not auto-resuming");
+            errln!("{prov} run interrupted; not auto-resuming");
             TaskOutcome::single(first, launch.spec.prompt.clone())
         }
         AfterRun::LeftRunning => {
             errln!(
-                "{prov} run died without a final answer; not auto-resuming - processes \
+                "{prov} run died without a final answer; not auto-resuming: processes \
                  it started survived teardown, or its teardown could not be confirmed"
             );
             TaskOutcome::single(first, launch.spec.prompt.clone())
@@ -732,7 +732,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
         AfterRun::StatedFailure(why) => match claude_auth_retry(&launch, &ctx, first, &why).await {
             Ok(outcome) => outcome,
             Err(first) => {
-                errln!("not auto-resuming - {prov} stated a reason, so a retry would hit it again");
+                errln!("not auto-resuming: {prov} stated a reason, so a retry would hit it again");
                 TaskOutcome::single(*first, launch.spec.prompt.clone())
             }
         },
@@ -740,7 +740,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             session: sid,
             nudge,
         } => {
-            errln!("{prov} session {sid} died without a final answer - auto-resuming once");
+            errln!("{prov} session {sid} died without a final answer; auto-resuming once");
             ctx.note_outcome(&first, sessions::SessionKind::Run, &launch.spec.prompt);
             let second = launch
                 .invoke(

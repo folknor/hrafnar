@@ -122,7 +122,7 @@ fn resolve_inner(
         // Profiles are add-only across layers. A project may define new ones,
         // but redefining a global profile is refused: a checked-out repo's
         // config must not be able to change what `-p <name>` means everywhere
-        // else - swap its model, widen its sandbox, add env - for the same
+        // else (swap its model, widen its sandbox, add env), for the same
         // reason `claude_token_command` is global-only.
         for (name, mut def) in file.profiles {
             // The layer is the slot the file was resolved in.

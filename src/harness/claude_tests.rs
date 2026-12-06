@@ -137,7 +137,7 @@ fn claude_clean_result_is_an_answer() {
 #[test]
 fn claude_api_error_is_a_stated_failure_that_keeps_its_session() {
     // Real output for `--model no-such-model-xyz`: exit 1, and a result object
-    // that still says `subtype: "success"` - only `is_error` gives it away. The
+    // that still says `subtype: "success"`; only `is_error` gives it away. The
     // session exists on disk, so the id must survive; text mode discarded it.
     let unknown_model = claude_stream(&[
         CLAUDE_INIT,
@@ -196,7 +196,7 @@ fn claude_output_without_a_result_object_is_a_launch_failure() {
     let err = super::interpret_claude_output(Dialect::Claude, "", "Error: not logged in")
         .expect_err("no result object: nothing ran");
     assert!(err.to_string().contains("not logged in"), "{err}");
-    // A stream cut off after its first event is not a result either - the
+    // A stream cut off after its first event is not a result either: the
     // shape a claude killed mid-turn leaves. (`run_claude_compat` still keeps that
     // run's session: see `a_claude_compatible_run_that_dies_after_starting_keeps_its_session`.)
     let err = super::interpret_claude_output(Dialect::Claude, &claude_stream(&[CLAUDE_INIT]), "")

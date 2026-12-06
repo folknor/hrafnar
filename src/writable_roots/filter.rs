@@ -11,7 +11,7 @@ use super::{GrantedRoot, Host};
 /// granting it grants the filesystem while passing every string test. The
 /// resolved form is what gets emitted, so the log names the directory that
 /// actually becomes writable. A path that does not exist yet cannot be
-/// resolved and is taken at its word - codex will fail on it if it is wrong,
+/// resolved and is taken at its word: codex will fail on it if it is wrong,
 /// and refusing it outright would break granting a cache directory the build
 /// itself creates.
 pub(super) fn push_root(
@@ -21,7 +21,7 @@ pub(super) fn push_root(
     path: &Path,
     why: &'static str,
 ) {
-    // `..` defeats every lexical check below - `/..` is absolute, is not a
+    // `..` defeats every lexical check below: `/..` is absolute, is not a
     // prefix of cwd and is not empty, so it would sail through and codex would
     // resolve it to `/`. Check the spelling before canonicalization, which
     // removes `..` from paths it can resolve. Refuse rather than normalise:
@@ -70,7 +70,7 @@ pub(super) fn push_root(
     }
     // A symlink target routinely carries a trailing slash while the env var
     // naming the same directory does not, so compare and emit the normalised
-    // form or the two arrive as separate grants - which is harmless to codex but
+    // form or the two arrive as separate grants, which is harmless to codex but
     // reads as two widenings where there is one.
     let text = text.trim_end_matches('/');
     if text.is_empty() {
@@ -209,7 +209,7 @@ mod tests {
         let host = FakeHost::new().var("HOME", "/home/dev");
         for entry in ["~", "$HOME", "/home/dev", "/home", "/"] {
             // Setting `HOME` also derives the build lock, which is a legitimate
-            // grant and not what this test is about - only the profile entry
+            // grant and not what this test is about; only the profile entry
             // must be refused.
             let grants: Vec<_> = derive_with(&cwd(), &host, &[entry.to_string()])
                 .into_iter()
@@ -219,7 +219,7 @@ mod tests {
         }
     }
 
-    /// A sibling of the workspace under the same parent is a legitimate grant -
+    /// A sibling of the workspace under the same parent is a legitimate grant;
     /// the ancestor check must not be a string prefix test.
     #[test]
     fn a_sibling_of_the_workspace_is_still_granted() {

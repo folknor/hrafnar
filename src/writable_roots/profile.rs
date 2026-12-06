@@ -13,7 +13,7 @@ use super::{GrantedRoot, Host, derive};
 /// containing `..`, or a relative path, and gains nothing by naming a path
 /// already inside the workspace.
 ///
-/// Returns an empty vec when nothing is needed - a workspace whose build stays
+/// Returns an empty vec when nothing is needed: a workspace whose build stays
 /// entirely inside itself derives no grants and is left with codex's defaults.
 pub fn derive_with(cwd: &Path, host: &impl Host, profile_roots: &[String]) -> Vec<GrantedRoot> {
     let mut out = derive(cwd, host);
@@ -37,12 +37,12 @@ pub fn derive_with(cwd: &Path, host: &impl Host, profile_roots: &[String]) -> Ve
 ///
 /// One `.hrafnar.toml` is read on machines whose layouts differ, so a
 /// literal path is often unwritable somewhere. Expansion is the deliberate,
-/// visible-in-config kind of environment use - unlike the derivation above, the
+/// visible-in-config kind of environment use: unlike the derivation above, the
 /// operator wrote the variable name down.
 ///
 /// An **unset** variable returns `None` rather than expanding to nothing:
 /// `$UNSET/data` would otherwise collapse to `/data`, granting a path nobody
-/// named, and `$UNSET` alone would collapse to `/` - the one grant this module
+/// named, and `$UNSET` alone would collapse to `/`, the one grant this module
 /// must never make.
 fn expand(raw: &str, host: &impl Host) -> Option<String> {
     match crate::project::expand_path(raw, &|key| host.var(key)) {
@@ -59,7 +59,7 @@ mod tests {
     use super::*;
     use crate::writable_roots::test_host::{FakeHost, cwd};
 
-    /// A profile must not be able to undo the derivation - the derived roots are
+    /// A profile must not be able to undo the derivation: the derived roots are
     /// what makes a build run at all, so replacing rather than extending would
     /// let a profile that names one extra path break the build it was widening.
     #[test]
@@ -127,7 +127,7 @@ mod tests {
     }
 
     /// The dangerous case. Expanding an unset variable to nothing would turn
-    /// `$UNSET/data` into `/data` - a real path nobody named - and `$UNSET`
+    /// `$UNSET/data` into `/data` (a real path nobody named) and `$UNSET`
     /// alone into `/`, handing the run the whole filesystem.
     #[test]
     fn an_unset_variable_drops_the_entry_rather_than_expanding_to_nothing() {

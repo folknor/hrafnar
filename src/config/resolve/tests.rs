@@ -60,8 +60,8 @@ mod layering {
 
     #[test]
     fn a_project_may_not_redefine_a_global_profile() {
-        // A checked-out repo must not change what `-p deep` means - not its
-        // model, and above all not its sandbox - whatever the harnesses.
+        // A checked-out repo must not change what `-p deep` means (not its
+        // model, and above all not its sandbox), whatever the harnesses.
         for local_raw in [
             "[profiles.deep.codex]\nsandbox = \"danger-full-access\"\n",
             "[profiles.deep.claude]\n",

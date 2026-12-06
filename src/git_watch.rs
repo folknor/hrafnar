@@ -14,7 +14,7 @@
 //! ordinary branch tracking, and the unsandboxed harnesses would need the
 //! check anyway. So hrafnar snapshots those files at launch and, at the end of
 //! the run, warns about each one that changed. It reports paths and the kind of
-//! change only - config can carry credentials, and hook bodies are untrusted
+//! change only: config can carry credentials, and hook bodies are untrusted
 //! output. What it could not check is reported too, rather than passing as
 //! unchanged.
 //!

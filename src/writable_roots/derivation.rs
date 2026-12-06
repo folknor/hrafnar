@@ -40,7 +40,7 @@ fn push_environment_root(
 
 /// Paths outside `cwd` that a build needs write access to.
 ///
-/// Returns an empty vec when nothing is needed - a workspace whose build stays
+/// Returns an empty vec when nothing is needed: a workspace whose build stays
 /// entirely inside itself derives no grants and is left with codex's defaults.
 pub fn derive(cwd: &Path, host: &impl Host) -> Vec<GrantedRoot> {
     let mut out: Vec<GrantedRoot> = Vec::new();
@@ -84,8 +84,8 @@ pub fn derive(cwd: &Path, host: &impl Host) -> Vec<GrantedRoot> {
     // degrades silently on a read-only filesystem rather than erroring, and
     // the global-cache tracker tolerates the same. So a sandboxed run without
     // this grant compiles, lints and runs full test suites. It turns fatal the
-    // moment a crate has to be *fetched* - a new dependency, a bump,
-    // a lockfile the workspace has not populated yet - at which point the run
+    // moment a crate has to be *fetched* (a new dependency, a bump,
+    // a lockfile the workspace has not populated yet), at which point the run
     // dies before compilation with `failed to open ... registry/cache/...:
     // Read-only file system (os error 30)`, an error whose text points at the
     // cache rather than at the sandbox.
@@ -170,7 +170,7 @@ pub fn derive(cwd: &Path, host: &impl Host) -> Vec<GrantedRoot> {
     // leaves them read-only. Whenever a tracked LFS file's stat data no longer
     // matches the index (a re-checkout, a touch), git re-hashes it through the
     // LFS clean filter, which writes into `.git/lfs/tmp` and then
-    // `.git/lfs/objects` - and dies with `read-only file system`. A normal
+    // `.git/lfs/objects`, and dies with `read-only file system`. A normal
     // status would save the refreshed stat data so it happens once, but the
     // sandbox cannot write the index either, so every sandboxed status in that
     // checkout fails until someone runs one outside. The failed git call made
@@ -223,7 +223,7 @@ mod tests {
         assert!(paths.contains(&"/home/dev/.cargo"), "{paths:?}");
     }
 
-    /// `$CARGO_HOME` wins over the `$HOME/.cargo` default - a host that
+    /// `$CARGO_HOME` wins over the `$HOME/.cargo` default: a host that
     /// relocates its registry would otherwise be granted a directory cargo
     /// never touches while the real one stayed read-only.
     #[test]
@@ -282,7 +282,7 @@ mod tests {
         assert!(derive(&cwd(), &FakeHost::new()).is_empty());
     }
 
-    /// `$HOME` itself is never the grant - only the dedicated subdirectory. A
+    /// `$HOME` itself is never the grant, only the dedicated subdirectory. A
     /// bare lock file at the home root would need the home directory writable,
     /// handing over every repo, `~/.ssh` and hrafnar's own logs.
     #[test]
@@ -342,7 +342,7 @@ mod tests {
         assert!(derive(&cwd(), &host).is_empty());
     }
 
-    /// The two can disagree - an exported var overriding a repo's own symlink.
+    /// The two can disagree: an exported var overriding a repo's own symlink.
     /// A build may consult either depending on how it is invoked, so both are
     /// granted rather than guessing which one wins.
     #[test]

@@ -43,3 +43,18 @@ allow_marker = "doc-ok"
 require_live_paths = true
 must_scan = ["src/harness/lifecycle.rs", "tests/provider_runs.rs"]
 message = "describe what the code does now; history goes in git and CHANGELOG.md (doc-ok to allow)"
+
+# The prose rule's hyphen-as-dash ban, for code comments: " - " between
+# words reads as a dash, which the house style writes as a colon, comma,
+# semicolon, period or parentheses. A bullet ("//! - item") has no word
+# before its hyphen, so it never matches. Arithmetic in a comment can be
+# allowed with doc-ok.
+[[textlint]]
+name = "hyphen-as-dash-in-comments"
+pattern = '[\w`)][,.;:]?[`)]? - [\w`(]'
+paths = ["src/**/*.rs", "tests/**/*.rs"]
+region = "comment"
+allow_marker = "doc-ok"
+require_live_paths = true
+must_scan = ["src/lib.rs"]
+message = "a spaced hyphen used as a dash: use a colon, comma, semicolon, period or parentheses (doc-ok to allow)"

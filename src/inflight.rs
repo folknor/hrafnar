@@ -3,7 +3,7 @@
 //! # Why this exists
 //!
 //! The sidecar log (`sessions.rs`) is written *after* a run returns, so a run
-//! that is still going - or one that is wedged and will never return - is
+//! that is still going (or one that is wedged and will never return) is
 //! completely invisible to `hrafnar sessions`, which would show a long codex
 //! turn at its last touch with the *previous* turn's response: exactly what
 //! "nothing is happening" looks like. The touch count only increments on
@@ -23,7 +23,7 @@
 //!
 //! The row would have to be written from `harness`, which has the session id
 //! but none of the audit metadata (`audit_id`, `private`, archetype) that a
-//! sidecar row requires - threading all of it down just to mark liveness is a
+//! sidecar row requires, and threading all of it down just to mark liveness is a
 //! lot of plumbing for a fact that is worthless once the run ends. A marker file
 //! is naturally self-cleaning, and its staleness is independently checkable via
 //! the recorded pid.
@@ -34,7 +34,7 @@
 //! not `SIGKILL` of `hrafnar` itself. Each marker therefore records the `hrafnar`
 //! that owns it (pid and start time, so a reused pid is not mistaken for it),
 //! and readers treat a marker whose owner is gone as stale rather than as a
-//! live turn - unless the run's keeper is still alive, tearing down what the
+//! live turn, unless the run's keeper is still alive, tearing down what the
 //! run started, in which case the marker reads as cleanup pending until it is
 //! not. Invocation namespace reservation failures refuse before launching.
 //!
@@ -194,7 +194,7 @@ impl Live {
 
 /// Where markers live. `data_root` overrides the real XDG location and exists so
 /// the test harness cannot leave stub markers in the operator's actual
-/// `~/.local/share/hrafnar/inflight` - redirecting `CODEX_HOME` only redirects
+/// `~/.local/share/hrafnar/inflight`: redirecting `CODEX_HOME` only redirects
 /// the *child*, not the paths `hrafnar` itself resolves.
 fn dir(data_root: Option<&Path>) -> Option<PathBuf> {
     crate::data::DataDir::from_override(data_root).inflight()
@@ -389,7 +389,7 @@ impl Marker {
 }
 
 /// Write a marker via a rename, so a concurrent reader never sees it
-/// half-written - a marker that briefly failed to parse would read as "no run
+/// half-written: a marker that briefly failed to parse would read as "no run
 /// in flight" to `hrafnar interrupt`. The temporary file's extension keeps it out
 /// of `read_live`.
 fn write_marker(path: &Path, marker: &Marker) -> std::io::Result<()> {
@@ -712,8 +712,8 @@ fn interrupt_path_in(
 
 /// Record that the operator asked for `session_id`'s run to be interrupted.
 ///
-/// Written *before* the signal is sent, so the owning `hrafnar` - which checks
-/// for it once codex has exited - can tell an interrupt it must honour from a
+/// Written *before* the signal is sent, so the owning `hrafnar` (which checks
+/// for it once codex has exited) can tell an interrupt it must honour from a
 /// mid-turn death it should auto-resume past. The two look identical from the
 /// exit status alone.
 pub fn request_interrupt(session_id: &str, data_root: Option<&Path>) -> std::io::Result<()> {

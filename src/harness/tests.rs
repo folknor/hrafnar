@@ -34,8 +34,8 @@ fn a_profile_config_override_of_writable_roots_is_what_gets_recorded() {
     );
 }
 
-/// An explicit empty override is a real state - the profile narrowed the run
-/// back to codex's defaults - and must not read as "no override".
+/// An explicit empty override is a real state (the profile narrowed the run
+/// back to codex's defaults) and must not read as "no override".
 #[test]
 fn an_empty_writable_roots_override_is_recorded_as_empty_not_absent() {
     let config = vec!["sandbox_workspace_write.writable_roots=[]".to_string()];
@@ -131,7 +131,7 @@ fn announcement_follows_a_config_override_rather_than_the_derivation() {
     );
 }
 
-/// An override that *adds* to an empty derivation still has to be announced -
+/// An override that *adds* to an empty derivation still has to be announced:
 /// the old guard keyed on the derived set being non-empty and printed nothing
 /// here, which is the silent-widening case the fence exists to catch.
 #[test]
@@ -173,7 +173,7 @@ fn announcement_matches_reasons_by_path_not_by_position() {
     );
 }
 
-/// An explicit `[]` override widens nothing, so there is nothing to announce -
+/// An explicit `[]` override widens nothing, so there is nothing to announce,
 /// distinct from having derived nothing, which the separate zero-root warning
 /// covers.
 #[test]

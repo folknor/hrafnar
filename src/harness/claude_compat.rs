@@ -75,7 +75,7 @@ impl Observer for ClaudeObserver {
 
 /// How long `hrafnar` lets a claude shell command run in the foreground: 20
 /// minutes, the allowance grok gets (`GROK_COMMAND_WAIT_SECS`) for the same
-/// reason - long enough for a full gate, short enough that a wedged command
+/// reason: long enough for a full gate, short enough that a wedged command
 /// cannot hold a run for hours. Set as both `BASH_DEFAULT_TIMEOUT_MS` and
 /// `BASH_MAX_TIMEOUT_MS`; see `forced_env` for why the default is the one that
 /// matters.
@@ -123,7 +123,7 @@ fn launch_args(dialect: Dialect, session: &SessionStart, selection: &ModelSpec) 
         vec!["--resume".to_string(), id]
     };
     // The stream ends in one result object per run, whatever the outcome,
-    // carrying `is_error` - so the turn classifies itself, as grok's does, and a
+    // carrying `is_error`, so the turn classifies itself, as grok's does, and a
     // failed run still names its session. Text output gives neither: only a
     // non-zero exit, and no session id to keep.
     //
@@ -133,7 +133,7 @@ fn launch_args(dialect: Dialect, session: &SessionStart, selection: &ModelSpec) 
     let flags: &[&str] = match dialect {
         // `--verbose` is required with stream-json under `--print`. When claude
         // wakes the model for a background subagent's result, the stream
-        // carries a result per turn and the last is the answer - moot while
+        // carries a result per turn and the last is the answer; moot while
         // background tasks are disabled (`forced_env`). `dontAsk` uses the
         // pre-approved permissions and rejects any interactive prompt, which a
         // headless run could never answer.
@@ -179,7 +179,7 @@ fn forced_env(dialect: Dialect) -> Vec<(&'static str, String)> {
         // Code 2.1.284, asked only to run a 60s command in the background and
         // report its output, the model replied "I'll report exactly what it
         // prints when it finishes", ended its turn, and the command was killed
-        // seconds later - a clean-looking run with no report, the loss grok's
+        // seconds later: a clean-looking run with no report, the loss grok's
         // wake loop exists for. Claude's switch removes the `run_in_background`
         // parameter altogether, so the same prompt ran the command in the
         // foreground and reported its output, and no wake loop is needed. A
@@ -189,8 +189,8 @@ fn forced_env(dialect: Dialect) -> Vec<(&'static str, String)> {
         // The cost of the switch is Bash's 2-minute default timeout, which
         // kills a longer foreground command outright. The model can pass its
         // own `timeout`, but under `dontAsk` a permission allowlist that names
-        // commands (like `Bash(python3 *)`) denies any call carrying one -
-        // observed - so the default is the limit that actually applies, and it
+        // commands (like `Bash(python3 *)`) denies any call carrying one
+        // (observed), so the default is the limit that actually applies, and it
         // is raised to `CLAUDE_COMMAND_WAIT_SECS`: a 150s command then ran to
         // completion. The maximum is raised with it, for a model that is
         // allowed to pass a timeout.
@@ -267,12 +267,12 @@ pub(super) async fn run_claude_compat(
     // The lifecycle clears a stale interrupt request on a resume (one would
     // mark a failed resume as interrupted, hiding claude's stated reason), and
     // refuses to launch once `hrafnar` was told to stop: a launch then would
-    // only be killed before its first event - and, a stopped run being
+    // only be killed before its first event, and, a stopped run being
     // recorded as interrupted, file a row and print a resume command for a
     // session claude may never have written.
     //
-    // The session id is known before the run starts - generated for a fresh
-    // run, passed in for a resume - so the in-flight marker goes up before the
+    // The session id is known before the run starts (generated for a fresh
+    // run, passed in for a resume), so the in-flight marker goes up before the
     // spawn. That ordering is load-bearing: `hrafnar message` releases its
     // session launch lock when the launch signal below fires, and a second
     // message must then find this marker, or it launches beside this run
@@ -340,7 +340,7 @@ pub(super) async fn run_claude_compat(
     let stopped_by_signal = ended.stopped_by_signal;
     let leftovers = ended.leftovers;
     // `Unknown` when the keeper could not report it. The run still goes on to
-    // what claude printed - its answer and session survive an unknown
+    // what claude printed: its answer and session survive an unknown
     // teardown, which the ledger already fails the command for.
     let status = ended.status;
     let _ = collect_reader(
@@ -456,8 +456,8 @@ pub(super) async fn run_claude_compat(
         }
         // No result, but the harness had started: interrupted before it
         // could answer for itself, or died (killed from outside, crashed)
-        // after starting. Dropping its id - as an `Err` would, `invoke`
-        // setting none - makes the one turn most worth resuming unresumable.
+        // after starting. Dropping its id (as an `Err` would, `invoke`
+        // setting none) makes the one turn most worth resuming unresumable.
         // A death is `Ok` with no stated reason, as for codex, because the
         // harness stated none. An interrupted one shows the interrupt text
         // instead of the error.

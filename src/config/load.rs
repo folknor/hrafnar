@@ -29,7 +29,7 @@ pub fn global_config_path() -> Option<PathBuf> {
 }
 
 /// A relative `XDG_CONFIG_HOME` or `HOME` is ignored, as the XDG spec requires
-/// for the former - either would otherwise resolve against whatever directory
+/// for the former: either would otherwise resolve against whatever directory
 /// `hrafnar` was launched from, making the global config a per-directory one.
 fn global_config_path_from(xdg: Option<OsString>, home: Option<OsString>) -> Option<PathBuf> {
     let base = match xdg.map(PathBuf::from).filter(|p| p.is_absolute()) {
@@ -54,7 +54,7 @@ pub fn load(sel: &Selection) -> Result<HrafnarConfig> {
 
 /// Like `load`, but a missing `.hrafnar.toml` is not an error: the config is the
 /// global layer alone and the project root is `None`. A file that exists but
-/// does not parse still is - callers use this to decide things like whether a
+/// does not parse still is: callers use this to decide things like whether a
 /// run's logs are private, and silently treating a broken config as an absent
 /// one would downgrade a private project to the public log.
 pub fn load_optional(sel: &Selection) -> Result<HrafnarConfig> {
@@ -69,7 +69,7 @@ pub fn load_optional(sel: &Selection) -> Result<HrafnarConfig> {
     }
 }
 
-/// The project root - the directory holding `.hrafnar.toml` - without parsing
+/// The project root (the directory holding `.hrafnar.toml`) without parsing
 /// anything, for callers that only need to know which project they are in.
 pub fn project_root(sel: &Selection) -> Result<Option<ProjectRoot>> {
     match locate_config(sel)? {

@@ -24,7 +24,7 @@ use std::path::PathBuf;
 
 /// Watch `session_id`'s rollout until it looks stranded, then resolve.
 ///
-/// Resolves *only* on the stranded verdict - on any other condition (no session
+/// Resolves *only* on the stranded verdict; on any other condition (no session
 /// id yet, no rollout file, file still advancing) it simply keeps polling
 /// forever, so the caller can hold it in a `select!` against `child.wait()`
 /// without it ever pre-empting a healthy run.
@@ -289,7 +289,7 @@ mod tests {
 
     // The last-event probe must be scoped to this run's bytes, like the answer
     // check. A resume that stalls before writing anything parseable must report
-    // no event of its own rather than inheriting the previous turn's - that
+    // no event of its own rather than inheriting the previous turn's, since that
     // field's whole purpose is saying what *this* run was doing when it froze.
     #[test]
     fn last_event_is_scoped_to_this_run() {
@@ -305,7 +305,7 @@ mod tests {
             None,
             "a run that wrote nothing must not inherit the prior turn's event"
         );
-        // Unscoped, it would have reported the previous turn's answer event -
+        // Unscoped, it would have reported the previous turn's answer event,
         // the misreport this scoping prevents.
         assert_eq!(
             last_event(&bytes).as_deref(),

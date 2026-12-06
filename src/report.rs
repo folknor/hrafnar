@@ -14,7 +14,7 @@ pub fn report_lines(entries: &[Unresolved]) -> Vec<String> {
         let l = &e.leftovers;
         if let Some(why) = &l.unknown {
             out.push(format!(
-                "teardown outcome unknown: {} (keeper pid {}) - {why}; processes it started \
+                "teardown outcome unknown: {} (keeper pid {}): {why}; processes it started \
                  may still be running",
                 e.label, e.keeper_pid
             ));

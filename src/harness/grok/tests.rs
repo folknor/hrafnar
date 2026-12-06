@@ -70,7 +70,7 @@ fn grok_cancelled_turn_is_not_an_answer() {
       "num_turns": 1
     }"#;
     let outcome = super::interpret_grok_output(cut_off, "Error: max turns reached")
-        .expect("a cancelled turn still ran - it is not a launch failure");
+        .expect("a cancelled turn still ran; it is not a launch failure");
     let super::GrokOutcome::NoAnswer {
         reason,
         hrafnar_error,
@@ -185,7 +185,7 @@ fn grok_missing_stop_reason_is_not_an_answer() {
     // A future grok that drops or renames the field must not be read as
     // success: the whole gate rests on that field being present and known.
     // This object still identifies itself as a result (it carries a session
-    // id), so the turn demonstrably ran - it just did not say how it ended.
+    // id), so the turn demonstrably ran; it just did not say how it ended.
     let outcome = super::interpret_grok_output(
         r#"{"text": "half a thought", "sessionId": "019ffbc5-2b48-7611-a7f2-48db1fa2b0ed"}"#,
         "",
@@ -223,7 +223,7 @@ fn json_that_is_not_a_result_object_is_a_launch_failure() {
     // Every field of a result object is optional, so *any* JSON object
     // deserializes into an all-default `GrokResult`. Reading that as "a turn
     // ran but did not answer" would infer the fact from successful parsing
-    // rather than from evidence - and `NoAnswer` returns `Ok`, which tells
+    // rather than from evidence, and `NoAnswer` returns `Ok`, which tells
     // `hrafnar resume` the prompt cache was warmed. An unrecognised pre-turn failure
     // would then mark a cold session warm and get the *next* resume refused.
     let err = super::interpret_grok_output(r#"{"unexpected": "shape"}"#, "Error: something else")
@@ -251,7 +251,7 @@ fn grok_without_a_result_object_reports_the_failure() {
 fn grok_typed_error_line_keeps_its_message() {
     // Every field of a result object is optional, so this line parses as a
     // perfectly valid empty result. Read as one it reports only "no stop
-    // reason" and throws away the sentence that says what went wrong - which is
+    // reason" and throws away the sentence that says what went wrong, which is
     // the whole content of a pre-turn failure.
     let err = super::interpret_grok_output(r#"{"type":"error","message":"boom"}"#, "")
         .expect_err("a typed error line is not an answer");

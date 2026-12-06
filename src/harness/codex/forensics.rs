@@ -15,7 +15,7 @@ pub struct CodexForensics {
     /// Recorded so a stall-timeout misfire on a healthy run shows how close the
     /// call was, rather than only that it happened.
     pub quiet_secs: Option<u64>,
-    /// `type/payload.type` of the last rollout event - what codex was doing when
+    /// `type/payload.type` of the last rollout event: what codex was doing when
     /// it went silent.
     pub last_rollout_event: Option<crate::transcript::EventKind>,
 }

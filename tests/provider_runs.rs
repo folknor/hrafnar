@@ -11,7 +11,7 @@
 //! The behaviour under test is a *process* behaviour: codex finishing its work
 //! and then refusing to exit, or wedging mid-turn, or leaving a descendant that
 //! holds the stdout pipe open and ignores `SIGTERM`. None of that can be
-//! exercised by faking a return value - it needs a real child process, a real
+//! exercised by faking a return value: it needs a real child process, a real
 //! pipe, a real process group and a real kill. So these tests run the actual
 //! `invoke` against a shell script that reproduces each hang shape
 //! deterministically.
@@ -112,7 +112,7 @@ struct Scratch {
     root: PathBuf,
     /// Set once a test has cleaned up its own lingering process. Suppresses the
     /// kill in `Drop`, which would otherwise be a signal aimed at a pid that has
-    /// already been reaped - and could therefore hit an unrelated process that
+    /// already been reaped, and could therefore hit an unrelated process that
     /// reused the number.
     linger_disarmed: std::cell::Cell<bool>,
 }
@@ -294,7 +294,7 @@ fn fast_runtime(scratch: &Scratch) -> HarnessRuntime {
             // Mirrors the production ordering (3 min vs 15 min) for realism.
             // It is *not* required for correctness: the two verdicts are
             // mutually exclusive on whether an answer exists, so a shorter
-            // stall grace cannot steal an answered run - see
+            // stall grace cannot steal an answered run; see
             // `an_answered_run_is_stranded_even_with_a_shorter_stall_grace`.
             stall_grace: Some(std::time::Duration::from_millis(600)),
         },
@@ -332,7 +332,7 @@ async fn run_stub(scratch: &Scratch, script: String) -> Result<FixtureRun> {
     run_stub_with(scratch, &script, &runtime).await
 }
 
-/// As `run_stub`, but with an explicit runtime - for tests that vary the
+/// As `run_stub`, but with an explicit runtime, for tests that vary the
 /// timings themselves.
 async fn run_stub_with(
     scratch: &Scratch,
@@ -443,7 +443,7 @@ async fn run_resume_stub(scratch: &Scratch, script: &str) -> Result<FixtureRun> 
     .await
 }
 
-/// Is `pid` in the zombie state - i.e. dead, but not yet reaped by its parent?
+/// Is `pid` in the zombie state, i.e. dead, but not yet reaped by its parent?
 ///
 /// `/proc/<pid>/stat` is `pid (comm) state ...`, and `comm` may itself contain
 /// spaces and parentheses, so the state is the first token *after the last*
@@ -482,7 +482,7 @@ async fn stranded_completion_is_killed_and_recovered() {
         r#"{preamble}
 rollout_message "STRANDED ANSWER" "final_answer"
 printf '%s\n' '{{"type":"event_msg","payload":{{"type":"task_complete"}}}}' >> "$ROLL"
-# Finished the work, now refuse to exit - the 0.147.0 hang.
+# Finished the work, now refuse to exit: the 0.147.0 hang.
 sleep 3600
 "#,
         preamble = stub_preamble()
@@ -567,9 +567,9 @@ sleep 3600
 /// The two verdicts are mutually exclusive on whether an answer exists, so
 /// `stall_grace` shorter than `quiet_grace` is not a misconfiguration: an
 /// answered run matches neither branch until `quiet_grace` and is then
-/// `Stranded`, with its answer recovered. Pinned because the alternative -
-/// the stall branch stealing an answered run and reporting a recovered result
-/// as a failure - is silent and plausible-looking, the worst kind of wrong.
+/// `Stranded`, with its answer recovered. Pinned because the alternative
+/// (the stall branch stealing an answered run and reporting a recovered result
+/// as a failure) is silent and plausible-looking, the worst kind of wrong.
 #[tokio::test]
 async fn an_answered_run_is_stranded_even_with_a_shorter_stall_grace() {
     let scratch = Scratch::new();
@@ -607,7 +607,7 @@ sleep 3600
 
 /// 2. Mid-turn wedge: codex goes silent having written only interim commentary,
 ///    never a final answer. The stall timeout must kill it, leave an incident
-///    bundle, record the silence duration and last event, and - critically -
+///    bundle, record the silence duration and last event, and, critically,
 ///    recover *no* answer, so the run reads as the failure it is.
 #[tokio::test]
 async fn a_mid_turn_wedge_trips_the_stall_timeout() {
@@ -790,7 +790,7 @@ sleep 3600
 
 /// The stall timeout is disableable, because it rests on an empirical codex
 /// property rather than a documented contract. With it off, the same wedge must
-/// hang rather than be killed - proving the switch actually reaches the poller.
+/// hang rather than be killed, proving the switch actually reaches the poller.
 #[tokio::test]
 async fn a_disabled_stall_timeout_never_fires() {
     let scratch = Scratch::new();
@@ -888,7 +888,7 @@ exit 0
 
 /// 4a. Pipe retention *only*: a descendant outlives its parent and holds the
 ///     stdout pipe open, so EOF never arrives. The parent exits normally, so
-///     nothing is killed - this isolates "reaping is authoritative, and output
+///     nothing is killed. This isolates "reaping is authoritative, and output
 ///     captured before the drain grace expired is preserved" from any question
 ///     of signal handling.
 ///
@@ -933,7 +933,7 @@ exit 0
     // The heart of this test: stdout never reached EOF, so the reader was
     // aborted on the grace expiry. What it had already buffered must survive.
     // An earlier version returned an empty buffer here, silently discarding the
-    // NDJSON stream, the log lines and the forensic `stdout.jsonl` - in exactly
+    // NDJSON stream, the log lines and the forensic `stdout.jsonl`, in exactly
     // the scenario the code exists to diagnose.
     assert!(
         digest
@@ -1028,7 +1028,7 @@ sleep 300
     // Disarm before asserting: if the escalation did *not* work, this process is
     // still alive with a 300-second sleep ahead of it, and the assertion below
     // would unwind past any cleanup written after it. `Scratch::drop` kills it
-    // on the way out - which is exactly the case the drop guard exists for, so
+    // on the way out, which is exactly the case the drop guard exists for, so
     // the guard must stay armed here.
     if reaped {
         scratch.disarm_linger();
@@ -1039,7 +1039,7 @@ sleep 300
     );
     assert!(run.leftovers.is_clean(), "{:?}", run.leftovers);
 
-    // A killed run is suspicious, so it must leave a forensic bundle - in the
+    // A killed run is suspicious, so it must leave a forensic bundle in the
     // scratch data root, never the operator's real one.
     assert_eq!(
         scratch.incident_dirs().len(),
@@ -1050,13 +1050,13 @@ sleep 300
 
 /// 5. A refused turn: codex states why it stopped and exits non-zero, having
 ///    produced only interim commentary. The real shape, from a run whose
-///    recursion-depth hardening tripped the upstream cybersecurity classifier -
+///    recursion-depth hardening tripped the upstream cybersecurity classifier:
 ///    two `agent_message`s of working commentary, then `error` + `turn.failed`
 ///    carrying the same message, then exit 1 with no `final_answer` on disk.
 ///
 ///    Before `turn_error`, both events were dropped on the floor: the run was
 ///    reported as "died without a final answer", filed as a mystery death, and
-///    auto-resumed straight into the identical refusal - which is why every
+///    auto-resumed straight into the identical refusal, which is why every
 ///    occurrence in the field left *two* incident bundles seconds apart.
 #[tokio::test]
 async fn a_stated_turn_failure_is_surfaced_not_reported_as_a_mystery_death() {
@@ -1065,7 +1065,7 @@ async fn a_stated_turn_failure_is_surfaced_not_reported_as_a_mystery_death() {
 If this seems wrong, try rephrasing your request.";
     let stub = scratch.write_stub(&format!(
         r#"{preamble}
-# Interim commentary only - no final_answer is ever written to the rollout,
+# Interim commentary only; no final_answer is ever written to the rollout,
 # which is what makes this indistinguishable from a mid-turn death without the
 # error events.
 printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":"I am now mapping the parser tests."}}}}'
@@ -1089,13 +1089,13 @@ exit 1
         Some(REFUSAL),
         "the turn.failed / error message must be captured"
     );
-    // The surrounding failure signature is unchanged - this still *is* a run
+    // The surrounding failure signature is unchanged: this still *is* a run
     // that produced no answer, and must keep reporting as one.
     assert_eq!(digest.exit.code(), Some(1));
     assert!(!summary.captured, "no -o file was written");
     assert!(
         !summary.recovered_from_transcript,
-        "there is no final_answer to recover - a refusal is not a truncation"
+        "there is no final_answer to recover: a refusal is not a truncation"
     );
     // It is persisted, so refusals stay greppable in the sidecar and audit logs.
     assert_eq!(summary.turn_error.as_deref(), Some(REFUSAL));
@@ -1108,8 +1108,8 @@ exit 1
         run.text
     );
 
-    // A refusal is still suspicious enough to bundle - the evidence is worth
-    // keeping - but the bundle now carries the reason on its face, so
+    // A refusal is still suspicious enough to bundle (the evidence is worth
+    // keeping), but the bundle now carries the reason on its face, so
     // `hrafnar incidents` can say what happened instead of guessing "died".
     let dirs = scratch.incident_dirs();
     assert_eq!(dirs.len(), 1, "a refused run still writes one bundle");
@@ -1121,7 +1121,7 @@ exit 1
 }
 
 /// A stub that answers `SIGINT` the way `codex exec` does: it aborts the turn
-/// and exits 1. `before` runs first - e.g. writing a final answer.
+/// and exits 1. `before` runs first, e.g. writing a final answer.
 fn interruptible_stub(scratch: &Scratch, before: &str) -> String {
     scratch.write_stub(&format!(
         r#"{preamble}
@@ -1137,8 +1137,8 @@ while :; do sleep 0.05; done
 }
 
 /// Run `stub` as the owner and `interrupt_cmd::interrupt` against it, the way
-/// `hrafnar interrupt` would from another process. The owner's sidecar row -
-/// which `invoke` does not write itself - is appended when its run
+/// `hrafnar interrupt` would from another process. The owner's sidecar row
+/// (which `invoke` does not write itself) is appended when its run
 /// returns, as the fan-out task does.
 fn publish_stub_handoff(runtime: &HarnessRuntime, run: &FixtureRun) {
     // These tests drive invoke without the app recording layer. Model the app's durable append
@@ -1307,7 +1307,7 @@ async fn a_stop_signal_ends_the_turn_as_an_interrupt() {
     );
 }
 
-/// A request is not an interrupt when the run already has its answer - codex
+/// A request is not an interrupt when the run already has its answer: codex
 /// finished before the signal landed, or answered and then took the signal.
 /// Calling that interrupted would report a completed run as cut short.
 #[tokio::test]
@@ -1332,8 +1332,8 @@ async fn a_run_that_already_answered_is_not_marked_interrupted() {
 // ---------------------------------------------------------------------------
 // claude runner, against a stub `claude`
 //
-// The same process behaviours as codex - signals, process groups, the in-flight
-// marker, interrupt requests - driven through `invoke`. The stub
+// The same process behaviours as codex (signals, process groups, the in-flight
+// marker, interrupt requests), driven through `invoke`. The stub
 // speaks claude's `stream-json`: an `init` event, then a `result`.
 // ---------------------------------------------------------------------------
 
@@ -1403,8 +1403,8 @@ fn sigint_exit(harness: Harness) -> i32 {
     }
 }
 
-/// Shell fragment: on SIGINT, end the turn as `harness` does - print its
-/// aborted result and exit - then wait for it.
+/// Shell fragment: on SIGINT, end the turn as `harness` does (print its
+/// aborted result and exit), then wait for it.
 fn stub_await_sigint(harness: Harness) -> String {
     let result = match harness {
         Harness::Maki => claude_stub_result(
@@ -1515,7 +1515,7 @@ async fn a_claude_resume_reports_the_session_id_it_was_given() {
 }
 
 /// The session id of the one `harness` run in flight under `scratch`, once
-/// its pid is offered for signalling - which is what `hrafnar interrupt` waits
+/// its pid is offered for signalling, which is what `hrafnar interrupt` waits
 /// for.
 async fn compat_signalable(harness: Harness, scratch: &Scratch) -> String {
     let data_root = scratch.data_root();
@@ -1547,7 +1547,7 @@ async fn compat_interrupt_stub(
 }
 
 /// As `compat_interrupt_stub`, but `after_pid: false` sends the interrupt as
-/// soon as the run is marked in flight - before the first event, as a second
+/// soon as the run is marked in flight, before the first event, as a second
 /// `hrafnar message` does when its launch lock hands over.
 async fn compat_interrupt_stub_at(
     harness: Harness,
@@ -1785,7 +1785,7 @@ async fn a_stop_signal_ends_a_started_claude_compatible_turn_as_an_interrupt() {
         );
         assert!(run.session_id.is_some(), "{harness}");
 
-        // Once stopped, nothing new launches - a run waiting on the launch
+        // Once stopped, nothing new launches: a run waiting on the launch
         // lock must not start only to be killed.
         let refused = run_compat_stub(harness, &scratch, &body, &runtime, None).await;
         assert!(
@@ -2020,8 +2020,8 @@ async fn a_truncated_maki_answer_is_not_an_answer() {
 ///
 /// What this can and cannot catch: it runs when the test task is next
 /// scheduled after the signal, not at the signal itself. It reliably catches
-/// a marker written from a task spawned after launch - the shape the runners
-/// had, which failed it 5 times in 5 - but not one written synchronously just
+/// a marker written from a task spawned after launch (the shape the runners
+/// had, which failed it 5 times in 5), but not one written synchronously just
 /// after the signal, before the runner yields. That the marker is written
 /// before the spawn is stated where each runner writes it; this test guards
 /// against the realistic regression, not every conceivable one.
@@ -2108,7 +2108,7 @@ async fn a_codex_resume_is_marked_in_flight_before_it_launches() {
 /// (codex's sandbox runs bwrap with `--new-session`), and codex finished. The
 /// script escaped every process group `hrafnar` knew about, so without the
 /// keeper it would run for hours after `hrafnar` reported the run over. The keeper adopts it as a
-/// subreaper and ends it - SIGKILL, since it ignores SIGTERM - before the run
+/// subreaper and ends it (SIGKILL, since it ignores SIGTERM) before the run
 /// returns, and the record names it.
 #[tokio::test]
 async fn a_hung_process_in_its_own_session_is_ended_when_the_run_ends() {

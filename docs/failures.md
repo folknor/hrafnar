@@ -180,7 +180,7 @@ command exits `3`. The lines are:
 - **`left running: N processes ... started survived teardown`**, then one
   line per process with its pid and command line. `at least N` means more
   may remain that could not be identified.
-- **`teardown outcome unknown: ... (keeper pid N) - reason`**: `hrafnar`
+- **`teardown outcome unknown: ... (keeper pid N): reason`**: `hrafnar`
   could not confirm the teardown, so processes the run started may still be
   running. Any it knew to have survived are listed under it.
 

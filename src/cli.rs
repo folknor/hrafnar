@@ -32,7 +32,7 @@ spaced apart automatically to avoid rate limits.
 
 Steering a running agent: `echo \"<new info>\" | hrafnar message <ID>`. It ends
 the {INTERRUPTIBLE} turn in flight and continues the session with your message. Do not
-stop or kill the `hrafnar` process to interrupt an agent - use `hrafnar message`,
+stop or kill the `hrafnar` process to interrupt an agent; use `hrafnar message`,
 or `hrafnar interrupt <ID>` to stop without a message.
 
 Runs can take hours. A harness that stops background commands after a timeout
@@ -78,7 +78,7 @@ defaults to read-only, so an entry has to
 ask for workspace-write before a codex or grok run may modify files. Claude
 and maki entries must omit `sandbox`: what a claude run can touch is decided
 by Claude Code's own permission settings, and a maki run's by maki's
-permissions.toml - which by default lets maki edit the project. Maki entries
+permissions.toml, which by default lets maki edit the project. Maki entries
 must also omit `effort`, which maki ignores. A codex workspace-write run is by
 default granted the project's own .git directory, so it can git commit (a
 codex config override of sandbox_workspace_write.writable_roots replaces it);
@@ -180,8 +180,8 @@ rendered!(
 
 const MESSAGE_AFTER_HELP_TEMPLATE: &str = "\
 If a {INTERRUPTIBLE} turn is in flight, it is interrupted first (as `hrafnar
-interrupt` does) - the turn is cut off and whatever it had not finished is lost -
-and the message then continues the session. A {UNINTERRUPTIBLE} turn in flight cannot be
+interrupt` does), and the message then continues the session. The turn is cut
+off and whatever it had not finished is lost. A {UNINTERRUPTIBLE} turn in flight cannot be
 interrupted; the message is refused until it ends. A run already recording
 waits for its handoff. A run started by a hrafnar build that cannot hand off
 its result must finish first. The project, the harness binary, and a claude
@@ -254,7 +254,7 @@ pub struct Cli {
     pub project: Option<String>,
 
     /// Name this launch (a run or a message) for `hrafnar sessions --launch`:
-    /// letters, digits, - and _, never used before on this host. Without it
+    /// letters, digits, `-` and `_`, never used before on this host. Without it
     /// hrafnar mints one and prints `launch: <ID>` first on stderr
     #[arg(long, global = true, value_name = "ID")]
     pub launch_id: Option<String>,
@@ -333,8 +333,8 @@ impl Cli {
     /// front of a subcommand and drop them: `hrafnar --dry-run resume <ID>`
     /// parsed, lost the `--dry-run`, and sent the turn for real. clap's own
     /// `args_conflicts_with_subcommands` did this until `-C` arrived, but it
-    /// makes no exception for a global flag - `hrafnar -C bz config` became a run
-    /// primed with an archetype named `config` - and `conflicts_with` cannot name
+    /// makes no exception for a global flag (`hrafnar -C bz config` became a run
+    /// primed with an archetype named `config`), and `conflicts_with` cannot name
     /// a subcommand. So it is checked here, on explicit presence, so that a
     /// defaulted run argument never looks supplied.
     pub fn try_parse_checked<I, T>(args: I) -> Result<Self, clap::Error>

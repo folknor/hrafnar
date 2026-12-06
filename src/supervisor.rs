@@ -364,18 +364,18 @@ impl Drop for Unrecorded {
 /// Install the one process-wide handler for `SIGINT`/`SIGTERM`.
 ///
 /// This is deliberately a single global supervisor rather than a `select!` arm
-/// inside each run. Tokio's signal registration is process-wide and permanent -
+/// inside each run. Tokio's signal registration is process-wide and permanent:
 /// once a `SignalKind::terminate()` stream has been created, the default
 /// "terminate the process" behaviour is gone for the rest of the run, even after
 /// the stream is dropped. Installing it per-run would therefore have left
 /// `hrafnar` quietly ignoring every `SIGTERM` after its first codex invocation,
-/// i.e. *harder* to kill than before - the opposite of the intent.
+/// i.e. *harder* to kill than before, the opposite of the intent.
 ///
 /// With codex or claude runs in flight the first signal is a graceful stop: each run ends
 /// its turn as `hrafnar interrupt` would, records its session, and only then does
 /// `hrafnar` exit. The signal is most often an orchestrating agent stopping the
-/// background task it launched `hrafnar` as - asked to "interrupt the agent",
-/// Claude reaches for its own task-stop tool, not for `hrafnar interrupt` - and
+/// background task it launched `hrafnar` as (asked to "interrupt the agent",
+/// Claude reaches for its own task-stop tool, not for `hrafnar interrupt`), and
 /// the old kill-and-exit left a fresh session with no sidecar row, so it could
 /// never be resumed. A second signal, or `GRACEFUL_STOP` passing, falls through
 /// to the kill below, which forfeits the digest and the row; the rollout
