@@ -17,7 +17,9 @@
 //! them, SIGTERM follows, and SIGKILL is the last resort; once the command
 //! has exited, what is left of its group is killed before it is reaped, so
 //! a helper it started that kept the caller's output open goes with it. A
-//! process that left the group survives, as it would a direct call.
+//! process that left the group survives, as it would a direct call. A signal
+//! the nested call received and passed on goes to the command alone, as a
+//! signal to a direct call's pid would.
 
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -37,9 +39,9 @@ const SIGNAL_GRACE: Duration = Duration::from_secs(30);
 pub(super) fn start(data: &crate::data::DataDir, lifecycle: &Lifecycle) -> Option<broker::Broker> {
     let dir = data.root()?.join("broker");
     let base = data.absolute_base();
-    let exec: Executor = Arc::new(move |request, caller, scope| {
+    let exec: Executor = Arc::new(move |request, caller, scope, signals| {
         let base = base.clone();
-        Box::pin(async move { relay(request, &caller, base.as_deref(), scope).await })
+        Box::pin(async move { relay(request, &caller, base.as_deref(), scope, signals).await })
     });
     match broker::Broker::start(&dir, lifecycle, exec) {
         Ok(broker) => Some(broker),
@@ -62,6 +64,7 @@ async fn relay(
     caller: &Caller,
     data_base: Option<&std::path::Path>,
     scope: Lifecycle,
+    signals: broker::Signals,
 ) -> Reply {
     let Request { hello, stdio } = request;
     let [stdin, stdout, stderr] = stdio;
@@ -104,7 +107,7 @@ async fn relay(
     // Settles `exit_unconfirmed` on every path out that does not reach a
     // confirmed wait, a panic included.
     let mut confirmed = Unconfirmed(Some(caller));
-    let status = run_to_exit(child, scope.subscribe(), SIGNAL_GRACE).await;
+    let status = run_to_exit(child, scope.subscribe(), signals, SIGNAL_GRACE).await;
     match status {
         Ok(status) => {
             // Reaped: it can admit nothing more.
@@ -132,32 +135,55 @@ async fn relay(
 /// The leader's exit is watched without reaping it, so its pid, which is
 /// the group's id, stays reserved until after the last group signal: no
 /// other group can have taken the number by then.
+///
+/// Until then, each signal in `signals` goes to the leader alone, as a
+/// signal to a direct call's pid would: the command stops what it started
+/// itself.
 async fn run_to_exit(
     child: std::process::Child,
     mut stop: tokio::sync::watch::Receiver<bool>,
+    mut signals: broker::Signals,
     grace: Duration,
 ) -> std::io::Result<std::process::ExitStatus> {
     let pid = child.id();
     let leader = Leader(Some(child));
     let mut exited = exit_watch(pid);
-    tokio::select! {
-        _ = exited.0.wait_for(|e| *e) => return leader.reap(),
-        _ = stop.wait_for(|s| *s) => {}
+    loop {
+        tokio::select! {
+            biased;
+            _ = exited.0.wait_for(|e| *e) => return leader.reap(),
+            // A signal already passed on goes before a stop seen with it.
+            Some(sig) = signals.recv() => leader.signal_leader(sig),
+            _ = stop.wait_for(|s| *s) => break,
+        }
     }
     for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGKILL] {
         leader.signal(sig);
-        if sig == libc::SIGKILL {
-            let _ = exited.0.wait_for(|e| *e).await;
-        } else if tokio::time::timeout(grace, exited.0.wait_for(|e| *e))
-            .await
-            .is_ok()
-        {
+        // Signals passed on still reach the leader through the graces, so
+        // the caller can force its exit sooner than the escalation would.
+        let until = (sig != libc::SIGKILL).then(|| tokio::time::Instant::now() + grace);
+        let done = loop {
+            tokio::select! {
+                biased;
+                _ = exited.0.wait_for(|e| *e) => break true,
+                Some(sig) = signals.recv() => leader.signal_leader(sig),
+                () = sleep_until(until) => break false,
+            }
+        };
+        if done {
             break;
         }
     }
     // The leader is gone but not reaped; the rest of its group goes first.
     leader.signal(libc::SIGKILL);
     leader.reap()
+}
+
+async fn sleep_until(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
 }
 
 /// Set once `pid`, our child, has exited, without reaping it: through its
@@ -241,6 +267,18 @@ impl Leader {
         }
     }
 
+    /// Signal the leader alone, while it is unreaped.
+    fn signal_leader(&self, sig: libc::c_int) {
+        if let Some(pid) = self
+            .0
+            .as_ref()
+            .and_then(|c| libc::pid_t::try_from(c.id()).ok())
+        {
+            // SAFETY: signalling our own unreaped child.
+            unsafe { libc::kill(pid, sig) };
+        }
+    }
+
     /// Reap the leader, which has exited, so this does not block.
     fn reap(mut self) -> std::io::Result<std::process::ExitStatus> {
         match self.0.take() {
@@ -301,6 +339,56 @@ mod tests {
         (child, helper)
     }
 
+    fn no_signals() -> broker::Signals {
+        tokio::sync::mpsc::unbounded_channel().1
+    }
+
+    /// A signal passed on by the client reaches the leader alone: the leader
+    /// exits on it, its helper in the same group does not get it.
+    #[tokio::test]
+    async fn a_passed_on_signal_reaches_the_leader_alone() {
+        let (child, helper) = group_with_helper("sleep 60 >/dev/null & echo $!; wait");
+        let (_stop, stop_rx) = watch::channel(false);
+        let (signals, received) = tokio::sync::mpsc::unbounded_channel();
+        signals.send(libc::SIGTERM).expect("open");
+        let status = tokio::time::timeout(
+            Duration::from_secs(10),
+            run_to_exit(child, stop_rx, received, Duration::from_secs(5)),
+        )
+        .await
+        .expect("the leader exits on the signal")
+        .expect("reaped");
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+        assert!(alive(helper), "the group was not signalled");
+        // SAFETY: cleaning up the helper this test started.
+        unsafe { libc::kill(libc::pid_t::try_from(helper).expect("pid"), libc::SIGKILL) };
+    }
+
+    /// Being stopped, a leader that ignores the group SIGINT would sit out
+    /// the whole grace; a signal passed on meanwhile still reaches it, so the
+    /// caller can force the exit.
+    #[tokio::test]
+    async fn a_passed_on_signal_reaches_the_leader_through_a_stop() {
+        let (child, _) = group_with_helper("trap '' INT; echo $$; exec sleep 60");
+        let (stop, stop_rx) = watch::channel(false);
+        let _ = stop.send(true);
+        let (signals, received) = tokio::sync::mpsc::unbounded_channel();
+        let forced = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            signals.send(libc::SIGTERM).expect("open");
+            signals
+        });
+        let status = tokio::time::timeout(
+            Duration::from_secs(5),
+            run_to_exit(child, stop_rx, received, Duration::from_secs(30)),
+        )
+        .await
+        .expect("forced well inside the grace")
+        .expect("reaped");
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+        drop(forced.await);
+    }
+
     fn alive(pid: u32) -> bool {
         // A zombie still answers kill(0), so read its state.
         std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
@@ -327,7 +415,7 @@ mod tests {
         let _ = stop.send(true);
         let status = tokio::time::timeout(
             Duration::from_secs(10),
-            run_to_exit(child, stop_rx, Duration::from_secs(8)),
+            run_to_exit(child, stop_rx, no_signals(), Duration::from_secs(8)),
         )
         .await
         .expect("the leader exits on SIGINT, before any grace runs out")
@@ -373,7 +461,7 @@ mod tests {
         stdout.read_to_string(&mut text).expect("read");
         let helper: u32 = text.trim().parse().expect("pid");
         let (_stop, stop_rx) = watch::channel(false);
-        let status = run_to_exit(child, stop_rx, Duration::from_secs(5))
+        let status = run_to_exit(child, stop_rx, no_signals(), Duration::from_secs(5))
             .await
             .expect("reaped");
         assert!(status.success());

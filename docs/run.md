@@ -181,8 +181,16 @@ itself is. A command counts
 as finished only once it has confirmed that everything it started is over.
 One that hasn't within about a minute and a half is torn down; then the
 turn exits 3 and `hrafnar message` refuses the session until you have
-checked it (see `hrafnar man message`). Killing a nested `hrafnar` ends its
-command the same way.
+checked it (see `hrafnar man message`).
+
+A SIGINT or SIGTERM sent to a nested `hrafnar` is passed on to its
+command, which handles it as a direct call does: the first ends its turns
+and records them, a second forces the exit. The nested `hrafnar` waits for
+the command's status and exits with it. After a second signal it waits
+only as long as a forced exit can take, and a third ends it at once; either
+way it exits with the status of the first signal. Killed with SIGKILL, it
+cannot pass anything on, and its command is ended as when the session's
+turn ends.
 
 A session can't message or interrupt its own turn, or the turn of a session
 that started it: that turn can't end before the command does. Such a

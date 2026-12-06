@@ -4,9 +4,11 @@
 //! The client sends one `Hello` naming the command (its arguments and
 //! working directory) and carrying its stdin, stdout and stderr as
 //! descriptors (`SCM_RIGHTS`), which the relayed command then uses as its
-//! own. The `Hello` is authenticated by its sender (`peer`). The server
-//! answers with `Stderr` chunks only for what it has to say itself (a
-//! refusal, a relay failure), and a final `Exit`.
+//! own. The `Hello` is authenticated by its sender (`peer`). After it, the
+//! client sends a `Signal` for each signal it receives, which goes to the
+//! command that `Hello` started and nowhere else. The server answers with
+//! `Stderr` chunks only for what it has to say itself (a refusal, a relay
+//! failure), and a final `Exit`.
 
 use std::os::fd::OwnedFd;
 
@@ -36,7 +38,16 @@ pub struct Hello {
 #[serde(rename_all = "snake_case")]
 pub enum ClientPacket {
     Hello(Hello),
+    /// A signal the nested `hrafnar` received, for the relayed command: it
+    /// gets what a direct call would have, SIGINT or SIGTERM. Anything else
+    /// is ignored.
+    Signal(i32),
 }
+
+/// The signals a nested `hrafnar` passes on: the two its signal supervisor
+/// handles, a first one as a graceful stop and a further one as forcing the
+/// exit.
+pub const FORWARDED: [i32; 2] = [libc::SIGINT, libc::SIGTERM];
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

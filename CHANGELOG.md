@@ -10,7 +10,8 @@ output. Each entry says what to do if you relied on the old behaviour.
 - **`hrafnar` works from inside a session.** A session `hrafnar` launched
   can run any `hrafnar` command, on any turn: the outer `hrafnar` runs it
   outside the session's sandbox, exactly as typed, on the call's own stdin,
-  stdout and stderr, so its output reaches the session while it runs
+  stdout and stderr, so its output reaches the session while it runs, and a
+  SIGINT or SIGTERM sent to it reaches the command as on a direct call
   (`hrafnar man run`). A session can't message or interrupt its own turn,
   or the turn of a session that started it; such a command is refused.
 - **A session is continued only once its last run is confirmed over.**

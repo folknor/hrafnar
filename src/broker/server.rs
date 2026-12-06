@@ -109,12 +109,31 @@ impl Caller {
 
 /// Runs a request. The command writes to the caller's own stdio, passed in
 /// the request; the `Reply` carries only what the broker has to add (a
-/// relay failure) and the exit status.
+/// relay failure) and the exit status. `Signals` yields each signal the
+/// client passed on, for the command.
 pub type Executor = Arc<
-    dyn Fn(Request, Arc<Caller>, Lifecycle) -> Pin<Box<dyn Future<Output = Reply> + Send>>
+    dyn Fn(Request, Arc<Caller>, Lifecycle, Signals) -> Pin<Box<dyn Future<Output = Reply> + Send>>
         + Send
         + Sync,
 >;
+
+/// The signals a client passed on, in order.
+pub type Signals = tokio::sync::mpsc::UnboundedReceiver<i32>;
+
+/// The next signal the client passes on, or `None` once it has gone: its
+/// socket closed or failed. Signal packets need no fresh walk to a keeper:
+/// the connection's request was attributed by its hello, and a signal
+/// reaches only the command that hello started.
+async fn client_signal(conn: &AsyncFd<OwnedFd>) -> Option<i32> {
+    loop {
+        let packet = recv(conn).await.ok()?;
+        if let Ok(ClientPacket::Signal(sig)) = serde_json::from_slice(&packet.bytes)
+            && wire::FORWARDED.contains(&sig)
+        {
+            return Some(sig);
+        }
+    }
+}
 
 struct Inner {
     path: PathBuf,
@@ -283,7 +302,7 @@ fn sys(ret: libc::c_int) -> io::Result<libc::c_int> {
 }
 
 /// Register a socket with the reactor.
-fn async_fd(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
+pub(super) fn async_fd(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
     // SAFETY: the `OwnedFd` moves into the `AsyncFd` and is closed only when
     // it drops, so the descriptor stays open and names the same socket for
     // the `AsyncFd`'s whole life.
@@ -677,10 +696,12 @@ async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, exec: Executor) {
     // On a task of its own, so a panic in it is seen here, as an exit nobody
     // confirmed, rather than unwinding this task past its permit. Aborted
     // if this task is.
+    let (signals, received) = tokio::sync::mpsc::unbounded_channel();
     let run = AbortOnDrop(tokio::spawn(exec(
         request,
         Arc::clone(&caller),
         scope.clone(),
+        received,
     )));
     let run = async {
         let mut run = run;
@@ -699,12 +720,17 @@ async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, exec: Executor) {
     let result = loop {
         tokio::select! {
             result = &mut run => break result,
-            () = closed(&conn), if !gone => {
-                // The client is gone: end the turn so it is recorded, and
-                // let the run finish; nothing waits for the reply.
-                gone = true;
-                close(&scope);
-            }
+            signal = client_signal(&conn), if !gone => match signal {
+                Some(sig) => {
+                    let _ = signals.send(sig);
+                }
+                None => {
+                    // The client is gone: end the turn so it is recorded,
+                    // and let the run finish; nothing waits for the reply.
+                    gone = true;
+                    close(&scope);
+                }
+            },
         }
     };
     // Settled and recorded: release before any reply I/O, so a slow client

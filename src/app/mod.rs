@@ -78,10 +78,13 @@ fn resolve_archetype_arg(flag: Option<&str>, legacy: Option<&str>) -> Result<Opt
 /// harness itself (`crate::broker` says why). The whole command goes to the
 /// hrafnar that launched the session, which runs it exactly as typed and
 /// relays the result. `None` outside such a session.
-fn nested() -> Result<Option<CommandExit>> {
+async fn nested() -> Result<Option<CommandExit>> {
     let Some(path) = std::env::var_os(crate::broker::client::ENV).filter(|p| !p.is_empty()) else {
         return Ok(None);
     };
+    // First, so from here on a SIGINT or SIGTERM is passed on rather than
+    // killing this process.
+    let signals = crate::broker::client::signals()?;
     let hello = crate::broker::wire::Hello {
         args: std::env::args_os()
             .skip(1)
@@ -94,11 +97,22 @@ fn nested() -> Result<Option<CommandExit>> {
     // nothing is printed through them here (`crate::out` owns that).
     // SAFETY: fds 0, 1 and 2 stay open for the life of the process.
     let stdio = unsafe { [0, 1, 2].map(|fd| std::os::fd::BorrowedFd::borrow_raw(fd)) };
-    let conn = crate::broker::client::request(std::path::Path::new(&path), &hello, stdio)?;
-    // The command holds stdin now. Keeping a copy here would keep a writer
-    // blocked after the command stopped reading, instead of seeing EPIPE.
-    release_stdin();
-    let code = crate::broker::client::outcome(&conn)?;
+    // After a second signal, wait as long as the command's forced exit can
+    // take: its teardown allowance, then its seal.
+    let force_wait =
+        crate::contained::Settings::default().terminate_bound() + crate::timings::SEAL_WRITE;
+    let code = crate::broker::client::run(
+        std::path::Path::new(&path),
+        &hello,
+        stdio,
+        signals,
+        // The command holds stdin now. Keeping a copy here would keep a
+        // writer blocked after the command stopped reading, instead of
+        // seeing EPIPE.
+        release_stdin,
+        force_wait,
+    )
+    .await?;
     Ok(Some(CommandExit::from_code(code)))
 }
 
@@ -178,9 +192,9 @@ pub async fn run() -> Result<CommandExit> {
     let started = std::time::Instant::now();
     let cli = Cli::parse_checked();
     // Inside a session hrafnar launched: launches go through the hrafnar
-    // that launched it (`crate::broker`). Before the signal supervisor, so a
-    // killed client just dies and the broker stops what it asked for.
-    if let Some(exit) = nested()? {
+    // that launched it (`crate::broker`). Instead of the signal supervisor:
+    // the client passes its signals on to the command, which has its own.
+    if let Some(exit) = nested().await? {
         // No seal here: the launch belongs to the hrafnar that relayed this.
         let (result, undelivered) = crate::out::settle(Ok(exit));
         report_undelivered(undelivered);

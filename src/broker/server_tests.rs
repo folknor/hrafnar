@@ -40,22 +40,53 @@ fn drain(fd: OwnedFd) -> String {
     text
 }
 
-/// Send a request with `stdio` and wait for its status. The client's own
-/// copies of `stdio` are closed once the request is sent, as a nested
-/// `hrafnar` releases its stdin.
-async fn ask_with(path: PathBuf, stdio: [OwnedFd; wire::STDIO]) -> anyhow::Result<i32> {
-    use std::os::fd::AsFd;
-    tokio::task::spawn_blocking(move || {
-        let conn = client::request(
-            &path,
-            &hello(),
-            [stdio[0].as_fd(), stdio[1].as_fd(), stdio[2].as_fd()],
-        )?;
-        drop(stdio);
-        client::outcome(&conn)
-    })
+/// Run a request through the real client with `stdio`, passing on what
+/// `signals` yields. The test's own copies of `stdio` are closed once the
+/// request is sent, as a nested `hrafnar` releases its stdin, and then
+/// `sent` runs.
+async fn ask_full(
+    path: PathBuf,
+    stdio: [OwnedFd; wire::STDIO],
+    signals: Signals,
+    force_wait: Duration,
+    sent: impl FnOnce() + Send + 'static,
+) -> anyhow::Result<i32> {
+    let raw = stdio.each_ref().map(AsRawFd::as_raw_fd);
+    // SAFETY: the descriptors stay open until `sent` runs, and the client
+    // uses the borrows only to send the hello, before that.
+    let borrowed = unsafe { raw.map(|fd| std::os::fd::BorrowedFd::borrow_raw(fd)) };
+    let mut held = Some(stdio);
+    client::run(
+        &path,
+        &hello(),
+        borrowed,
+        signals,
+        move || {
+            drop(held.take());
+            sent();
+        },
+        force_wait,
+    )
     .await
-    .expect("client task")
+}
+
+async fn ask_with(path: PathBuf, stdio: [OwnedFd; wire::STDIO]) -> anyhow::Result<i32> {
+    let signals = tokio::sync::mpsc::unbounded_channel().1;
+    ask_full(path, stdio, signals, Duration::from_secs(5), || {}).await
+}
+
+/// Read packets from a raw connection until its `Exit`.
+fn blocking_exit(conn: &OwnedFd) -> i32 {
+    let mut buf = vec![0u8; wire::MAX_PACKET];
+    loop {
+        // SAFETY: recv into a live buffer.
+        let n = unsafe { libc::recv(conn.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+        let n = usize::try_from(n).expect("recv");
+        assert!(n > 0, "closed without an exit");
+        if let wire::ServerPacket::Exit(code) = serde_json::from_slice(&buf[..n]).expect("packet") {
+            return code;
+        }
+    }
 }
 
 /// The test process plays the sandboxed caller, so its parent plays the
@@ -84,28 +115,30 @@ fn start(exec: Executor, depth: u32) -> (Broker, Lifecycle, Admission, Settlemen
 /// the caller's depth, to the caller's own stdout, as the relayed command
 /// would.
 fn echo() -> Executor {
-    Arc::new(|request: Request, caller: Arc<Caller>, _scope: Lifecycle| {
-        Box::pin(async move {
-            use std::io::{Read, Write};
-            let [stdin, stdout, _stderr] = request.stdio;
-            let mut input = String::new();
-            std::fs::File::from(stdin)
-                .read_to_string(&mut input)
-                .expect("stdin");
-            let line = format!(
-                "{}|{input}|depth {}",
-                request.hello.args.join(" "),
-                caller.depth
-            );
-            std::fs::File::from(stdout)
-                .write_all(line.as_bytes())
-                .expect("stdout");
-            Reply {
-                stderr: String::new(),
-                code: 7,
-            }
-        })
-    })
+    Arc::new(
+        |request: Request, caller: Arc<Caller>, _scope: Lifecycle, _signals| {
+            Box::pin(async move {
+                use std::io::{Read, Write};
+                let [stdin, stdout, _stderr] = request.stdio;
+                let mut input = String::new();
+                std::fs::File::from(stdin)
+                    .read_to_string(&mut input)
+                    .expect("stdin");
+                let line = format!(
+                    "{}|{input}|depth {}",
+                    request.hello.args.join(" "),
+                    caller.depth
+                );
+                std::fs::File::from(stdout)
+                    .write_all(line.as_bytes())
+                    .expect("stdout");
+                Reply {
+                    stderr: String::new(),
+                    code: 7,
+                }
+            })
+        },
+    )
 }
 
 async fn ask(path: PathBuf) -> anyhow::Result<i32> {
@@ -144,28 +177,26 @@ async fn a_refused_request_holds_none_of_its_callers_stdio() {
     let (broker, _root, _admission, _settlement) = start(echo(), MAX_DEPTH);
     let path = broker.handle().path().to_path_buf();
     let (stdout_r, stdout_w) = pipe();
-    let code = tokio::task::spawn_blocking(move || {
-        use std::os::fd::AsFd;
-        let stdio = [null(), stdout_w, null()];
-        let conn = client::request(
-            &path,
-            &hello(),
-            [stdio[0].as_fd(), stdio[1].as_fd(), stdio[2].as_fd()],
-        )?;
-        drop(stdio);
-        // Only the broker can still hold the write end.
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || tx.send(drain(stdout_r)));
-        let drained = rx.recv_timeout(Duration::from_secs(5));
-        assert_eq!(
-            drained.as_deref(),
-            Ok(""),
-            "the broker let go before replying"
-        );
-        client::outcome(&conn)
-    })
-    .await
-    .expect("client task");
+    let signals = tokio::sync::mpsc::unbounded_channel().1;
+    let code = ask_full(
+        path,
+        [null(), stdout_w, null()],
+        signals,
+        Duration::from_secs(5),
+        move || {
+            // Only the broker can still hold the write end, and the client
+            // has not read the refusal yet.
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || tx.send(drain(stdout_r)));
+            let drained = rx.recv_timeout(Duration::from_secs(5));
+            assert_eq!(
+                drained.as_deref(),
+                Ok(""),
+                "the broker let go before replying"
+            );
+        },
+    )
+    .await;
     assert_eq!(code.expect("answered"), 1);
     broker.shutdown().await;
 }
@@ -183,7 +214,7 @@ async fn a_hello_without_its_stdio_is_refused() {
         connect(&conn, &path)?;
         let packet = wire::encode(&ClientPacket::Hello(hello()));
         send_with_fds(&conn, &packet, &[one.as_fd()])?;
-        client::outcome(&conn)
+        anyhow::Ok(blocking_exit(&conn))
     })
     .await
     .expect("client task");
@@ -194,7 +225,7 @@ async fn a_hello_without_its_stdio_is_refused() {
 
 fn flagging(ran: &Arc<AtomicBool>) -> Executor {
     let flag = Arc::clone(ran);
-    Arc::new(move |_r, _c, _s| {
+    Arc::new(move |_r, _c, _s, _signals| {
         flag.store(true, Ordering::SeqCst);
         Box::pin(async { Reply::default() })
     })
@@ -249,7 +280,7 @@ async fn nesting_past_the_depth_limit_is_refused() {
 
 /// An executor that waits until its scope is stopped, then reports that.
 fn until_stopped(stopped: Arc<AtomicBool>, started: Arc<tokio::sync::Notify>) -> Executor {
-    Arc::new(move |_r, _c, scope: Lifecycle| {
+    Arc::new(move |_r, _c, scope: Lifecycle, _signals| {
         let stopped = Arc::clone(&stopped);
         let started = Arc::clone(&started);
         Box::pin(async move {
@@ -287,9 +318,175 @@ async fn a_vanished_client_stops_its_run() {
         .await
         .expect("run started");
     drop(fd);
-    broker.shutdown().await;
-    assert!(stopped.load(Ordering::SeqCst));
+    // Observed before shutdown, which would stop the run on its own.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !stopped.load(Ordering::SeqCst) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the disconnect did not stop the run"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(!root.stop_requested(), "only the run's own scope stopped");
+    broker.shutdown().await;
+}
+
+/// What the command was passed, recorded until its scope stops; it ends on
+/// its scope stopping, or with `answer` once it has been passed `answer_after`
+/// signals.
+fn recording(
+    seen: Arc<Mutex<Vec<i32>>>,
+    started: Arc<tokio::sync::Notify>,
+    stopped: Arc<AtomicBool>,
+    answer_after: usize,
+    answer: i32,
+) -> Executor {
+    Arc::new(move |_r, _c, scope: Lifecycle, mut signals: Signals| {
+        let (seen, started, stopped) = (
+            Arc::clone(&seen),
+            Arc::clone(&started),
+            Arc::clone(&stopped),
+        );
+        Box::pin(async move {
+            started.notify_one();
+            let mut stop = scope.subscribe();
+            loop {
+                tokio::select! {
+                    // Signals already passed on are taken before a stop, as
+                    // the relay takes them.
+                    biased;
+                    Some(sig) = signals.recv() => {
+                        let count = {
+                            let mut seen = lock(&seen);
+                            seen.push(sig);
+                            seen.len()
+                        };
+                        if count == answer_after {
+                            return Reply { stderr: String::new(), code: answer };
+                        }
+                    }
+                    _ = stop.wait_for(|s| *s) => {
+                        stopped.store(true, Ordering::SeqCst);
+                        return Reply::default();
+                    }
+                }
+            }
+        })
+    })
+}
+
+/// Waits, bounded, until `done` holds.
+async fn eventually(what: &str, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "{what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// Both signals reach the command in order, and a command that answers
+/// after the second has its own status returned, not one the client made up.
+#[tokio::test(flavor = "multi_thread")]
+async fn signals_are_passed_on_and_the_commands_status_returned() {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let started = Arc::new(tokio::sync::Notify::new());
+    let stopped = Arc::new(AtomicBool::new(false));
+    let exec = recording(
+        Arc::clone(&seen),
+        Arc::clone(&started),
+        Arc::clone(&stopped),
+        2,
+        42,
+    );
+    let (broker, _root, _admission, _settlement) = start(exec, 0);
+    let (signals, received) = tokio::sync::mpsc::unbounded_channel();
+    let client = tokio::spawn(ask_full(
+        broker.handle().path().to_path_buf(),
+        [null(), null(), null()],
+        received,
+        Duration::from_secs(60),
+        || {},
+    ));
+    tokio::time::timeout(Duration::from_secs(10), started.notified())
+        .await
+        .expect("run started");
+    signals.send(libc::SIGINT).expect("client alive");
+    signals.send(libc::SIGTERM).expect("client alive");
+    let code = tokio::time::timeout(Duration::from_secs(10), client)
+        .await
+        .expect("answered in time")
+        .expect("client")
+        .expect("answered");
+    assert_eq!(code, 42, "the command's own status");
+    assert_eq!(*lock(&seen), vec![libc::SIGINT, libc::SIGTERM]);
+    broker.shutdown().await;
+}
+
+/// After a second signal, a command that does not answer within the forced
+/// exit's allowance is given up on with the first signal's status, and a
+/// third signal gives up at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_second_signal_waits_only_so_long_and_a_third_not_at_all() {
+    let force_wait = Duration::from_millis(300);
+    for (count, at_least) in [(2, force_wait), (3, Duration::ZERO)] {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let stopped = Arc::new(AtomicBool::new(false));
+        // Never answers on a signal: only its scope ends it.
+        let exec = recording(
+            Arc::clone(&seen),
+            Arc::clone(&started),
+            Arc::clone(&stopped),
+            usize::MAX,
+            0,
+        );
+        let (broker, _root, _admission, _settlement) = start(exec, 0);
+        let (signals, received) = tokio::sync::mpsc::unbounded_channel();
+        let client = tokio::spawn(ask_full(
+            broker.handle().path().to_path_buf(),
+            [null(), null(), null()],
+            received,
+            // The third signal must not wait for this.
+            if count == 3 {
+                Duration::from_secs(60)
+            } else {
+                force_wait
+            },
+            || {},
+        ));
+        tokio::time::timeout(Duration::from_secs(10), started.notified())
+            .await
+            .expect("run started");
+        let sent = tokio::time::Instant::now();
+        for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGTERM]
+            .into_iter()
+            .take(count)
+        {
+            signals.send(sig).expect("client alive");
+        }
+        let code = tokio::time::timeout(Duration::from_secs(10), client)
+            .await
+            .expect("the client gave up in time")
+            .expect("client")
+            .expect("answered");
+        assert!(
+            sent.elapsed() >= at_least,
+            "{count} signals waited {:?}",
+            sent.elapsed()
+        );
+        assert_eq!(code, 128 + libc::SIGINT, "the first signal's status");
+        // Both forwards went out before the client gave up, and its
+        // disconnect, not shutdown, stopped the command.
+        eventually("both signals reached the command", || {
+            lock(&seen).len() >= 2
+        })
+        .await;
+        eventually("the disconnect stopped the run", || {
+            stopped.load(Ordering::SeqCst)
+        })
+        .await;
+        broker.shutdown().await;
+    }
 }
 
 /// The invocation that registered a caller waits, through its settlement,
