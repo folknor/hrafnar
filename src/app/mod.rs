@@ -422,6 +422,8 @@ async fn dispatch(
     let lock_path = std::env::temp_dir().join("hrafnar.lock");
     let lock_file = lock::open_lock_file(&lock_path)?;
     lock::acquire_blocking(&lock_file)?;
+    let host_lock: launch::HostLockSlot =
+        std::sync::Arc::new(std::sync::Mutex::new(Some(lock_file)));
 
     // Refresh the cached audit id from the project file. ensure_audit_id locks
     // and rereads that file, so concurrent first runs share the persisted id.
@@ -479,18 +481,21 @@ async fn dispatch(
             root: project_root,
         },
         runtime: harness_runtime,
+        host_lock: std::sync::Arc::clone(&host_lock),
+        host_lock_path: lock_path.clone(),
     };
     let mut handle = tokio::spawn(run_launch(job, std::sync::Arc::clone(&ctx)));
 
     // Hold the lock for the launch spacing, so the next queued `hrafnar` on this
     // host launches that much later. A run that is over sooner releases it
     // then: it is no longer talking to its harness, and its result should not
-    // wait on the spacing.
+    // wait on the spacing. The claude auth retry releases it sooner still,
+    // before it takes the lock for its replacement.
     let joined = tokio::select! {
         joined = &mut handle => Some(joined),
         () = tokio::time::sleep(crate::timings::LAUNCH_SPACING) => None,
     };
-    drop(lock_file);
+    launch::release_host_lock(&host_lock);
     let joined = match joined {
         Some(joined) => joined,
         None => handle.await,

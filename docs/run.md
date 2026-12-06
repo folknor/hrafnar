@@ -74,7 +74,8 @@ One run is one session. For several archetypes or profiles, start several
 Runs on one host share a launch lock, so calls you start together reach
 their harnesses 30s apart. Each run holds the lock for 30s after it
 launches, or until it ends if that comes sooner. A long run delays no other
-`hrafnar` call by more than that spacing.
+`hrafnar` call by more than that spacing. A run that waits prints
+`Waiting for the hrafnar launch lock` and then how long it waited.
 
 ## Previewing with a dry run
 

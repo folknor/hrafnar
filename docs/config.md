@@ -155,9 +155,14 @@ ways.
   ended on that failure, every process it started was torn down, and it had
   no token of its own (inherited, or set in the profile's `env`). `hrafnar`
   then launches the run once more as a new session, with the token as
-  `CLAUDE_CODE_OAUTH_TOKEN`. The retry takes the host's launch lock like any
-  launch, and startup hooks run again. The failed attempt stays in the audit
-  log but not in `hrafnar sessions`.
+  `CLAUDE_CODE_OAUTH_TOKEN`. This is routine recovery, and the output says
+  so; it is not a fault to report. The failed attempt has ended, so its
+  hold on the host's launch lock is released, and the retry takes the lock
+  again, so any wait it prints is on other `hrafnar` launches. The retry
+  holds the lock only until its claude has started, not for the 30s
+  spacing a run's first launch holds it for.
+  Startup hooks run again. The failed attempt stays in the audit log but
+  not in `hrafnar sessions`.
 - **`hrafnar message` continues a session created with the token**, such as
   the session the retry above started: the command runs up front, without
   trying claude's own login, and before a turn in flight is interrupted. A

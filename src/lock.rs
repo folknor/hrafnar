@@ -62,8 +62,14 @@ pub fn acquire_blocking(file: &File) -> Result<()> {
         bail!("failed to acquire lock: {err}");
     }
 
-    // Lock is held by another process - wait
-    eprintln!("Waiting for the launch lock...");
+    // Held through another open of the lock file: another hrafnar starting a
+    // harness, or in the spacing after it started one. Said as observed, and
+    // nothing more: the holder is not known, and several can come and go.
+    eprintln!(
+        "Waiting for the hrafnar launch lock (hrafnar launches on this host take it in turn, \
+         each holding it for up to {}s after starting its harness)...",
+        crate::timings::LAUNCH_SPACING.as_secs()
+    );
     let start = std::time::Instant::now();
 
     let ret = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
@@ -75,6 +81,9 @@ pub fn acquire_blocking(file: &File) -> Result<()> {
     }
 
     let elapsed = start.elapsed();
-    eprintln!("Lock acquired after {:.1}s", elapsed.as_secs_f64());
+    eprintln!(
+        "Acquired the hrafnar launch lock after waiting {:.1}s",
+        elapsed.as_secs_f64()
+    );
     Ok(())
 }

@@ -333,6 +333,25 @@ fn done(written: bool) -> crate::launches::State {
 pub(super) struct Launch {
     pub(super) spec: harness::LaunchSpec,
     pub(super) runtime: harness::HarnessRuntime,
+    /// The host launch lock the first attempt was started under, held for
+    /// the launch spacing (`app::run`) unless something takes it sooner. The
+    /// claude auth retry takes it before taking the lock again: the lock is
+    /// per open file, so this process would otherwise wait on its own hold.
+    pub(super) host_lock: HostLockSlot,
+    /// Where the host launch lock is, for the retry to take it again.
+    pub(super) host_lock_path: std::path::PathBuf,
+}
+
+/// The first attempt's hold on the host launch lock; empty once released.
+pub(super) type HostLockSlot = std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>;
+
+/// Release the hold in `slot`, if any is left. Idempotent.
+pub(super) fn release_host_lock(slot: &HostLockSlot) {
+    drop(
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
 }
 
 impl Launch {
@@ -497,12 +516,20 @@ fn after_auto_resume(
 /// published - before the command runs, so its id stops being a target for
 /// `hrafnar interrupt` there; a receipt that cannot be published stops the
 /// retry, since waiters on that id would otherwise hang behind it.
+///
+/// It also says what happened to the first attempt, `why` being its stated
+/// failure: a recovery it will attempt is framed as routine, since an
+/// operator or orchestrator reading a bare authentication error reports it as
+/// a fault; one it will not attempt keeps the bare failure and its reason.
 async fn claude_auth_retry(
     launch: &Launch,
     ctx: &RecordCtx,
     first: harness::HarnessResult,
+    why: &str,
 ) -> Result<TaskOutcome, Box<harness::HarnessResult>> {
+    let prov = launch.spec.harness;
     let Some(auth) = outcome_of(&first).and_then(|o| o.auth) else {
+        eprintln!("{prov} ended the turn without a final answer: {why}");
         return Err(Box::new(first));
     };
     let hint = if launch.runtime.claude_token.is_none() {
@@ -535,9 +562,15 @@ async fn claude_auth_retry(
         None
     };
     if let Some(hint) = hint {
+        eprintln!("{prov} ended the turn without a final answer: {why}");
         eprintln!("{hint}");
         return Err(Box::new(first));
     }
+    eprintln!(
+        "claude's own login was refused before it did any work ({why}). With \
+         claude_token_command configured this is routine: attempting recovery as a new session \
+         with its token."
+    );
     let settled = |first| TaskOutcome {
         invocations: vec![RecordedInvocation {
             result: first,
@@ -568,18 +601,21 @@ async fn claude_auth_retry(
         eprintln!("hrafnar is stopping; not retrying.");
         return Ok(settled(first));
     }
-    eprintln!(
-        "claude could not authenticate; retrying once as a new session with a token from claude_token_command"
-    );
     let spec = harness::LaunchSpec {
         start: harness::SessionStart::Fresh { id: None },
         settings: launch.spec.settings.clone().with_claude_token(token),
         ..launch.spec.clone()
     };
     // A launch of its own, so it takes the host's launch lock like any other
-    // and releases it once spawned (the run's own may be long gone).
-    let lock = tokio::task::spawn_blocking(|| {
-        let file = crate::lock::open_lock_file(&std::env::temp_dir().join("hrafnar.lock"))?;
+    // and releases it once spawned. The first attempt ended, so its hold is
+    // released first, as it would be at the end of any run: the lock is per
+    // open file, and taking it again while this process still held it would
+    // wait out the rest of its spacing on itself, then print that wait as if
+    // another launch had caused it.
+    release_host_lock(&launch.host_lock);
+    let lock_path = launch.host_lock_path.clone();
+    let lock = tokio::task::spawn_blocking(move || {
+        let file = crate::lock::open_lock_file(&lock_path)?;
         crate::lock::acquire_blocking(&file)?;
         Ok::<_, anyhow::Error>(file)
     })
@@ -606,8 +642,12 @@ async fn claude_auth_retry(
             drop(lock);
             result
         }
-        _ = launched_rx => {
+        started = launched_rx => {
             drop(lock);
+            // Only an acknowledged spawn: a dropped sender means it never ran.
+            if started.is_ok() {
+                eprintln!("replacement claude started, with the token from claude_token_command");
+            }
             invoke.await
         }
     };
@@ -668,18 +708,15 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             );
             TaskOutcome::single(first, launch.spec.prompt.clone())
         }
-        AfterRun::StatedFailure(why) => {
-            eprintln!("{prov} ended the turn without a final answer: {why}");
-            match claude_auth_retry(&launch, &ctx, first).await {
-                Ok(outcome) => outcome,
-                Err(first) => {
-                    eprintln!(
-                        "not auto-resuming - {prov} stated a reason, so a retry would hit it again"
-                    );
-                    TaskOutcome::single(*first, launch.spec.prompt.clone())
-                }
+        AfterRun::StatedFailure(why) => match claude_auth_retry(&launch, &ctx, first, &why).await {
+            Ok(outcome) => outcome,
+            Err(first) => {
+                eprintln!(
+                    "not auto-resuming - {prov} stated a reason, so a retry would hit it again"
+                );
+                TaskOutcome::single(*first, launch.spec.prompt.clone())
             }
-        }
+        },
         AfterRun::AutoResume {
             session: sid,
             nudge,

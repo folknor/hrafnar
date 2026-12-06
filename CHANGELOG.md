@@ -59,6 +59,13 @@ output. Each entry says what to do if you relied on the old behaviour.
   on every turn.
 - **`hrafnar message` given a launch id** says it is one, and names the
   session that launch recorded, rather than reporting no record.
+- **A claude auth retry no longer waits about 30s on its own launch lock.**
+  The retry waited out the failed first attempt's lock spacing and printed
+  it as `Lock acquired after 29.4s`. The first attempt's hold is now
+  released before the retry, so any wait it prints is on other launches.
+  The lock lines read `Waiting for the hrafnar launch lock` and `Acquired
+  the hrafnar launch lock after waiting Xs`, and a recoverable login
+  failure is printed as routine recovery rather than as a bare error.
 
 ### Renamed
 
