@@ -626,9 +626,18 @@ pub(super) enum ClaudeOutcome {
     NoAnswer {
         stated: Option<String>,
         unverified: Option<String>,
+        stopped: Option<Stop>,
         text: String,
         session_id: Option<String>,
     },
+}
+
+/// A result's reading. All `None` is an answer.
+#[derive(Debug, Default, PartialEq)]
+struct Verdict {
+    stated: Option<String>,
+    unverified: Option<String>,
+    stopped: Option<Stop>,
 }
 
 /// maki's `stop_reason` values for a turn that ended without finishing its
@@ -677,16 +686,17 @@ pub(super) fn interpret_claude_output(
     };
     let text = result.result.clone().unwrap_or_default();
     let session_id = result.session_id.clone();
-    let (stated, unverified) = match dialect {
+    let verdict = match dialect {
         Dialect::Claude => claude_verdict(&result, &text),
         Dialect::Maki => maki_verdict(&result, &text),
     };
-    if stated.is_none() && unverified.is_none() {
+    if verdict == Verdict::default() {
         return Ok(ClaudeOutcome::Answered { text, session_id });
     }
     Ok(ClaudeOutcome::NoAnswer {
-        stated,
-        unverified,
+        stated: verdict.stated,
+        unverified: verdict.unverified,
+        stopped: verdict.stopped,
         text,
         session_id,
     })
@@ -709,40 +719,113 @@ fn with_facts(mut reason: String, facts: &[String], text: &str) -> String {
     reason
 }
 
-/// claude: `is_error` alone decides; `subtype`, `terminal_reason` and the API
-/// status are named in the reason.
-fn claude_verdict(result: &ClaudeResult, text: &str) -> (Option<String>, Option<String>) {
-    if result.is_error == Some(false) {
-        return (None, None);
+/// claude: an answer is `is_error: false` with a `subtype` of `success` and a
+/// `terminal_reason` of `completed`, each where present. Nothing guarantees
+/// claude flags a turn cut off at a limit as an error, and the flag alone
+/// would pass such a turn as an answer; a result whose own fields say it did
+/// not complete fails rather than passes.
+///
+/// | is_error | subtype / terminal_reason | verdict                              |
+/// |----------|---------------------------|--------------------------------------|
+/// | false    | success / completed       | answer                               |
+/// | false    | a classified stop         | stated: claude stopped, and the stop |
+/// | false    | anything else             | unverified                           |
+/// | true     | anything                  | stated: claude reported an error     |
+/// | missing  | anything                  | unverified                           |
+///
+/// A classified stop is also kept beside a reported error.
+fn claude_verdict(result: &ClaudeResult, text: &str) -> Verdict {
+    let subtype = result.subtype.as_deref().filter(|s| *s != "success");
+    let terminal = result
+        .terminal_reason
+        .as_deref()
+        .filter(|t| *t != "completed");
+    if result.is_error == Some(false) && subtype.is_none() && terminal.is_none() {
+        return Verdict::default();
     }
     let mut facts: Vec<String> = Vec::new();
     if result.is_error.is_none() {
         facts.push("no is_error flag".to_string());
     }
-    if let Some(s) = result.subtype.as_deref().filter(|s| *s != "success") {
+    if let Some(s) = subtype {
         facts.push(format!("subtype: {s}"));
     }
-    if let Some(t) = result
-        .terminal_reason
-        .as_deref()
-        .filter(|t| *t != "completed")
-    {
+    if let Some(t) = terminal {
         facts.push(format!("terminal_reason: {t}"));
     }
     if let Some(status) = result.api_error_status {
         facts.push(format!("API status {status}"));
     }
-    if result.is_error.is_none() {
-        let reason = with_facts(
-            "hrafnar could not classify claude result".into(),
-            &facts,
-            text,
-        );
-        (None, Some(reason))
-    } else {
-        let reason = with_facts("claude reported an error".into(), &facts, text);
-        (Some(reason), None)
+    let stopped = claude_stop(result);
+    match result.is_error {
+        None => Verdict {
+            unverified: Some(with_facts(
+                "hrafnar could not classify claude result".into(),
+                &facts,
+                text,
+            )),
+            ..Verdict::default()
+        },
+        Some(true) => Verdict {
+            stated: Some(with_facts("claude reported an error".into(), &facts, text)),
+            stopped,
+            ..Verdict::default()
+        },
+        Some(false) if stopped.is_some() => Verdict {
+            stated: Some(with_facts(
+                "claude stopped before finishing".into(),
+                &facts,
+                "",
+            )),
+            stopped,
+            ..Verdict::default()
+        },
+        Some(false) => Verdict {
+            unverified: Some(with_facts(
+                "hrafnar could not classify claude result (is_error false, unrecognised ending)"
+                    .into(),
+                &facts,
+                "",
+            )),
+            ..Verdict::default()
+        },
     }
+}
+
+/// The stop a claude result states. `terminal_reason` decides when present;
+/// `subtype` only stands in for it when absent, so a disagreement between the
+/// two never becomes a turn limit. Values whose meaning is not established
+/// (`api_error`, `error_during_execution`, other `aborted_*`) stay
+/// unclassified.
+fn claude_stop(result: &ClaudeResult) -> Option<Stop> {
+    let classify = |raw: &str| {
+        let kind = match raw {
+            "max_turns" | "error_max_turns" => StopKind::TurnLimit,
+            "prompt_too_long" => StopKind::ContextLimit,
+            "aborted_tools" => StopKind::Cancelled,
+            _ => return None,
+        };
+        Some(Stop::new(kind, raw))
+    };
+    match result.terminal_reason.as_deref() {
+        Some(terminal) => classify(terminal),
+        None => result.subtype.as_deref().and_then(classify),
+    }
+}
+
+/// The stop a maki `stop_reason` states, whatever `is_error` says: maki
+/// marks some of these as errors and not others. `compact` (a manual
+/// `/compact` ended the run) and `dropped` (nothing new reached the model)
+/// are stops without a shared meaning.
+fn maki_stop(reason: &str) -> Option<Stop> {
+    let kind = match reason {
+        "max_turns" => StopKind::TurnLimit,
+        "max_tokens" => StopKind::OutputLimit,
+        "cancelled" => StopKind::Cancelled,
+        "compact" | "dropped" => StopKind::Other,
+        _ => return None,
+    };
+    Some(Stop::new(kind, reason))
 }
 
 /// maki: an answer is `is_error: false` with `stop_reason: "end_turn"`.
@@ -758,11 +841,27 @@ fn claude_verdict(result: &ClaudeResult, text: &str) -> (Option<String>, Option<
 ///
 /// `is_error: true` with `stop_reason: null` is maki's harness failure (the
 /// API refused the request before any turn ended), so it is stated.
-fn maki_verdict(result: &ClaudeResult, text: &str) -> (Option<String>, Option<String>) {
+fn maki_verdict(result: &ClaudeResult, text: &str) -> Verdict {
     let reason_str = match &result.stop_reason {
         Some(serde_json::Value::String(s)) => Some(s.as_str()),
         _ => None,
     };
+    let stopped = reason_str.and_then(maki_stop);
+    let (stated, unverified) = maki_reasons(result, reason_str, text);
+    // An unverified result is not classified: maki did not say enough.
+    let stopped = stopped.filter(|_| unverified.is_none() || stated.is_some());
+    Verdict {
+        stated,
+        unverified,
+        stopped,
+    }
+}
+
+fn maki_reasons(
+    result: &ClaudeResult,
+    reason_str: Option<&str>,
+    text: &str,
+) -> (Option<String>, Option<String>) {
     let reason_fact = match &result.stop_reason {
         None => None,
         Some(serde_json::Value::Null) => Some("stop_reason: null".to_string()),

@@ -34,7 +34,8 @@ use lifecycle::{Lease, LeaseUse, Run};
 pub use lifecycle::{ProcessSpec, Stdin};
 pub use model::ModelSpec;
 pub use outcome::{
-    Answer, AuthFailure, EndedBy, Outcome, StatusFacts, Termination, Turn, WatchdogTermination,
+    Answer, AuthFailure, EndedBy, Outcome, StatusFacts, Stop, StopKind, Termination, Turn,
+    WatchdogTermination,
 };
 pub use output::{Rendered, blocked_hint, print_result, render_result, resume_hint};
 pub use permissions::Permissions;

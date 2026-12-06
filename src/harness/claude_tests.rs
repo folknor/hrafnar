@@ -510,6 +510,119 @@ fn maki_unfinished_endings_are_stated_failures_that_keep_their_text() {
 }
 
 #[test]
+fn maki_stops_are_classified_whatever_is_error_says() {
+    use super::{Stop, StopKind};
+    for (is_error, reason, kind) in [
+        ("false", "max_turns", StopKind::TurnLimit),
+        ("false", "max_tokens", StopKind::OutputLimit),
+        ("false", "compact", StopKind::Other),
+        ("true", "dropped", StopKind::Other),
+        ("true", "cancelled", StopKind::Cancelled),
+    ] {
+        let super::ClaudeOutcome::NoAnswer {
+            stopped, stated, ..
+        } = maki_verdict(&maki_result(is_error, Some(&format!("\"{reason}\"")), "P"))
+        else {
+            panic!("{reason} is not an answer");
+        };
+        assert_eq!(stopped, Some(Stop::new(kind, reason)), "{reason}");
+        assert!(
+            stated.is_some(),
+            "{reason}: the stop keeps its stated reason"
+        );
+    }
+}
+
+/// A claude result for the verdict: `is_error`, then optional `subtype` and
+/// `terminal_reason`.
+fn claude_result(is_error: &str, subtype: Option<&str>, terminal: Option<&str>) -> String {
+    let mut fields =
+        format!(r#""type":"result","is_error":{is_error},"result":"PARTIAL","session_id":"s""#);
+    if let Some(s) = subtype {
+        fields.push_str(&format!(r#","subtype":"{s}""#));
+    }
+    if let Some(t) = terminal {
+        fields.push_str(&format!(r#","terminal_reason":"{t}""#));
+    }
+    format!("{{{fields}}}")
+}
+
+#[test]
+fn a_claude_turn_limit_is_never_an_answer_whatever_is_error_says() {
+    use super::{Stop, StopKind};
+    for (is_error, subtype, terminal, raw) in [
+        ("false", Some("success"), Some("max_turns"), "max_turns"),
+        ("false", Some("error_max_turns"), None, "error_max_turns"),
+        (
+            "true",
+            Some("error_max_turns"),
+            Some("max_turns"),
+            "max_turns",
+        ),
+    ] {
+        let line = claude_result(is_error, subtype, terminal);
+        let outcome =
+            super::interpret_claude_output(Dialect::Claude, &line, "").expect("a result object");
+        let super::ClaudeOutcome::NoAnswer {
+            stated: Some(_),
+            unverified: None,
+            stopped,
+            text,
+            ..
+        } = outcome
+        else {
+            panic!("{line}: a turn limit is a stated stop, not an answer");
+        };
+        assert_eq!(stopped, Some(Stop::new(StopKind::TurnLimit, raw)), "{line}");
+        assert_eq!(text, "PARTIAL");
+    }
+}
+
+#[test]
+fn claude_classifies_only_the_stops_it_knows() {
+    use super::{Stop, StopKind};
+    let verdict = |line: String| {
+        super::interpret_claude_output(Dialect::Claude, &line, "").expect("a result object")
+    };
+    // terminal_reason decides; a disagreeing subtype is not a turn limit.
+    let super::ClaudeOutcome::NoAnswer { stopped, .. } = verdict(claude_result(
+        "true",
+        Some("error_max_turns"),
+        Some("api_error"),
+    )) else {
+        panic!("an error");
+    };
+    assert_eq!(stopped, None);
+    let super::ClaudeOutcome::NoAnswer { stopped, .. } = verdict(claude_result(
+        "true",
+        Some("error_during_execution"),
+        Some("aborted_tools"),
+    )) else {
+        panic!("an error");
+    };
+    assert_eq!(
+        stopped,
+        Some(Stop::new(StopKind::Cancelled, "aborted_tools"))
+    );
+    // is_error false with an ending nobody classified fails closed.
+    let super::ClaudeOutcome::NoAnswer {
+        stated: None,
+        unverified: Some(reason),
+        stopped: None,
+        ..
+    } = verdict(claude_result("false", None, Some("new_ending")))
+    else {
+        panic!("an unclassified ending is hrafnar's diagnosis");
+    };
+    assert!(reason.contains("new_ending"), "{reason}");
+    // The ordinary answer still is one.
+    assert!(matches!(
+        verdict(claude_result("false", Some("success"), Some("completed"))),
+        super::ClaudeOutcome::Answered { .. }
+    ));
+}
+
+#[test]
 fn maki_harness_failure_is_stated_with_its_api_error() {
     // Probed: no credits on the configured backend. Exit 0, is_error true,
     // stop_reason null, the API error as the result text.

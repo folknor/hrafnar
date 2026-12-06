@@ -479,9 +479,11 @@ fn after_run(first: &harness::HarnessResult) -> AfterRun {
 }
 
 /// Which of a dead run and its auto-resume to report. The resume wins when it
-/// produced an answer, and also when the operator interrupted it: then it is
-/// the run the interrupt is about, and reporting the first run's death instead
-/// would hide the resume command.
+/// produced an answer; when the operator interrupted it, since then it is the
+/// run the interrupt is about, and reporting the first run's death instead
+/// would hide the resume command; and when it stopped for a classified reason
+/// (`Stop`), which says more about what to do next than the first run's
+/// unexplained death.
 fn after_auto_resume(
     first: harness::HarnessResult,
     mut second: harness::HarnessResult,
@@ -489,8 +491,9 @@ fn after_auto_resume(
     second_prompt: String,
 ) -> TaskOutcome {
     let answered = outcome_of(&second).is_some_and(harness::Outcome::has_answer);
-    let selected =
-        usize::from(answered || outcome_of(&second).is_some_and(harness::Outcome::interrupted));
+    let selected = usize::from(
+        answered || outcome_of(&second).is_some_and(|o| o.interrupted() || o.stopped.is_some()),
+    );
     if answered && let Ok(turn) = second.output.as_mut() {
         // Existing application annotation is also persisted in the response;
         // it is independent of the actual submitted prompt retained below.
@@ -1091,6 +1094,27 @@ mod tests {
                 .map(|t| t.text.as_str()),
             Some("text of first")
         );
+    }
+
+    #[test]
+    fn an_auto_resume_that_stopped_on_a_limit_is_the_run_reported() {
+        let mut second = codex_run("second", false, false);
+        if let Ok(turn) = second.output.as_mut() {
+            turn.outcome = turn.outcome.clone().stop(harness::Stop::new(
+                harness::StopKind::OutputLimit,
+                "max_output_tokens",
+            ));
+        }
+        let outcome = after_auto_resume(
+            codex_run("first", false, false),
+            second,
+            "initial".into(),
+            "nudge".into(),
+        );
+        let result = outcome.into_result();
+        let turn = result.output.expect("text");
+        assert_eq!(turn.text, "text of second");
+        assert!(turn.outcome.stopped.is_some());
     }
 
     #[test]

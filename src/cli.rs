@@ -95,6 +95,9 @@ digest between the session line and the response:
   captured          true if a final answer was captured; false means the text
                     below is an interim note, not a conclusion
   turn failed       the reason the harness gave for ending the turn
+  stopped           why the turn ended without an answer, when the harness
+                    said so in a field: turn_limit, output_limit,
+                    context_limit, cancelled or other, then its own word
   hrafnar failed     hrafnar could not verify the result (`hrafnar man failures`);
                     the run fails even if an answer was captured
   terminated by hrafnar

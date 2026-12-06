@@ -15,6 +15,10 @@ exists and you can inspect it or message it. Read the digest top down:
 
 - **`turn failed: reason`**: the harness stated why it ended the turn. See
   "A stated failure".
+- **`stopped: kind (word)`**: the turn ended without an answer for a reason
+  the harness gave in a field, as one of `turn_limit`, `output_limit`,
+  `context_limit`, `cancelled` or `other`, followed by the harness's own
+  word. See "A turn that stopped".
 - **`hrafnar failed: reason`**: `hrafnar` could not verify the result. See "A
   result hrafnar could not verify". It fails the run even when an answer was
   captured, and `hrafnar` never retries it.
@@ -53,9 +57,27 @@ gets the same refusal. Fix the cause (model name, credentials, quota or
 prompt) and start a fresh run. If the cause was transient, message the
 session instead.
 
-A maki turn counts as answered only when maki says it finished the turn. A
-maki turn that stopped at its token or turn limit is a stated failure with
-its partial text kept, even though maki doesn't flag it as an error.
+## A turn that stopped
+
+A `stopped` line means the harness said in a field why the turn ended before
+an answer, so you can branch on it without matching harness wording. The text
+printed is whatever the turn had produced, never an answer, and the run exits
+`1`. The line comes beside `turn failed`, which keeps the harness's account.
+
+- **`turn_limit`**: the harness's cap on turns or agent steps. The work so
+  far is in the session: message it to continue, or narrow the task.
+- **`output_limit`**: one response hit the model's output cap. Message the
+  session asking for the rest, or for a shorter answer.
+- **`context_limit`**: the conversation no longer fits. Start a fresh run
+  with restated context.
+- **`cancelled`**: the harness cancelled the turn. A cancellation `hrafnar`
+  made itself, by an interrupt, shows as interrupted instead.
+- **`other`**: a stop with no shared meaning, such as maki's `compact` or
+  `dropped`. The word after it says which.
+
+A turn counts as answered only when the harness says it finished. A maki or
+claude turn that stopped at a limit is not an answer, even when the harness
+doesn't flag it as an error.
 
 ## A death
 

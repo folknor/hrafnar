@@ -585,6 +585,7 @@ async fn run_grok_turn(
         GrokOutcome::NoAnswer {
             reason,
             hrafnar_error,
+            stopped,
             text,
             session_id,
         } => {
@@ -602,6 +603,10 @@ async fn run_grok_turn(
                 Outcome::no_answer().unverified(reason)
             } else {
                 Outcome::no_answer().stated(reason)
+            };
+            let outcome = match stopped {
+                Some(stop) => outcome.stop(stop),
+                None => outcome,
             };
             RunOutput {
                 text,
@@ -732,6 +737,14 @@ fn interpret_grok_output(stdout: &str, stderr: &str) -> Result<GrokOutcome> {
         return Ok(GrokOutcome::NoAnswer {
             reason: format!("grok ended the turn without an answer (stopReason: {stop})"),
             hrafnar_error: result.stop_reason.is_none(),
+            stopped: result.stop_reason.as_deref().map(|raw| {
+                let kind = if raw == "cancelled" {
+                    StopKind::Cancelled
+                } else {
+                    StopKind::Other
+                };
+                Stop::new(kind, raw)
+            }),
             // Whatever the model had said when it was cut off. Kept because it
             // is all there is and often the only clue about what the run was
             // doing - the digest, not this text, is what says it is not an
@@ -767,6 +780,11 @@ enum GrokOutcome {
         /// `true` when hrafnar inferred a failure because grok omitted the
         /// field that says how its turn ended.
         hrafnar_error: bool,
+        /// The stated `stopReason`, classified. `cancelled` stays a plain
+        /// cancellation even when grok's event log names `max_turns`: that
+        /// lookup scans the whole session log, so it can return an earlier
+        /// turn's cause, good enough for prose and not for a verdict.
+        stopped: Option<Stop>,
         text: String,
         session_id: Option<String>,
     },

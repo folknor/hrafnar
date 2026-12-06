@@ -100,6 +100,19 @@ output. Each entry says what to do if you relied on the old behaviour.
   outright, a full disk say, turns a success into exit 1, and the launch is
   sealed with that status; the run itself was recorded, so read it with
   `hrafnar sessions ID` rather than sending it again.
+- **A digest says why a turn stopped, in one vocabulary.** A turn that ended
+  without an answer for a reason its harness gave in a field prints
+  `stopped: turn_limit (max_turns)`: one of `turn_limit`, `output_limit`,
+  `context_limit`, `cancelled` or `other`, then the harness's own word. Rows
+  carry it as `digest.stopped` and `digest.stopped_raw`. Branch on it rather
+  than on the `turn failed` text (`hrafnar man failures`).
+- **A claude turn cut off at its turn limit is no longer an answer.** A
+  result with `is_error: false` but a `terminal_reason` other than
+  `completed`, or a `subtype` other than `success`, passed as an answer and
+  exited 0. It now exits 1 with `stopped: turn_limit` when the limit is
+  named, or as a result `hrafnar` could not classify otherwise.
+- **A codex auto-resume that stops on a limit is the run reported**, not the
+  unexplained death before it.
 
 ### Renamed
 

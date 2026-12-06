@@ -74,6 +74,7 @@ fn grok_cancelled_turn_is_not_an_answer() {
     let super::GrokOutcome::NoAnswer {
         reason,
         hrafnar_error,
+        stopped,
         text,
         session_id,
     } = outcome
@@ -81,6 +82,14 @@ fn grok_cancelled_turn_is_not_an_answer() {
         panic!("a cancelled turn is not an answer");
     };
     assert!(!hrafnar_error, "grok stated the stop reason");
+    assert_eq!(
+        stopped,
+        Some(crate::harness::Stop::new(
+            crate::harness::StopKind::Cancelled,
+            "cancelled"
+        )),
+        "a cancellation, even under --max-turns: the event log is not scoped to this turn"
+    );
     assert!(
         reason.contains("cancelled"),
         "names the stop reason: {reason}"

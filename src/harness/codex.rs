@@ -635,6 +635,7 @@ async fn run_codex_json(
         usage,
         log_lines,
         turn_error,
+        stop,
     } = rollout::stream(&stdout);
 
     // The -o file is written via a path separate from the NDJSON stream, only
@@ -740,6 +741,12 @@ async fn run_codex_json(
     };
     let mut outcome = Outcome::answered(answer);
     outcome.stated = turn_error;
+    // A stopped turn's text is not an answer, recovered or interim. The `-o`
+    // file outranks the stop: exec writes it only when the turn completed,
+    // so a capture says the stop did not end this turn's answer.
+    if let Some(stop) = stop.filter(|_| !captured) {
+        outcome = outcome.stop(stop);
+    }
     let outcome = outcome.ended(
         interrupt_requested,
         stopped_by_signal,

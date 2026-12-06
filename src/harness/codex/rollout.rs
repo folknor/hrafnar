@@ -249,6 +249,33 @@ pub(crate) struct Stream {
     pub usage: super::super::Usage,
     pub log_lines: Vec<String>,
     pub turn_error: Option<String>,
+    /// The classified stop a `turn.failed` stated (`incomplete_stop`).
+    pub stop: Option<super::super::Stop>,
+}
+
+/// The stop in a `turn.failed` message, when it is codex's
+/// `ResponseIncompleteError` (codex-rs/protocol/src/error.rs): exactly
+/// `Incomplete response returned, reason: TOKEN`, which exec may follow with
+/// ` (details)`. Matched as a whole, since codex's content-filter error embeds
+/// the same words after a `stream disconnected` prefix and means something
+/// else. exec gives no structured field for this, so its fixed text is what
+/// there is.
+pub(crate) fn incomplete_stop(message: &str) -> Option<super::super::Stop> {
+    use super::super::{Stop, StopKind};
+    let rest = message.strip_prefix("Incomplete response returned, reason: ")?;
+    let end = rest
+        .find(|c: char| !(c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_'))
+        .unwrap_or(rest.len());
+    let (token, tail) = rest.split_at(end);
+    let tail_ok = tail.is_empty() || (tail.starts_with(" (") && tail.ends_with(')'));
+    if token.is_empty() || !tail_ok {
+        return None;
+    }
+    let kind = match token {
+        "max_output_tokens" => StopKind::OutputLimit,
+        _ => StopKind::Other,
+    };
+    Some(Stop::new(kind, token))
 }
 
 pub(crate) fn stream(content: &str) -> Stream {
@@ -259,6 +286,7 @@ pub(crate) fn stream(content: &str) -> Stream {
     let mut usage = Usage::default();
     let mut log_lines: Vec<String> = Vec::new();
     let mut turn_error: Option<String> = None;
+    let mut stop = None;
     for line in content.lines() {
         if line.trim().is_empty() {
             continue;
@@ -312,6 +340,7 @@ pub(crate) fn stream(content: &str) -> Stream {
                     .and_then(|e| e.get("message"))
                     .and_then(|m| m.as_str())
                 {
+                    stop = incomplete_stop(m);
                     turn_error = Some(m.to_string());
                 }
             }
@@ -336,6 +365,7 @@ pub(crate) fn stream(content: &str) -> Stream {
         usage,
         log_lines,
         turn_error,
+        stop,
     }
 }
 
@@ -400,6 +430,42 @@ mod tests {
         assert!(rollout.current_turn.task_complete);
         assert!(rollout.current_turn.final_answer.is_none());
         assert!(rollout.latest_phase_answer.is_none());
+    }
+
+    #[test]
+    fn only_codex_incomplete_response_is_a_classified_stop() {
+        use crate::harness::{Stop, StopKind};
+        let output = Some(Stop::new(StopKind::OutputLimit, "max_output_tokens"));
+        assert_eq!(
+            incomplete_stop("Incomplete response returned, reason: max_output_tokens"),
+            output
+        );
+        assert_eq!(
+            incomplete_stop(
+                "Incomplete response returned, reason: max_output_tokens (request id abc)"
+            ),
+            output
+        );
+        assert_eq!(
+            incomplete_stop("Incomplete response returned, reason: something_new"),
+            Some(Stop::new(StopKind::Other, "something_new"))
+        );
+        for not_a_stop in [
+            // The content filter: a different error that embeds the words.
+            "stream disconnected before completion: Incomplete response returned, reason: content_filter",
+            "Incomplete response returned, reason: ",
+            "Incomplete response returned, reason: max_output_tokens trailing",
+            "turn failed",
+        ] {
+            assert_eq!(incomplete_stop(not_a_stop), None, "{not_a_stop}");
+        }
+        let raw = "{\"type\":\"turn.failed\",\"error\":{\"message\":\"Incomplete response returned, reason: max_output_tokens\"}}\n";
+        let parsed = stream(raw);
+        assert_eq!(parsed.stop, output);
+        assert!(
+            parsed.turn_error.is_some(),
+            "the stated reason is kept beside it"
+        );
     }
 }
 

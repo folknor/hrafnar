@@ -438,10 +438,14 @@ pub(super) async fn run_claude_compat(
         Ok(ClaudeOutcome::NoAnswer {
             stated,
             unverified,
+            stopped,
             text,
             session_id,
         }) => {
             let mut outcome = Outcome::no_answer();
+            if let Some(stop) = stopped {
+                outcome = outcome.stop(stop);
+            }
             if let Some(reason) = stated {
                 outcome = outcome.stated(reason);
             }
@@ -523,6 +527,10 @@ pub(super) async fn run_claude_compat(
                 Outcome {
                     stated: outcome.stated.map(scrub),
                     unverified: outcome.unverified.map(scrub),
+                    stopped: outcome.stopped.map(|stop| Stop {
+                        raw: scrub(stop.raw),
+                        ..stop
+                    }),
                     ..outcome
                 },
                 served.scrubbed(token.value(), REDACTED),

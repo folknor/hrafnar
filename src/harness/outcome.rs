@@ -112,9 +112,76 @@ impl Termination {
     }
 }
 
+/// Why a turn ended without an answer, as a harness field stated it, in one
+/// vocabulary for every harness so a caller can branch on it without
+/// matching harness wording. Never inferred from text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stop {
+    pub kind: StopKind,
+    /// The harness's own word for it (`max_turns`, `max_output_tokens`).
+    pub raw: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StopKind {
+    /// The harness's cap on turns or agent steps.
+    TurnLimit,
+    /// The model's output cap for one response.
+    OutputLimit,
+    /// The conversation no longer fit the context window.
+    ContextLimit,
+    Cancelled,
+    /// Stated, but none of the above; `raw` says what.
+    Other,
+}
+
+impl StopKind {
+    const ALL: [Self; 5] = [
+        Self::TurnLimit,
+        Self::OutputLimit,
+        Self::ContextLimit,
+        Self::Cancelled,
+        Self::Other,
+    ];
+
+    /// The persisted and printed token. Fixed: rows and callers match on it.
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::TurnLimit => "turn_limit",
+            Self::OutputLimit => "output_limit",
+            Self::ContextLimit => "context_limit",
+            Self::Cancelled => "cancelled",
+            Self::Other => "other",
+        }
+    }
+
+    pub fn parse(token: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|k| k.token() == token)
+    }
+}
+
+impl Stop {
+    pub fn new(kind: StopKind, raw: impl Into<String>) -> Self {
+        Self {
+            kind,
+            raw: raw.into(),
+        }
+    }
+
+    /// `turn_limit (max_turns)`: the token, and the harness's word.
+    pub fn line(&self) -> String {
+        format!("stopped: {} ({})", self.kind.token(), self.raw)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
     pub answer: Answer,
+    /// Why the turn ended without an answer, when the harness said so in a
+    /// field `hrafnar` classifies (`Stop`). Set only with `Answer::None`: a
+    /// stop says the text is not an answer. `stated` keeps the harness's
+    /// account beside it, which is what vetoes a retry.
+    pub stopped: Option<Stop>,
     /// The harness's own account of why the turn ended (a refusal, a rate
     /// limit, an API error). Kept even beside an answer: it is evidence, and
     /// the retry policy filters it (`stated_failure`), not the record.
@@ -145,11 +212,20 @@ impl Outcome {
     pub fn answered(answer: Answer) -> Self {
         Self {
             answer,
+            stopped: None,
             stated: None,
             unverified: None,
             ended_by: EndedBy::Natural,
             auth: None,
         }
+    }
+
+    /// The turn stopped for a classified reason, so whatever text it left is
+    /// not an answer, whatever else claimed one.
+    pub fn stop(mut self, stop: Stop) -> Self {
+        self.answer = Answer::None;
+        self.stopped = Some(stop);
+        self
     }
 
     pub fn auth(mut self, auth: Option<AuthFailure>) -> Self {
@@ -184,6 +260,9 @@ impl Outcome {
         killed: Option<Termination>,
     ) -> Self {
         self.ended_by = if interrupt_requested && !self.has_answer() {
+            // The interrupt is why it stopped; a harness account of the
+            // cancellation it caused would only restate it.
+            self.stopped = None;
             EndedBy::Interrupted(killed.unwrap_or(if stopped_by_signal {
                 Termination::Signal
             } else {
@@ -269,8 +348,14 @@ impl Outcome {
             (false, Some(why)) => EndedBy::Killed(Termination::parse(&why)),
             (false, None) => EndedBy::Natural,
         };
+        // A token this build does not know reads as `Other`, its raw word kept.
+        let stopped = d.stopped.as_deref().map(|token| Stop {
+            kind: StopKind::parse(token).unwrap_or(StopKind::Other),
+            raw: d.stopped_raw.clone().unwrap_or_else(|| token.to_owned()),
+        });
         Self {
             answer,
+            stopped,
             stated: d.turn_error.clone(),
             unverified: d.hrafnar_error.clone(),
             ended_by,
@@ -304,6 +389,9 @@ impl Outcome {
         // which reframes the exit code, and the next move follows from it.
         if let Some(msg) = &self.stated {
             out.push(format!("turn failed: {msg}"));
+        }
+        if let Some(stop) = &self.stopped {
+            out.push(stop.line());
         }
         if let Some(msg) = &self.unverified {
             out.push(format!("hrafnar failed: {msg}"));
@@ -445,6 +533,22 @@ mod tests {
     }
 
     #[test]
+    fn a_stop_unseats_an_answer_and_an_interrupt_unseats_the_stop() {
+        let o = Outcome::answered(Answer::Recovered)
+            .stop(Stop::new(StopKind::OutputLimit, "max_output_tokens"));
+        assert!(!o.has_answer() && o.failed());
+        assert_eq!(
+            o.lines(&Digest::default().status_facts())[1],
+            "stopped: output_limit (max_output_tokens)"
+        );
+        let o = Outcome::no_answer()
+            .stop(Stop::new(StopKind::Cancelled, "aborted_tools"))
+            .ended(true, false, None);
+        assert!(o.interrupted());
+        assert_eq!(o.stopped, None);
+    }
+
+    #[test]
     fn independent_facts_survive_together() {
         let o = Outcome::no_answer()
             .stated("cancelled".into())
@@ -489,6 +593,10 @@ mod tests {
                 .stated("x".into())
                 .unverified("y".into()),
             Outcome::answered(Answer::Captured).unverified("z".into()),
+            Outcome::no_answer()
+                .stated("claude stopped".into())
+                .stop(Stop::new(StopKind::TurnLimit, "max_turns")),
+            Outcome::no_answer().stop(Stop::new(StopKind::Other, "turn_limit")),
         ] {
             let s = Digest::default().summary(&o);
             assert_eq!(Outcome::interpret_summary(&s), o);

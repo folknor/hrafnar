@@ -189,6 +189,14 @@ pub struct DigestSummary {
     /// with the hang class: `jq 'select(.digest.turn_error != null)'`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_error: Option<String>,
+    /// Why the turn ended without an answer, as a `StopKind` token
+    /// (`turn_limit`, `output_limit`, `context_limit`, `cancelled`, `other`):
+    /// `jq 'select(.digest.stopped == "turn_limit")'`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped: Option<String>,
+    /// The harness's own word for that stop.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stopped_raw: Option<String>,
     /// hrafnar could not verify the run, even if it captured an answer.
     #[serde(
         default,
@@ -247,6 +255,8 @@ impl Digest {
                 .and_then(|c| c.last_rollout_event.as_ref())
                 .map(ToString::to_string),
             turn_error: outcome.stated.clone(),
+            stopped: outcome.stopped.as_ref().map(|s| s.kind.token().to_owned()),
+            stopped_raw: outcome.stopped.as_ref().map(|s| s.raw.clone()),
             hrafnar_error: outcome.unverified.clone(),
             interrupted: matches!(outcome.ended_by, EndedBy::Interrupted(_)),
             permission_denials: self.denials.count,

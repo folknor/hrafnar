@@ -7,12 +7,15 @@ evidence is in [maki.md](maki.md).
 
 ## Turns classify themselves
 
-Every run's stream ends in one result object, and its `is_error` says
-whether `result` is an answer. `subtype` is no guide: on Claude Code 2.1.284
-an unknown `--model` came back `subtype: "success"`, `is_error: true`,
+Every run's stream ends in one result object. `is_error: true` is never an
+answer, whatever else the result says: on Claude Code 2.1.284 an unknown
+`--model` came back `subtype: "success"`, `is_error: true`,
 `terminal_reason: "api_error"`, `api_error_status: 404`, exit 1. That failed
 launch still had a session: the result named its id and the transcript was
-on disk.
+on disk. The converse is not relied on: `is_error: false` counts as an
+answer only when `subtype` and `terminal_reason`, where present, say
+`success` and `completed`, since nothing observed shows claude flagging a
+turn cut off at a limit as an error.
 
 The `init` event arrives within half a second of launch, and claude writes
 the session's transcript to `~/.claude/projects/` by then. That is why a run
