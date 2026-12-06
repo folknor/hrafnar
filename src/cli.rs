@@ -178,14 +178,17 @@ interrupt` does) - the turn is cut off and whatever it had not finished is lost 
 and the message then continues the session. A {UNINTERRUPTIBLE} turn in flight cannot be
 interrupted; the message is refused until it ends. A run already recording
 waits for its handoff. A run started by a hrafnar build that cannot hand off
-its result must finish first.
+its result must finish first. The project, the harness binary, and a claude
+session's claude_token_command token are checked before anything is
+interrupted; a failure there interrupts nothing.
 
 The session must come from a run on this host: its harness is read from the
 record that run left (`hrafnar sessions` lists them), and an ID with no record
-is refused. The run continues in the project the session was started in,
+is refused. A launch id (the `launch:` line) is refused naming its session.
+The run continues in the project the session was started in,
 whatever the current directory; -C only asserts it. There is no -a, -p or --harness. Stdin is sent as-is, with no
-archetype prime, and the session keeps the sandbox, model and effort it was
-started with.
+archetype prime, and the session keeps the sandbox, model, effort and claude
+credential source it was started with.
 
 Continuing only pays off while the model host's prompt cache is warm, so a session
 last touched more than {CUTOFFS}

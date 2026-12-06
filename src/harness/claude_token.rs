@@ -29,9 +29,17 @@ use std::time::{Duration, Instant};
 /// The environment variable claude reads an OAuth token from.
 pub const TOKEN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
-/// Recorded on a session row whose launch authenticated with the command.
-/// Only the fact, never the token.
+/// A session's credential source when it was created with a token from the
+/// command: recorded on every row and marker of that session. Only the fact,
+/// never the token. It is the session's, not an attempt's: fixed when the
+/// session is created and carried by every continuation, whatever token that
+/// continuation happened to run on, so no later observation can disagree.
 pub const CREDENTIAL_TOKEN_COMMAND: &str = "token_command";
+
+/// A claude marker's explicit "the session's own login": distinguishes a
+/// marker that declares the default from one written before markers carried
+/// the policy. Rows leave the field absent for it, as they always have.
+pub const CREDENTIAL_LOGIN: &str = "login";
 
 /// Long enough for a password manager to answer; a helper that waits for
 /// input it can never get (stdin is closed) is killed past it.

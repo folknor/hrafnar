@@ -273,7 +273,9 @@ pub(super) async fn run_claude_compat(
     // action and kills it with nothing printed; after, it ends the turn with a
     // result object. maki installs its handler after reading the prompt and
     // before printing `init` (`print::run`), so the same rule holds for it.
-    let owner = Lease::known(
+    // The marker declares the session's credential source, so a message can
+    // prepare the credential before ending a first turn that has no row yet.
+    let owner = Lease::known_as(
         session.id().expect("validated caller-minted identity"),
         harness,
         project_root,
@@ -281,6 +283,7 @@ pub(super) async fn run_claude_compat(
         &runtime.run_id,
         runtime.reservation.clone(),
         runtime.predecessor.as_ref(),
+        launch.settings.credential_policy(harness),
     );
     let lease = Lease::clone(&owner);
     let (mut run, pipes) = Run::spawn(harness, &spec, session, LeaseUse::Owned(owner), runtime)?;
@@ -571,12 +574,16 @@ pub(super) fn prepare(_launch: &super::LaunchSpec) {}
 /// directory and resumed against another. Setting it at all also moves where
 /// claude reads `.claude.json`, so it cannot simply be saved and replayed.
 pub(super) fn refuse_config_dir(launch: &super::LaunchSpec) -> anyhow::Result<()> {
+    refuse_config_dir_in(launch.settings.env.as_ref())
+}
+
+/// `refuse_config_dir` against a profile env, or none (a message carries
+/// none), and this process's environment.
+pub(super) fn refuse_config_dir_in(
+    profile_env: Option<&std::collections::BTreeMap<String, String>>,
+) -> anyhow::Result<()> {
     const VAR: &str = "CLAUDE_CONFIG_DIR";
-    let from_profile = launch
-        .settings
-        .env
-        .as_ref()
-        .is_some_and(|env| env.contains_key(VAR));
+    let from_profile = profile_env.is_some_and(|env| env.contains_key(VAR));
     if from_profile || std::env::var_os(VAR).is_some() {
         let source = if from_profile {
             "the profile's env"

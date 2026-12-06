@@ -158,13 +158,15 @@ ways.
   `CLAUDE_CODE_OAUTH_TOKEN`. The retry takes the host's launch lock like any
   launch, and startup hooks run again. The failed attempt stays in the audit
   log but not in `hrafnar sessions`.
-- **`hrafnar message` continues a session whose first run used the token**:
-  the command runs up front, without trying claude's own login. A
+- **`hrafnar message` continues a session created with the token**, such as
+  the session the retry above started: the command runs up front, without
+  trying claude's own login, and before a turn in flight is interrupted. A
   `CLAUDE_CODE_OAUTH_TOKEN` in `hrafnar`'s own environment is used instead,
-  since claude reads that one anyway. If the command isn't configured or
-  gives no token, `hrafnar` refuses the message before sending anything. A
-  message that fails to authenticate is never resent, because its prompt is
-  already in the session.
+  since claude reads that one anyway; the session still counts as created
+  with the token. If the command isn't configured or gives no token,
+  `hrafnar` refuses the message before interrupting or sending anything. A
+  message that fails to authenticate is never resent, because its prompt
+  may already be in the session; `hrafnar` says how to recover.
 
 Once `hrafnar` decides to retry, `hrafnar interrupt` no longer targets the
 failed attempt; stopping `hrafnar` itself still prevents the retry.

@@ -69,7 +69,7 @@ def main():
                 continue
             body = body.strip()
             if len(body) > 1500:
-                body = body[:1500] + " …[truncated]"
+                body = body[:1500] + " ...[truncated]"
             print(f"--- {lineno} {stamp} {label}\n{body}\n")
 
 

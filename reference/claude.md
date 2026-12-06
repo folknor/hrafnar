@@ -109,17 +109,31 @@ each is spread over `app::launch`, the session log and the adapter:
   so waiters on its id don't hang behind an unrelated launch. A handoff that
   can't be published stops the retry. The prompt is then relaunched as a new
   session, not resent into the old one, because the failed attempt already
-  wrote the prompt to its transcript. Its `run` row records `credential`
-  only when the token was accepted.
-- **A message or resume** never replays. A session whose `run` row records
-  `credential: "token_command"` continues on that credential: the command
-  runs before the launch lock, and if it is unconfigured or fails the
-  message is refused before anything is sent, writing no sidecar row. The
-  row is found by kind and bound to harness, project and session id, not by
-  timestamp order, which clock skew and the log merge can reorder. A
-  host-wide "needs the token" marker isn't used, because one invocation's
-  failure would choose the credential for unrelated later ones, go stale
-  once native login is fixed, and race between concurrent runs.
+  wrote the prompt to its transcript. That new session is a token-command
+  session.
+- **A message or resume** never replays. Being a token-command session is a
+  property of the session, fixed when it is created: every marker of it
+  declares it (`credential` on the in-flight marker, `login` for the
+  default), and every row records it whatever became of the attempt: a
+  first turn ended by `hrafnar message` has no answer, and its row is the
+  `run` row the next message reads. `app::message::prepare` reads the
+  source from the marker of a turn in flight (which has no row yet), else
+  from the `run`
+  row, found by kind and bound to harness, host, project and audit id, not
+  by timestamp order, which clock skew and the log merge can reorder. It
+  fetches the token and checks the harness's launch vetoes before `steer`
+  interrupts anything, so a failure costs no turn. Because the source never
+  changes, a marker or row that disagrees later (only a mixed-version tree
+  can produce one) is refused before signalling or spawning. A first turn
+  in flight whose marker an older `hrafnar` wrote declares nothing, and its
+  writer drops the source when interrupted; with the command configured and
+  no ambient token, the message refuses to signal it. A host-wide
+  "needs the token" marker isn't used, because one invocation's failure
+  would choose the credential for unrelated later ones, go stale once
+  native login is fixed, and race between concurrent runs. An ambient
+  `CLAUDE_CODE_OAUTH_TOKEN` still replaces the fetched token, and the
+  session keeps its recorded source. Nothing proves claude will accept the
+  token: a rejection after the interrupt is reported, never replayed.
 
 The token is redacted by name in incident bundles like any `*TOKEN*`
 variable. The keeper redacts it from every process record it emits, using

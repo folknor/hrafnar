@@ -297,8 +297,8 @@ impl DigestSummary {
 }
 
 pub struct HarnessResult {
-    /// `claude_token::CREDENTIAL_TOKEN_COMMAND` when this run authenticated
-    /// with a token from the configured command. The fact only.
+    /// `claude_token::CREDENTIAL_TOKEN_COMMAND` when this run's session is a
+    /// token-command session (`RunSettings::credential_policy`). The fact only.
     pub credential: Option<&'static str>,
     pub run_id: Option<crate::sessions::handoff::RunId>,
     /// Holds namespace ownership through recovery, durable recording and IPC.

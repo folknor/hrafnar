@@ -170,6 +170,183 @@ fn session_uses_token_command(
     })
 }
 
+/// Whether the session is a token-command session. A session's credential
+/// source is fixed when it is created, so any marker or row of it gives the
+/// same answer: a marker that declares it is read first (a first turn in
+/// flight has no row yet), then the session's `run` row. A marker from before
+/// markers declared it says nothing.
+fn token_command_session(
+    marker: Option<&inflight::Marker>,
+    snapshot: &sessions::query::Snapshot,
+    record: Option<&sessions::SessionRecord>,
+    project_root: &std::path::Path,
+) -> bool {
+    if let Some(declared) = marker.and_then(|m| m.credential.as_deref()) {
+        return declared == harness::claude_token::CREDENTIAL_TOKEN_COMMAND;
+    }
+    record.is_some_and(|r| session_uses_token_command(snapshot, r, project_root))
+}
+
+/// What continuing the session needs, settled before anything is
+/// interrupted: a refusal found after the interrupt would cost the turn in
+/// flight and deliver nothing.
+struct Prepared {
+    harness: harness::Harness,
+    /// Claude only: the session is a token-command session.
+    token_command: bool,
+    /// The token fetched for it; `None` when the environment already has one.
+    token: Option<harness::claude_token::ClaudeToken>,
+    /// A claude turn in flight whose marker declares no source cannot be
+    /// signalled: an older `hrafnar` wrote it, the session has no row to
+    /// read the source from, and that first turn may be a token retry whose
+    /// source its writer drops when it is interrupted. Only when the token
+    /// could matter: the command is configured and the environment has none.
+    refuse_undeclared: bool,
+}
+
+impl Prepared {
+    /// The credential source a claude marker of this session must declare.
+    fn credential(&self) -> Option<&'static str> {
+        (self.harness == harness::Harness::Claude).then_some(if self.token_command {
+            harness::claude_token::CREDENTIAL_TOKEN_COMMAND
+        } else {
+            harness::claude_token::CREDENTIAL_LOGIN
+        })
+    }
+}
+
+async fn prepare(
+    session_id: &str,
+    marker: Option<&inflight::Marker>,
+    snapshot: &sessions::query::Snapshot,
+    record: Option<&sessions::SessionRecord>,
+    project_root: &std::path::Path,
+    cfg: &config::HrafnarConfig,
+) -> Result<Prepared> {
+    const NOTHING: &str = "Nothing was interrupted or sent.";
+    let named = marker
+        .map(|m| m.harness.as_str())
+        .or(record.map(|r| r.harness.as_str()))
+        .unwrap_or_default();
+    let Ok(harness_name) = named.parse::<harness::Harness>() else {
+        bail!(
+            "session {session_id} runs on harness '{named}', which hrafnar does not support\n  \
+             {NOTHING}"
+        );
+    };
+    harness::refuse_continuation(harness_name, project_root)
+        .map_err(|e| anyhow::anyhow!("{e}\n  {NOTHING}"))?;
+    let claude = harness_name == harness::Harness::Claude;
+    // The marker decides, but a run row already on record can contradict a
+    // marker declaring the session's own login, and the session's source
+    // never changes: refused now, before the turn is signalled. (A marker
+    // declaring the token beside a row without it is an older row that lost
+    // it; the marker is right.)
+    if claude
+        && marker.and_then(|m| m.credential.as_deref())
+            == Some(harness::claude_token::CREDENTIAL_LOGIN)
+        && record.is_some_and(|r| session_uses_token_command(snapshot, r, project_root))
+    {
+        bail!(
+            "session {session_id}: its turn in flight declares claude's own login, but the \
+             session was created with a claude_token_command token\n  {NOTHING}"
+        );
+    }
+    let token_command = claude && token_command_session(marker, snapshot, record, project_root);
+    let refuse_undeclared = claude
+        && record.is_none()
+        && !token_command
+        && cfg.claude_token_command.is_some()
+        && !harness::claude_token::env_has_token(None);
+    // A token in this process's environment still wins, as on any launch
+    // (`hrafnar man config`); the session keeps its recorded source either way.
+    let token = if token_command && !harness::claude_token::env_has_token(None) {
+        let Some(command) = cfg.claude_token_command.clone() else {
+            bail!(
+                "session {session_id} was created with a token from claude_token_command, which \
+                 the global config does not set\n  {NOTHING}"
+            );
+        };
+        let source = harness::claude_token::TokenSource::new(command);
+        let fetched = tokio::task::spawn_blocking(move || source.fetch())
+            .await
+            .map_err(|e| anyhow::anyhow!("claude_token_command task failed: {e}"))?;
+        match fetched {
+            Ok(token) => {
+                eprintln!("credential: claude_token_command (inherited from the session record)");
+                Some(token)
+            }
+            Err(why) => bail!(
+                "session {session_id} needs a token from claude_token_command: {why}\n  {NOTHING}"
+            ),
+        }
+    } else {
+        None
+    };
+    Ok(Prepared {
+        harness: harness_name,
+        token_command,
+        token,
+        refuse_undeclared,
+    })
+}
+
+/// When `id` names no session but is a launch on this host: the session it
+/// runs or recorded, when exactly one is evidenced - a classified turn in
+/// flight of that launch, or a row this host recorded for it - else where to
+/// look. A launch id is printed first on a run's output, and the session id
+/// only after the run, so the mix-up is an easy one. Only pointed at, never
+/// followed: whether that session can take a message is `hrafnar message`'s
+/// own admission to decide.
+fn launch_pointer(
+    id: &str,
+    observation: &sessions::query::Observation,
+    snapshot: &sessions::query::Snapshot,
+) -> Option<String> {
+    let launch = crate::launches::LaunchId::try_from(id.to_owned()).ok()?;
+    let data = crate::data::DataDir::process();
+    crate::launches::read_receipt(data, &launch).ok()??;
+    let host = crate::config::hostname();
+    let mut live: Vec<&str> = observation
+        .live
+        .iter()
+        .filter(|m| m.launch.as_deref() == Some(id) && !m.cleanup_pending())
+        .map(|m| m.session_id.as_str())
+        .collect();
+    let mut recorded: Vec<&str> = snapshot
+        .rows
+        .iter()
+        .filter(|r| r.launch.as_deref() == Some(id) && r.hostname == host)
+        .map(|r| r.session_id.as_str())
+        .collect();
+    for list in [&mut live, &mut recorded] {
+        list.sort_unstable();
+        list.dedup();
+    }
+    let usable = |s: &str| harness::SessionId::parse(s).is_ok();
+    let found = match (live.as_slice(), recorded.as_slice()) {
+        ([session], []) if usable(session) => {
+            Some(format!("has a turn in flight on session {session}"))
+        }
+        ([], [session]) if usable(session) => Some(format!("recorded session {session}")),
+        ([a], [b]) if a == b && usable(a) => {
+            Some(format!("recorded session {a}, with a turn in flight"))
+        }
+        _ => None,
+    };
+    Some(match found {
+        Some(what) => format!(
+            "{id} is a launch id, not a session id: launch {id} {what}\n  \
+             `hrafnar message` takes the session id (the `session:` line of a run's output)."
+        ),
+        None => format!(
+            "{id} is a launch id, not a session id\n  \
+             `hrafnar sessions --launch {id}` shows what it ran; `hrafnar message` takes a \
+             session id from there."
+        ),
+    })
+}
+
 /// `hrafnar message <id>`: deliver stdin to a session whatever it is doing. A
 /// turn in flight on an interruptible harness is ended first, exactly as
 /// `hrafnar interrupt` ends it, and the message then continues the session as a
@@ -219,6 +396,12 @@ pub(super) async fn run_message(
         sessions::query::State::Unknown => None,
     };
     let record = snapshot.latest(session_id).cloned();
+    if record.is_none()
+        && marker.is_none()
+        && let Some(pointer) = launch_pointer(session_id, &observation, &snapshot)
+    {
+        bail!("{pointer}");
+    }
     // Under the launch lock, before any signal: a message bound for the wrong
     // project, or one whose project config is broken, must not cost the turn.
     let target = message_target(
@@ -248,16 +431,39 @@ pub(super) async fn run_message(
             Some(session_id),
         )?;
     }
+    let mut prepared = None;
+    let mut ended_turn = false;
     if !dry_run {
         let Some(launch) = launch else {
             bail!("a message that is sent is a launch");
         };
+        let ready = prepare(
+            session_id,
+            marker.as_ref().map(|live| &live.marker),
+            &snapshot,
+            record.as_ref(),
+            expected.root.as_path(),
+            &target.config,
+        )
+        .await?;
+        let credential = ready.credential();
+        let refuse_undeclared = ready.refuse_undeclared;
+        prepared = Some(ready);
         // Until this launch holds the session's claim, interrupting at most
         // one turn on the way. Stop-aware: a relayed message whose caller
         // ended unwinds here and seals, rather than waiting on anything.
         let mut stop = lifecycle.subscribe();
         tokio::select! {
-            steered = steer(session_id, &validated_id, launch, expected.root.as_path()) => steered?,
+            steered = steer(
+                session_id,
+                &validated_id,
+                launch,
+                expected.root.as_path(),
+                credential,
+                refuse_undeclared,
+            ) => {
+                ended_turn = steered?;
+            }
             _ = stop.wait_for(|s| *s) => {
                 // A relayed message is stopped when the turn it was sent from
                 // ends. If that turn was interrupted by the very session this
@@ -313,8 +519,20 @@ pub(super) async fn run_message(
         return Ok(crate::exit::CommandExit::Success);
     }
 
-    if !harness::is_available(harness_name) {
-        bail!("'{harness_name}' not found on PATH");
+    let Some(prepared) = prepared else {
+        bail!("a message that is sent is prepared");
+    };
+    // Checked again on the record as it is now, before anything is spawned:
+    // the turn may have ended while the credential was prepared, and a
+    // session's harness and credential source never change, so a mismatch
+    // means the observation before the interrupt was not this session's.
+    let token_command = harness_name == harness::Harness::Claude
+        && token_command_session(None, &snapshot, Some(&record), &project_root);
+    if harness_name != prepared.harness || token_command != prepared.token_command {
+        bail!(
+            "session {session_id} now records a different harness or credential source than \
+             was prepared before steering it\n  Nothing was sent."
+        );
     }
 
     // Cache-age gate. The sidecar tells us how long it's been since the session
@@ -335,39 +553,6 @@ pub(super) async fn run_message(
         }
         eprintln!("session last touched {age}");
     }
-
-    // A claude session created with a token from `claude_token_command`
-    // continues on that credential source, read from its `run` row - the one
-    // its fresh launch wrote, found by kind rather than by timestamp. Fetched
-    // here, before the global lock, so a slow helper holds nothing; and a
-    // session that needs it but cannot get it is refused before anything is
-    // sent, since a failed attempt would leave the prompt in its transcript.
-    let claude_token = if harness_name == harness::Harness::Claude
-        && session_uses_token_command(&snapshot, &record, &project_root)
-        && !harness::claude_token::env_has_token(None)
-    {
-        let Some(command) = cfg.claude_token_command.clone() else {
-            bail!(
-                "session {session_id} was created with a token from claude_token_command, which \
-                 the global config does not set\n  Nothing was sent."
-            );
-        };
-        let source = harness::claude_token::TokenSource::new(command);
-        let fetched = tokio::task::spawn_blocking(move || source.fetch())
-            .await
-            .map_err(|e| anyhow::anyhow!("claude_token_command task failed: {e}"))?;
-        match fetched {
-            Ok(token) => {
-                eprintln!("credential: claude_token_command (inherited from the session record)");
-                Some(token)
-            }
-            Err(why) => bail!(
-                "session {session_id} needs a token from claude_token_command: {why}\n  Nothing was sent."
-            ),
-        }
-    } else {
-        None
-    };
 
     // Global lock: serialize the *launch* against other `hrafnar` invocations,
     // as a fresh run does (it releases the lock after its launch spacing, not
@@ -439,8 +624,13 @@ pub(super) async fn run_message(
     // A session created under a profile CODEX_HOME must resume against that
     // same storage directory. Older rows have no saved path and keep using the
     // current process environment/default.
+    // A token-command session continues as one, on the fetched token or on
+    // the one the environment supplies.
     let mut settings = harness::RunSettings::from_inherited(harness_name, inherited);
-    if let Some(token) = claude_token {
+    if prepared.token_command {
+        settings = settings.in_token_command_session();
+    }
+    if let Some(token) = prepared.token {
         settings = settings.with_claude_token(token);
     }
     let spec = harness::LaunchSpec {
@@ -519,11 +709,18 @@ pub(super) async fn run_message(
         .as_ref()
         .is_ok_and(|turn| turn.outcome.auth.is_some())
     {
+        let ended = if ended_turn {
+            "The turn that was in flight ended interrupted. "
+        } else {
+            ""
+        };
         eprintln!(
-            "claude could not authenticate. A message is never resent (the prompt is already in \
-             the session's transcript). If claude is logged in through CLAUDE_CODE_OAUTH_TOKEN, \
-             Claude Code does not pass it to the commands it runs: send this from a terminal; a \
-             session started with [_defaults].claude_token_command gets the token up front."
+            "claude could not authenticate, so the message got no answer. {ended}A message is \
+             never resent: the prompt may already be in the session's transcript. Fix claude's \
+             credential, check `hrafnar sessions {session_id}`, then send a message that either \
+             refers to the pending request or restates it. If claude is logged in through \
+             CLAUDE_CODE_OAUTH_TOKEN, Claude Code does not pass it to the commands it runs: send \
+             from a terminal, or set [_defaults].claude_token_command (`hrafnar man config`)."
         );
     }
     harness::print_result(&result, blocked.as_deref());
@@ -568,16 +765,24 @@ enum Step {
 ///
 /// Before any wait, a run or claim belonging to a command this one runs
 /// inside of refuses (`broker::RelayContext`): it cannot hand off until this
-/// command has exited.
+/// command has exited. So does a run whose marker declares a credential
+/// source other than `credential`, the one the message was prepared for, and
+/// with `refuse_undeclared` a claude run whose marker declares none
+/// (`Prepared::refuse_undeclared`).
+///
+/// Returns whether the turn the message acted on ended interrupted.
 async fn steer(
     session_id: &str,
     sid: &harness::SessionId,
     launch: &crate::launches::Launch,
     project: &std::path::Path,
-) -> Result<()> {
+    credential: Option<&'static str>,
+    refuse_undeclared: bool,
+) -> Result<bool> {
     let data = crate::data::DataDir::process().clone();
     let lineage = crate::broker::relay_context();
     let mut acted: Option<String> = None;
+    let mut ended = false;
     let mut held_since: Option<std::time::Instant> = None;
     loop {
         let step = {
@@ -611,7 +816,7 @@ async fn steer(
             }
         };
         match step {
-            Step::Claimed => return Ok(()),
+            Step::Claimed => return Ok(ended),
             Step::Run(marker) => {
                 // Validated before anything is signalled: the run seen now
                 // need not be the one whose project was checked at the start.
@@ -621,6 +826,27 @@ async fn steer(
                          Nothing was interrupted or sent.",
                         marker.project,
                         project.display()
+                    );
+                }
+                if let Some(declared) = marker.credential.as_deref()
+                    && Some(declared) != credential
+                {
+                    bail!(
+                        "session {session_id}: its turn in flight declares credential source \
+                         {declared}, not the one this message prepared\n  \
+                         Nothing was interrupted or sent."
+                    );
+                }
+                if refuse_undeclared
+                    && marker.credential.is_none()
+                    && marker.harness == harness::Harness::Claude.as_str()
+                    && marker.phase == inflight::Phase::Running
+                {
+                    bail!(
+                        "session {session_id}: its first turn in flight was started by an older \
+                         hrafnar that does not say whether it runs on a claude_token_command \
+                         token, and interrupting it could lose that\n  \
+                         Nothing was interrupted or sent. Send the message once the turn ends."
                     );
                 }
                 if lineage.cycle(
@@ -666,6 +892,7 @@ async fn steer(
                 launch.interrupting(session_id, &marker.run_id)?;
                 let outcome = interrupt_cmd::interrupt_observed(session_id, &marker, None).await?;
                 launch.interrupted(session_id, outcome.interrupted);
+                ended |= outcome.interrupted;
                 if !outcome.recorded {
                     bail!("{}", interrupt_cmd::unrecorded_message(session_id));
                 }
@@ -727,6 +954,91 @@ mod tests {
         assert_eq!(harness, harness::Harness::Codex);
         assert_eq!(rec.archetype, "security");
         assert_eq!(rec.codex_home, None);
+    }
+
+    /// A claude `run` row of this host and audit id, in a real directory.
+    fn local_claude_row(credential: Option<&str>) -> sessions::SessionRecord {
+        let mut row = minimal_row("claude");
+        row.hostname = crate::config::hostname();
+        row.project = env!("CARGO_MANIFEST_DIR").to_owned();
+        row.credential = credential.map(str::to_owned);
+        row.kind = sessions::SessionKind::Run;
+        row
+    }
+
+    fn claude_marker(credential: Option<&str>) -> inflight::Marker {
+        let mut wire = serde_json::json!({
+            "session_id": "s", "provider": "claude", "project": env!("CARGO_MANIFEST_DIR"),
+            "started_epoch": 1, "pid": std::process::id(),
+        });
+        if let Some(c) = credential {
+            wire["credential"] = c.into();
+        }
+        serde_json::from_value(wire).expect("marker")
+    }
+
+    #[test]
+    fn a_marker_declaring_the_source_decides_it_before_any_row_exists() {
+        // A first turn in flight has no row: only its marker can say the
+        // session needs the token before that turn is interrupted.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let empty = sessions::query::Snapshot::empty();
+        let token = claude_marker(Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND));
+        assert!(token_command_session(Some(&token), &empty, None, root));
+        let login = claude_marker(Some(harness::claude_token::CREDENTIAL_LOGIN));
+        assert!(!token_command_session(Some(&login), &empty, None, root));
+    }
+
+    #[test]
+    fn a_marker_without_a_declared_source_falls_back_to_the_run_row() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let row = local_claude_row(Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND));
+        let snapshot = sessions::query::Snapshot {
+            rows: vec![row.clone()],
+        };
+        let old = claude_marker(None);
+        assert!(token_command_session(
+            Some(&old),
+            &snapshot,
+            Some(&row),
+            root
+        ));
+        assert!(token_command_session(None, &snapshot, Some(&row), root));
+        let plain = local_claude_row(None);
+        let snapshot = sessions::query::Snapshot {
+            rows: vec![plain.clone()],
+        };
+        assert!(!token_command_session(
+            Some(&old),
+            &snapshot,
+            Some(&plain),
+            root
+        ));
+    }
+
+    #[test]
+    fn a_message_continues_a_token_command_session_as_one_whatever_token_it_runs_on() {
+        // The ambient token still wins, but the session's recorded source does
+        // not change with it: the next message must see the same policy.
+        let settings = harness::RunSettings::from_inherited(
+            harness::Harness::Claude,
+            harness::InheritedSettings::default(),
+        );
+        assert_eq!(
+            settings.credential_policy(harness::Harness::Claude),
+            Some(harness::claude_token::CREDENTIAL_LOGIN)
+        );
+        assert_eq!(
+            settings
+                .in_token_command_session()
+                .credential_policy(harness::Harness::Claude),
+            Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND)
+        );
+        let codex = harness::RunSettings::from_inherited(
+            harness::Harness::Codex,
+            harness::InheritedSettings::default(),
+        );
+        assert_eq!(codex.credential_policy(harness::Harness::Codex), None);
     }
 
     fn resume_error(record: Option<sessions::SessionRecord>) -> String {

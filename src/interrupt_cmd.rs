@@ -333,8 +333,15 @@ mod handoff_tests {
             .expect("reserve")
             .expect("storage");
         let sid = crate::harness::SessionId::parse("pending-session").expect("session");
-        let mut guard =
-            crate::inflight::mark_for(&sid, crate::harness::Harness::Grok, "/p", &data, &id, None);
+        let mut guard = crate::inflight::mark_for(
+            &sid,
+            crate::harness::Harness::Grok,
+            "/p",
+            &data,
+            &id,
+            None,
+            None,
+        );
         reserved.register(&guard);
         guard.handoff();
         drop(guard);

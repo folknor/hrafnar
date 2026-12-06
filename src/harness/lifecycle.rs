@@ -142,6 +142,9 @@ struct LeaseInner {
     data: crate::data::DataDir,
     run_id: crate::sessions::handoff::RunId,
     predecessor: Option<crate::sessions::handoff::RunId>,
+    /// The session's credential source, written on every marker
+    /// (`inflight::Marker::credential`).
+    credential: Option<&'static str>,
     state: Mutex<LeaseState>,
     ready: tokio::sync::watch::Sender<bool>,
     // Raw protocol evidence is deliberately not SessionId: a malformed first
@@ -180,6 +183,7 @@ impl Lease {
         run_id: &crate::sessions::handoff::RunId,
         reserved: Option<std::sync::Arc<crate::inflight::Reservation>>,
         predecessor: Option<&crate::sessions::handoff::RunId>,
+        credential: Option<&'static str>,
     ) -> Lease {
         let (reservation, admission_error) = if let Some(reserved) = reserved {
             (Some(reserved), None)
@@ -195,6 +199,7 @@ impl Lease {
             data: data.clone(),
             run_id: run_id.clone(),
             predecessor: predecessor.cloned(),
+            credential,
             state: Mutex::new(LeaseState {
                 guards: Vec::new(),
                 reservation,
@@ -218,7 +223,40 @@ impl Lease {
         reserved: Option<std::sync::Arc<crate::inflight::Reservation>>,
         predecessor: Option<&crate::sessions::handoff::RunId>,
     ) -> LeaseOwner {
-        let lease = Self::open(harness, project, data, run_id, reserved, predecessor);
+        Self::known_as(
+            session_id,
+            harness,
+            project,
+            data,
+            run_id,
+            reserved,
+            predecessor,
+            None,
+        )
+    }
+
+    /// `known`, for a run whose markers declare the session's credential
+    /// source (a claude run).
+    #[allow(clippy::too_many_arguments)]
+    pub fn known_as(
+        session_id: &crate::harness::SessionId,
+        harness: Harness,
+        project: &Path,
+        data: &crate::data::DataDir,
+        run_id: &crate::sessions::handoff::RunId,
+        reserved: Option<std::sync::Arc<crate::inflight::Reservation>>,
+        predecessor: Option<&crate::sessions::handoff::RunId>,
+        credential: Option<&'static str>,
+    ) -> LeaseOwner {
+        let lease = Self::open(
+            harness,
+            project,
+            data,
+            run_id,
+            reserved,
+            predecessor,
+            credential,
+        );
         if let Ok(mut state) = lease.0.state.lock() {
             lease
                 .0
@@ -250,6 +288,7 @@ impl Lease {
             run_id,
             reserved,
             predecessor,
+            None,
         ))
     }
 
@@ -266,6 +305,7 @@ impl Lease {
             &self.0.data,
             &self.0.run_id,
             self.0.predecessor.as_ref(),
+            self.0.credential,
         );
         if let Some(keeper) = keeper {
             guard.record_keeper(keeper);

@@ -59,6 +59,29 @@ pub fn is_available(harness: Harness) -> bool {
     which::which(harness.binary()).is_ok()
 }
 
+/// The vetoes `invoke` would raise against continuing a session of `harness`
+/// in `project` from this process's environment, for `hrafnar message` to
+/// check before it ends a turn in flight: a refusal found only after the
+/// interrupt would cost the turn and deliver nothing. The binary is looked up
+/// as the keeper will look it up, from the project directory.
+pub fn refuse_continuation(harness: Harness, project: &std::path::Path) -> Result<()> {
+    let program = HarnessCommands::default().get(harness).program.clone();
+    if let Err(why) = crate::process::resolve_program(
+        std::ffi::OsStr::new(&program),
+        project,
+        std::env::var_os("PATH").as_deref(),
+    ) {
+        anyhow::bail!(
+            "'{harness}' cannot be launched from {}: {why}",
+            project.display()
+        );
+    }
+    match harness {
+        Harness::Claude => claude_compat::refuse_config_dir_in(None),
+        Harness::Codex | Harness::Grok | Harness::Maki => Ok(()),
+    }
+}
+
 /// The continuation to send when a fresh run of `r`'s harness ended in a way
 /// that harness recovers from by resuming once, or `None`.
 ///
@@ -263,10 +286,12 @@ pub async fn invoke(
     let project_root = launch.root.as_path();
     let profile_roots = &launch.settings.writable_roots;
     let selection_check = selection.validate(harness);
+    // The session's policy, not this attempt's evidence: rows leave the
+    // default (the session's own login) absent, as they always have.
     let credential = launch
         .settings
-        .uses_claude_token()
-        .then_some(claude_token::CREDENTIAL_TOKEN_COMMAND);
+        .credential_policy(harness)
+        .filter(|p| *p == claude_token::CREDENTIAL_TOKEN_COMMAND);
     if permissions.harness() != harness || selection_check.is_err() || reservation_error.is_some() {
         if reservation_error.is_none()
             && let Some(owner) = &runtime.launch

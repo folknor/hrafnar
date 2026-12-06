@@ -1441,6 +1441,33 @@ async fn run_compat_stub(
     runtime: &HarnessRuntime,
     resume: Option<&str>,
 ) -> Result<FixtureRun> {
+    run_compat_stub_as(harness, scratch, body, runtime, resume, false).await
+}
+
+/// `run_compat_stub`, in a token-command session when `token_command`.
+async fn run_compat_stub_as(
+    harness: Harness,
+    scratch: &Scratch,
+    body: &str,
+    runtime: &HarnessRuntime,
+    resume: Option<&str>,
+    token_command: bool,
+) -> Result<FixtureRun> {
+    let settings = fixture_settings(
+        harness,
+        hrafnar::config::Profile {
+            env: Some(BTreeMap::from([(
+                "STUB_DIR".to_string(),
+                scratch.root.to_string_lossy().into_owned(),
+            )])),
+            ..Default::default()
+        },
+    );
+    let settings = if token_command {
+        settings.in_token_command_session()
+    } else {
+        settings
+    };
     let script = scratch.write_stub(&format!("{CLAUDE_STUB_PREAMBLE}\n{body}"));
     let mut runtime = runtime.clone();
     runtime.commands.set(
@@ -1449,11 +1476,6 @@ async fn run_compat_stub(
             program: "/bin/sh".into(),
             leading_args: vec![script],
         },
-    );
-    let mut env = BTreeMap::new();
-    env.insert(
-        "STUB_DIR".to_string(),
-        scratch.root.to_string_lossy().into_owned(),
     );
     fixture_run(
         invoke(
@@ -1467,13 +1489,7 @@ async fn run_compat_stub(
                         None => hrafnar::harness::SessionStart::Fresh { id: None },
                     }
                 },
-                settings: fixture_settings(
-                    harness,
-                    hrafnar::config::Profile {
-                        env: Some(env.clone()),
-                        ..Default::default()
-                    },
-                ),
+                settings,
                 prompt: ("review this").to_owned(),
                 root: scratch.project(),
             },
@@ -1656,6 +1672,45 @@ async fn review_interrupt_ends_a_claude_compatible_turn_and_keeps_its_session() 
             "{harness}: the run consumed the request"
         );
     }
+}
+
+#[tokio::test]
+async fn an_interrupted_token_command_turn_declares_and_keeps_its_credential_source() {
+    // `hrafnar message` must know a first turn in flight is a token-command
+    // session before it interrupts it (its marker says so), and the turn's
+    // record must still say so after the interrupt left it without an answer.
+    let scratch = Scratch::new();
+    let runtime = fast_runtime(&scratch);
+    let data_root = scratch.data_root();
+    let body = format!("{CLAUDE_STUB_INIT}\n{}", stub_await_sigint(Harness::Claude));
+    let owner = async {
+        let run = run_compat_stub_as(Harness::Claude, &scratch, &body, &runtime, None, true)
+            .await
+            .expect("run completes");
+        publish_stub_handoff(&runtime, &run);
+        run
+    };
+    let interrupter = async {
+        let sid = compat_signalable(Harness::Claude, &scratch).await;
+        let marker = hrafnar::inflight::read_live(Some(&data_root))
+            .into_iter()
+            .find(|m| m.session_id == sid)
+            .expect("marker");
+        assert_eq!(
+            marker.credential.as_deref(),
+            Some(hrafnar::harness::claude_token::CREDENTIAL_TOKEN_COMMAND),
+            "the marker declares the source before any row exists"
+        );
+        hrafnar::interrupt_cmd::interrupt(&sid, Some(&data_root)).await
+    };
+    let (run, outcome) = tokio::join!(owner, interrupter);
+    assert!(outcome.expect("interrupt").interrupted);
+    assert!(run.outcome.interrupted());
+    assert_eq!(
+        run.owner.credential,
+        Some(hrafnar::harness::claude_token::CREDENTIAL_TOKEN_COMMAND),
+        "an interrupted turn with no answer keeps the session's source"
+    );
 }
 
 #[tokio::test]

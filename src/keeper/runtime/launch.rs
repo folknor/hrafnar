@@ -24,29 +24,12 @@ impl Keeper {
         let launch = &self.spec.launch;
         let program = std::ffi::OsStr::from_bytes(&launch.program);
         let cwd = PathBuf::from(std::ffi::OsStr::from_bytes(&launch.cwd));
-        let path = if launch.program.contains(&b'/') {
-            if PathBuf::from(program).is_absolute() {
-                PathBuf::from(program)
-            } else {
-                cwd.join(program)
-            }
-        } else {
-            let path = launch
-                .env
-                .iter()
-                .find(|(k, _)| k == b"PATH")
-                .map_or(std::ffi::OsStr::new("/bin:/usr/bin"), |(_, v)| {
-                    std::ffi::OsStr::from_bytes(v)
-                });
-            // which expands a leading ~ using the keeper's home. Exec PATH
-            // has no tilde expansion: make even empty and ~ components absolute
-            // under the child cwd before asking its executable checker.
-            let paths =
-                std::env::join_paths(std::env::split_paths(path).map(|part| cwd.join(part)))
-                    .map_err(|e| e.to_string())?;
-            which::which_in(program, Some(paths), &cwd)
-                .map_err(|e| format!("{}: {e}", program.to_string_lossy()))?
-        };
+        let path_env = launch
+            .env
+            .iter()
+            .find(|(k, _)| k == b"PATH")
+            .map(|(_, v)| std::ffi::OsStr::from_bytes(v));
+        let path = crate::process::resolve_program(program, &cwd, path_env)?;
         let to_c = |s: &[u8]| std::ffi::CString::new(s).map_err(|e| e.to_string());
         let path_c = to_c(path.as_os_str().as_bytes())?;
         let cwd_c = to_c(&launch.cwd)?;

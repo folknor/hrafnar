@@ -26,7 +26,9 @@ What happens depends on the state of the session:
 
 A session ID you message must be 1 to 128 ASCII letters, digits, `-` or `_`.
 Recorded sessions with other IDs stay readable in `hrafnar sessions` but can't
-be messaged.
+be messaged. The `launch: ID` line a run prints first is not a session ID: a
+message to it is refused, naming the session that launch recorded, or
+pointing at `hrafnar sessions --launch ID` when it can't tell which.
 
 `hrafnar message --dry-run` checks the session and project, prints the message
 and sends nothing.
@@ -102,6 +104,10 @@ interrupts anything, `hrafnar` checks that:
 - the project directory still exists
 - its `.hrafnar.toml` parses
 - its audit id is the one the session was recorded under
+- the session's harness is on `PATH` and its launch isn't vetoed, such as
+  claude with `CLAUDE_CONFIG_DIR` set
+- for a claude session created with a `claude_token_command` token, the
+  command gives a token (`hrafnar man config`)
 
 If any check fails, nothing is interrupted and nothing is sent.
 

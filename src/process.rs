@@ -63,6 +63,33 @@ fn last_error() -> std::io::Error {
     std::io::Error::last_os_error()
 }
 
+/// The executable a keeper would exec for `program` in `cwd` under `path_env`
+/// (the child's PATH; `/bin:/usr/bin` when it has none). One lookup for the
+/// keeper and for `hrafnar message`'s check before it interrupts a turn, so
+/// the check cannot pass a launch the keeper then refuses.
+pub fn resolve_program(
+    program: &std::ffi::OsStr,
+    cwd: &std::path::Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<std::path::PathBuf, String> {
+    let as_path = std::path::Path::new(program);
+    if program.as_encoded_bytes().contains(&b'/') {
+        return Ok(if as_path.is_absolute() {
+            as_path.to_path_buf()
+        } else {
+            cwd.join(as_path)
+        });
+    }
+    let path = path_env.unwrap_or(std::ffi::OsStr::new("/bin:/usr/bin"));
+    // which expands a leading ~ using the caller's home. Exec PATH has no
+    // tilde expansion: make even empty and ~ components absolute under the
+    // child cwd before asking its executable checker.
+    let paths = std::env::join_paths(std::env::split_paths(path).map(|part| cwd.join(part)))
+        .map_err(|e| e.to_string())?;
+    which::which_in(program, Some(paths), cwd)
+        .map_err(|e| format!("{}: {e}", program.to_string_lossy()))
+}
+
 pub fn pidfd_open(pid: u32) -> std::io::Result<OwnedFd> {
     let pid = libc::pid_t::try_from(pid).map_err(std::io::Error::other)?;
     // SAFETY: plain syscall; the returned descriptor is ours to own.

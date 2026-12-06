@@ -124,15 +124,13 @@ impl RecordCtx {
             run_id: result.run_id.as_ref().map(|id| id.as_str().to_owned()),
             parent_run: self.parent_run.as_ref().map(|id| id.as_str().to_owned()),
             launch: self.launch.as_ref().map(|l| l.id().as_str().to_owned()),
-            // Only a token that was accepted: on a `run` row this becomes the
-            // session's credential policy, and a rejected token must not make
-            // later messages require it.
-            credential: result
-                .credential
-                // An answer is the evidence: an interrupted or dead attempt
-                // with no auth error never showed the token worked.
-                .filter(|_| outcome_of(result).is_some_and(|o| o.auth.is_none() && o.has_answer()))
-                .map(str::to_owned),
+            // The session's credential source, recorded whatever became of
+            // this attempt. Filtering on the outcome lost it whenever the
+            // evidence was cut short - a first turn ended by `hrafnar message`
+            // has no answer - and the message then resumed without the token.
+            // An attempt refused before it did any work leaves no session
+            // row (`record_as`), so a refused token sets no policy there.
+            credential: result.credential.map(str::to_owned),
         }
     }
 
@@ -821,6 +819,37 @@ mod tests {
         );
         assert_eq!(handoff.final_session.as_deref(), Some("session"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn an_interrupted_turn_keeps_its_sessions_credential_source() {
+        // A first turn ended by `hrafnar message` has no answer. Its row is the
+        // session's `run` row, and the message that follows reads the
+        // session's credential source from it.
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        let ctx = RecordCtx {
+            project_root: root.join("project"),
+            data: crate::data::DataDir::at(root.clone()),
+            scope: crate::data::LogScope::new(
+                crate::data::AuditId::from_record("audit").expect("id"),
+                false,
+            ),
+            archetype: "bare".into(),
+            env_keys: Vec::new(),
+            profile_origin: None,
+            operator_prompt: "operator".into(),
+            parent_run: None,
+            launch: None,
+        };
+        let mut result = codex_run("session", false, true);
+        result.credential = Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND);
+        let row = ctx.row(&result, sessions::SessionKind::Run, "p");
+        assert_eq!(
+            row.credential.as_deref(),
+            Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND)
+        );
     }
 
     #[test]

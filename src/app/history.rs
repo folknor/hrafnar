@@ -549,7 +549,7 @@ fn first_line_truncated(s: &str, max_chars: usize) -> String {
         return line.to_string();
     }
     let mut out: String = line.chars().take(max_chars).collect();
-    out.push('…');
+    out.push_str("...");
     out
 }
 

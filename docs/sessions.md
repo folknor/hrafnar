@@ -186,8 +186,8 @@ The fields of a row are:
   `denied` describes the first few
 - **`served_model`**, **`cost_usd`**, **`grok_trust`**, **`leftovers`**:
   what the harness reported serving, and what the run left running
-- **`credential`**: `token_command` when claude authenticated with the
-  global `claude_token_command`
+- **`credential`**: `token_command` on every row of a claude session created
+  with a token from the global `claude_token_command`
 - **`hrafnar_version`**: the `hrafnar` version that wrote the row
 
 Some rows on disk lack the optional fields; a missing field means it wasn't

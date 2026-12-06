@@ -82,6 +82,12 @@ pub struct Marker {
     /// The launch the run belongs to, whose claim gates the session after it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub launch: Option<String>,
+    /// Claude only: the session's credential source
+    /// (`harness::claude_token::CREDENTIAL_*`), so `hrafnar message` can
+    /// prepare the credential before it interrupts a first turn that has no
+    /// row yet. Absent on markers written before it existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
 }
 // Old active markers remain visible. Their duplicate child_pid is readiness
 // evidence only when it names the keeper, never a second signal identity.
@@ -108,6 +114,8 @@ struct MarkerWire {
     predecessor: Option<crate::sessions::handoff::RunId>,
     #[serde(default)]
     launch: Option<String>,
+    #[serde(default)]
+    credential: Option<String>,
     #[serde(default)]
     pid: Option<u32>,
     #[serde(default)]
@@ -158,6 +166,7 @@ impl TryFrom<MarkerWire> for Marker {
             phase: w.phase,
             predecessor: w.predecessor,
             launch: w.launch,
+            credential: w.credential,
         })
     }
 }
@@ -424,6 +433,7 @@ pub(crate) fn mark_in(
         data,
         &crate::sessions::handoff::RunId::default(),
         None,
+        None,
     )
 }
 
@@ -434,8 +444,17 @@ pub(crate) fn mark_for(
     data: &crate::data::DataDir,
     run_id: &crate::sessions::handoff::RunId,
     predecessor: Option<&crate::sessions::handoff::RunId>,
+    credential: Option<&str>,
 ) -> Guard {
-    mark_checked(session_id, harness, project, data, run_id, predecessor)
+    mark_checked(
+        session_id,
+        harness,
+        project,
+        data,
+        run_id,
+        predecessor,
+        credential,
+    )
 }
 
 fn mark_checked(
@@ -445,6 +464,7 @@ fn mark_checked(
     data: &crate::data::DataDir,
     run_id: &crate::sessions::handoff::RunId,
     predecessor: Option<&crate::sessions::handoff::RunId>,
+    credential: Option<&str>,
 ) -> Guard {
     let session_id = session_id.as_str();
     let Some(dir) = data.inflight() else {
@@ -470,6 +490,7 @@ fn mark_checked(
         run_id: run_id.as_str().to_owned(),
         protocol: crate::sessions::handoff::PROTOCOL,
         launch: crate::launches::current().map(|id| id.as_str().to_owned()),
+        credential: credential.map(str::to_owned),
     };
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
@@ -767,6 +788,7 @@ mod tests {
             &data,
             &id,
             None,
+            None,
         );
         let collision = mark_for(
             &checked,
@@ -774,6 +796,7 @@ mod tests {
             "/p",
             &data,
             &id,
+            None,
             None,
         );
         assert!(collision.collision());
@@ -871,6 +894,7 @@ mod tests {
                 run_id: sid.to_string(),
                 keeper: keeper.and_then(|p| crate::process::ProcessIdentity::recorded(p, start)),
                 launch: None,
+                credential: None,
             };
             let path = dir(Some(&root)).expect("dir").join(format!("{sid}.json"));
             std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
@@ -952,6 +976,7 @@ mod exact_run_tests {
             &data,
             &crate::sessions::handoff::RunId::default(),
             None,
+            None,
         );
         let second = mark_for(
             &sid,
@@ -959,6 +984,7 @@ mod exact_run_tests {
             "/p",
             &data,
             &crate::sessions::handoff::RunId::default(),
+            None,
             None,
         );
         let marker = &first.0.as_ref().expect("first marker").1;

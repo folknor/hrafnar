@@ -24,6 +24,11 @@ pub struct RunSettings {
     /// Claude only: a token from `claude_token_command`, passed to the child
     /// as `CLAUDE_CODE_OAUTH_TOKEN`. Its presence is recorded; never its value.
     pub(super) claude_token: Option<super::claude_token::ClaudeToken>,
+    /// Claude only: the session's credential source is `claude_token_command`
+    /// (`claude_token::CREDENTIAL_TOKEN_COMMAND`). Set with the token on the
+    /// launch that creates such a session, and on every continuation of one
+    /// even when the token came from the environment instead.
+    pub(super) token_command_session: bool,
 }
 
 impl RunSettings {
@@ -48,6 +53,7 @@ impl RunSettings {
                 table: d.table.clone(),
             }),
             claude_token: None,
+            token_command_session: false,
         }
     }
 
@@ -72,6 +78,7 @@ impl RunSettings {
             config: Vec::new(),
             origin: None,
             claude_token: None,
+            token_command_session: false,
         }
     }
 
@@ -79,9 +86,18 @@ impl RunSettings {
         self.origin.as_ref()
     }
 
-    /// Launch claude with this token in place of its own login.
+    /// Launch claude with this token from `claude_token_command` in place of
+    /// its own login. The session it runs is a token-command session.
     pub fn with_claude_token(mut self, token: super::claude_token::ClaudeToken) -> Self {
         self.claude_token = Some(token);
+        self.token_command_session = true;
+        self
+    }
+
+    /// Continue a token-command session on whatever token the environment
+    /// already supplies, keeping the session's recorded source.
+    pub fn in_token_command_session(mut self) -> Self {
+        self.token_command_session = true;
         self
     }
 
@@ -90,8 +106,14 @@ impl RunSettings {
         super::claude_token::env_has_token(self.env.as_ref())
     }
 
-    pub fn uses_claude_token(&self) -> bool {
-        self.claude_token.is_some()
+    /// The credential source this launch records for its session, on its
+    /// marker and rows: `None` for anything but claude.
+    pub fn credential_policy(&self, harness: Harness) -> Option<&'static str> {
+        (harness == Harness::Claude).then_some(if self.token_command_session {
+            super::claude_token::CREDENTIAL_TOKEN_COMMAND
+        } else {
+            super::claude_token::CREDENTIAL_LOGIN
+        })
     }
     pub fn env_keys(&self) -> Vec<String> {
         self.env

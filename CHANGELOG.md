@@ -50,6 +50,15 @@ output. Each entry says what to do if you relied on the old behaviour.
 - **A claude launch with `CLAUDE_CONFIG_DIR` set is refused**, whether the
   profile's `env` or `hrafnar`'s own environment sets it: a later
   `hrafnar message` could not find the session. Unset it.
+- **A message to a session created with a `claude_token_command` token
+  keeps it**, including a message that interrupts that session's first
+  turn, which previously resumed without the token and failed to
+  authenticate. The token, the harness on `PATH` and its launch vetoes are
+  checked before a turn in flight is interrupted; a failure interrupts and
+  sends nothing. Rows of such a session record `credential: token_command`
+  on every turn.
+- **`hrafnar message` given a launch id** says it is one, and names the
+  session that launch recorded, rather than reporting no record.
 
 ### Renamed
 
