@@ -61,6 +61,36 @@ fn a_caller_id_is_single_use() {
 }
 
 #[test]
+fn labels_are_key_value_with_a_checked_key_each_given_once() {
+    let ok = parse_labels(&["item=BUG-717".into(), "role=implementer".into()]).expect("ok");
+    assert_eq!(ok["item"], "BUG-717");
+    assert_eq!(
+        parse_labels(&["a=b=c".into()]).expect("value keeps its =")["a"],
+        "b=c"
+    );
+    for bad in ["item", "=x", "Item=x", "item=", "it em=x"] {
+        assert!(parse_labels(&[bad.into()]).is_err(), "{bad}");
+    }
+    assert!(parse_labels(&["a=1".into(), "a=2".into()]).is_err());
+}
+
+#[test]
+fn a_launchs_tags_are_on_its_receipt() {
+    let (root, data) = scratch();
+    let tags = Tags {
+        labels: parse_labels(&["item=x".into()]).expect("labels"),
+        claude_code_session: Some("orch".into()),
+    };
+    let launch = Launch::admit_tagged(&data, None, Verb::Run, None, tags.clone()).expect("admit");
+    assert_eq!(launch.tags(), &tags);
+    let receipt = read_receipt(&data, launch.id())
+        .expect("read")
+        .expect("receipt");
+    assert_eq!(receipt.tags, tags);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_launch_refused_before_its_project_reads_ended_not_open() {
     let (root, data) = scratch();
     let launch = Launch::admit(&data, None, Verb::Message, None).expect("admit");
@@ -440,6 +470,7 @@ fn a_child_launch_settles_its_parent_only_when_certified_or_empty() {
                 .expect("owner"),
             started_epoch: 0,
             parent_run: Some(parent.as_str().to_owned()),
+            tags: Tags::default(),
         };
         publish_new(
             &ids_dir(data).expect("dir").join(id.as_str()),

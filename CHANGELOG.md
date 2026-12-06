@@ -58,6 +58,14 @@ output. Each entry says what to do if you relied on the old behaviour.
   `env.CLAUDE_CODE_PROMPT_CACHE_TTL` to one of those values gets the same,
   so its messages no longer revert; setting both is refused.
 
+- **Labels and the launching Claude Code session.** `--label KEY=VALUE`
+  tags a run or a message, and every row records the Claude Code session
+  that started its `hrafnar` tree. `hrafnar sessions --label` and
+  `--claude-session` select by them, and `--usage --by label:KEY` groups
+  spend by a label, an untagged helper counting under the worker that
+  started it and a message under the session it continues
+  (`hrafnar man usage`).
+
 ### Changed
 
 - **A refused cold session is described as past the continuation limit**,

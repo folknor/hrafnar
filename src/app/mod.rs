@@ -139,14 +139,21 @@ fn admit(cli: &Cli) -> Result<Option<SealOnDrop>> {
                 "--launch-id names a run or a message that is sent; this command launches nothing"
             );
         }
+        // On `hrafnar sessions` a label selects; anywhere else it would tag
+        // nothing.
+        if !cli.labels.is_empty() && !matches!(cli.command, Some(cli::Command::Sessions { .. })) {
+            bail!("--label tags a run or a message that is sent; this command launches nothing");
+        }
         return Ok(None);
     };
+    let tags = crate::launches::Tags::observe(&cli.labels)?;
     let minted = requested.is_none();
-    let launch = crate::launches::Launch::admit(
+    let launch = crate::launches::Launch::admit_tagged(
         crate::data::DataDir::process(),
         requested,
         verb,
         crate::broker::relay_context().parent_run.as_ref(),
+        tags,
     )?;
     // Guarded from the receipt on, so even this line panicking on a closed
     // stderr leaves the launch sealed.
@@ -284,10 +291,30 @@ async fn dispatch(
             limit,
             usage,
             since,
+            by,
+            claude_session,
         }) => {
+            let selection = usage::Selection {
+                labels: crate::launches::parse_labels(&cli.labels)?,
+                claude_session: claude_session.clone(),
+            };
             if *usage {
-                usage::run_usage(*all, since.as_deref(), *json, selector)?;
+                let group_by = usage::GroupBy::parse(by.as_deref())?;
+                usage::run_usage(
+                    *all,
+                    since.as_deref(),
+                    *json,
+                    selector,
+                    &selection,
+                    &group_by,
+                )?;
                 return Ok(CommandExit::Success);
+            }
+            if !selection.is_empty() && (id.is_some() || run.is_some() || shown.is_some()) {
+                bail!(
+                    "--label and --claude-session select from the session list or --usage, \
+                     not one session, run or launch"
+                );
             }
             if *json && *all {
                 bail!("--json shows one session, run or launch, or the --usage report");
@@ -300,7 +327,7 @@ async fn dispatch(
                     "--json shows one session, run or launch: give an ID, --run <RUN_ID> \
                      or --launch <LAUNCH_ID>"
                 ),
-                (None, None, None) => run_sessions(*all, *limit, selector)?,
+                (None, None, None) => run_sessions(*all, *limit, selector, &selection)?,
             }
             return Ok(CommandExit::Success);
         }

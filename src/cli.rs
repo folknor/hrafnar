@@ -253,6 +253,13 @@ pub struct Cli {
     #[arg(long, global = true, value_name = "ID")]
     pub launch_id: Option<String>,
 
+    /// Tag this launch (a run or a message): KEY=VALUE, repeatable, e.g.
+    /// --label item=BUG-717 --label role=implementer. Recorded on its rows;
+    /// `hrafnar sessions --label` and `--usage --by label:KEY` select and
+    /// group by it (`hrafnar man usage`)
+    #[arg(long = "label", global = true, value_name = "KEY=VALUE")]
+    pub labels: Vec<String>,
+
     #[command(flatten)]
     pub run: RunArgs,
 }
@@ -451,6 +458,17 @@ pub enum Command {
         #[arg(long, value_name = "DURATION", requires = "usage")]
         since: Option<String>,
 
+        /// With --usage, group by `profile` (the default) or by a label's
+        /// value, `label:KEY`
+        #[arg(long, value_name = "GROUP", requires = "usage")]
+        by: Option<String>,
+
+        /// List, or with --usage count, only invocations launched from inside
+        /// this Claude Code session (CLAUDE_CODE_SESSION_ID), nested runs
+        /// included. --label KEY=VALUE selects by label the same way
+        #[arg(long, value_name = "ID", conflicts_with_all = ["id", "run", "launch"])]
+        claude_session: Option<String>,
+
         /// List sessions across all projects, not just the current one
         #[arg(long, conflicts_with = "id")]
         all: bool,
@@ -543,6 +561,8 @@ fn project_refusals() -> String {
             limit: 20,
             usage: false,
             since: None,
+            by: None,
+            claude_session: None,
         },
         Command::Sessions {
             id: None,
@@ -553,6 +573,8 @@ fn project_refusals() -> String {
             limit: 20,
             usage: false,
             since: None,
+            by: None,
+            claude_session: None,
         },
     ]
     .iter()

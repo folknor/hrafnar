@@ -176,6 +176,17 @@ The message age gate stays at 55 minutes whatever the TTL: a row's time is
 when the run ended, not when it last touched the cache, so a TTL-sized gate
 would still admit cold resumes while refusing routine follow-ups.
 
+### The launching Claude Code session
+
+Claude Code puts `CLAUDE_CODE_SESSION_ID` in the environment of the commands
+its Bash tool runs (`scripts/claude_code_env_names.sh` lists the `CLAUDE*`
+names it sets, never values). `launches::Tags` reads it once at admission.
+A nested `hrafnar` is relayed to the outer one and re-run there with the
+outer process's environment (`app::brokered`), so every launch in a tree
+records the session that started the outermost `hrafnar`, never the claude
+worker that relayed it, which is the launch's `parent_run`. A tree started
+from a terminal records none, even below a claude worker.
+
 The token is redacted by name in incident bundles like any `*TOKEN*`
 variable. The keeper redacts it from every process record it emits, using
 the child's own secret-named environment values, so its orphan log is

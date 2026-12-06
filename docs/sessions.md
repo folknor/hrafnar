@@ -125,7 +125,8 @@ that the turn produced no conclusion, and the recorded response follows it.
 `--json` prints the session as one JSON object instead, `--run RUN_ID`
 shows one invocation, and `--launch LAUNCH_ID` one launch. All three, and how
 nested runs are linked, are in `hrafnar man tree`. What claude sessions
-spent, and `hrafnar sessions --usage`, are in `hrafnar man usage`.
+spent, `hrafnar sessions --usage`, and selecting sessions by `--label` or
+`--claude-session`, are in `hrafnar man usage`.
 
 ## Listing incidents
 
@@ -192,6 +193,9 @@ The fields of a row are:
   spend
 - **`prompt_cache_ttl`**: claude only, the prompt cache TTL `hrafnar` set,
   absent when none was
+- **`labels`**: the launch's `--label`s, as given
+- **`claude_code_session`**: the Claude Code session that started this
+  `hrafnar` tree (`hrafnar man usage`)
 - **`usage_ledger`**: claude only. What the invocation spent, per model:
   `input` (uncached only), `cache_read`, `cache_write`, `cache_write_5m`,
   `cache_write_1h`, `output` and `cost_usd`. `complete` is false when the

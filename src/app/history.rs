@@ -414,7 +414,12 @@ struct SpendView<'a> {
 /// `hrafnar sessions` - aggregate sidecar records by session_id and print
 /// recent sessions with their age, harness, archetype, touch count, and the
 /// prompt that opened them. Filtered to the current project unless `--all`.
-pub(super) fn run_sessions(all: bool, limit: usize, selector: Option<&str>) -> Result<()> {
+pub(super) fn run_sessions(
+    all: bool,
+    limit: usize,
+    selector: Option<&str>,
+    selection: &super::usage::Selection,
+) -> Result<()> {
     let project_filter: Option<std::path::PathBuf> = if all {
         None
     } else {
@@ -440,7 +445,17 @@ pub(super) fn run_sessions(all: bool, limit: usize, selector: Option<&str>) -> R
     // watchdog, that ambiguity is what made a wedged 10-hour run look like
     // nothing was happening at all.
     let snapshot = sessions::query::Snapshot::read();
-    let observation = sessions::query::Observation::capture(None);
+    // A selection matches recorded invocations, which a turn in flight or a
+    // queued message does not have yet: with one, those are left out.
+    let selecting = !selection.is_empty();
+    let observation = if selecting {
+        sessions::query::Observation {
+            live: Vec::new(),
+            queued: Vec::new(),
+        }
+    } else {
+        sessions::query::Observation::capture(None)
+    };
     let ids: std::collections::BTreeSet<_> = observation
         .live
         .iter()
@@ -515,12 +530,31 @@ pub(super) fn run_sessions(all: bool, limit: usize, selector: Option<&str>) -> R
     }
 
     let mut snapshot = snapshot;
+    // Labels resolve over every row (one can come from another project), but
+    // the project and the selection must hold on the same invocation, as in
+    // `--usage`.
+    if selecting {
+        let selected: std::collections::BTreeSet<String> = {
+            let index = sessions::labels::Index::new(&snapshot.rows);
+            snapshot
+                .rows
+                .iter()
+                .filter(|row| in_filter(&row.project) && selection.matches(row, &index))
+                .map(|row| row.session_id.clone())
+                .collect()
+        };
+        snapshot
+            .rows
+            .retain(|row| selected.contains(&row.session_id));
+    }
     if let Some(root) = &project_filter {
         snapshot.retain_project(root);
     }
 
     if snapshot.rows.is_empty() {
-        if live.is_empty() {
+        if selecting {
+            eprintln!("no recorded session has an invocation matching the selection");
+        } else if live.is_empty() {
             if project_filter.is_some() {
                 eprintln!("no sessions recorded for this project (try --all)");
             } else {

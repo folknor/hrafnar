@@ -56,9 +56,89 @@ struct Report {
     /// `--since`, in seconds, when given.
     since_secs: Option<u64>,
     all_projects: bool,
+    /// The `--label` and `--claude-session` an invocation had to match.
+    #[serde(skip_serializing_if = "Selection::is_empty")]
+    selected: Selection,
+    /// Grouped by the profile a session was started under (the default).
+    /// Always present, empty under `--by label:KEY`.
     profiles: BTreeMap<String, ProfileUsage>,
+    /// Grouped by a label's value (`--by label:KEY`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by_label: Option<LabelGroups>,
     /// Rows with no completion time, left out because `--since` was given.
     undated_excluded: u64,
+}
+
+#[derive(serde::Serialize)]
+struct LabelGroups {
+    key: String,
+    /// One group per value; `value` is absent for invocations with no such
+    /// label, so no label value can be mistaken for that group.
+    groups: Vec<LabelGroup>,
+}
+
+#[derive(serde::Serialize)]
+struct LabelGroup {
+    value: Option<String>,
+    #[serde(flatten)]
+    usage: ProfileUsage,
+}
+
+/// Which invocations count: every predicate holds on the same invocation.
+#[derive(Default, Clone, serde::Serialize)]
+pub(super) struct Selection {
+    /// Each must be among the invocation's labels as a query counts them
+    /// (`sessions::labels`).
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub labels: BTreeMap<String, String>,
+    /// The Claude Code session at the entry to its hrafnar tree.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub claude_session: Option<String>,
+}
+
+impl Selection {
+    pub(super) fn is_empty(&self) -> bool {
+        self.labels.is_empty() && self.claude_session.is_none()
+    }
+
+    pub(super) fn matches(
+        &self,
+        row: &sessions::SessionRow,
+        index: &sessions::labels::Index<'_>,
+    ) -> bool {
+        if self
+            .claude_session
+            .as_ref()
+            .is_some_and(|id| row.claude_code_session.as_ref() != Some(id))
+        {
+            return false;
+        }
+        if self.labels.is_empty() {
+            return true;
+        }
+        let effective = index.effective(row);
+        self.labels
+            .iter()
+            .all(|(key, value)| effective.get(key) == Some(value))
+    }
+}
+
+/// How the report groups invocations.
+pub(super) enum GroupBy {
+    Profile,
+    Label(String),
+}
+
+impl GroupBy {
+    pub(super) fn parse(text: Option<&str>) -> Result<Self> {
+        match text {
+            None | Some("profile") => Ok(Self::Profile),
+            Some(other) => match other.strip_prefix("label:") {
+                Some(key) if !key.is_empty() => Ok(Self::Label(key.to_owned())),
+                _ => bail!("--by {other}: give profile or label:KEY"),
+            },
+        }
+    }
 }
 
 /// `7d`, `12h`, `30m` or `45s`: a window back from now.
@@ -93,16 +173,28 @@ fn opener_label(session: &sessions::query::Session<'_>) -> String {
     }
 }
 
+/// Openers and label ancestry are resolved over every row before any filter,
+/// so an invocation inside the window or selection still finds them outside.
 fn build(
     snapshot: &sessions::query::Snapshot,
     in_scope: impl Fn(&str) -> bool,
     cutoff: Option<u64>,
+    selection: &Selection,
+    group_by: &GroupBy,
 ) -> Report {
-    let mut report = Report::default();
+    let index = sessions::labels::Index::new(&snapshot.rows);
+    let mut report = Report {
+        selected: selection.clone(),
+        ..Report::default()
+    };
+    let mut by_value: BTreeMap<Option<String>, ProfileUsage> = BTreeMap::new();
     for session in snapshot.sessions() {
-        let label = opener_label(&session);
+        let profile = opener_label(&session);
         for row in &session.rows {
             if row.harness != crate::harness::Harness::Claude.as_str() || !in_scope(&row.project) {
+                continue;
+            }
+            if !selection.matches(row, &index) {
                 continue;
             }
             if let Some(cutoff) = cutoff {
@@ -115,8 +207,25 @@ fn build(
                     Some(_) => {}
                 }
             }
-            add_row(report.profiles.entry(label.clone()).or_default(), row);
+            match group_by {
+                GroupBy::Profile => {
+                    add_row(report.profiles.entry(profile.clone()).or_default(), row);
+                }
+                GroupBy::Label(key) => {
+                    let value = index.effective(row).remove(key);
+                    add_row(by_value.entry(value).or_default(), row);
+                }
+            }
         }
+    }
+    if let GroupBy::Label(key) = group_by {
+        report.by_label = Some(LabelGroups {
+            key: key.clone(),
+            groups: by_value
+                .into_iter()
+                .map(|(value, usage)| LabelGroup { value, usage })
+                .collect(),
+        });
     }
     report
 }
@@ -150,6 +259,8 @@ pub(super) fn run_usage(
     since: Option<&str>,
     json: bool,
     selector: Option<&str>,
+    selection: &Selection,
+    group_by: &GroupBy,
 ) -> Result<()> {
     let window = since.map(parse_since).transpose()?;
     let root = if all {
@@ -170,6 +281,8 @@ pub(super) fn run_usage(
                 .is_none_or(|root| project::same_project(p, root))
         },
         cutoff,
+        selection,
+        group_by,
     );
     report.since_secs = window.map(|w| w.as_secs());
     report.all_projects = all;
@@ -197,10 +310,34 @@ fn render(report: &Report, root: Option<&std::path::Path>, since: Option<&str>) 
         out,
         "input counts cache reads and writes; cost is as claude reported it"
     );
-    if report.profiles.is_empty() {
+    for (key, value) in &report.selected.labels {
+        let _ = writeln!(out, "selected: label {key}={value}");
+    }
+    if let Some(id) = &report.selected.claude_session {
+        let _ = writeln!(out, "selected: Claude Code session {id}");
+    }
+    let groups: Vec<(String, &ProfileUsage)> = match &report.by_label {
+        None => report
+            .profiles
+            .iter()
+            .map(|(label, p)| (label.clone(), p))
+            .collect(),
+        Some(by) => by
+            .groups
+            .iter()
+            .map(|g| {
+                let head = match &g.value {
+                    Some(value) => format!("{}={value}", by.key),
+                    None => format!("(no {} label)", by.key),
+                };
+                (head, &g.usage)
+            })
+            .collect(),
+    };
+    if groups.is_empty() {
         let _ = writeln!(out, "(none)");
     }
-    for (label, p) in &report.profiles {
+    for (label, p) in groups {
         let _ = writeln!(out, "\n{label}");
         let mut counts = format!("  {} invocations, {} turns", p.invocations, p.turns);
         for (n, what) in [
@@ -365,7 +502,13 @@ mod tests {
                 row("t", sessions::SessionKind::Resume, None, None, None),
             ],
         };
-        let report = build(&snapshot, |_| true, Some(500));
+        let report = build(
+            &snapshot,
+            |_| true,
+            Some(500),
+            &Selection::default(),
+            &GroupBy::Profile,
+        );
         let p = &report.profiles["[profiles.p.claude] (global)"];
         assert_eq!(p.invocations, 1, "only the message is in the window");
         assert_eq!(p.partial, 1);
@@ -388,10 +531,93 @@ mod tests {
                 row("b", sessions::SessionKind::Resume, None, None, None),
             ],
         };
-        let report = build(&snapshot, |_| true, None);
+        let report = build(
+            &snapshot,
+            |_| true,
+            None,
+            &Selection::default(),
+            &GroupBy::Profile,
+        );
         assert_eq!(report.profiles["(ambiguous opener)"].invocations, 2);
         assert_eq!(report.profiles["(ambiguous opener)"].without_ledger, 2);
         assert_eq!(report.profiles["(no opener recorded)"].invocations, 1);
+    }
+
+    #[test]
+    fn grouping_by_a_label_counts_a_message_under_its_workers_value() {
+        let mut opener = row(
+            "s",
+            sessions::SessionKind::Run,
+            Some(1),
+            Some("[p]"),
+            Some(ledger("opus", 1.0, true)),
+        );
+        opener.run_id = Some("r1".into());
+        opener.labels = BTreeMap::from([("item".into(), "BUG-717".into())]);
+        opener.claude_code_session = Some("orch".into());
+        let mut message = row(
+            "s",
+            sessions::SessionKind::Resume,
+            Some(2),
+            None,
+            Some(ledger("opus", 0.5, true)),
+        );
+        message.run_id = Some("r2".into());
+        let mut other = row(
+            "t",
+            sessions::SessionKind::Run,
+            Some(3),
+            Some("[p]"),
+            Some(ledger("opus", 2.0, true)),
+        );
+        other.run_id = Some("r3".into());
+        let snapshot = sessions::query::Snapshot {
+            rows: vec![opener, message, other],
+        };
+        let report = build(
+            &snapshot,
+            |_| true,
+            None,
+            &Selection::default(),
+            &GroupBy::Label("item".into()),
+        );
+        let by = report.by_label.expect("label groups");
+        let tagged = by
+            .groups
+            .iter()
+            .find(|g| g.value.as_deref() == Some("BUG-717"))
+            .expect("BUG-717");
+        assert_eq!(
+            tagged.usage.invocations, 2,
+            "the message counts with its worker"
+        );
+        assert!((tagged.usage.models["opus"].usage.cost_usd - 1.5).abs() < 1e-12);
+        assert!(by.groups.iter().any(|g| g.value.is_none()));
+        let selected = build(
+            &snapshot,
+            |_| true,
+            None,
+            &Selection {
+                labels: BTreeMap::from([("item".into(), "BUG-717".into())]),
+                claude_session: None,
+            },
+            &GroupBy::Profile,
+        );
+        assert_eq!(selected.profiles["[p] (global)"].invocations, 2);
+        let by_session = build(
+            &snapshot,
+            |_| true,
+            None,
+            &Selection {
+                labels: BTreeMap::new(),
+                claude_session: Some("orch".into()),
+            },
+            &GroupBy::Profile,
+        );
+        assert_eq!(
+            by_session.profiles["[p] (global)"].invocations, 1,
+            "the entry session is recorded, never inferred"
+        );
     }
 
     #[test]

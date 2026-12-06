@@ -133,6 +133,15 @@ impl RecordCtx {
             credential: result.credential.map(str::to_owned),
             usage_ledger: result.served.ledger.clone(),
             prompt_cache_ttl: result.prompt_cache_ttl,
+            labels: self
+                .launch
+                .as_ref()
+                .map(|l| l.tags().labels.clone())
+                .unwrap_or_default(),
+            claude_code_session: self
+                .launch
+                .as_ref()
+                .and_then(|l| l.tags().claude_code_session.clone()),
         }
     }
 
@@ -302,6 +311,10 @@ impl RecordCtx {
         row.run_id = Some(run.as_str().to_owned());
         row.parent_run = self.parent_run.as_ref().map(|id| id.as_str().to_owned());
         row.launch = self.launch.as_ref().map(|l| l.id().as_str().to_owned());
+        if let Some(launch) = &self.launch {
+            row.labels = launch.tags().labels.clone();
+            row.claude_code_session = launch.tags().claude_code_session.clone();
+        }
         audit::log_result(&self.data, &self.scope, &row)
     }
 

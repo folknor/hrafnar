@@ -8,6 +8,7 @@
 //! processes. Appends and tail repair go through `fsutil` under file locks.
 
 pub mod handoff;
+pub mod labels;
 pub mod query;
 pub mod tree;
 use serde::{Deserialize, Serialize, Serializer};
@@ -204,6 +205,14 @@ pub struct SessionRow {
     /// none was set: the child then ran on whatever its environment carried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_ttl: Option<crate::harness::PromptCacheTtl>,
+    /// The launch's `--label`s, as given (`launches::Tags`). What a query
+    /// counts this invocation under is `labels::Index::effective`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// The Claude Code session at the entry to this hrafnar tree
+    /// (`launches::Tags::claude_code_session`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_code_session: Option<String>,
 }
 
 /// Historical call sites use this name; there is only one wire representation.
@@ -248,6 +257,8 @@ impl SessionRow {
             credential: None,
             usage_ledger: None,
             prompt_cache_ttl: None,
+            labels: std::collections::BTreeMap::new(),
+            claude_code_session: None,
         }
     }
 }

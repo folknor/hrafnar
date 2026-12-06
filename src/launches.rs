@@ -104,6 +104,71 @@ pub struct Receipt {
     pub started_epoch: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_run: Option<String>,
+    #[serde(default, flatten)]
+    pub tags: Tags,
+}
+
+/// What a launch is tagged with, captured once at admission and copied onto
+/// its receipt and every row it writes, so they agree across its attempts.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Tags {
+    /// `--label KEY=VALUE`, as given: never inferred. What a query takes a
+    /// row's labels to be when it has none of its own is `sessions::labels`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// `CLAUDE_CODE_SESSION_ID` from this process's environment: the Claude
+    /// Code session at the entry to this hrafnar tree. A nested `hrafnar` is
+    /// relayed to the outer one and run with its environment, so every
+    /// descendant carries the entry session, never the worker that relayed
+    /// it (that one is `parent_run`). A join key, not an item boundary: one
+    /// Claude Code session can drive several items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claude_code_session: Option<String>,
+}
+
+impl Tags {
+    /// The variable Claude Code names its session by, in the commands it runs.
+    pub const SESSION_VAR: &'static str = "CLAUDE_CODE_SESSION_ID";
+
+    /// Tags from `--label` arguments and this process's environment.
+    pub fn observe(labels: &[String]) -> anyhow::Result<Self> {
+        Ok(Self {
+            labels: parse_labels(labels)?,
+            claude_code_session: std::env::var(Self::SESSION_VAR)
+                .ok()
+                .filter(|id| crate::harness::SessionId::is_safe(id)),
+        })
+    }
+}
+
+/// `KEY=VALUE` labels: a key of 1 to 64 lowercase letters, digits, `_`, `.`
+/// or `-`, a value of 1 to 256 characters with no control characters, each
+/// key once.
+pub fn parse_labels(
+    labels: &[String],
+) -> anyhow::Result<std::collections::BTreeMap<String, String>> {
+    let mut out = std::collections::BTreeMap::new();
+    for label in labels {
+        let Some((key, value)) = label.split_once('=') else {
+            anyhow::bail!("--label {label}: write KEY=VALUE");
+        };
+        let key_ok = (1..=64).contains(&key.len())
+            && key.chars().all(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '_' | '.' | '-')
+            });
+        if !key_ok {
+            anyhow::bail!("--label {label}: a key is 1 to 64 lowercase letters, digits, _, . or -");
+        }
+        if value.is_empty() || value.chars().count() > 256 || value.chars().any(char::is_control) {
+            anyhow::bail!(
+                "--label {label}: a value is 1 to 256 characters, none of them control characters"
+            );
+        }
+        if out.insert(key.to_owned(), value.to_owned()).is_some() {
+            anyhow::bail!("--label {key} is given twice");
+        }
+    }
+    Ok(out)
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -302,6 +367,7 @@ struct AttemptFacts {
 struct Inner {
     data: DataDir,
     id: LaunchId,
+    tags: Tags,
     family: Mutex<Option<LogFamily>>,
     attempts: Mutex<Vec<Attempt>>,
     settled: Mutex<Settlement>,
@@ -357,6 +423,17 @@ impl Launch {
         verb: Verb,
         parent_run: Option<&RunId>,
     ) -> anyhow::Result<Launch> {
+        Self::admit_tagged(data, requested, verb, parent_run, Tags::default())
+    }
+
+    /// `admit`, with the launch's `Tags`.
+    pub fn admit_tagged(
+        data: &DataDir,
+        requested: Option<LaunchId>,
+        verb: Verb,
+        parent_run: Option<&RunId>,
+        tags: Tags,
+    ) -> anyhow::Result<Launch> {
         let id = requested.unwrap_or_else(LaunchId::mint);
         let dir = ids_dir(data).ok_or_else(|| anyhow::anyhow!("no data directory for launches"))?;
         if let Some(parent) = parent_run {
@@ -384,6 +461,7 @@ impl Launch {
                 .expect("own positive pid"),
             started_epoch: crate::harness::now_epoch_secs(),
             parent_run: parent_run.map(|r| r.as_str().to_owned()),
+            tags: tags.clone(),
         };
         let bytes = serde_json::to_vec(&receipt)?;
         match publish_new(&dir.join(id.as_str()), &bytes) {
@@ -399,6 +477,7 @@ impl Launch {
         Ok(Launch(Arc::new(Inner {
             data: data.clone(),
             id,
+            tags,
             family: Mutex::new(None),
             attempts: Mutex::new(Vec::new()),
             settled: Mutex::new(Settlement::NoBroker),
@@ -611,6 +690,10 @@ impl Launch {
     /// `release_claims` decided; `None` when they may, or before.
     pub fn blocked(&self) -> Option<String> {
         lock(&self.0.blocked).clone().flatten()
+    }
+
+    pub fn tags(&self) -> &Tags {
+        &self.0.tags
     }
 
     pub fn id(&self) -> &LaunchId {
@@ -983,6 +1066,8 @@ impl Launch {
         // The outcome first: what the launch knows of this attempt.
         if a.outcome == State::NotAttempted {
             let mut row = crate::sessions::SessionRow::blank();
+            row.labels = self.0.tags.labels.clone();
+            row.claude_code_session = self.0.tags.claude_code_session.clone();
             row.run_id = Some(run.as_str().to_owned());
             row.session_id = session.clone().unwrap_or_default();
             row.harness = harness.map(|h| h.as_str().to_owned()).unwrap_or_default();
@@ -1223,6 +1308,10 @@ pub struct LaunchView {
     pub hostname: String,
     pub started_epoch: u64,
     pub parent_run: Option<String>,
+    /// The receipt's tags, so a launch that failed before any attempt still
+    /// shows what it was labelled with.
+    #[serde(flatten)]
+    pub tags: Tags,
     /// The seal, absent while the launch is open or when its owner died.
     pub end: Option<Seal>,
     /// The launch and every launch reachable below it have sealed with a
@@ -1479,6 +1568,7 @@ fn view(data: &DataDir, receipt: Receipt, depth: usize) -> LaunchView {
         hostname: receipt.hostname,
         started_epoch: receipt.started_epoch,
         parent_run: receipt.parent_run,
+        tags: receipt.tags,
         end,
         complete,
         owner,
@@ -1520,6 +1610,12 @@ fn print_at(view: &LaunchView, depth: usize) {
     }
     if let Some(parent) = &view.parent_run {
         println!("{pad}  parent run: {parent}");
+    }
+    for (key, value) in &view.tags.labels {
+        println!("{pad}  label: {key}={value}");
+    }
+    if let Some(session) = &view.tags.claude_code_session {
+        println!("{pad}  claude code session: {session}");
     }
     for i in &view.interrupted {
         let effect = match i.effective {
