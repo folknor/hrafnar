@@ -9,8 +9,8 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 - **`hrafnar` works from inside a session.** A session `hrafnar` launched
   can run any `hrafnar` command, on any turn: the outer `hrafnar` runs it
-  outside the session's sandbox, exactly as typed, and prints the result
-  (`hrafnar man run`). A session can't message or interrupt its own turn,
+  outside the session's sandbox, exactly as typed, and its output reaches
+  the session while it runs (`hrafnar man run`). A session can't message or interrupt its own turn,
   or the turn of a session that started it; such a command is refused.
 - **A session is continued only once its last run is confirmed over.**
   `hrafnar message` refuses a session until the `hrafnar` that last ran it

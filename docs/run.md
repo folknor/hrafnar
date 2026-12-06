@@ -157,10 +157,13 @@ A session `hrafnar` launched can run `hrafnar` itself: start a run,
 message or interrupt a session, anything you can type. A sandboxed
 session can't start a harness on its own, so the `hrafnar` that launched
 the session runs the command for it, outside the session's sandbox, with
-the same arguments, directory and stdin, and prints the result back. The
-command behaves exactly as if you had typed it: the same profiles,
-sandboxes, writable roots and environment, and `-C` works. A run started
-this way is recorded like any other.
+the same arguments, directory and stdin. Its stdout and stderr reach the
+session as they are written, in the order they arrive; the session's
+`hrafnar` exits with the command's status. The command behaves exactly as
+if you had typed it: the same profiles, sandboxes, writable roots and
+environment, and `-C` works. A run started this way is recorded like any
+other. A session that stops reading holds the command back, as a full pipe
+would.
 
 When a session's turn ends, the `hrafnar` commands it started end too:
 they get a SIGINT, as Ctrl-C would send, which ends their turns and

@@ -32,7 +32,7 @@ use std::time::Duration;
 use tokio::io::unix::AsyncFd;
 
 use super::peer::{self, Step};
-use super::wire::{self, ClientPacket, Reply, Request};
+use super::wire::{self, ClientPacket, Reply, Request, ServerPacket};
 use crate::supervisor::Lifecycle;
 
 /// How deep brokered runs may nest below the operator's run.
@@ -107,11 +107,49 @@ impl Caller {
     }
 }
 
+/// Runs a request. Output the command produces while it runs goes to the
+/// `Output` channel as `Stdout` and `Stderr` packets, forwarded to the client
+/// as they arrive; the `Reply` carries what comes after (a refusal or a
+/// relay diagnostic) and the exit status.
 pub type Executor = Arc<
-    dyn Fn(Request, Arc<Caller>, Lifecycle) -> Pin<Box<dyn Future<Output = Reply> + Send>>
+    dyn Fn(Request, Arc<Caller>, Lifecycle, Output) -> Pin<Box<dyn Future<Output = Reply> + Send>>
         + Send
         + Sync,
 >;
+
+/// Where a running request sends its output. Bounded, so a client that
+/// stops reading holds the command back the way a full pipe would.
+pub type Output = tokio::sync::mpsc::Sender<ServerPacket>;
+
+/// Output packets queued between a request and its client.
+const OUTPUT_QUEUE: usize = 16;
+
+/// Forwards a request's output to its client: `true` once every packet was
+/// sent and the request's senders are gone, `false` if a send failed.
+type Forward<'a> = Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
+
+fn forward(
+    conn: &AsyncFd<OwnedFd>,
+    mut output: tokio::sync::mpsc::Receiver<ServerPacket>,
+) -> Forward<'_> {
+    Box::pin(async move {
+        while let Some(packet) = output.recv().await {
+            if send(conn, &wire::encode(&packet)).await.is_err() {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+/// Polls a forwarder that is still running; pending forever once it is not,
+/// so its `select!` branch can stay guarded by `is_some`.
+async fn drive(forward: &mut Option<Forward<'_>>) -> bool {
+    match forward.as_mut() {
+        Some(f) => f.await,
+        None => std::future::pending().await,
+    }
+}
 
 struct Inner {
     path: PathBuf,
@@ -502,7 +540,7 @@ async fn authenticate(handle: &Handle, sender: OwnedFd) -> Result<Arc<Caller>, S
 }
 
 /// Aborts its task when dropped.
-struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+pub struct AbortOnDrop<T>(pub tokio::task::JoinHandle<T>);
 impl<T> Drop for AbortOnDrop<T> {
     fn drop(&mut self) {
         self.0.abort();
@@ -567,7 +605,24 @@ async fn closing(handle: &Handle) {
 }
 
 async fn reply(conn: &AsyncFd<OwnedFd>, handle: &Handle, reply: &Reply) {
+    finish(conn, handle, None, reply).await;
+}
+
+/// The end of a connection, under one deadline: the rest of the request's
+/// output if a forwarder is still running, then the reply, then the client
+/// closing.
+async fn finish(
+    conn: &AsyncFd<OwnedFd>,
+    handle: &Handle,
+    forward: Option<Forward<'_>>,
+    reply: &Reply,
+) {
     let sent = async {
+        if let Some(forward) = forward
+            && !forward.await
+        {
+            return;
+        }
         for packet in reply.packets() {
             if send(conn, &wire::encode(&packet)).await.is_err() {
                 return;
@@ -634,10 +689,12 @@ async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, exec: Executor) {
     // On a task of its own, so a panic in it is seen here, as an exit nobody
     // confirmed, rather than unwinding this task past its permit. Aborted
     // if this task is.
+    let (output, received) = tokio::sync::mpsc::channel(OUTPUT_QUEUE);
     let run = AbortOnDrop(tokio::spawn(exec(
         request,
         Arc::clone(&caller),
         scope.clone(),
+        output,
     )));
     let run = async {
         let mut run = run;
@@ -652,14 +709,31 @@ async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, exec: Executor) {
         }
     };
     tokio::pin!(run);
+    enum Event {
+        Done(Reply),
+        Gone,
+        Forwarded(bool),
+    }
+    // Output is forwarded alongside the run, never instead of watching it:
+    // a client that stops reading holds back the output, not the settlement.
+    let mut forwarder = Some(forward(&conn, received));
     let mut gone = false;
     let result = loop {
-        tokio::select! {
-            result = &mut run => break result,
-            () = closed(&conn), if !gone => {
-                // The client is gone: end the turn so it is recorded, and
-                // let the run finish; nothing waits for the reply.
+        let event = tokio::select! {
+            result = &mut run => Event::Done(result),
+            () = closed(&conn), if !gone => Event::Gone,
+            sent = drive(&mut forwarder), if forwarder.is_some() => Event::Forwarded(sent),
+        };
+        match event {
+            Event::Done(result) => break result,
+            // Every sender is gone and every packet sent.
+            Event::Forwarded(true) => forwarder = None,
+            // The client is gone: end the turn so it is recorded, and let
+            // the run finish. Dropping the forwarder drops the receiver, so
+            // the run's output is discarded rather than queued for nobody.
+            Event::Gone | Event::Forwarded(false) => {
                 gone = true;
+                forwarder = None;
                 close(&scope);
             }
         }
@@ -669,7 +743,7 @@ async fn serve(conn: AsyncFd<OwnedFd>, handle: Handle, exec: Executor) {
     drop(permit);
     drop(active);
     if !gone {
-        reply(&conn, &handle, &result).await;
+        finish(&conn, &handle, forwarder, &result).await;
     }
 }
 

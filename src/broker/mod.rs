@@ -35,7 +35,7 @@ pub mod peer;
 pub mod server;
 pub mod wire;
 
-pub use server::{Admission, Broker, Caller, Executor, Handle, Settlement};
+pub use server::{AbortOnDrop, Admission, Broker, Caller, Executor, Handle, Output, Settlement};
 
 /// The variable carrying how many relayed levels deep a hrafnar process
 /// runs: 0, or unset, for one the operator started.

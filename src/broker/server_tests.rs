@@ -42,20 +42,22 @@ fn start(exec: Executor, depth: u32) -> (Broker, Lifecycle, Admission, Settlemen
 
 /// Echoes the request, so a test can see what arrived.
 fn echo() -> Executor {
-    Arc::new(|request: Request, caller: Arc<Caller>, _scope: Lifecycle| {
-        Box::pin(async move {
-            Reply {
-                stdout: format!(
-                    "{}|{}|depth {}",
-                    request.hello.args.join(" "),
-                    request.prompt,
-                    caller.depth
-                ),
-                stderr: String::new(),
-                code: 0,
-            }
-        })
-    })
+    Arc::new(
+        |request: Request, caller: Arc<Caller>, _scope: Lifecycle, _o| {
+            Box::pin(async move {
+                Reply {
+                    stdout: format!(
+                        "{}|{}|depth {}",
+                        request.hello.args.join(" "),
+                        request.prompt,
+                        caller.depth
+                    ),
+                    stderr: String::new(),
+                    code: 0,
+                }
+            })
+        },
+    )
 }
 
 async fn ask(path: PathBuf, prompt: &'static str) -> anyhow::Result<i32> {
@@ -72,12 +74,145 @@ async fn a_registered_caller_is_served() {
     assert!(broker.shutdown().await);
 }
 
+/// Output reaches the client while the request is still running, in the
+/// order it was produced, and the reply's own output follows it before the
+/// exit status.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_streams_while_the_request_runs() {
+    let release = Arc::new(tokio::sync::Notify::new());
+    let hold = Arc::clone(&release);
+    let exec: Executor = Arc::new(move |_r, _c, _s, output: Output| {
+        let hold = Arc::clone(&hold);
+        Box::pin(async move {
+            let _ = output.send(ServerPacket::Stdout("one".into())).await;
+            let _ = output.send(ServerPacket::Stderr("two".into())).await;
+            let _ = output.send(ServerPacket::Stdout("three".into())).await;
+            drop(output);
+            hold.notified().await;
+            Reply {
+                stdout: String::new(),
+                stderr: "tail".into(),
+                code: 4,
+            }
+        })
+    });
+    let (broker, _root, _admission, _settlement) = start(exec, 0);
+    let (go, ready) = std::sync::mpsc::channel();
+    go.send(()).expect("ready");
+    let (client, mut rx) = raw_client(broker.handle().path().to_path_buf(), ready);
+    let mut early = Vec::new();
+    for _ in 0..3 {
+        early.push(rx.recv().await.expect("streamed packet"));
+    }
+    assert_eq!(
+        early,
+        vec![
+            ServerPacket::Stdout("one".into()),
+            ServerPacket::Stderr("two".into()),
+            ServerPacket::Stdout("three".into()),
+        ]
+    );
+    release.notify_one();
+    assert_eq!(rx.recv().await, Some(ServerPacket::Stderr("tail".into())));
+    assert_eq!(rx.recv().await, Some(ServerPacket::Exit(4)));
+    client.await.expect("client");
+    broker.shutdown().await;
+}
+
+/// A client speaking the wire directly, so a test sees each packet as it
+/// arrives. It connects and sends its `Hello` at once, but reads nothing
+/// until `ready` fires.
+fn raw_client(
+    path: PathBuf,
+    ready: std::sync::mpsc::Receiver<()>,
+) -> (
+    tokio::task::JoinHandle<()>,
+    tokio::sync::mpsc::UnboundedReceiver<ServerPacket>,
+) {
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    let client = tokio::task::spawn_blocking(move || {
+        let fd = seqpacket(false).expect("socket");
+        connect(&fd, &path).expect("connect");
+        send_raw(&fd, &wire::encode(&ClientPacket::Hello(hello("")))).expect("hello");
+        ready.recv().expect("ready");
+        let mut buf = vec![0u8; wire::MAX_PACKET];
+        loop {
+            // SAFETY: recv into a live buffer.
+            let n = unsafe { libc::recv(fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            let n = usize::try_from(n).expect("recv");
+            let packet: ServerPacket = serde_json::from_slice(&buf[..n]).expect("packet");
+            let exit = matches!(packet, ServerPacket::Exit(_));
+            tx.send(packet).expect("test alive");
+            if exit {
+                return;
+            }
+        }
+    });
+    (client, rx)
+}
+
+/// One packet's worth of numbered output, near the largest packet: a few
+/// fill the socket buffer, so with a queue's worth sent the forwarder still
+/// has sends pending when the request ends, while the request itself never
+/// waits for room (the queue holds what the socket does not).
+fn piece(i: usize) -> String {
+    format!("{i:>6}:{}", "x".repeat(wire::MAX_PACKET - 1024))
+}
+
+/// A request that finishes while its client has not read any of its output
+/// still delivers all of it, then the reply, then the exit status.
+#[tokio::test(flavor = "multi_thread")]
+async fn output_queued_when_the_request_ends_is_still_delivered() {
+    let done = Arc::new(tokio::sync::Notify::new());
+    let signal = Arc::clone(&done);
+    let exec: Executor = Arc::new(move |_r, _c, _s, output: Output| {
+        let signal = Arc::clone(&signal);
+        Box::pin(async move {
+            for i in 0..OUTPUT_QUEUE {
+                let _ = output.send(ServerPacket::Stdout(piece(i))).await;
+            }
+            signal.notify_one();
+            Reply {
+                stdout: String::new(),
+                stderr: "tail".into(),
+                code: 0,
+            }
+        })
+    });
+    let (broker, _root, _admission, _settlement) = start(exec, 0);
+    let (go, ready) = std::sync::mpsc::channel();
+    let (client, mut rx) = raw_client(broker.handle().path().to_path_buf(), ready);
+    done.notified().await;
+    go.send(()).expect("client alive");
+    let expected: String = (0..OUTPUT_QUEUE).map(piece).collect();
+    let mut text = String::new();
+    let mut tail = false;
+    loop {
+        match rx.recv().await.expect("packet") {
+            ServerPacket::Stdout(chunk) => text.push_str(&chunk),
+            ServerPacket::Stderr(chunk) => {
+                assert!(text == expected, "all output precedes the reply");
+                assert_eq!(chunk, "tail");
+                tail = true;
+            }
+            ServerPacket::Exit(code) => {
+                assert_eq!(code, 0);
+                break;
+            }
+        }
+    }
+    assert!(text == expected, "all output arrived");
+    assert!(tail, "the reply's stderr arrived");
+    client.await.expect("client");
+    broker.shutdown().await;
+}
+
 /// A large prompt crosses many packets and arrives whole.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_large_prompt_arrives_whole() {
     let seen = Arc::new(Mutex::new(String::new()));
     let record = Arc::clone(&seen);
-    let exec: Executor = Arc::new(move |request: Request, _c, _s| {
+    let exec: Executor = Arc::new(move |request: Request, _c, _s, _o| {
         let record = Arc::clone(&record);
         Box::pin(async move {
             *lock(&record) = request.prompt;
@@ -95,7 +230,7 @@ async fn a_large_prompt_arrives_whole() {
 
 fn flagging(ran: &Arc<AtomicBool>) -> Executor {
     let flag = Arc::clone(ran);
-    Arc::new(move |_r, _c, _s| {
+    Arc::new(move |_r, _c, _s, _o| {
         flag.store(true, Ordering::SeqCst);
         Box::pin(async { Reply::default() })
     })
@@ -150,7 +285,7 @@ async fn nesting_past_the_depth_limit_is_refused() {
 
 /// An executor that waits until its scope is stopped, then reports that.
 fn until_stopped(stopped: Arc<AtomicBool>, started: Arc<tokio::sync::Notify>) -> Executor {
-    Arc::new(move |_r, _c, scope: Lifecycle| {
+    Arc::new(move |_r, _c, scope: Lifecycle, _o| {
         let stopped = Arc::clone(&stopped);
         let started = Arc::clone(&started);
         Box::pin(async move {
