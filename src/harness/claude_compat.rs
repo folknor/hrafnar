@@ -544,6 +544,7 @@ pub(super) async fn run_claude_compat(
         text,
         digest: Some(digest),
         outcome,
+        model_evidence: metrics.model_evidence.at(),
         session_id: keep_id(session_id),
         // maki keeps its sessions elsewhere; only claude's directory is
         // resolved for transcript lookup.

@@ -175,9 +175,9 @@ bucket. A profile's `prompt_cache_ttl` (or that variable in its env, read as
 the same setting) becomes `RunSettings::prompt_cache_ttl`, set in the child
 env over the profile env and the inherited environment, recorded on the row,
 and restored by `InheritedSettings`, since a message carries no profile env.
-The message age gate stays at 55 minutes whatever the TTL: a row's time is
-when the run ended, not when it last touched the cache, so a TTL-sized gate
-would still admit cold resumes while refusing routine follow-ups.
+The message age gate stays at 55 minutes whatever the TTL; a message to a
+5-minute session past five minutes is warned that its prefix may be written
+again, not refused.
 
 ### The launching Claude Code session
 

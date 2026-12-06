@@ -349,10 +349,14 @@ impl GrokTurn {
         served.merge(std::mem::take(&mut next_out.served));
         let mut leftovers = std::mem::take(&mut self.out.leftovers);
         leftovers.merge(std::mem::take(&mut next_out.leftovers));
+        // A wake that shows no model work neither erases an earlier one's
+        // evidence nor moves it.
+        let model_evidence = self.out.model_evidence.max(next_out.model_evidence);
         self.out = RunOutput {
             session_id: self.out.session_id.take(),
             served,
             leftovers,
+            model_evidence,
             ..next_out
         };
     }
@@ -380,6 +384,10 @@ async fn run_grok_turn(
     runtime: &HarnessRuntime,
     lease: &Lease,
 ) -> Result<GrokTurn> {
+    // Grok prints one result at the end, with no time for the model's last
+    // response, so a turn that shows model work is stamped at its start: the
+    // only moment known not to be later than the cache write.
+    let started_epoch = now_epoch_secs();
     let grok = &prepared.grok;
     let session = &launch.start;
     let selection = &launch.settings.selection;
@@ -567,11 +575,15 @@ async fn run_grok_turn(
         usage: usage.clone(),
         ..digest
     };
+    // Tokens the model generated in this process; input tokens alone could
+    // be counted for a request that failed before the model answered.
+    let model_evidence = (usage.output > 0 || usage.reasoning_output > 0).then_some(started_epoch);
 
     let run = match interpret_grok_output(&stdout, &stderr)? {
         GrokOutcome::Answered(answer) => RunOutput {
             text: answer.text,
             outcome: Outcome::answered(Answer::Captured),
+            model_evidence,
             session_id: keep_id(answer.session_id),
             harness_home: None,
             served,
@@ -611,6 +623,7 @@ async fn run_grok_turn(
             RunOutput {
                 text,
                 outcome,
+                model_evidence,
                 session_id: keep_id(session_id),
                 harness_home: None,
                 digest: Some(with_usage(status_digest(status))),
@@ -766,9 +779,10 @@ fn interpret_grok_output(stdout: &str, stderr: &str) -> Result<GrokOutcome> {
 /// `NoAnswer` is `Ok`, not `Err`, for the same reason codex returns a death
 /// outcome as `Ok`. `invoke` forces `session_id: None` on every error path,
 /// which would drop the id of the cut-off turn, the one most worth resuming.
-/// And `hrafnar resume` refreshes its cold-cache clock on `output.is_ok()`, so
-/// a turn that ran and warmed the cache would leave the clock stale and get
-/// the next resume refused. The run still fails: an outcome with no answer
+/// And only an `Ok` turn writes the row whose model evidence moves
+/// `hrafnar message`'s cold-cache clock, so a turn that ran and warmed the
+/// cache would leave the clock stale and get the next message refused. The
+/// run still fails: an outcome with no answer
 /// makes `Outcome::failed` true, so the process exits 1 whatever grok's exit
 /// code, and the digest's `turn_error` or `hrafnar_error` keeps the reason.
 #[derive(Debug)]

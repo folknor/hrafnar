@@ -113,6 +113,13 @@ output. Each entry says what to do if you relied on the old behaviour.
   named, or as a result `hrafnar` could not classify otherwise.
 - **A codex auto-resume that stops on a limit is the run reported**, not the
   unexplained death before it.
+- **A session's cold-cache clock moves only on evidence the model answered.**
+  It used to move whenever a turn ran, so a resume that died before reaching
+  the model made a cold session look warm. Each row now records `warmth`, the
+  last time its turn showed the model responding, and `hrafnar message` ages
+  the session from the latest one. A session with no such evidence at all is
+  aged from when it was opened, with a warning (`hrafnar man message`).
+  `hrafnar sessions ID` shows it as `last model evidence`.
 
 ### Renamed
 

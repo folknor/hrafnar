@@ -52,6 +52,57 @@ impl<'a> Session<'a> {
     pub fn latest(&self) -> &'a SessionRow {
         self.rows.last().expect("nonempty session query")
     }
+
+    /// What the session's prompt cache is aged from. The latest model
+    /// evidence over every row, a row written before evidence was recorded
+    /// counting at its completion time: an invocation that showed no model
+    /// work never moves the clock, so a resume that died before the model
+    /// cannot make a cold session look warm. With no evidence on any row the
+    /// warmth is unknown, and the session is aged from its opener: one
+    /// window to continue an opener that died before the model, never one a
+    /// string of evidence-free attempts could keep extending.
+    pub fn cache_clock(&self) -> CacheClock {
+        let evidenced = self
+            .rows
+            .iter()
+            .filter_map(|row| match row.warmth {
+                Some(warmth) => warmth.at,
+                None => row.epoch_secs,
+            })
+            .max();
+        let opener = self.opener();
+        match (evidenced, opener.epoch_secs) {
+            (Some(at), _) => CacheClock::Warm(at),
+            (None, Some(at)) => CacheClock::Unknown { opener: Some(at) },
+            // A legacy opener with no usable time keeps the old allowance; a
+            // new one has nothing to bound its window with.
+            (None, None) if opener.warmth.is_none() => CacheClock::Unknown { opener: None },
+            (None, None) => CacheClock::Unanchored,
+        }
+    }
+}
+
+/// `Session::cache_clock`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CacheClock {
+    /// Last known written at this time.
+    Warm(u64),
+    /// Never shown written; `opener` is the session's first row's time.
+    Unknown { opener: Option<u64> },
+    /// Never shown written, and the opener's time is unusable on a row new
+    /// enough to have recorded evidence: no window can be bounded.
+    Unanchored,
+}
+
+impl CacheClock {
+    /// The time the session is aged from, if any.
+    pub fn epoch(self) -> Option<u64> {
+        match self {
+            Self::Warm(at) => Some(at),
+            Self::Unknown { opener } => opener,
+            Self::Unanchored => None,
+        }
+    }
 }
 pub fn not_found(id: &str) -> anyhow::Error {
     anyhow::anyhow!(
@@ -168,6 +219,76 @@ mod tests {
         }))
         .expect("row")
     }
+
+    fn warm(epoch: u64, at: Option<u64>) -> SessionRow {
+        let mut row = row(Some(epoch), "p");
+        row.warmth = Some(super::super::Warmth { at });
+        row
+    }
+
+    fn clock(rows: &[SessionRow]) -> CacheClock {
+        Session::new(rows.iter().collect())
+            .expect("rows")
+            .cache_clock()
+    }
+
+    #[test]
+    fn the_cache_clock_moves_only_on_model_evidence() {
+        // The bug this exists for: a resume that died before the model
+        // (evidence-free, later epoch) must not refresh a cold session.
+        assert_eq!(
+            clock(&[warm(100, Some(90)), warm(5000, None)]),
+            CacheClock::Warm(90)
+        );
+        // The latest evidence wins, wherever it sits.
+        assert_eq!(
+            clock(&[warm(100, Some(90)), warm(200, Some(180)), warm(300, None)]),
+            CacheClock::Warm(180)
+        );
+        // A row written before evidence was recorded counts at its epoch.
+        assert_eq!(
+            clock(&[row(Some(100), "legacy"), warm(5000, None)]),
+            CacheClock::Warm(100)
+        );
+        // No evidence anywhere: one window from the opener, which later
+        // evidence-free attempts never extend.
+        assert_eq!(
+            clock(&[warm(100, None), warm(1500, None), warm(3000, None)]),
+            CacheClock::Unknown { opener: Some(100) }
+        );
+        assert_eq!(CacheClock::Unknown { opener: Some(100) }.epoch(), Some(100));
+        // A new opener with no usable time bounds nothing; a legacy one keeps
+        // its allowance.
+        let mut unanchored = warm(100, None);
+        unanchored.epoch_secs = None;
+        assert_eq!(clock(&[unanchored]), CacheClock::Unanchored);
+        assert_eq!(
+            clock(&[row(None, "legacy")]),
+            CacheClock::Unknown { opener: None }
+        );
+    }
+
+    #[test]
+    fn warmth_keeps_absent_and_unknown_apart_on_disk() {
+        let unknown = warm(1, None);
+        let json = serde_json::to_value(&unknown).expect("json");
+        assert_eq!(json["warmth"], serde_json::json!({"at": null}));
+        let back: SessionRow = serde_json::from_value(json).expect("row");
+        assert_eq!(back.warmth, Some(super::super::Warmth { at: None }));
+        let legacy = row(Some(1), "p");
+        assert!(
+            serde_json::to_value(&legacy)
+                .expect("json")
+                .get("warmth")
+                .is_none()
+        );
+        assert_eq!(legacy.warmth, None);
+        let mut damaged = serde_json::to_value(&legacy).expect("json");
+        damaged["warmth"] = serde_json::Value::Null;
+        let damaged: SessionRow = serde_json::from_value(damaged).expect("row");
+        assert_eq!(damaged.warmth, Some(super::super::Warmth { at: None }));
+    }
+
     #[test]
     fn only_explicit_recovery_can_supersede_a_pending_invocation() {
         let first: crate::inflight::Marker = serde_json::from_value(serde_json::json!({

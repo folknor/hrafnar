@@ -82,6 +82,11 @@ pub(super) struct ClaudeMetrics {
     /// `tool_use_id`s already counted, so a refusal reported twice (a later
     /// `result` repeating an earlier one's list) is counted once.
     denied_ids: std::collections::BTreeSet<String>,
+    /// When the last main-agent `assistant` event with content and no error
+    /// arrived: the model answered a request, so the session's prompt cache
+    /// was written then (`ModelEvidence`). Stamped on receipt, which is as
+    /// close to the model's response as the stream gets.
+    pub(super) model_evidence: crate::harness::ModelEvidence,
 }
 
 /// The text maki returns to the model for a call its permission gate refused
@@ -425,7 +430,34 @@ impl ClaudeMetrics {
         }
     }
 
+    /// A main-agent `assistant` event with content and no error. Both
+    /// dialects print one per model response, a tool-call-only response
+    /// included (its content is the `tool_use` blocks); maki prints it when
+    /// the turn's response completes. An auth failure is an `assistant`
+    /// event too, with `error` set, and proves nothing reached the model.
+    /// Content counts only as typed blocks. Partial-message deltas would be
+    /// earlier evidence, but hrafnar does not ask for them
+    /// (`--include-partial-messages`), so none arrive.
+    fn record_evidence(&mut self, line: &[u8]) {
+        let Ok(event) = serde_json::from_slice::<ActivityEvent>(line) else {
+            return;
+        };
+        let main_agent = event
+            .parent_tool_use_id
+            .as_ref()
+            .is_none_or(serde_json::Value::is_null);
+        let typed_content = event.message.as_ref().is_some_and(|m| {
+            m.content
+                .iter()
+                .any(|block| block.get("type").and_then(|t| t.as_str()).is_some())
+        });
+        if event.kind == "assistant" && main_agent && event.error.is_none() && typed_content {
+            self.model_evidence.stamp();
+        }
+    }
+
     pub(super) fn record_line(&mut self, line: &[u8]) {
+        self.record_evidence(line);
         if self.dialect == Dialect::Claude {
             self.record_activity(line);
         }

@@ -44,10 +44,13 @@ harness, project and settings. Each row has:
 - **The two prompts**: `operator_prompt` is what you asked, and
   `assembled_prompt` is exactly what that invocation received
 - **The timestamp**: when the invocation completed, not when it started
+- **`warmth`**: the last time the invocation showed the model answering,
+  `{"at": null}` when it showed none. `hrafnar message` ages the session from
+  the latest of these (`hrafnar man message`)
 
 Some invocations go to the audit log only and never to the session log:
 
-- a resume whose launch failed, so it didn't refresh the cache clock
+- a resume whose launch failed, which never established a turn
 - a claude run refused credentials before doing any work
 - a claude attempt abandoned for its token retry (see `hrafnar man config`)
 

@@ -266,6 +266,7 @@ fn grok_run(outcome: super::Outcome, digest: Option<super::Digest>) -> super::Ru
     super::RunOutput {
         text: String::new(),
         outcome,
+        model_evidence: None,
         session_id: None,
         harness_home: None,
         digest,
@@ -281,6 +282,7 @@ fn wake_turns_fold_into_one_run_and_a_final_wake_failure_carries_the_totals() {
     first.session_id = Some("first".into());
     first.text = "interim".into();
     first.served = super::Served::new(["grok-a".to_string()], Some(0.5));
+    first.model_evidence = Some(100);
     let mut run = super::GrokTurn {
         out: first,
         turns: 2,
@@ -301,6 +303,11 @@ fn wake_turns_fold_into_one_run_and_a_final_wake_failure_carries_the_totals() {
     assert_eq!(out.session_id.as_deref(), Some("first"));
     assert_eq!(out.served.model_label().as_deref(), Some("grok-a,grok-b"));
     assert_eq!(out.served.cost_usd, Some(0.5));
+    assert_eq!(
+        out.model_evidence,
+        Some(100),
+        "a wake with no model evidence keeps the earlier turn's"
+    );
     assert!(out.outcome.failed(), "the wake failure fails the run");
     let digest = out.digest.expect("the wake failure made a digest");
     assert_eq!(digest.turns, 5);

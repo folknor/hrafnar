@@ -510,6 +510,34 @@ fn maki_unfinished_endings_are_stated_failures_that_keep_their_text() {
 }
 
 #[test]
+fn only_a_main_agent_response_is_claude_model_evidence() {
+    let evidence = |dialect: Dialect, lines: &[&str]| {
+        let mut metrics = super::ClaudeMetrics::new(dialect);
+        for line in lines {
+            metrics.record_line(line.as_bytes());
+        }
+        metrics.model_evidence.at()
+    };
+    let nothing = [
+        r#"{"type":"system","subtype":"init","session_id":"s"}"#,
+        r#"{"type":"system","subtype":"hook_started"}"#,
+        // An auth failure is an assistant event too, and proves nothing.
+        r#"{"type":"assistant","error":"authentication_failed","message":{"content":[{"type":"text","text":"Not logged in"}]}}"#,
+        // A subagent's response is not the main session's prefix.
+        r#"{"type":"assistant","parent_tool_use_id":"t","message":{"content":[{"type":"text","text":"x"}]}}"#,
+        r#"{"type":"assistant","message":{"content":[]}}"#,
+        r#"{"type":"assistant","message":{"content":[null]}}"#,
+        r#"{"type":"result","is_error":true,"terminal_reason":"api_error"}"#,
+    ];
+    for dialect in [Dialect::Claude, Dialect::Maki] {
+        assert_eq!(evidence(dialect, &nothing), None);
+        // A tool-call-only response counts: its content is the call.
+        let tool_only = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t","name":"Bash","input":{}}]}}"#;
+        assert!(evidence(dialect, &[tool_only]).is_some());
+    }
+}
+
+#[test]
 fn maki_stops_are_classified_whatever_is_error_says() {
     use super::{Stop, StopKind};
     for (is_error, reason, kind) in [

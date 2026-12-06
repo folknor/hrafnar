@@ -213,6 +213,34 @@ pub struct SessionRow {
     /// (`launches::Tags::claude_code_session`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_code_session: Option<String>,
+    /// When this invocation last showed the model answering a request
+    /// (`harness::ModelEvidence`): `{"at": EPOCH}`, or `{"at": null}` when it
+    /// showed none. Absent on rows written before it was recorded, whose
+    /// `epoch_secs` stands in for it. A present `null` reads as no evidence,
+    /// never as legacy, so a damaged row cannot advance the clock.
+    /// `query::Session::cache_clock` reads it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_warmth"
+    )]
+    pub warmth: Option<Warmth>,
+}
+
+/// Called only for a present field, so anything it reads is a new row.
+fn deserialize_warmth<'de, D>(deserializer: D) -> std::result::Result<Option<Warmth>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let warmth: Option<Warmth> = Deserialize::deserialize(deserializer)?;
+    Ok(Some(warmth.unwrap_or_default()))
+}
+
+/// One invocation's evidence of writing its session's prompt cache.
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Warmth {
+    #[serde(default)]
+    pub at: Option<u64>,
 }
 
 /// Historical call sites use this name; there is only one wire representation.
@@ -259,6 +287,8 @@ impl SessionRow {
             prompt_cache_ttl: None,
             labels: std::collections::BTreeMap::new(),
             claude_code_session: None,
+            // What a panicked launch knew included no model evidence.
+            warmth: Some(Warmth::default()),
         }
     }
 }

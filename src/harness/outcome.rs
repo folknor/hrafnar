@@ -16,8 +16,8 @@
 //! `HarnessResult::output`, never an outcome with nothing set. A turn that
 //! ran and produced nothing is the opposite: an `Ok` turn whose outcome says
 //! so. Collapsing it into `Err` would drop the session id (the cut-off turn is
-//! the one most worth resuming) and leave `hrafnar message`'s cold-cache clock
-//! stale after a turn that warmed the cache.
+//! the one most worth resuming) and its row, which carries the model evidence
+//! `hrafnar message`'s cold-cache clock reads.
 
 use super::{Digest, DigestSummary};
 
@@ -459,6 +459,9 @@ pub struct StatusFacts<'a> {
 pub struct Turn {
     pub text: String,
     pub outcome: Outcome,
+    /// When the model last answered a request in this invocation
+    /// (`ModelEvidence`), as UNIX seconds; `None` when nothing showed it.
+    pub model_evidence: Option<u64>,
 }
 
 impl Turn {
@@ -566,11 +569,13 @@ mod tests {
         let turn = Turn {
             text: String::new(),
             outcome: Outcome::answered(Answer::Captured),
+            model_evidence: None,
         };
         assert!(turn.summary(None).is_none());
         let failed = Turn {
             text: String::new(),
             outcome: Outcome::no_answer().stated("refused".into()),
+            model_evidence: None,
         };
         let s = failed.summary(None).expect("a failure is always recorded");
         assert_eq!(s.turn_error.as_deref(), Some("refused"));

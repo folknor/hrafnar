@@ -54,28 +54,116 @@ pub(super) fn recovery(r: &HarnessResult) -> Option<&'static str> {
         .then_some(RESUME_NUDGE)
 }
 
-// Readiness is a byte-level fact; session discovery is a bounded line-level fact.
+// Readiness is a byte-level fact; session discovery and model evidence are
+// bounded line-level facts.
 pub(super) struct CodexObserver {
     pub(super) lease: Lease,
+    /// Still looking for `thread.started`.
     pub(super) scanning: bool,
+    pub(super) evidence: CodexEvidence,
 }
 
 impl super::stream::Observer for CodexObserver {
     fn first_bytes(&mut self) {
         self.lease.ready();
     }
+    // A longer line is skipped unread: an item the model produced then goes
+    // unstamped, which errs towards a colder clock, never a warmer one.
     fn line_cap(&self) -> Option<usize> {
-        self.scanning.then_some(1 << 20)
+        Some(1 << 20)
     }
     fn line(&mut self, line: &[u8]) {
-        if let Ok(val) = serde_json::from_slice::<serde_json::Value>(line)
-            && val.get("type").and_then(|t| t.as_str()) == Some("thread.started")
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(line) else {
+            return;
+        };
+        let kind = val.get("type").and_then(|t| t.as_str());
+        if self.scanning
+            && kind == Some("thread.started")
             && let Some(id) = val.get("thread_id").and_then(|t| t.as_str())
         {
             self.lease.set_session(id);
             self.scanning = false;
         }
+        self.evidence.observe(&val);
     }
+}
+
+/// Model evidence in codex's exec JSON (`ModelEvidence`). Each item type
+/// named here comes from a model response: exec submits no user shell
+/// commands, so a `command_execution` is one the agent called, and the
+/// unified-exec sources are processes the agent started. Anything else,
+/// `error` and any type a later exec adds, counts for nothing until it is
+/// checked. A message or reasoning item counts on arrival: exec emits those
+/// only once the model has produced them. A tool item counts at its start,
+/// which is when the model called it; it completes when the tool ends, long
+/// after the model's request, so a completion whose start was seen adds
+/// nothing, and one whose start was missed proves only that the model ran
+/// sometime in the invocation, so it counts at the invocation's start.
+/// `turn.completed` alone counts for nothing: a prompt-submit hook can block
+/// the input before any sampling and still complete the turn.
+#[derive(Clone)]
+pub(super) struct CodexEvidence {
+    pub(super) stamp: super::ModelEvidence,
+    pub(super) started_epoch: u64,
+    /// Tool items started and not yet completed.
+    open_items: std::collections::HashSet<String>,
+}
+
+const CODEX_MODEL_OUTPUT: [&str; 2] = ["agent_message", "reasoning"];
+const CODEX_MODEL_TOOLS: [&str; 6] = [
+    "command_execution",
+    "file_change",
+    "mcp_tool_call",
+    "collab_tool_call",
+    "web_search",
+    "todo_list",
+];
+
+impl CodexEvidence {
+    pub(super) fn new(started_epoch: u64) -> Self {
+        Self {
+            stamp: super::ModelEvidence::default(),
+            started_epoch,
+            open_items: std::collections::HashSet::new(),
+        }
+    }
+
+    fn observe(&mut self, event: &serde_json::Value) {
+        let phase = match event.get("type").and_then(|t| t.as_str()) {
+            Some("item.started" | "item.updated") => Phase::Started,
+            Some("item.completed") => Phase::Completed,
+            _ => return,
+        };
+        let Some(item) = event.get("item") else {
+            return;
+        };
+        let Some(kind) = item.get("type").and_then(|t| t.as_str()) else {
+            return;
+        };
+        let id = item.get("id").and_then(|i| i.as_str()).map(str::to_owned);
+        if CODEX_MODEL_OUTPUT.contains(&kind) {
+            self.stamp.stamp();
+        } else if CODEX_MODEL_TOOLS.contains(&kind) {
+            match phase {
+                Phase::Started => {
+                    self.stamp.stamp();
+                    self.open_items.extend(id);
+                }
+                Phase::Completed => {
+                    let was_open = id.is_some_and(|id| self.open_items.remove(&id));
+                    if !was_open {
+                        self.stamp.stamp_at(self.started_epoch);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Phase {
+    Started,
+    Completed,
 }
 
 /// Name of the codex permissions profile `hrafnar` synthesises for `read-only`.
@@ -523,6 +611,7 @@ async fn run_codex_json(
     // These are spawned rather than joined inline because the wait below has to
     // be interruptible, and because pipe EOF is *not* a reliable completion
     // signal - see the reaping comment further down.
+    let evidence = CodexEvidence::new(super::now_epoch_secs());
     let stdout_shared = new_shared_buf();
     let stderr_shared = new_shared_buf();
     let stdout_task = tokio::spawn(super::stream::read_stream(
@@ -531,6 +620,7 @@ async fn run_codex_json(
         CodexObserver {
             lease: lease.clone(),
             scanning: scanning_for_session_id,
+            evidence: evidence.clone(),
         },
     ));
     let stderr_task = tokio::spawn(read_capped(
@@ -874,6 +964,7 @@ async fn run_codex_json(
     Ok(RunOutput {
         text,
         outcome,
+        model_evidence: evidence.stamp.at(),
         session_id,
         harness_home: codex_home.map(|path| path.to_string_lossy().into_owned()),
         digest: Some(digest),

@@ -166,6 +166,19 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
         records.len()
     );
     outln!("project: {}", latest.project);
+    // The clock `hrafnar message` ages the session from, which a failed
+    // attempt since does not move.
+    match session.cache_clock() {
+        sessions::query::CacheClock::Warm(at) => {
+            outln!(
+                "last model evidence: {}",
+                sessions::Age::at_epoch(Some(at), now)
+            );
+        }
+        sessions::query::CacheClock::Unknown { .. } | sessions::query::CacheClock::Unanchored => {
+            outln!("cache warmth: unknown");
+        }
+    }
     if let Some(ref model) = latest.model {
         outln!("model: {model}");
     }

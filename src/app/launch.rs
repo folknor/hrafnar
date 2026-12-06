@@ -41,13 +41,11 @@ impl RecordCtx {
         kind: sessions::SessionKind,
         prompt: &str,
     ) -> bool {
-        // Failed resumes did not warm the cache. This applies to automatic
-        // and manual resumes alike; a requested ID is not proof a turn ran.
-        // Any resume that ran refreshes the clock, even one with no good
-        // answer (a codex mid-turn death returns `Ok` with a death digest):
-        // the clock tracks prompt-cache warmth, and reprocessing the prefix
-        // warmed it. Gating on answer quality would pin the clock to the last
-        // good answer and refuse a warm session as stale.
+        // A resume that never established a turn writes no row; a requested
+        // ID is not proof a turn ran. Every turn that ran writes one, a death
+        // included: the handoff a waiting message reads requires it, and the
+        // row's `warmth` carries what the cache clock needs, whatever became
+        // of the answer (`query::Session::cache_clock`).
         // A run claude refused credentials for before doing anything never
         // reached the model either, though it comes back as a turn: a resume
         // must not refresh the cache clock, and a fresh session holding only
@@ -142,6 +140,13 @@ impl RecordCtx {
                 .launch
                 .as_ref()
                 .and_then(|l| l.tags().claude_code_session.clone()),
+            warmth: Some(sessions::Warmth {
+                at: result
+                    .output
+                    .as_ref()
+                    .ok()
+                    .and_then(|turn| turn.model_evidence),
+            }),
         }
     }
 
@@ -784,6 +789,7 @@ mod tests {
             output: Ok(harness::Turn {
                 text: format!("text of {sid}"),
                 outcome: harness::Outcome::answered(answer).ended(interrupted, false, None),
+                model_evidence: None,
             }),
             session_id: Some(sid.into()),
             harness_home: None,

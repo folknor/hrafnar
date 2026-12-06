@@ -535,23 +535,43 @@ pub(super) async fn run_message(
         );
     }
 
-    // Continuation limit. The sidecar tells us how long it's been since the
-    // session last ended; past the harness's cutoff (`Harness::stale_cutoff`:
-    // 27 min for codex, whose prompt cache lasts ~30 min, ~55 min otherwise,
-    // sized to claude's default 1-hour cache) its cache has expired, and
-    // resuming means reprocessing the whole session prefix at full cost.
-    // Resuming is the *warm* follow-up path, so such a resume is refused: do a
-    // fresh run with restated context instead. A row with no usable timestamp
-    // leaves the age unknown, and the resume proceeds rather than blocks.
+    // Continuation limit. The session's rows say when the model last answered
+    // in it (`Session::cache_clock`); past the harness's cutoff
+    // (`Harness::stale_cutoff`: 27 min for codex, whose prompt cache lasts ~30
+    // min, ~55 min otherwise, sized to claude's default 1-hour cache) its
+    // cache has expired, and resuming means reprocessing the whole session
+    // prefix at full cost. Resuming is the *warm* follow-up path, so such a
+    // resume is refused: do a fresh run with restated context instead. A
+    // session no row shows the model answering in is aged from its opener,
+    // with a warning: one window to continue an opener that died before the
+    // model. A legacy row with no usable timestamp leaves the age unknown, and
+    // the resume proceeds rather than blocks.
     //
-    // A claude session on a 5-minute prompt cache is not refused sooner: the
-    // row's time is when the run ended, not when it last touched the cache,
-    // so a tighter gate would still admit cold resumes while refusing the
-    // routine follow-ups worth sending. The message says when a rewrite is
-    // likely instead.
-    let age = sessions::Age::since_epoch(record.epoch_secs);
+    // A claude session on a 5-minute prompt cache is not refused sooner; the
+    // message says when a rewrite is likely instead.
+    let clock = snapshot
+        .find(session_id)
+        .map(|session| session.cache_clock());
+    if clock == Some(sessions::query::CacheClock::Unanchored) {
+        bail!(
+            "session {session_id} has no usable record of when it was opened, and no turn of \
+             it shows the model answering, so there is no window to continue it in.\n  \
+             Start a fresh run with restated context instead."
+        );
+    }
+    let warmth_unknown = matches!(clock, Some(sessions::query::CacheClock::Unknown { .. }));
+    let age = sessions::Age::since_epoch(clock.and_then(sessions::query::CacheClock::epoch));
     if let Some(elapsed) = age.elapsed_secs() {
         if elapsed > harness_name.stale_cutoff().as_secs() {
+            if warmth_unknown {
+                bail!(
+                    "session opened {age}, and no turn of it shows the model answering: its \
+                     window to be continued, the continuation limit for {harness_name}, has \
+                     passed.\n  \
+                     Continuing could reprocess the whole session prefix at full cost.\n  \
+                     Start a fresh run with restated context instead."
+                );
+            }
             bail!(
                 "session last touched {age} - past the continuation limit for {harness_name}, \
                  sized to its prompt cache's lifetime.\n  \
@@ -559,7 +579,14 @@ pub(super) async fn run_message(
                  Start a fresh run with restated context instead."
             );
         }
-        errln!("session last touched {age}");
+        if warmth_unknown {
+            errln!(
+                "session opened {age}; cache warmth: unknown; continuation may reprocess the \
+                 session prefix"
+            );
+        } else {
+            errln!("session last touched {age}");
+        }
     }
 
     // Global lock: serialize the *launch* against other `hrafnar` invocations,

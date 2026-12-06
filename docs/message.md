@@ -159,10 +159,21 @@ These are continuation limits, sized to each harness's default cache
 lifetime, not a promise that the cache is warm before them. A claude session
 on a 5-minute `prompt_cache_ttl` is held to the same limit: past five
 minutes its prefix may be written to the cache again, at the 5-minute rate,
-and the message says so. Every turn that ran resets the session's clock,
-whether or not it produced an answer, because reprocessing the session warms
-the cache either way. A record with no usable timestamp is never refused as
-cold.
+and the message says so.
+
+"Last touched" is the last time a turn showed the model answering: a
+response, or a tool call the model made. That moment wrote the cache,
+whether or not the turn went on to produce an answer. A turn that ended
+before the model answered anything, a resume that died at startup say,
+leaves the clock where it was, so it cannot make a cold session look warm.
+`hrafnar sessions ID` shows the clock as `last model evidence`.
+
+A session in which no turn ever showed the model answering is aged from when
+it was opened, and the message warns that the cache warmth is unknown and the
+session prefix may be reprocessed. That gives a first turn that died early
+one window to be continued, never more. A record from before `hrafnar`
+recorded this evidence counts from when its turn ended, and one with no usable
+timestamp is never refused as cold.
 
 When `hrafnar` refuses a cold session, start a fresh run. Restate in its
 instructions what the new session needs to know: the question, what has been

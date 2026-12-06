@@ -333,8 +333,10 @@ pub struct HarnessResult {
     /// status is worth keeping.
     pub digest: Option<Digest>,
     /// UNIX seconds when this run actually finished. Stamped here rather than at
-    /// sidecar-record time so the cold-cache clock reflects completion, not the
-    /// (possibly much later) moment results are collected in launch order.
+    /// sidecar-record time so the row's time reflects completion, not the
+    /// (possibly much later) moment results are collected in launch order. The
+    /// cold-cache clock reads the turn's model evidence instead
+    /// (`Turn::model_evidence`).
     pub completed_epoch: u64,
     /// The harness-specific permission decision for this invocation. Failed
     /// setup retains the request; successful setup carries its prepared selector. The sidecar normalizes known levels and saves
@@ -528,6 +530,8 @@ pub fn now_epoch_secs() -> u64 {
 pub(super) struct RunOutput {
     pub text: String,
     pub outcome: super::Outcome,
+    /// `Turn::model_evidence`.
+    pub model_evidence: Option<u64>,
     /// Session ID associated with this invocation, including a resumed ID.
     pub session_id: Option<String>,
     /// The harness storage the run used (`HarnessResult::harness_home`).
@@ -536,6 +540,31 @@ pub(super) struct RunOutput {
     pub served: Served,
     /// What the run's processes left behind, across every invocation it made.
     pub leftovers: crate::contained::Leftovers,
+}
+
+/// The latest moment an invocation showed the model answering a request,
+/// shared between the stream reader that sees it and the runner that reports
+/// it. A model response means the request's prefix was processed, which
+/// writes the session's prompt cache, so this is what `hrafnar message`
+/// ages a session from. Only output the model itself produced counts:
+/// startup, hooks, a harness error or a turn closing say nothing about the
+/// model. An invocation with none leaves the time unknown, never "now".
+#[derive(Clone, Default, Debug)]
+pub struct ModelEvidence(std::sync::Arc<std::sync::atomic::AtomicU64>);
+
+impl ModelEvidence {
+    pub fn stamp(&self) {
+        self.stamp_at(now_epoch_secs());
+    }
+
+    /// Never moves the time back: an earlier stamp arriving late is ignored.
+    pub fn stamp_at(&self, epoch: u64) {
+        self.0.fetch_max(epoch, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn at(&self) -> Option<u64> {
+        Some(self.0.load(std::sync::atomic::Ordering::SeqCst)).filter(|&t| t > 0)
+    }
 }
 
 /// Record-only served fields from Grok's single result object. Claude-compatible
