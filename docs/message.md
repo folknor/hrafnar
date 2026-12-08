@@ -97,6 +97,13 @@ overrides. So a follow-up runs without the profile's `env` and `config`
 entries, apart from the `CODEX_HOME` above. A session that relied on one, such
 as a custom endpoint, `GROK_HOME` or a model provider override, loses it.
 
+Otherwise the harness gets the environment of the `hrafnar message` that
+sends the message, built as `hrafnar man run` describes, not the
+environment the session was started with. To give the resumed turn the
+same variables, send the message from an environment that has them. A
+message sent from inside a session is relayed, and runs with the
+environment of the `hrafnar` that launched that session.
+
 ## Where a message runs
 
 A message runs in the project the session was started in, whatever your

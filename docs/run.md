@@ -66,6 +66,26 @@ harness that isn't installed fails the run before anything launches.
 
 `--provider` is refused, with an error naming `-p` and `--harness`.
 
+## The harness's environment
+
+The harness process gets `hrafnar`'s own environment, nothing stripped,
+with these on top, each over the one before:
+
+- a few variables `hrafnar` sets to steer the harness, such as claude's
+  shell command timeout
+- the profile entry's `env`
+- for claude, the profile's `prompt_cache_ttl` and a `claude_token_command`
+  token
+- `PWD`, always the project root, and the variable that relays a nested
+  `hrafnar` to this one
+
+What the harness passes on to the commands its tools run is up to the
+harness. Claude and codex pass on their whole environment and add a few
+variables of their own, such as the session ID. Codex leaves out only
+its own credentials, unless a profile `config` entry sets a
+`shell_environment_policy`. Neither sandbox clears the environment. So a
+variable set where you start `hrafnar` reaches the session's tool calls.
+
 ## Running several sessions at once
 
 One run is one session. For several archetypes or profiles, start several
@@ -162,8 +182,16 @@ stderr: it reads the instructions itself, with the same limits and errors,
 its output arrives as it is written, and a failure to write it is the
 command's own, so its launch records it. The session's `hrafnar` exits
 with the command's status. The command behaves exactly as if you had typed
-it: the same profiles, sandboxes, writable roots and environment, and `-C`
-works. A run started this way is recorded like any other.
+it: the same profiles, sandboxes and writable roots, and `-C` works. A run
+started this way is recorded like any other.
+
+Its environment is the environment of the `hrafnar` that launched the
+session, not the environment of the tool call that ran the nested
+`hrafnar`. A variable set where the outermost `hrafnar` started therefore
+reaches every run in the tree, and through them every tool call. A variable
+that only a tool call set, or that only a profile's `env` gave a session,
+does not reach the nested command. Pass it in the instructions or set it
+in the nested run's own profile instead.
 
 The command runs as a job of its own, outside the call's process group,
 with the process settings of the `hrafnar` that launched the session
