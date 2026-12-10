@@ -31,7 +31,8 @@ several opinions, launch several `hrafnar` calls; launches on one host are
 spaced apart automatically to avoid rate limits.
 
 Steering a running agent: `echo \"<new info>\" | hrafnar message <ID>`. It ends
-the {INTERRUPTIBLE} turn in flight and continues the session with your message. Do not
+the {INTERRUPTIBLE} turn in flight, and the run that owns the session continues it
+with your message and reports that answer to its own caller. Do not
 stop or kill the `hrafnar` process to interrupt an agent; use `hrafnar message`,
 or `hrafnar interrupt <ID>` to stop without a message.
 
@@ -179,9 +180,13 @@ rendered!(
 );
 
 const MESSAGE_AFTER_HELP_TEMPLATE: &str = "\
-If a {INTERRUPTIBLE} turn is in flight, it is interrupted first (as `hrafnar
-interrupt` does), and the message then continues the session. The turn is cut
-off and whatever it had not finished is lost. A {UNINTERRUPTIBLE} turn in flight cannot be
+If a {INTERRUPTIBLE} turn is in flight, it is interrupted (as `hrafnar
+interrupt` does), and the run that owns the session continues it with the
+message, in that run's environment; its caller gets the answer, and this
+command exits 0 once the run has taken the message. The turn is cut off and
+whatever it had not finished is lost. A run that cannot take it, because it is
+stopping or something it started survived, leaves the message to this command,
+which then continues the session itself. A {UNINTERRUPTIBLE} turn in flight cannot be
 interrupted; the message is refused until it ends. A run already recording
 waits for its handoff. A run started by a hrafnar build that cannot hand off
 its result must finish first. The project, the harness binary, and a claude

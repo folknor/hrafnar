@@ -1,0 +1,173 @@
+//! `hrafnar message` to a run in flight, through the real commands: the run
+//! that owns the session takes the message and continues the session itself,
+//! in its own environment, and the sender returns once it has. Run as child
+//! processes, because what is tested is two launches meeting on one session,
+//! each with its own environment, in a home, config, data and temp directory
+//! of their own.
+
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+static SCRATCH_ID: AtomicUsize = AtomicUsize::new(0);
+
+fn scratch() -> std::path::PathBuf {
+    let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
+    loop {
+        let id = SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("message-delivery-{}-{id}", std::process::id()));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return dir,
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => panic!("scratch dir: {err}"),
+        }
+    }
+}
+
+/// A claude whose fresh turn runs until SIGINT, ending it as claude does, and
+/// whose resumed turn answers with the prompt it got and the `MARK` in its
+/// environment.
+const STUB: &str = r#"#!/bin/sh
+SID=""
+RESUME=""
+prev=""
+for a in "$@"; do
+  if [ "$prev" = "--session-id" ]; then SID="$a"; fi
+  if [ "$prev" = "--resume" ]; then SID="$a"; RESUME=1; fi
+  prev="$a"
+done
+PROMPT=$(cat)
+printf '%s\n' "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$SID\"}"
+if [ -n "$RESUME" ]; then
+  printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"$SID\",\"num_turns\":1,\"result\":\"GOT $PROMPT FROM $MARK\"}"
+  exit 0
+fi
+trap 'printf "%s\n" "{\"type\":\"result\",\"is_error\":true,\"session_id\":\"$SID\",\"num_turns\":1,\"subtype\":\"error_during_execution\",\"terminal_reason\":\"aborted_tools\"}"; exit 0' INT
+while :; do sleep 0.05; done
+"#;
+
+struct Env {
+    root: std::path::PathBuf,
+    project: std::path::PathBuf,
+    path: String,
+}
+
+impl Env {
+    fn new() -> Self {
+        let root = scratch();
+        let project = root.join("project");
+        for dir in [
+            root.join("home"),
+            root.join("config/hrafnar"),
+            root.join("bin"),
+            project.clone(),
+            root.join("tmp"),
+        ] {
+            std::fs::create_dir_all(dir).expect("scratch dir");
+        }
+        std::fs::write(
+            root.join("config/hrafnar/config.toml"),
+            "[_defaults]\nprofile = \"p\"\n[profiles.p]\nclaude = { model = \"opus\" }\n",
+        )
+        .expect("global config");
+        std::fs::write(project.join(".hrafnar.toml"), "").expect("project config");
+        let stub = root.join("bin/claude");
+        std::fs::write(&stub, STUB).expect("stub");
+        let mut perms = std::fs::metadata(&stub).expect("stub").permissions();
+        std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+        std::fs::set_permissions(&stub, perms).expect("chmod");
+        let path = format!(
+            "{}:{}",
+            root.join("bin").display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        Self {
+            root,
+            project,
+            path,
+        }
+    }
+
+    fn spawn(&self, args: &[&str], mark: &str, stdin: &[u8]) -> std::process::Child {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hrafnar"))
+            .args(args)
+            .current_dir(&self.project)
+            .env("HOME", self.root.join("home"))
+            .env("XDG_CONFIG_HOME", self.root.join("config"))
+            .env("XDG_DATA_HOME", self.root.join("data"))
+            .env("XDG_STATE_HOME", self.root.join("state"))
+            .env("TMPDIR", self.root.join("tmp"))
+            .env("PATH", &self.path)
+            .env("MARK", mark)
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("HRAFNAR_BROKER")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("hrafnar runs");
+        {
+            use std::io::Write;
+            let mut pipe = child.stdin.take().expect("stdin");
+            pipe.write_all(stdin).expect("stdin");
+        }
+        child
+    }
+
+    /// The session of the claude turn in flight, once it can be interrupted.
+    fn signalable(&self) -> String {
+        let data = self.root.join("data");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Some(m) = hrafnar::inflight::read_live(Some(&data))
+                .into_iter()
+                .find(|m| m.signal_ready)
+            {
+                return m.session_id.clone();
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the run never became interruptible"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
+}
+
+#[test]
+fn a_message_to_a_run_in_flight_is_continued_by_that_run_in_its_environment() {
+    let env = Env::new();
+    let owner = env.spawn(&["--harness", "claude"], "owner", b"the task");
+    let sid = env.signalable();
+    let sender = env.spawn(&["message", &sid], "sender", b"the follow-up");
+
+    let sent = sender.wait_with_output().expect("message exits");
+    let sent_out = String::from_utf8_lossy(&sent.stdout);
+    let sent_err = String::from_utf8_lossy(&sent.stderr);
+    assert!(
+        sent.status.success() && sent_out.contains("delivered"),
+        "the sender returns once the run took the message\nstdout: {sent_out}\nstderr: {sent_err}"
+    );
+    assert!(
+        !sent_out.contains("GOT"),
+        "the sender ran no turn: {sent_out}"
+    );
+
+    let ran = owner.wait_with_output().expect("run exits");
+    let ran_out = String::from_utf8_lossy(&ran.stdout);
+    let ran_err = String::from_utf8_lossy(&ran.stderr);
+    assert!(
+        ran.status.success(),
+        "the run answered the message, so it did not fail\nstdout: {ran_out}\nstderr: {ran_err}"
+    );
+    assert!(
+        ran_out.contains("GOT the follow-up FROM owner"),
+        "the run continued the session with the message, in its own environment\n\
+         stdout: {ran_out}\nstderr: {ran_err}"
+    );
+    assert!(
+        ran_out.contains("continued by a message"),
+        "the answer says what it answers: {ran_out}"
+    );
+    let _ = std::fs::remove_dir_all(&env.root);
+}

@@ -17,10 +17,19 @@ echo "Also check the error paths." | hrafnar message 1234abcd
 What happens depends on the state of the session:
 
 - **Idle session**: the message continues it as a new turn.
-- **Codex, claude or maki turn in flight**: `hrafnar` interrupts that turn
-  first, which cuts it off and loses whatever it hadn't finished. The message
-  then continues the session. If the turn finishes before the interrupt takes
-  effect, its answer stands and the message continues after it.
+- **Codex, claude or maki turn in flight**: `hrafnar` interrupts that turn,
+  which cuts it off and loses whatever it hadn't finished, and hands the
+  message to the `hrafnar` running it. That `hrafnar` continues the session
+  with the message, in its own environment, and its caller gets the answer
+  to the message as the run's result, labelled as such, with the exit status
+  of that turn. `hrafnar message` prints `delivered:` and exits 0 as soon as
+  the message is taken; it doesn't wait for the turn. If the turn finishes
+  before the interrupt takes effect, its answer is in `hrafnar sessions` and
+  the message still continues the session in the same run.
+- **A turn in flight whose run can't take the message**: when the run is
+  stopping, something its turn started survived teardown, or it has already
+  taken as many messages as one run takes, `hrafnar message` continues the
+  session itself once the run has ended, as for an idle session.
 - **Grok turn in flight**: refused, because grok has no way to stop a turn
   from outside. Send the message once the turn ends.
 
@@ -97,12 +106,13 @@ overrides. So a follow-up runs without the profile's `env` and `config`
 entries, apart from the `CODEX_HOME` above. A session that relied on one, such
 as a custom endpoint, `GROK_HOME` or a model provider override, loses it.
 
-Otherwise the harness gets the environment of the `hrafnar message` that
-sends the message, built as `hrafnar man run` describes, not the
-environment the session was started with. To give the resumed turn the
-same variables, send the message from an environment that has them. A
-message sent from inside a session is relayed, and runs with the
-environment of the `hrafnar` that launched that session.
+A message taken by the run in flight runs in that run's environment. A
+message `hrafnar message` continues itself gets the environment of the
+`hrafnar message` that sends it, built as `hrafnar man run` describes, not
+the environment the session was started with. To give that turn the same
+variables, send the message from an environment that has them. A message
+sent from inside a session is relayed, and runs with the environment of the
+`hrafnar` that launched that session.
 
 ## Where a message runs
 
@@ -188,8 +198,12 @@ established, and what is left.
 
 ## Several messages at once
 
-`hrafnar` admits one message to a session at a time. A second message waits
-until the first has launched, then finds the first one's turn in flight:
+`hrafnar` admits one message to a session at a time. A second message sent
+while the first is waiting to be taken by the run in flight waits until it
+has been, then hands itself to the turn the first one started, the same way.
+A second message sent while the first continues an idle session itself
+waits until the first has launched, then finds the first one's turn in
+flight:
 
 - on codex, claude or maki it interrupts that turn
 - on grok it is refused
@@ -209,7 +223,8 @@ reported its process waits briefly rather than failing.
 
 `hrafnar message` exits with one of these codes:
 
-- **0**: the turn produced an answer, or the command was a `--dry-run`
+- **0**: the turn produced an answer, the run in flight took the message, or
+  the command was a `--dry-run`
 - **1**: the turn produced no answer, including an interrupted turn, or
   `hrafnar` failed to verify it, or its answer could not be written to
   stdout (`hrafnar man run`)

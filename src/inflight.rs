@@ -386,6 +386,71 @@ impl Marker {
             "",
         )
     }
+
+    /// Leave `text` for this exact run to continue its session with
+    /// (`take_message`). Written whole under a temporary name and linked into
+    /// place, so the owner never reads half a message, and the link fails
+    /// rather than replace one already waiting: `Ok(false)` then, since
+    /// another message is being delivered to this run.
+    pub(crate) fn deliver(&self, data: &crate::data::DataDir, text: &str) -> std::io::Result<bool> {
+        let sid = crate::harness::SessionId::parse(&self.session_id)
+            .map_err(|_| std::io::Error::other("unsafe session identity"))?;
+        let run: crate::sessions::handoff::RunId = self
+            .run_id
+            .clone()
+            .try_into()
+            .map_err(|_| std::io::Error::other("unsafe run identity"))?;
+        let path = message_path(data, &sid, &run)
+            .ok_or_else(|| std::io::Error::other("no inflight directory"))?;
+        let tmp = path.with_extension(format!("message.{}.tmp", crate::ids::generate_uuid()));
+        std::fs::write(&tmp, text)?;
+        let linked = std::fs::hard_link(&tmp, &path);
+        let _ = std::fs::remove_file(&tmp);
+        match linked {
+            Ok(()) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    /// Take back a message `deliver` left for this run: true when it was
+    /// still there, so the owner never took it. False means the owner did.
+    pub(crate) fn withdraw(&self, data: &crate::data::DataDir) -> bool {
+        let Ok(sid) = crate::harness::SessionId::parse(&self.session_id) else {
+            return false;
+        };
+        let Ok(run) = crate::sessions::handoff::RunId::try_from(self.run_id.clone()) else {
+            return false;
+        };
+        message_path(data, &sid, &run).is_some_and(|p| std::fs::remove_file(p).is_ok())
+    }
+}
+
+/// Where a message for one exact run waits, beside its interrupt request.
+fn message_path(
+    data: &crate::data::DataDir,
+    sid: &crate::harness::SessionId,
+    run: &crate::sessions::handoff::RunId,
+) -> Option<PathBuf> {
+    Some(
+        data.inflight()?
+            .join(format!("{}.{}.message", sid.as_str(), run.as_str())),
+    )
+}
+
+/// Take the message `Marker::deliver` left for `run` of `sid`, if any: the
+/// owning run continues its session with it. Read, then removed; only a
+/// removal that succeeds takes it, so a message the sender withdrew at the
+/// same moment is never also taken.
+pub(crate) fn take_message(
+    data: &crate::data::DataDir,
+    sid: &crate::harness::SessionId,
+    run: &crate::sessions::handoff::RunId,
+) -> Option<String> {
+    let path = message_path(data, sid, run)?;
+    let text = std::fs::read_to_string(&path).ok()?;
+    std::fs::remove_file(&path).ok()?;
+    Some(text)
 }
 
 /// Write a marker via a rename, so a concurrent reader never sees it

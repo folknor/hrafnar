@@ -424,6 +424,17 @@ impl TaskOutcome {
     fn result(&self) -> &harness::HarnessResult {
         &self.invocations[self.selected].result
     }
+    /// The last invocation that launched, the one a message would have been
+    /// sent to: one refused before it got a run id had no marker to target.
+    fn last_launched(&self) -> &harness::HarnessResult {
+        let last = &self.invocations.last().expect("nonempty").result;
+        self.invocations
+            .iter()
+            .rev()
+            .map(|i| &i.result)
+            .find(|r| r.run_id.is_some())
+            .unwrap_or(last)
+    }
     pub(super) fn into_result(mut self) -> harness::HarnessResult {
         self.invocations.swap_remove(self.selected).result
     }
@@ -763,8 +774,100 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
     // A graceful stop lets the command finish and print its result, hint
     // included, once its claims are decided (`supervisor`), so nothing is
     // printed early here.
+    let mut outcome = outcome;
+    let mut taken = 0;
+    while let Some((sid, message)) =
+        take_message(&ctx, &launch.runtime, outcome.last_launched(), taken)
+    {
+        taken += 1;
+        let previous = outcome.last_launched().run_id.clone();
+        ctx.record_task(&outcome);
+        let next = launch
+            .invoke(
+                harness::SessionStart::Resume(sid.clone()),
+                &message,
+                previous,
+            )
+            .await;
+        outcome = TaskOutcome {
+            invocations: vec![RecordedInvocation {
+                result: continued_by_message(next, sid.as_str()),
+                kind: sessions::SessionKind::Resume,
+                prompt: message,
+            }],
+            selected: 0,
+            prerecorded: 0,
+        };
+    }
     ctx.record_task(&outcome);
     outcome
+}
+
+/// How many messages one launch takes into its own session
+/// (`take_message`). Past it a message is left to its sender, which then
+/// continues the session itself, so two sessions messaging each other from
+/// inside their turns cannot keep one launch alive forever.
+const MESSAGES_PER_LAUNCH: usize = 16;
+
+/// The message `hrafnar message` left for the run that just ended
+/// (`inflight::Marker::deliver`), taken so this launch continues the session
+/// with it, in its own process and environment, rather than the sender: the
+/// turn it interrupted is then not the end of this run, and the sender
+/// returns as soon as the message is taken. Taken before the ended run's
+/// receipt is published, which is when the sender looks: a message still
+/// there then is one this launch will never take, and the sender withdraws
+/// it and continues the session itself.
+///
+/// Not taken when a resume could not follow safely, the same vetoes an
+/// auto-resume has: processes the run started survived teardown, the
+/// session's id could not be bound to this launch, or `hrafnar` is stopping.
+/// Nor past `MESSAGES_PER_LAUNCH`.
+pub(super) fn take_message(
+    ctx: &RecordCtx,
+    runtime: &harness::HarnessRuntime,
+    ended: &harness::HarnessResult,
+    taken: usize,
+) -> Option<(harness::SessionId, String)> {
+    if taken >= MESSAGES_PER_LAUNCH
+        || !ended.harness.interruptible()
+        || !ended.leftovers.is_clean()
+        || runtime.lifecycle.stop_requested()
+    {
+        return None;
+    }
+    let run = ended.run_id.as_ref()?;
+    let sid = harness::SessionId::parse(ended.session_id.as_deref()?).ok()?;
+    if ctx
+        .launch
+        .as_ref()
+        .is_some_and(|l| l.unbindable(sid.as_str()))
+    {
+        return None;
+    }
+    let message = crate::inflight::take_message(&runtime.data, &sid, run)?;
+    errln!(
+        "session {}: a message was sent to it; continuing the session with it",
+        sid.as_str()
+    );
+    Some((sid, message))
+}
+
+/// Label the answer of a turn a message started, so whoever reads this
+/// run's result knows it answers that message, not the prompt they sent.
+pub(super) fn continued_by_message(
+    mut result: harness::HarnessResult,
+    session: &str,
+) -> harness::HarnessResult {
+    if let Ok(turn) = result.output.as_mut()
+        && turn.outcome.has_answer()
+    {
+        turn.text = format!(
+            "(continued by a message sent to session {session} while this run was in flight; \
+             this answers that message)\n\n{}",
+            turn.text
+        );
+    }
+    result
 }
 
 #[cfg(test)]

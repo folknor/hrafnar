@@ -80,13 +80,15 @@ interrupted run is never one that would be refused.
 2. Captures the live markers and the rows, and validates the target project
    from the row, or the marker of a fresh run that has no row yet, before
    signalling anything.
-3. Steers until it holds the claim. Each step is one transaction under the
-   launch lock, which observes markers and claims afresh and then does
-   exactly one thing:
-   - a run in flight or being recorded: release the lock, then interrupt it
-     or wait for its receipt (see the next section). A message acts on at
-     most one run; a different run seen afterwards refuses, except the
-     recovery of the one it acted on, which it only waits for.
+3. Steers until the run in flight has taken the message, or it holds the
+   claim. Each step is one transaction under the launch lock, which observes
+   markers and claims afresh and then does exactly one thing:
+   - a run in flight or being recorded: release the lock; for a run in
+     flight, leave the message for that exact run (see "Handing a message to
+     the run in flight"); then interrupt it or wait for its receipt (see the
+     next section). A message acts on at most one run; a different run seen
+     afterwards refuses, except the recovery of the one it acted on, which it
+     only waits for.
    - another live launch holding the claim with no run: release the lock and
      wait, bounded by `timings::CLAIM_WAIT`.
    - a claim that will never lift: refuse with its reason and file.
@@ -104,6 +106,28 @@ A second message that arrives while the first holds the claim waits for the
 first's marker, then interrupts it. A grok turn in flight is refused,
 because grok has no interrupt lever. A marker whose owner is gone while its
 keeper still tears down refuses the message.
+
+## Handing a message to the run in flight
+
+The run a message interrupts continues the session itself, so the turn runs
+in that run's environment under the claim it already holds, its caller gets
+the answer, and the sender does not wait for the turn.
+
+- The sender links the message into place as `SESSION.RUN.message` beside
+  the run's interrupt request, before the request and the signal. The link
+  fails when a message for that run is already waiting; the sender then
+  waits for it to be taken and hands its own to the turn that one starts.
+- The owner, after each turn ends and before it publishes that turn's
+  receipt, takes the message by reading it and removing the file
+  (`launch::take_message`), unless a resume could not follow safely. It
+  then records the ended turn and resumes the session with the message,
+  naming the ended run as the new marker's `predecessor`.
+- Once the receipt is out, the sender removes the file. A removal that
+  succeeds means the owner never took it and never will, and the sender
+  goes on to claim the session and continue it itself; one that fails means
+  it was taken, and the sender exits. Only one of the two removals can
+  succeed, so a message is either taken or withdrawn, never both or
+  neither.
 
 ## What an interrupt does
 

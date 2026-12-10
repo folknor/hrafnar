@@ -7,6 +7,14 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **A message to a run in flight is continued by that run.** `hrafnar
+  message` still interrupts the turn, but the `hrafnar` running the session
+  now resumes it with the message itself, in its own environment, and
+  reports that answer, labelled, with its exit status, instead of exiting 1.
+  `hrafnar message` prints `delivered:` and exits 0 as soon as the message
+  is taken, without waiting for the turn. If you read the continued turn's
+  answer from `hrafnar message`'s output, read it from the interrupted
+  run's output instead (`hrafnar man message`).
 - **`hrafnar` works from inside a session.** A session `hrafnar` launched
   can run any `hrafnar` command, on any turn: the outer `hrafnar` runs it
   outside the session's sandbox, exactly as typed, on the call's own stdin,

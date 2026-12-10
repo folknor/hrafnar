@@ -461,8 +461,21 @@ pub(super) async fn run_message(
                 expected.root.as_path(),
                 credential,
                 refuse_undeclared,
+                &instructions,
             ) => {
-                ended_turn = steered?;
+                match steered? {
+                    Steered::Claimed { ended } => ended_turn = ended,
+                    Steered::Delivered { launch: owner } => {
+                        let by = owner.map_or_else(String::new, |l| format!(" (launch {l})"));
+                        outln!("session: {session_id}");
+                        outln!(
+                            "delivered: the run in flight{by} took this message and continues \
+                             the session with it; its answer goes to that run's caller"
+                        );
+                        outln!("\nruntime: {}", format_runtime(started.elapsed()));
+                        return Ok(crate::exit::CommandExit::Success);
+                    }
+                }
             }
             _ = stop.wait_for(|s| *s) => {
                 // A relayed message is stopped when the turn it was sent from
@@ -687,6 +700,7 @@ pub(super) async fn run_message(
         prompt: stdin_instructions.clone(),
         root: project_root.clone(),
     };
+    let continuation = spec.clone();
     let (launched_tx, launched_rx) = tokio::sync::oneshot::channel();
     // On a task of its own, so a panic in it is caught here and reconciled
     // (`crate::launches`) rather than unwinding past what it still owes.
@@ -725,18 +739,43 @@ pub(super) async fn run_message(
         parent_run: crate::broker::relay_context().parent_run.clone(),
         launch: launch.cloned(),
     };
-    let result = match joined {
-        Ok(result) => {
-            let recorded = ctx.record_message(&result, &stdin_instructions);
-            let _ = ctx.publish(&result, &result, recorded);
-            result
-        }
-        Err(err) => {
-            let why = format!("task panicked: {err}");
-            ctx.reconcile_panic(harness_name, &why, &stdin_instructions);
-            let mut result = super::panicked_result(harness_name, &why);
-            result.run_id = launch.and_then(|l| l.run_ids().pop());
-            result
+    let mut joined = joined;
+    let mut prompt = stdin_instructions.clone();
+    let mut taken = 0;
+    let result = loop {
+        match joined {
+            Ok(result) => {
+                // A message sent to this turn while it ran continues the
+                // session here, as it would in the run it was sent to
+                // (`launch::take_message`); taken before the receipt.
+                let next = super::launch::take_message(&ctx, &harness_runtime, &result, taken);
+                let recorded = ctx.record_message(&result, &prompt);
+                let _ = ctx.publish(&result, &result, recorded);
+                let Some((sid, message)) = next else {
+                    break result;
+                };
+                taken += 1;
+                let spec = harness::LaunchSpec {
+                    start: harness::SessionStart::Resume(sid.clone()),
+                    prompt: message.clone(),
+                    ..continuation.clone()
+                };
+                let runtime = harness_runtime.clone();
+                let previous = result.run_id.clone();
+                joined = tokio::spawn(async move {
+                    let next = harness::invoke(spec, None, &runtime, previous).await;
+                    super::launch::continued_by_message(next, sid.as_str())
+                })
+                .await;
+                prompt = message;
+            }
+            Err(err) => {
+                let why = format!("task panicked: {err}");
+                ctx.reconcile_panic(harness_name, &why, &prompt);
+                let mut result = super::panicked_result(harness_name, &why);
+                result.run_id = launch.and_then(|l| l.run_ids().pop());
+                break result;
+            }
         }
     };
     // The invocation already settled the nested runs it asked for; this
@@ -784,6 +823,15 @@ pub(super) async fn run_message(
     ))
 }
 
+/// How steering a session ended.
+enum Steered {
+    /// This launch holds the session's claim and continues it; `ended` says
+    /// whether the turn it acted on ended interrupted.
+    Claimed { ended: bool },
+    /// The run in flight took the message and continues the session itself.
+    Delivered { launch: Option<String> },
+}
+
 /// What one admission transaction found.
 enum Step {
     /// The claim is ours: the session may be continued.
@@ -817,7 +865,9 @@ enum Step {
 /// with `refuse_undeclared` a claude run whose marker declares none
 /// (`Prepared::refuse_undeclared`).
 ///
-/// Returns whether the turn the message acted on ended interrupted.
+/// A run in flight is first handed `message` to continue its session with
+/// itself (`launch::take_message`); only when it does not take it does this
+/// launch go on to claim the session.
 async fn steer(
     session_id: &str,
     sid: &harness::SessionId,
@@ -825,7 +875,8 @@ async fn steer(
     project: &std::path::Path,
     credential: Option<&'static str>,
     refuse_undeclared: bool,
-) -> Result<bool> {
+    message: &str,
+) -> Result<Steered> {
     let data = crate::data::DataDir::process().clone();
     let lineage = crate::broker::relay_context();
     let mut acted: Option<String> = None;
@@ -863,7 +914,7 @@ async fn steer(
             }
         };
         match step {
-            Step::Claimed => return Ok(ended),
+            Step::Claimed => return Ok(Steered::Claimed { ended }),
             Step::Run(marker) => {
                 // Validated before anything is signalled: the run seen now
                 // need not be the one whose project was checked at the start.
@@ -931,13 +982,45 @@ async fn steer(
                         marker.harness
                     );
                 }
+                // A turn in flight is handed the message, so the run that owns
+                // the session continues it (`launch::take_message`). One
+                // already holding a message for this run is waited out: the
+                // run takes that one first, and the turn it starts is then
+                // the one to hand this message to.
+                let delivered = marker.phase == inflight::Phase::Running
+                    && match marker.deliver(&data, message) {
+                        Ok(true) => true,
+                        Ok(false) => {
+                            tokio::time::sleep(crate::timings::INTERRUPT_POLL).await;
+                            continue;
+                        }
+                        Err(e) => {
+                            errln!(
+                                "warning: could not hand the message to the run in flight ({e}); \
+                                 this command will continue the session itself"
+                            );
+                            false
+                        }
+                    };
                 if marker.phase == inflight::Phase::HandoffPending {
                     errln!("session {session_id} is being recorded; waiting for its handoff");
                 } else {
                     errln!("session {session_id} has a turn in flight; interrupting it first");
                 }
                 launch.interrupting(session_id, &marker.run_id)?;
-                let outcome = interrupt_cmd::interrupt_observed(session_id, &marker, None).await?;
+                let outcome = interrupt_cmd::interrupt_observed(session_id, &marker, None).await;
+                // A message the run did not take by its receipt it never will.
+                let withdrawn = delivered && marker.withdraw(&data);
+                if delivered && !withdrawn {
+                    // Taken: whatever the wait reported, the run has it.
+                    if let Ok(outcome) = &outcome {
+                        launch.interrupted(session_id, outcome.interrupted);
+                    }
+                    return Ok(Steered::Delivered {
+                        launch: marker.launch.clone(),
+                    });
+                }
+                let outcome = outcome?;
                 launch.interrupted(session_id, outcome.interrupted);
                 ended |= outcome.interrupted;
                 if !outcome.recorded {
