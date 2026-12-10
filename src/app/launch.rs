@@ -781,14 +781,16 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
     {
         taken += 1;
         let previous = outcome.last_launched().run_id.clone();
+        let on_token = outcome.last_launched().credential
+            == Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND);
         ctx.record_task(&outcome);
-        let next = launch
-            .invoke(
-                harness::SessionStart::Resume(sid.clone()),
-                &message,
-                previous,
-            )
-            .await;
+        let spec = harness::LaunchSpec {
+            start: harness::SessionStart::Resume(sid.clone()),
+            prompt: message.clone(),
+            settings: continuation_settings(&launch, on_token).await,
+            ..launch.spec.clone()
+        };
+        let next = harness::invoke(spec, None, &launch.runtime, previous).await;
         outcome = TaskOutcome {
             invocations: vec![RecordedInvocation {
                 result: continued_by_message(next, sid.as_str()),
@@ -801,6 +803,30 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
     }
     ctx.record_task(&outcome);
     outcome
+}
+
+/// The settings a turn continuing this launch's session with a message runs
+/// on: the launch's own, except that a session running on a
+/// `claude_token_command` token (`on_token`: the turn it continues did, as
+/// after the claude auth retry) continues as one, on a freshly fetched token
+/// unless the environment already supplies one, as `hrafnar message` does.
+/// Without it claude falls back to its own login, the one already refused.
+async fn continuation_settings(launch: &Launch, on_token: bool) -> harness::RunSettings {
+    let settings = launch.spec.settings.clone();
+    if !on_token {
+        return settings;
+    }
+    if settings.has_own_claude_token() {
+        return settings.in_token_command_session();
+    }
+    match launch.runtime.fetch_claude_token().await {
+        Some(Ok(token)) => settings.with_claude_token(token),
+        Some(Err(why)) => {
+            errln!("claude_token_command gave no token for the continued turn: {why}");
+            settings.in_token_command_session()
+        }
+        None => settings.in_token_command_session(),
+    }
 }
 
 /// How many messages one launch takes into its own session
