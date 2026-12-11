@@ -812,23 +812,6 @@ pub(super) fn run_invocation_list(
         rows.drain(..drop);
     }
 
-    #[derive(serde::Serialize)]
-    struct Listed<'a> {
-        /// Null on rows written before run ids were recorded.
-        run_id: Option<&'a str>,
-        session: &'a str,
-        harness: &'a str,
-        kind: String,
-        timestamp: &'a str,
-        epoch_secs: Option<u64>,
-        project: &'a str,
-        launch: Option<&'a str>,
-        parent_run: Option<&'a str>,
-        /// The labels a query counts the invocation under, inherited ones
-        /// included (`hrafnar man usage`).
-        labels: std::collections::BTreeMap<String, String>,
-        claude_code_session: Option<&'a str>,
-    }
     fn no_selection(selection: &&super::usage::Selection) -> bool {
         selection.is_empty()
     }
@@ -844,23 +827,53 @@ pub(super) fn run_invocation_list(
         selected: selection,
         invocations: rows
             .into_iter()
-            .map(|row| Listed {
-                run_id: row.run_id.as_deref(),
-                session: &row.session_id,
-                harness: &row.harness,
-                kind: row.kind.to_string(),
-                timestamp: &row.timestamp,
-                epoch_secs: row.epoch_secs,
-                project: &row.project,
-                launch: row.launch.as_deref(),
-                parent_run: row.parent_run.as_deref(),
-                labels: index.effective(row),
-                claude_code_session: row.claude_code_session.as_deref(),
-            })
+            .map(|row| Listed::of(row, &index))
             .collect(),
     };
     outln!("{}", serde_json::to_string_pretty(&listing)?);
     Ok(())
+}
+
+/// One invocation in the `hrafnar sessions --json` listing.
+#[derive(serde::Serialize)]
+struct Listed<'a> {
+    /// Null on rows written before run ids were recorded.
+    run_id: Option<&'a str>,
+    session: &'a str,
+    harness: &'a str,
+    kind: String,
+    timestamp: &'a str,
+    epoch_secs: Option<u64>,
+    project: &'a str,
+    launch: Option<&'a str>,
+    parent_run: Option<&'a str>,
+    /// The labels a query counts the invocation under, inherited ones
+    /// included (`hrafnar man usage`).
+    labels: std::collections::BTreeMap<String, String>,
+    claude_code_session: Option<&'a str>,
+    /// This row's own spend, per model; null where none was recorded. Per
+    /// row, as `--usage` sums it: rows sharing a run id each keep theirs,
+    /// where `--run` resolves the id to its first row only.
+    usage_ledger: Option<&'a harness::UsageLedger>,
+}
+
+impl<'a> Listed<'a> {
+    fn of(row: &'a sessions::SessionRow, index: &sessions::labels::Index) -> Self {
+        Self {
+            run_id: row.run_id.as_deref(),
+            session: &row.session_id,
+            harness: &row.harness,
+            kind: row.kind.to_string(),
+            timestamp: &row.timestamp,
+            epoch_secs: row.epoch_secs,
+            project: &row.project,
+            launch: row.launch.as_deref(),
+            parent_run: row.parent_run.as_deref(),
+            labels: index.effective(row),
+            claude_code_session: row.claude_code_session.as_deref(),
+            usage_ledger: row.usage_ledger.as_ref(),
+        }
+    }
 }
 
 fn first_line_truncated(s: &str, max_chars: usize) -> String {
@@ -877,6 +890,51 @@ fn first_line_truncated(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn spent(session: &str, run_id: Option<&str>, input: u64) -> sessions::SessionRow {
+        let mut row = sessions::SessionRow::blank();
+        row.session_id = session.to_owned();
+        row.harness = "codex".to_owned();
+        row.run_id = run_id.map(str::to_owned);
+        row.usage_ledger = Some(harness::UsageLedger {
+            complete: true,
+            models: std::collections::BTreeMap::from([(
+                "gpt".to_owned(),
+                harness::ModelUsage {
+                    input,
+                    ..Default::default()
+                },
+            )]),
+        });
+        row
+    }
+
+    fn listed_json(rows: &[sessions::SessionRow]) -> serde_json::Value {
+        let index = sessions::labels::Index::new(rows);
+        serde_json::to_value(
+            rows.iter()
+                .map(|row| Listed::of(row, &index))
+                .collect::<Vec<_>>(),
+        )
+        .expect("json")
+    }
+
+    #[test]
+    fn a_listed_invocation_carries_its_ledger_or_null() {
+        let mut bare = sessions::SessionRow::blank();
+        bare.session_id = "s2".to_owned();
+        let json = listed_json(&[spent("s1", None, 7), bare]);
+        assert_eq!(json[0]["run_id"], serde_json::Value::Null);
+        assert_eq!(json[0]["usage_ledger"]["models"]["gpt"]["input"], 7);
+        assert_eq!(json[1]["usage_ledger"], serde_json::Value::Null);
+    }
+
+    #[test]
+    fn rows_sharing_a_run_id_each_list_their_own_ledger() {
+        let json = listed_json(&[spent("s1", Some("r"), 7), spent("s1", Some("r"), 11)]);
+        assert_eq!(json[0]["usage_ledger"]["models"]["gpt"]["input"], 7);
+        assert_eq!(json[1]["usage_ledger"]["models"]["gpt"]["input"], 11);
+    }
 
     fn summary(v: serde_json::Value) -> harness::DigestSummary {
         serde_json::from_value(v).expect("summary parses")

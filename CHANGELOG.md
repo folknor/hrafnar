@@ -7,6 +7,11 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **The `hrafnar sessions --json` listing carries each row's spend.** Every
+  listed invocation has its `usage_ledger`, null when none was recorded, so
+  one read gives membership and spend, rows without a `run_id` included. A
+  per-run `--run` lookup is no longer needed to cost a listing
+  (`hrafnar man tree`).
 - **Launch trees show what each attempt spent.** In `hrafnar sessions
   --launch ID --json` every attempt carries its `usage_ledger`, null when
   none was recorded. The text view prints that ledger instead of the digest

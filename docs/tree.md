@@ -87,8 +87,12 @@ empty list.
 
 Each has `run_id` (null on rows recorded before run ids were), `session`,
 `harness`, `kind`, `timestamp`, `epoch_secs`, `project`, `launch`,
-`parent_run`, `labels` and `claude_code_session`. `labels` are those a
-query counts the invocation under, inherited ones included. The object also
+`parent_run`, `labels`, `claude_code_session` and `usage_ledger`. `labels`
+are those a query counts the invocation under, inherited ones included.
+`usage_ledger` is that row's own spend, null where none was recorded, so
+one listing reads both which invocations ran and what each spent, as
+`--usage` sums it. Where two rows share a `run_id`, each keeps its own,
+while `--run` shows the first. The object also
 has `all_projects` and, when selecting, `selected`. Invocations recorded in
 the audit log only are not listed; `--launch` shows them.
 
