@@ -32,7 +32,9 @@ pub(crate) use artifacts::{
 };
 use claude_compat::{Dialect, run_claude_compat};
 pub use kind::{Harness, UnknownHarness};
-pub use launch::{InheritedSettings, LaunchSpec, ProfileOrigin, PromptCacheTtl, RunSettings};
+pub use launch::{
+    InheritedSettings, LaunchSpec, ProfileOrigin, PromptCacheTtl, RunSettings, codex_home_selector,
+};
 use lifecycle::{Lease, LeaseUse, Run};
 pub use lifecycle::{ProcessSpec, Stdin};
 pub use model::ModelSpec;

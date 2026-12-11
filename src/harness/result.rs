@@ -328,7 +328,8 @@ pub struct HarnessResult {
     /// home (rollout lookup and resumes) or the claude config directory
     /// (transcript lookup). Persisted under the harness's own row field, so
     /// session forensics find the session even when a profile moved it.
-    pub harness_home: Option<String>,
+    /// Native, so the row records it exactly (`recorded_path`).
+    pub harness_home: Option<std::path::PathBuf>,
     /// The bytes of the session transcript this attempt appended, sealed when
     /// it ended (`span`): codex and claude, when the interval could be
     /// established.
@@ -565,7 +566,7 @@ pub(super) struct RunOutput {
     /// Session ID associated with this invocation, including a resumed ID.
     pub session_id: Option<String>,
     /// The harness storage the run used (`HarnessResult::harness_home`).
-    pub harness_home: Option<String>,
+    pub harness_home: Option<std::path::PathBuf>,
     /// `HarnessResult::transcript_span`.
     pub transcript_span: Option<super::TranscriptSpan>,
     pub digest: Option<Digest>,

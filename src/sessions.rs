@@ -171,12 +171,14 @@ pub struct SessionRow {
     #[serde(default)]
     pub digest: Option<crate::harness::DigestSummary>,
     /// Absent on rows written before Codex home persistence was added.
+    /// Exact (`RecordedPath`): lookup and continuation reopen it.
     #[serde(default)]
-    pub codex_home: Option<String>,
+    pub codex_home: Option<crate::recorded_path::RecordedPath>,
     /// The claude config directory the run used, resolved at launch (claude
-    /// rows), so its transcript is found where it was written.
+    /// rows), so its transcript is found where it was written. Exact, as
+    /// `codex_home`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub claude_config_dir: Option<String>,
+    pub claude_config_dir: Option<crate::recorded_path::RecordedPath>,
     /// The bytes of the session transcript this invocation appended
     /// (`harness::span`). Codex and claude; absent on older rows and when the
     /// interval could not be established.

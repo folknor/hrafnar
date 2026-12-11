@@ -252,6 +252,14 @@ async fn prepare(
     };
     harness::refuse_continuation(harness_name, project_root)
         .map_err(|e| anyhow::anyhow!("{e}\n  {NOTHING}"))?;
+    // The saved codex home must be selectable before the turn is signalled;
+    // `RunSettings::from_inherited` checks again on the row as it is then.
+    if harness_name == harness::Harness::Codex
+        && let Some(home) = record.and_then(|r| r.codex_home.as_deref())
+    {
+        harness::codex_home_selector(home, project_root)
+            .map_err(|e| anyhow::anyhow!("{e}\n  {NOTHING}"))?;
+    }
     let claude = harness_name == harness::Harness::Claude;
     // The marker decides, but a run row already on record can contradict a
     // marker declaring the session's own login, and the session's source
@@ -710,7 +718,8 @@ pub(super) async fn run_message(
     // current process environment/default.
     // A token-command session continues as one, on the fetched token or on
     // the one the environment supplies.
-    let mut settings = harness::RunSettings::from_inherited(harness_name, inherited);
+    let mut settings = harness::RunSettings::from_inherited(harness_name, inherited, &project_root)
+        .map_err(|e| anyhow::anyhow!("{e}\n  Nothing was sent."))?;
     if prepared.token_command {
         settings = settings.in_token_command_session();
     }
@@ -1185,7 +1194,9 @@ mod tests {
         let settings = harness::RunSettings::from_inherited(
             harness::Harness::Claude,
             harness::InheritedSettings::default(),
-        );
+            std::path::Path::new("/p"),
+        )
+        .expect("settings");
         assert_eq!(
             settings.credential_policy(harness::Harness::Claude),
             Some(harness::claude_token::CREDENTIAL_LOGIN)
@@ -1199,7 +1210,9 @@ mod tests {
         let codex = harness::RunSettings::from_inherited(
             harness::Harness::Codex,
             harness::InheritedSettings::default(),
-        );
+            std::path::Path::new("/p"),
+        )
+        .expect("settings");
         assert_eq!(codex.credential_policy(harness::Harness::Codex), None);
     }
 

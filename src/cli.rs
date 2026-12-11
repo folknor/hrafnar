@@ -192,9 +192,10 @@ stopping or something it started survived, leaves the message to this command,
 which then continues the session itself. A {UNINTERRUPTIBLE} turn in flight cannot be
 interrupted; the message is refused until it ends. A run already recording
 waits for its handoff. A run started by a hrafnar build that cannot hand off
-its result must finish first. The project, the harness binary, and a claude
-session's claude_token_command token are checked before anything is
-interrupted; a failure there interrupts nothing.
+its result must finish first. The project, the harness binary, a claude
+session's claude_token_command token and a HOME claude can represent (UTF-8),
+and a codex session's saved home being selectable, are checked before
+anything is interrupted; a failure there interrupts nothing.
 
 The session must come from a run on this host: its harness is read from the
 record that run left (`hrafnar sessions` lists them), and an ID with no record

@@ -121,11 +121,13 @@ impl RecordCtx {
             codex_home: result
                 .harness_home
                 .clone()
-                .filter(|_| result.harness == harness::Harness::Codex),
+                .filter(|_| result.harness == harness::Harness::Codex)
+                .map(Into::into),
             claude_config_dir: result
                 .harness_home
                 .clone()
-                .filter(|_| result.harness == harness::Harness::Claude),
+                .filter(|_| result.harness == harness::Harness::Claude)
+                .map(Into::into),
             run_id: result.run_id.as_ref().map(|id| id.as_str().to_owned()),
             parent_run: self.parent_run.as_ref().map(|id| id.as_str().to_owned()),
             launch: self.launch.as_ref().map(|l| l.id().as_str().to_owned()),

@@ -133,13 +133,18 @@ pub(crate) fn codex_home(
     working_dir: &Path,
 ) -> Option<PathBuf> {
     use std::ffi::OsStr;
-    // Inherited values are read as OS strings: a non-UTF-8 home is a home,
-    // not an unset variable that would send the search elsewhere.
+    // Read as codex reads them, so the search goes where codex wrote:
+    // CODEX_HOME as UTF-8 only (codex's home-dir crate uses `env::var().ok()`,
+    // so a non-UTF-8 value is unset to it), HOME natively, as `dirs` does.
+    // The passwd fallback uses the effective uid where `dirs` uses the real
+    // one; they differ only under setuid, which hrafnar never runs as.
     let override_home = override_home.map(OsStr::new);
     let code_home = if override_home.is_some() {
         None
     } else {
-        std::env::var_os("CODEX_HOME")
+        std::env::var("CODEX_HOME")
+            .ok()
+            .map(std::ffi::OsString::from)
     };
     let home = std::env::var_os("HOME");
     let effective_home = home_override.map(OsStr::new).or(home.as_deref());
@@ -170,18 +175,45 @@ fn resolve_codex_home(
         .filter(|dir| !dir.is_empty())
         .map(PathBuf::from)
         .or_else(|| passwd_home.map(Path::to_path_buf));
-    let path = if let Some(dir) = configured {
-        PathBuf::from(dir)
-    } else {
-        home_dir?.join(".codex")
+    let (path, default) = match configured {
+        Some(dir) => (PathBuf::from(dir), false),
+        None => (home_dir?.join(".codex"), true),
     };
-    if path.is_absolute() {
-        Some(path)
+    let path = if path.is_absolute() {
+        path
     } else if working_dir.is_absolute() {
-        Some(working_dir.join(path))
+        working_dir.join(path)
     } else {
-        Some(std::env::current_dir().ok()?.join(working_dir).join(path))
+        std::env::current_dir().ok()?.join(working_dir).join(path)
+    };
+    // Codex normalizes its default home lexically (`..` pops a component
+    // without following a symlink), so the spelling it opens can differ from
+    // the one the filesystem would resolve; an explicit CODEX_HOME it
+    // canonicalizes instead, which opening the given spelling matches.
+    Some(if default {
+        normalize_lexically(&path)
+    } else {
+        path
+    })
+}
+
+/// `.` dropped and `..` popping the previous component, without touching
+/// the filesystem, as codex's `absolutize` does.
+fn normalize_lexically(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Prefix(_) | Component::RootDir | Component::Normal(_) => {
+                out.push(component.as_os_str());
+            }
+        }
     }
+    out
 }
 
 /// The claude config directory as the child sees it: `CLAUDE_CONFIG_DIR`,
@@ -192,17 +224,25 @@ pub(crate) fn claude_config_dir(
     profile_env: Option<&std::collections::BTreeMap<String, String>>,
     working_dir: &Path,
 ) -> Option<PathBuf> {
-    // Inherited values are read as OS strings: a non-UTF-8 directory is a
-    // directory, not an unset variable that would send the search elsewhere.
-    let var = |name: &str| {
-        profile_env
-            .and_then(|env| env.get(name).map(std::ffi::OsString::from))
-            .or_else(|| std::env::var_os(name))
-            .filter(|v| !v.is_empty())
+    // Claude is Node, which decodes its environment as UTF-8: a set value
+    // that is not UTF-8 reaches it altered, so where it wrote is not known
+    // and the directory is unresolved. Never treated as unset, which would
+    // send the search to the passwd home instead. (Launching such a claude
+    // is refused: `harness::claude_compat::refuse_config_dir_in`.)
+    let var = |name: &str| -> Result<Option<String>, ()> {
+        let value = match profile_env.and_then(|env| env.get(name)) {
+            Some(value) => value.clone(),
+            None => match std::env::var_os(name) {
+                None => return Ok(None),
+                Some(value) => value.into_string().map_err(|_| ())?,
+            },
+        };
+        Ok(Some(value).filter(|v| !v.is_empty()))
     };
-    let path = match var("CLAUDE_CONFIG_DIR") {
+    let path = match var("CLAUDE_CONFIG_DIR").ok()? {
         Some(dir) => PathBuf::from(dir),
         None => var("HOME")
+            .ok()?
             .map(PathBuf::from)
             .or_else(home_directory_from_passwd)?
             .join(".claude"),
@@ -679,6 +719,36 @@ pub fn summarize_session_lookup(
 mod tests {
     use super::*;
     use crate::codex_fixtures as fixtures;
+
+    #[test]
+    fn codex_homes_resolve_as_codex_resolves_them() {
+        use std::ffi::OsStr;
+        let project = Path::new("/work/repo");
+        let resolve = |configured: Option<&str>, home: Option<&str>| {
+            resolve_codex_home(
+                configured.map(OsStr::new),
+                None,
+                home.map(OsStr::new),
+                None,
+                project,
+            )
+            .expect("resolved")
+        };
+        // The default home is normalized lexically, from where codex starts.
+        assert_eq!(
+            resolve(None, Some("/a/link/../user")),
+            Path::new("/a/user/.codex")
+        );
+        assert_eq!(resolve(None, Some("h")), Path::new("/work/repo/h/.codex"));
+        // An explicit CODEX_HOME is canonicalized by codex instead, so its
+        // spelling is kept.
+        assert_eq!(
+            resolve(Some("/a/link/../c"), Some("/ignored")),
+            Path::new("/a/link/../c")
+        );
+        // Empty is unset.
+        assert_eq!(resolve(Some(""), Some("/u")), Path::new("/u/.codex"));
+    }
 
     // A run that ran one tool to completion, started a second, then hit a
     // stream_error and never reached task_complete: the frozen-stream case.

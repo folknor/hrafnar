@@ -124,7 +124,9 @@ interrupts anything, `hrafnar` checks that:
 - its `.hrafnar.toml` parses
 - its audit id is the one the session was recorded under
 - the session's harness is on `PATH` and its launch isn't vetoed, such as
-  claude with `CLAUDE_CONFIG_DIR` set
+  claude with `CLAUDE_CONFIG_DIR` set or a `HOME` that is not UTF-8
+- for a codex session saved under a codex home that is not UTF-8, that home
+  is codex's default, since `CODEX_HOME` cannot name it
 - for a claude session created with a `claude_token_command` token, the
   command gives a token (`hrafnar man config`)
 

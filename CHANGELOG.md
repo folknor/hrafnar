@@ -145,6 +145,15 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Changed
 
+- **Session rows record harness homes and transcript spans exactly.** A
+  `codex_home`, `claude_config_dir` or `transcript_span.path` that is not
+  UTF-8 is stored as `{"unix_bytes": "<hex>"}` instead of a lossy spelling
+  that could name a different file; UTF-8 paths are stored as before. Older
+  `hrafnar` versions skip such rows. A claude launch or message whose `HOME`
+  is not UTF-8 is refused, since claude cannot represent it, and a codex
+  session saved under a non-UTF-8 home is continued only when that home is
+  codex's default. A non-UTF-8 `CODEX_HOME` is ignored when locating codex
+  transcripts, as codex ignores it.
 - **A claude transcript seen beside a search that could not finish is no
   longer `found`.** One copy seen while a project or config directory could
   not be searched or resolved is `unreadable` in `hrafnar sessions ID` and

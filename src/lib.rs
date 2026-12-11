@@ -19,7 +19,7 @@
 //!   claude and maki, `codex`, `grok`)
 //! - **Containment**: `contained`, `keeper`, `supervisor`, `process`, `report`
 //! - **State**: `data`, `sessions`, `launches`, `callers`, `claims`, `inflight`, `audit`,
-//!   `incident`, `transcript`, `entries`, `lock`, `fsutil`
+//!   `incident`, `transcript`, `entries`, `lock`, `fsutil`, `recorded_path`
 //! - **Shared policy**: `writable_roots`, `git_watch`, `watchdog`, `timings`,
 //!   `prompt`, `input`, `ids`
 //! - **Output**: `out`, the one route to stdout and stderr
@@ -106,6 +106,7 @@ pub mod lock;
 pub mod man;
 pub mod project;
 pub mod prompt;
+pub mod recorded_path;
 pub mod sessions;
 pub mod timings;
 pub mod transcript;

@@ -1015,7 +1015,7 @@ async fn run_codex_json(
         outcome,
         model_evidence: evidence.stamp.at(),
         session_id,
-        harness_home: codex_home.map(|path| path.to_string_lossy().into_owned()),
+        harness_home: codex_home,
         transcript_span,
         digest: Some(digest),
         served: Served::ledger_only(ledger),

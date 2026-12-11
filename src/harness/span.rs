@@ -30,8 +30,9 @@ use sha2::{Digest, Sha256};
 /// recorded on its session row.
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TranscriptSpan {
-    /// The transcript file the attempt appended to.
-    pub path: String,
+    /// The transcript file the attempt appended to, exactly: a reader
+    /// attributes only against the very file it was sealed against.
+    pub path: crate::recorded_path::RecordedPath,
     /// Byte offset where the attempt's first record begins.
     pub start: u64,
     /// Byte offset just past the attempt's last complete record.
@@ -152,7 +153,7 @@ pub(crate) fn seal(opening: &Opening, path: &Path) -> Result<Sealed, String> {
         .rposition(|b| *b == b'\n')
         .map_or(start, |i| start + i + 1);
     let span = TranscriptSpan {
-        path: path.to_string_lossy().into_owned(),
+        path: path.into(),
         start: opening.start,
         end: end as u64,
         sha256: hex(&Sha256::digest(&bytes[start..end])),

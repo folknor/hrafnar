@@ -625,14 +625,10 @@ pub(super) async fn run_claude_compat(
         outcome,
         model_evidence: metrics.model_evidence.at(),
         session_id: keep_id(session_id),
-        // maki keeps its sessions elsewhere; only claude's directory is
-        // resolved for transcript lookup.
-        harness_home: (dialect == Dialect::Claude)
-            .then(|| {
-                crate::transcript::claude_config_dir(launch.settings.env.as_ref(), &launch.root)
-            })
-            .flatten()
-            .map(|dir| dir.to_string_lossy().into_owned()),
+        // The directory the span was opened and sealed under, so the row
+        // names the same one. maki keeps its sessions elsewhere; only
+        // claude's directory is resolved for transcript lookup.
+        harness_home: transcript_dir,
         served,
         leftovers,
     })
@@ -702,6 +698,21 @@ pub(super) fn refuse_config_dir_in(
         anyhow::bail!(
             "not launched: {VAR} is set in {source}. hrafnar does not support a moved claude \
              config directory: a later `hrafnar message` could not find the session. Unset it."
+        );
+    }
+    // Claude is Node, which decodes HOME as UTF-8: a HOME that is not reaches
+    // it altered, so where it keeps the session is not known and its
+    // transcript could not be found. A profile's HOME is always UTF-8 and
+    // replaces the inherited one.
+    let from_profile = profile_env.is_some_and(|env| env.contains_key("HOME"));
+    if !from_profile
+        && let Some(home) = std::env::var_os("HOME")
+        && home.to_str().is_none()
+    {
+        anyhow::bail!(
+            "not launched: HOME ({}) is not valid UTF-8, which claude cannot represent, so \
+             hrafnar could not find the session it writes.",
+            std::path::Path::new(&home).display()
         );
     }
     Ok(())

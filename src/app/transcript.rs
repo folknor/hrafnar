@@ -258,6 +258,14 @@ fn incomplete(id: &str, seen: Option<&std::path::Path>, failures: &[String]) -> 
     )
 }
 
+/// Whether `span` attributes bytes of the file at `path`, read as `bytes`:
+/// sealed against this very file, compared natively, since distinct files
+/// whose names decode alike lossily must not lend each other their spans,
+/// and still holding the sealed bytes.
+fn span_holds(span: &harness::TranscriptSpan, path: &Path, bytes: &[u8]) -> bool {
+    span.path.as_path() == path && span.verifies(bytes)
+}
+
 /// The spans recorded for a session's invocations, with their run ids.
 fn spans_of(rows: &[&sessions::SessionRow]) -> Vec<(String, harness::TranscriptSpan)> {
     rows.iter()
@@ -471,14 +479,13 @@ pub(super) fn run(req: &Request) -> Result<()> {
     };
     let decoded = entries::decode(source.format, view);
 
-    let path_text = path.to_string_lossy().into_owned();
     let spans: Vec<SpanView> = recorded
         .iter()
         .map(|(run_id, span)| SpanView {
             run_id,
             start: span.start,
             end: span.end,
-            verified: span.path == path_text && span.verifies(&bytes),
+            verified: span_holds(span, &path, &bytes),
         })
         .collect();
     // Exactly one verified span must hold the entry: a file rewritten back
@@ -514,7 +521,7 @@ pub(super) fn run(req: &Request) -> Result<()> {
         session: req.id,
         harness: source.harness,
         agent,
-        path: path_text,
+        path: path.to_string_lossy().into_owned(),
         bytes: boundary,
         continuation: continuation.token(),
         total,
@@ -813,6 +820,32 @@ mod tests {
         assert!(Continuation::parse("x:abc").is_err());
     }
 
+    // Two files whose names spell alike lossily, holding the same bytes: a
+    // span sealed against one attributes nothing in the other.
+    #[test]
+    fn a_span_holds_only_in_the_file_it_was_sealed_against() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        std::fs::create_dir_all(&root).expect("root");
+        let at = |name: &[u8]| root.join(std::ffi::OsStr::from_bytes(name));
+        let (ff, fe) = (at(b"s\xff.jsonl"), at(b"s\xfe.jsonl"));
+        assert_eq!(ff.to_string_lossy(), fe.to_string_lossy());
+        let bytes = b"{}\n";
+        std::fs::write(&ff, bytes).expect("ff");
+        std::fs::write(&fe, bytes).expect("fe");
+        let sealed = harness::span::seal(&harness::span::Opening::fresh(), &ff).expect("seal");
+        assert!(span_holds(&sealed.span, &ff, bytes));
+        assert!(!span_holds(&sealed.span, &fe, bytes));
+        // And the record keeps it apart through the session log.
+        let json = serde_json::to_string(&sealed.span).expect("json");
+        let back: harness::TranscriptSpan = serde_json::from_str(&json).expect("back");
+        assert!(!span_holds(&back, &fe, bytes));
+        assert!(span_holds(&back, &ff, bytes));
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
     // The main read and its continuation key take the path as the search
     // found it, byte for byte, never a display string of it.
     #[test]
@@ -833,7 +866,7 @@ mod tests {
         row.session_id = sid.into();
         row.harness = "claude".into();
         row.project = root.to_string_lossy().into_owned();
-        row.claude_config_dir = Some(config.to_string_lossy().into_owned());
+        row.claude_config_dir = Some(config.clone().into());
         let snapshot = sessions::query::Snapshot { rows: vec![row] };
         let source = locate_in(&snapshot, sid, None, false).expect("located");
         assert_eq!(source.path, file);

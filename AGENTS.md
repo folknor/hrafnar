@@ -68,6 +68,9 @@ bz close 12 -m "fixed by ..."
 
 - Don't use gremlins! Em-dash, en-dash, strange quotes, whatever - they're all verboten.
 - Don't remind the user of the rules. They wrote them, so they know them.
+- A project path that is not UTF-8 is not supported, and support for it is
+  not wanted. Don't add it. Paths hrafnar reopens from a record, such as a
+  harness home or a transcript, are still recorded exactly.
 - The user can exempt you from any rule at any time.
 
 ### Every agent is the same agent

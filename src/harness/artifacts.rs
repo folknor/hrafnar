@@ -19,11 +19,12 @@ pub(crate) fn session_artifacts(
 ) -> SessionArtifacts {
     match latest.harness.parse::<Harness>() {
         Ok(Harness::Codex) => {
-            let home = transcript::codex_home(
-                latest.codex_home.as_deref(),
-                None,
-                std::path::Path::new(&latest.project),
-            );
+            // A saved home is where the run resolved it; only a row without
+            // one goes through resolution, against today's environment.
+            let home = match &latest.codex_home {
+                Some(home) => Some(home.to_path_buf()),
+                None => transcript::codex_home(None, None, std::path::Path::new(&latest.project)),
+            };
             SessionArtifacts::Codex(match home.as_deref() {
                 Some(home) => transcript::summarize_session_in_home_lookup(
                     &latest.session_id,
@@ -49,7 +50,7 @@ fn claude_config_dirs(rows: &[&SessionRecord]) -> Vec<Option<std::path::PathBuf>
     let mut dirs: Vec<Option<std::path::PathBuf>> = Vec::new();
     for row in rows.iter().rev() {
         let dir = match &row.claude_config_dir {
-            Some(dir) => Some(std::path::PathBuf::from(dir)),
+            Some(dir) => Some(dir.to_path_buf()),
             None => transcript::claude_config_dir(None, std::path::Path::new(&row.project)),
         };
         if !dirs.contains(&dir) {

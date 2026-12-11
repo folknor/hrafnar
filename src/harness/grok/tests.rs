@@ -567,7 +567,9 @@ async fn generated_profile_resume_recreates_recorded_roots_and_refuses_a_mismatc
         let mut settings = RunSettings::from_inherited(
             Harness::Grok,
             InheritedSettings::from_record(Some(&row), Harness::Grok),
-        );
+            std::path::Path::new("/p"),
+        )
+        .expect("settings");
         // Inject child locations; this does not change production inheritance.
         settings.env = Some(std::collections::BTreeMap::from([
             ("GROK_HOME".into(), home.to_string_lossy().into_owned()),

@@ -173,7 +173,7 @@ fn an_attempts_transcript_is_its_sessions_lookup_over_the_session_log() {
         let mut r = row(run, sid);
         r.harness = "claude".into();
         r.project = root.to_string_lossy().into_owned();
-        r.claude_config_dir = Some(config.to_string_lossy().into_owned());
+        r.claude_config_dir = Some(config.into());
         r
     };
     let launch = Launch::admit(&data, None, Verb::Run, None).expect("admit");
