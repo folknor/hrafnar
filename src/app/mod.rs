@@ -12,6 +12,7 @@ use crate::{
 
 mod brokered;
 mod history;
+mod hook;
 mod launch;
 mod message;
 mod transcript;
@@ -300,6 +301,10 @@ async fn dispatch(
 
     match &cli.command {
         Some(cli::Command::Man { topic }) => return Ok(man::run(topic.as_deref())),
+        Some(cli::Command::Hook { event }) => {
+            hook::run(*event);
+            return Ok(CommandExit::Success);
+        }
         Some(cli::Command::Init) => {
             config_write::init(&project::select(selector)?)?;
             return Ok(CommandExit::Success);

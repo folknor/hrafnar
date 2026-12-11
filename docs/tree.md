@@ -43,12 +43,12 @@ text:
   `parent`, `transcript`, and the latest row's `digest`, `response` and
   `error` as recorded. `invocations` lists each invocation with its
   `run_id`, `parent_run`, `kind`, `timestamp`, `source`, `launch`,
-  `served_model`, `digest`, `operator_prompt` and `assembled_prompt`, and its
-  `children`
+  `served_model`, `digest`, `caller`, `operator_prompt` and
+  `assembled_prompt`, and its `children`
 - **a run**: the invocation's `run_id`, `parent_run`, `session`, `harness`,
   `project`, `kind`, `timestamp`, `source`, `launch`, `served_model`,
-  `digest`, `usage_ledger`, `response`, `error`, `operator_prompt` and
-  `assembled_prompt`, with its `parent` and `children`
+  `digest`, `usage_ledger`, `caller`, `response`, `error`, `operator_prompt`
+  and `assembled_prompt`, with its `parent` and `children`
 - **the invocations a listing selects**: under "Listing invocations" below
 - **a launch**: under "Reading a job back" below
 
@@ -87,8 +87,9 @@ empty list.
 
 Each has `run_id` (null on rows recorded before run ids were), `session`,
 `harness`, `kind`, `timestamp`, `epoch_secs`, `project`, `launch`,
-`parent_run`, `labels`, `claude_code_session` and `usage_ledger`. `labels`
-are those a query counts the invocation under, inherited ones included.
+`parent_run`, `labels`, `claude_code_session`, `usage_ledger` and `caller`.
+`labels` are those a query counts the invocation under, inherited ones
+included; `caller` is always the row's own, never its session opener's.
 `usage_ledger` is that row's own spend, null where none was recorded, so
 one listing reads both which invocations ran and what each spent, as
 `--usage` sums it. Where two rows share a `run_id`, each keeps its own,
@@ -111,6 +112,43 @@ stderr. A command run from inside a session prints its output only when it
 ends, so to know the id while it runs, pass your own. A dry run is not a
 launch and refuses `--launch-id`.
 
+## Who sent a launch
+
+A Claude Code session and its Agent-tool subagents share one
+`CLAUDE_CODE_SESSION_ID`, so a launch's `claude_code_session` cannot say
+which of them ran it. Its `caller` can:
+
+- `{"kind": "main", "session": ...}`: the session's main conversation, with
+  its `agent_type` when the session runs as an agent (`claude --agent`)
+- `{"kind": "agent", "session": ..., "agent_id": ..., "agent_type": ...}`: a
+  subagent. `agent_id` names its stream in `hrafnar transcript SESSION
+  --agents`
+- `{"kind": "ambiguous", "session": ...}`: more than one Bash call named the
+  launch's id, so which one ran it is not known
+- absent or null: not known
+
+The evidence comes from `hrafnar hook claude-pretooluse`, run by Claude Code
+as a `PreToolUse` hook on Bash. It reads each command before it runs and
+records the calling agent against every `--launch-id` the command gives a
+`hrafnar` run or message; the launch takes it when it starts. It prints
+nothing and never blocks a call. So a launch has a caller only when:
+
+- the hook was registered in the Claude Code session that ran the command
+- the command gave `--launch-id`. Use a fresh id for every Bash call: an id
+  two calls named is `ambiguous`, and a call whose hook did not run cannot
+  be told apart
+- the command line is plain enough to read without running it: no `$`
+  expansion, glob, `~`, substitution, subshell, group, control flow, line
+  continuation or array subscript in the command or anywhere that could
+  hide where it ends. Quotes, pipes, `&&`, `;`, redirections and heredocs
+  are fine
+- it entered `hrafnar` from Claude Code directly. A command relayed from a
+  session `hrafnar` launched has its `parent_run` instead
+
+What is read is the command as written. An alias or a shell function named
+`hrafnar` is not seen, and a launch that never ran leaves only an inert
+record: the receipt is what proves which named launch started.
+
 ## Reading a job back
 
 `hrafnar sessions --launch ID` shows one launch and everything below it, from
@@ -132,11 +170,11 @@ what the launch recorded as it went:
 inside a session may report to its own caller differently, and whether it
 `settled`; null while it runs or if it died), `owner` (the
 `hrafnar` that runs it: `alive`, `gone` or `unknown`, sampled when you ask),
-`interrupted` and `attempts`. Each attempt has `run_id`, `predecessor`,
-`start`, `session`, `harness`, `kind`, `model`, `effort`, `served_model`,
-`cost_usd`, `digest`, `usage_ledger`, `error`, `panicked`, `recorded`,
-`audit`, `sidecar`, `handoff`, `transcript` and `children`, the launches it
-ran.
+`caller` (when known), `interrupted` and `attempts`. Each attempt has
+`run_id`, `predecessor`, `start`, `session`, `harness`, `kind`, `model`,
+`effort`, `served_model`, `cost_usd`, `digest`, `usage_ledger`, `error`,
+`panicked`, `recorded`, `audit`, `sidecar`, `handoff`, `transcript` and
+`children`, the launches it ran.
 
 An attempt's `usage_ledger` is what that attempt alone spent, per model
 (`hrafnar man usage`), and null when none was recorded. A codex digest's

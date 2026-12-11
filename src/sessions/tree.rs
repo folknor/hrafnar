@@ -49,6 +49,8 @@ pub struct Node {
     pub digest: Option<DigestSummary>,
     /// What the invocation spent, per model (claude and codex rows).
     pub usage_ledger: Option<crate::harness::UsageLedger>,
+    /// Which Claude Code agent sent the invocation's launch, when known.
+    pub caller: Option<crate::callers::Caller>,
     pub response: Option<String>,
     pub error: Option<String>,
     /// What the operator asked; absent on audit lines written before it
@@ -97,6 +99,7 @@ impl Index {
                 served_model: row.served_model.clone(),
                 digest: row.digest.clone(),
                 usage_ledger: row.usage_ledger.clone(),
+                caller: row.caller.clone(),
                 response: row.response.clone(),
                 error: row.error.clone(),
                 operator_prompt: Some(row.operator_prompt.clone()),
@@ -120,6 +123,7 @@ impl Index {
                 served_model: entry.served_model,
                 digest: entry.digest,
                 usage_ledger: None,
+                caller: entry.caller,
                 response: entry.response,
                 error: entry.error,
                 operator_prompt: entry.operator_prompt,
@@ -220,6 +224,7 @@ mod tests {
             served_model: None,
             digest: None,
             usage_ledger: None,
+            caller: None,
             response: None,
             error: None,
             operator_prompt: None,

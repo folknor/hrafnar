@@ -48,6 +48,9 @@ pub(crate) struct AuditEntry {
     /// What the harness reported serving, as in the session log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_model: Option<String>,
+    /// Which Claude Code agent sent the launch, as in the session log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<crate::callers::Caller>,
 }
 
 pub(crate) fn log_result(
@@ -106,6 +109,7 @@ fn log_entry(
         parent_run: row.parent_run.clone(),
         launch: row.launch.clone(),
         served_model: row.served_model.clone(),
+        caller: row.caller.clone(),
     };
 
     let line = match serde_json::to_string(&entry) {

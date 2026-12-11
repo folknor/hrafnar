@@ -124,9 +124,23 @@ pub struct Tags {
     /// Claude Code session can drive several items.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_code_session: Option<String>,
+    /// Which Claude Code agent sent this launch (`crate::callers`), resolved
+    /// at admission; absent when that is not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<crate::callers::Caller>,
 }
 
 impl Tags {
+    /// Copy the launch's provenance onto a row it writes. The one path every
+    /// row takes (a finished attempt, a failed launch's audit row, a
+    /// panicked attempt's outcome), so they cannot disagree. A message's
+    /// row carries its own sender, never its session opener's.
+    pub fn stamp(&self, row: &mut crate::sessions::SessionRow) {
+        row.labels = self.labels.clone();
+        row.claude_code_session = self.claude_code_session.clone();
+        row.caller = self.caller.clone();
+    }
+
     /// The variable Claude Code names its session by, in the commands it runs.
     pub const SESSION_VAR: &'static str = "CLAUDE_CODE_SESSION_ID";
 
@@ -137,6 +151,7 @@ impl Tags {
             claude_code_session: std::env::var(Self::SESSION_VAR)
                 .ok()
                 .filter(|id| crate::harness::SessionId::is_safe(id)),
+            caller: None,
         })
     }
 }
@@ -432,8 +447,20 @@ impl Launch {
         requested: Option<LaunchId>,
         verb: Verb,
         parent_run: Option<&RunId>,
-        tags: Tags,
+        mut tags: Tags,
     ) -> anyhow::Result<Launch> {
+        // A caller-chosen id is what a Claude Code hook could have seen on
+        // the command line (`crate::callers`). Held until the receipt is
+        // published, so the receipt reflects every observation made before
+        // it. Only a launch entering hrafnar from Claude Code takes one: a
+        // relayed launch's entry session is not the session that sent it.
+        let held = match (&requested, &tags.claude_code_session, parent_run) {
+            (Some(id), Some(_), None) => crate::callers::hold(data, id.as_str()),
+            _ => None,
+        };
+        if let (Some(held), Some(session)) = (&held, &tags.claude_code_session) {
+            tags.caller = held.caller(session);
+        }
         let id = requested.unwrap_or_else(LaunchId::mint);
         let dir = ids_dir(data).ok_or_else(|| anyhow::anyhow!("no data directory for launches"))?;
         if let Some(parent) = parent_run {
@@ -473,6 +500,7 @@ impl Launch {
             }
             Err(e) => anyhow::bail!("could not record the launch: {e}. Nothing was run."),
         }
+        drop(held);
         let _ = CURRENT.set(id.clone());
         Ok(Launch(Arc::new(Inner {
             data: data.clone(),
@@ -1064,8 +1092,7 @@ impl Launch {
         // The outcome first: what the launch knows of this attempt.
         if a.outcome == State::NotAttempted {
             let mut row = crate::sessions::SessionRow::blank();
-            row.labels = self.0.tags.labels.clone();
-            row.claude_code_session = self.0.tags.claude_code_session.clone();
+            self.0.tags.stamp(&mut row);
             row.run_id = Some(run.as_str().to_owned());
             row.session_id = session.clone().unwrap_or_default();
             row.harness = harness.map(|h| h.as_str().to_owned()).unwrap_or_default();

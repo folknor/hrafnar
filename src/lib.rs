@@ -18,7 +18,7 @@
 //!   `HarnessResult`, with one adapter per wire protocol (`claude_compat` for
 //!   claude and maki, `codex`, `grok`)
 //! - **Containment**: `contained`, `keeper`, `supervisor`, `process`, `report`
-//! - **State**: `data`, `sessions`, `launches`, `claims`, `inflight`, `audit`,
+//! - **State**: `data`, `sessions`, `launches`, `callers`, `claims`, `inflight`, `audit`,
 //!   `incident`, `transcript`, `entries`, `lock`, `fsutil`
 //! - **Shared policy**: `writable_roots`, `git_watch`, `watchdog`, `timings`,
 //!   `prompt`, `input`, `ids`
@@ -83,6 +83,7 @@ pub mod out;
 pub mod app;
 pub mod audit;
 pub mod broker;
+pub mod callers;
 pub mod claims;
 pub mod cli;
 pub mod config;

@@ -218,6 +218,10 @@ pub struct SessionRow {
     /// (`launches::Tags::claude_code_session`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_code_session: Option<String>,
+    /// Which Claude Code agent sent this invocation's launch
+    /// (`launches::Tags::caller`). Absent when not known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub caller: Option<crate::callers::Caller>,
     /// When this invocation last showed the model answering a request
     /// (`harness::ModelEvidence`): `{"at": EPOCH}`, or `{"at": null}` when it
     /// showed none. Absent on rows written before it was recorded, whose
@@ -293,6 +297,7 @@ impl SessionRow {
             prompt_cache_ttl: None,
             labels: std::collections::BTreeMap::new(),
             claude_code_session: None,
+            caller: None,
             // What a panicked launch knew included no model evidence.
             warmth: Some(Warmth::default()),
         }

@@ -163,7 +163,7 @@ support, and lists the rest.
 ## The session log
 
 The session log has one JSON object per line, so `jq` answers what the
-listing doesn't. Concurrent writers take turns appending. A line left
+listing doesn't. A line left
 incomplete by a failed write is closed off before the next row, and readers
 skip any malformed line with a warning while keeping the rows around it.
 
@@ -193,8 +193,8 @@ The fields of a row are:
   Codex, claude and maki record it on every turn; grok only when something
   went wrong. `usage_unreported` is true when the harness never reported its
   totals, so the zeros beside it mean unknown. A codex digest's tokens are
-  the session's running total, earlier invocations included; the
-  invocation's own are its `usage_ledger`. Its `permission_denials`
+  the session's running total; the invocation's own are its
+  `usage_ledger`. Its `permission_denials`
   counts the tool calls claude's or maki's permission gate refused, and
   `denied` describes the first few
 - **`served_model`**, **`cost_usd`**, **`grok_trust`**, **`leftovers`**:
@@ -205,7 +205,8 @@ The fields of a row are:
   absent when none was
 - **`labels`**: the launch's `--label`s, as given
 - **`claude_code_session`**: the Claude Code session that started this
-  `hrafnar` tree (`hrafnar man usage`)
+  `hrafnar` tree (`hrafnar man usage`); **`caller`**, which of its agents
+  sent it (`hrafnar man tree`)
 - **`usage_ledger`**: claude and codex. What the invocation spent, per model:
   `input` (uncached only), `cache_read`, `cache_write`, `cache_write_5m`,
   `cache_write_1h`, `output`, `reasoning_output` (part of `output`) and

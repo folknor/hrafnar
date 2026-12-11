@@ -206,6 +206,7 @@ come from the command line itself, hidden commands and aliases included:
 | `incidents` | a subcommand |
 | `init` | a subcommand |
 | `man` | a subcommand |
+| `hook` | a subcommand |
 | `help` | the generated help subcommand |
 
 `bare` is a selector, not a reserved word: `-a bare` and `hrafnar bare` mean

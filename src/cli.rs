@@ -576,6 +576,21 @@ pub enum Command {
         #[arg(value_name = "TOPIC")]
         topic: Option<String>,
     },
+
+    /// Run as a Claude Code hook, reading its event from stdin: records which
+    /// agent sent each launch a Bash call names by --launch-id. Prints
+    /// nothing and never blocks the call (`hrafnar man tree`)
+    Hook {
+        #[arg(value_enum, value_name = "EVENT")]
+        event: HookEvent,
+    },
+}
+
+/// The hook events `hrafnar hook` handles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum HookEvent {
+    /// Claude Code's `PreToolUse`, registered for the Bash tool.
+    ClaudePretooluse,
 }
 
 /// Selection chooses launch policy; assertion checks a recorded session's
@@ -615,6 +630,7 @@ impl Command {
             Self::Interrupt { .. } => ProjectScope::Unscoped("hrafnar interrupt"),
             Self::Incidents { .. } => ProjectScope::Unscoped("hrafnar incidents"),
             Self::Man { .. } => ProjectScope::Unscoped("hrafnar man"),
+            Self::Hook { .. } => ProjectScope::Unscoped("hrafnar hook"),
         }
     }
 }
@@ -636,6 +652,9 @@ fn project_refusals() -> String {
         Command::Interrupt { id: String::new() },
         Command::Incidents { limit: 20 },
         Command::Man { topic: None },
+        Command::Hook {
+            event: HookEvent::ClaudePretooluse,
+        },
         Command::Sessions {
             id: None,
             run: None,
@@ -897,12 +916,18 @@ mod tests {
             .get_subcommands()
             .filter(|sub| sub.get_name() != "help")
         {
-            let mut args = vec![sub.get_name()];
+            let mut args = vec![sub.get_name().to_owned()];
+            // Any value for a free positional; a closed set's first value.
             args.extend(
                 sub.get_arguments()
                     .filter(|arg| arg.is_positional() && arg.is_required_set())
-                    .map(|_| "s"),
+                    .map(|arg| {
+                        arg.get_possible_values()
+                            .first()
+                            .map_or_else(|| "s".to_owned(), |v| v.get_name().to_owned())
+                    }),
             );
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
             if let ProjectScope::Unscoped(name) = parsed(&args).project_scope() {
                 assert!(AFTER_HELP.contains(&format!("`{name}`")), "{name}");
             }

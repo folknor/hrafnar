@@ -139,6 +139,7 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
                     launch: node.launch.as_deref(),
                     served_model: node.served_model.as_deref(),
                     digest: node.digest.as_ref(),
+                    caller: node.caller.as_ref(),
                     operator_prompt: Preview::of(node.operator_prompt.as_deref()),
                     assembled_prompt: Preview::of(node.assembled_prompt.as_deref()),
                     children: index
@@ -367,6 +368,26 @@ fn print_launch(view: &crate::launches::LaunchView, depth: usize) {
     if let Some(session) = &view.tags.claude_code_session {
         outln!("{pad}  claude code session: {session}");
     }
+    if let Some(caller) = &view.tags.caller {
+        let who = match caller {
+            crate::callers::Caller::Main { agent_type, .. } => match agent_type {
+                Some(t) => format!("the main conversation ({t})"),
+                None => "the main conversation".to_owned(),
+            },
+            crate::callers::Caller::Agent {
+                agent_id,
+                agent_type,
+                ..
+            } => match agent_type {
+                Some(t) => format!("subagent {agent_id} ({t})"),
+                None => format!("subagent {agent_id}"),
+            },
+            crate::callers::Caller::Ambiguous { .. } => {
+                "ambiguous: more than one Bash call named this launch id".to_owned()
+            }
+        };
+        outln!("{pad}  sent by: {who}");
+    }
     for i in &view.interrupted {
         let effect = match i.effective {
             Some(true) => "interrupted",
@@ -524,6 +545,9 @@ struct InvocationView<'a> {
     launch: Option<&'a str>,
     served_model: Option<&'a str>,
     digest: Option<&'a harness::DigestSummary>,
+    /// Which Claude Code agent sent this invocation's launch; null when not
+    /// known.
+    caller: Option<&'a crate::callers::Caller>,
     /// What the operator asked; null on an audit line older than its record.
     operator_prompt: Option<Preview>,
     /// What the invocation was sent: for a recovery, its nudge.
@@ -855,6 +879,10 @@ struct Listed<'a> {
     /// row, as `--usage` sums it: rows sharing a run id each keep theirs,
     /// where `--run` resolves the id to its first row only.
     usage_ledger: Option<&'a harness::UsageLedger>,
+    /// Which Claude Code agent sent this row's launch (`crate::callers`):
+    /// this row's own, never inherited from its session's opener. Null when
+    /// not known.
+    caller: Option<&'a crate::callers::Caller>,
 }
 
 impl<'a> Listed<'a> {
@@ -872,6 +900,7 @@ impl<'a> Listed<'a> {
             labels: index.effective(row),
             claude_code_session: row.claude_code_session.as_deref(),
             usage_ledger: row.usage_ledger.as_ref(),
+            caller: row.caller.as_ref(),
         }
     }
 }

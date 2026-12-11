@@ -81,7 +81,7 @@ impl RecordCtx {
         prompt: &str,
         brief: Option<&str>,
     ) -> sessions::SessionRow {
-        sessions::SessionRow {
+        let mut row = sessions::SessionRow {
             timestamp: audit::chrono_utc(result.completed_epoch),
             epoch_secs: Some(result.completed_epoch),
             project: self.project_root.to_string_lossy().into_owned(),
@@ -137,15 +137,10 @@ impl RecordCtx {
             credential: result.credential.map(str::to_owned),
             usage_ledger: result.served.ledger.clone(),
             prompt_cache_ttl: result.prompt_cache_ttl,
-            labels: self
-                .launch
-                .as_ref()
-                .map(|l| l.tags().labels.clone())
-                .unwrap_or_default(),
-            claude_code_session: self
-                .launch
-                .as_ref()
-                .and_then(|l| l.tags().claude_code_session.clone()),
+            // The launch's provenance, below, through `Tags::stamp`.
+            labels: std::collections::BTreeMap::new(),
+            claude_code_session: None,
+            caller: None,
             warmth: Some(sessions::Warmth {
                 at: result
                     .output
@@ -153,7 +148,11 @@ impl RecordCtx {
                     .ok()
                     .and_then(|turn| turn.model_evidence),
             }),
+        };
+        if let Some(launch) = &self.launch {
+            launch.tags().stamp(&mut row);
         }
+        row
     }
 
     fn record_policy(
@@ -330,8 +329,7 @@ impl RecordCtx {
         row.parent_run = self.parent_run.as_ref().map(|id| id.as_str().to_owned());
         row.launch = self.launch.as_ref().map(|l| l.id().as_str().to_owned());
         if let Some(launch) = &self.launch {
-            row.labels = launch.tags().labels.clone();
-            row.claude_code_session = launch.tags().claude_code_session.clone();
+            launch.tags().stamp(&mut row);
         }
         match prompts {
             Some(_) => audit::log_result(&self.data, &self.scope, &row),

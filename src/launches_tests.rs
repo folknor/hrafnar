@@ -81,6 +81,7 @@ fn a_launchs_tags_are_on_its_receipt() {
     let tags = Tags {
         labels: parse_labels(&["item=x".into()]).expect("labels"),
         claude_code_session: Some("orch".into()),
+        caller: None,
     };
     let launch = Launch::admit_tagged(&data, None, Verb::Run, None, tags.clone()).expect("admit");
     assert_eq!(launch.tags(), &tags);
@@ -88,6 +89,47 @@ fn a_launchs_tags_are_on_its_receipt() {
         .expect("read")
         .expect("receipt");
     assert_eq!(receipt.tags, tags);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn admission_takes_its_caller_from_the_hook_observation_of_its_id() {
+    let (root, data) = scratch();
+    let seen = |agent: Option<&str>| crate::callers::Observation {
+        session: "orch".into(),
+        tool_use_id: "toolu_1".into(),
+        agent_id: agent.map(Into::into),
+        agent_type: None,
+        observed_epoch: 1,
+    };
+    crate::callers::record(&data, "by-agent", &seen(Some("a1"))).expect("record");
+    crate::callers::record(&data, "relayed", &seen(None)).expect("record");
+    let tags = Tags {
+        claude_code_session: Some("orch".into()),
+        ..Tags::default()
+    };
+    let id = |s: &str| Some(LaunchId::try_from(s.to_owned()).expect("id"));
+    let launch =
+        Launch::admit_tagged(&data, id("by-agent"), Verb::Run, None, tags.clone()).expect("admit");
+    let expected = Some(crate::callers::Caller::Agent {
+        session: "orch".into(),
+        agent_id: "a1".into(),
+        agent_type: None,
+    });
+    assert_eq!(launch.tags().caller, expected);
+    let receipt = read_receipt(&data, launch.id())
+        .expect("read")
+        .expect("receipt");
+    assert_eq!(receipt.tags.caller, expected);
+    // A relayed launch's entry session did not send it: no caller.
+    let parent = RunId::default();
+    let relayed =
+        Launch::admit_tagged(&data, id("relayed"), Verb::Run, Some(&parent), tags.clone())
+            .expect("admit");
+    assert_eq!(relayed.tags().caller, None);
+    // No observation of a minted id: unknown, never main.
+    let minted = Launch::admit_tagged(&data, None, Verb::Run, None, tags).expect("admit");
+    assert_eq!(minted.tags().caller, None);
     let _ = std::fs::remove_dir_all(root);
 }
 
