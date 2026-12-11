@@ -48,10 +48,14 @@ unchanged.
 For each: `agent_id`, `path`, `description` and `agent_type`, the
 `spawn_call_id` of the tool call claude records as having started it, and
 `meta`, which says whether that record (claude's sidecar file) was `ok`,
-`missing`, `unreadable` or `malformed`. A sidecar is malformed when a field
-it has is not a non-empty string; a field it lacks is null under `ok`, and
-every field is null otherwise. A subagent whose own file could not be read
-carries an `error`.
+`missing`, `unreadable` or `malformed`. A sidecar is malformed when its
+description, agent type or call id is present but not a non-empty string;
+one it lacks is null under `ok`, and every field is null otherwise. Two more
+come from the sidecar when it states them: `model`, the model it records
+the subagent running on, and `finished`, true or false as it records it.
+Each is null when the sidecar does not state it usably; a null `finished` is
+unknown, not unfinished. A subagent whose own file could not be read carries
+an `error`.
 
 `parent` says which stream holds a decoded tool call with that
 `spawn_call_id`, among the streams read:

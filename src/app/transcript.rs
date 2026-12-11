@@ -315,10 +315,17 @@ struct AgentMeta {
     agent_type: Option<String>,
     /// The tool call that started the subagent, as the sidecar reports it.
     spawn_call_id: Option<String>,
+    /// The model the subagent ran on, as the sidecar reports it.
+    model: Option<String>,
+    /// Whether the sidecar says the subagent finished; null when it does
+    /// not say, which is not the same as false.
+    finished: Option<bool>,
 }
 
-/// A field may be absent; present, it must be a non-empty string, or the
-/// sidecar is malformed: an unusable value must not read as an absent one.
+/// `description`, `agentType` and `toolUseId` may be absent; present, each
+/// must be a non-empty string, or the sidecar is malformed: an unusable value
+/// must not read as an absent one. `model` and `finished` are descriptive and
+/// read as null when absent or unusable. Other keys are not looked at.
 fn read_meta(path: &Path) -> AgentMeta {
     let bytes = match crate::transcript::read_regular(path) {
         Ok(bytes) => bytes,
@@ -346,12 +353,19 @@ fn read_meta(path: &Path) -> AgentMeta {
         Some(serde_json::Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
         Some(_) => Err(()),
     };
+    // Descriptive only, so an unusable value is unknown (null) and never
+    // costs the fields above, the call id among them, which places the
+    // subagent's parent. Only an explicit boolean establishes `finished`.
+    let model = field("model").ok().flatten();
+    let finished = value.get("finished").and_then(serde_json::Value::as_bool);
     match (field("description"), field("agentType"), field("toolUseId")) {
         (Ok(description), Ok(agent_type), Ok(spawn_call_id)) => AgentMeta {
             meta: "ok",
             description,
             agent_type,
             spawn_call_id,
+            model,
+            finished,
         },
         _ => AgentMeta {
             meta: "malformed",
@@ -705,6 +719,14 @@ fn inventory(req: &Request, source: &Source) -> Result<()> {
         if let Some(ty) = &row.meta.agent_type {
             line.push_str(&format!(" {ty}"));
         }
+        if let Some(model) = &row.meta.model {
+            line.push_str(&format!(" {model}"));
+        }
+        match row.meta.finished {
+            Some(true) => line.push_str(" finished"),
+            Some(false) => line.push_str(" unfinished"),
+            None => {}
+        }
         if row.meta.meta != "ok" {
             line.push_str(&format!(" meta {}", row.meta.meta));
         }
@@ -942,9 +964,19 @@ mod tests {
         let ok = dir.join("ok.json");
         std::fs::write(
             &ok,
-            r#"{"agentType":"general-purpose","description":"d","toolUseId":"toolu_1"}"#,
+            r#"{"agentType":"general-purpose","description":"d","toolUseId":"toolu_1",
+                "model":"claude-opus-5-5","finished":false}"#,
         )
         .expect("write");
+        // Unusable descriptive fields are unknown, and cost nothing else: the
+        // call id that places the parent survives.
+        let odd = dir.join("odd.json");
+        std::fs::write(&odd, r#"{"toolUseId":"toolu_2","finished":null,"model":7}"#)
+            .expect("write");
+        let m = read_meta(&odd);
+        assert_eq!(m.meta, "ok");
+        assert_eq!(m.spawn_call_id.as_deref(), Some("toolu_2"));
+        assert!(m.finished.is_none() && m.model.is_none());
         let bad = dir.join("bad.json");
         std::fs::write(&bad, "[1]").expect("write");
         let typed = dir.join("typed.json");
@@ -957,8 +989,13 @@ mod tests {
         assert_eq!(read_meta(&empty).meta, "malformed");
         assert_eq!(read_meta(&bare).meta, "ok");
         assert!(read_meta(&bare).spawn_call_id.is_none());
+        // Not said is unknown, never unfinished.
+        assert_eq!(read_meta(&bare).finished, None);
+        assert!(read_meta(&bare).model.is_none());
         let m = read_meta(&ok);
         assert_eq!(m.meta, "ok");
+        assert_eq!(m.model.as_deref(), Some("claude-opus-5-5"));
+        assert_eq!(m.finished, Some(false));
         assert_eq!(m.spawn_call_id.as_deref(), Some("toolu_1"));
         assert_eq!(m.agent_type.as_deref(), Some("general-purpose"));
         assert_eq!(read_meta(&bad).meta, "malformed");

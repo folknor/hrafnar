@@ -7,6 +7,10 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **`hrafnar transcript --agents` shows each subagent's model and whether it
+  finished**, as claude's sidecar records them, in `model` and `finished`
+  (also on an `--agent` page's `agent`). Each is null when the sidecar does
+  not state it; a null `finished` is unknown, not unfinished.
 - **`hrafnar transcript --agent` and `--agents` read a session whose main
   transcript is gone.** The session is found by its surviving subagent
   directory; `--agents` then reports the missing main file and leaves the

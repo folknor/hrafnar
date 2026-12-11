@@ -244,7 +244,8 @@ claude config directory of this environment.
 
 Claude subagents: each writes a stream of its own. --agents lists them, with
 the tool call claude records as having started each and which stream, if any,
-was seen holding that call; --agent AGENT reads one. In a subagent stream `user` is what its parent agent sent,
+was seen holding that call, and the model and finished state claude records
+for each (null when it records none); --agent AGENT reads one. In a subagent stream `user` is what its parent agent sent,
 and run_id is always null.
 
 Paging: --from and --limit select entries. Each page prints a continuation;
