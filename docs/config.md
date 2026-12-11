@@ -56,6 +56,9 @@ inspect is an error too, not a reason to fall back to another project or the
 global layer. A dangling `.hrafnar.toml` symlink is selected and fails to
 read, and a dangling `.git` entry still stops the walk.
 
+`HRAFNAR_CONFIG_FILE` replaces all of this with one named file; see
+`hrafnar man projects`.
+
 ## Sections
 
 This example uses every section. Each file accepts only these five tables:

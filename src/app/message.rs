@@ -121,7 +121,23 @@ fn message_target(
         let selected = selected_root(sel)?;
         sessions::query::assert_project(session_id, recorded, selected.as_path(), sel)?;
     }
-    let cfg = config::load(&config::Selection::Exact(root))?;
+    // Under a pin only a session of the pinned project, continued on the
+    // pinned file: a continuation keeps the session's own settings, so the
+    // pin decides which sessions, not which model.
+    let cfg = match project::pinned()? {
+        Some(file) => {
+            let pinned = project::ProjectRoot::from_config_path(&file)?;
+            if !project::same_project(recorded, pinned.as_path()) {
+                bail!(
+                    "session {session_id} belongs to {recorded}, not {}, the project {} pins",
+                    pinned.as_path().display(),
+                    project::PIN_ENV
+                );
+            }
+            config::load(&config::Selection::Pinned(file))?
+        }
+        None => config::load(&config::Selection::Exact(root))?,
+    };
     let root = cfg.require_project_root()?.as_path();
     if let Some(rec) = record
         && let Some(recorded_id) = crate::data::AuditId::from_record(&rec.audit_id)
@@ -262,6 +278,14 @@ async fn prepare(
     // (`hrafnar man config`); the session keeps its recorded source either way.
     let token = if token_command && !harness::claude_token::env_has_token(None) {
         let Some(command) = cfg.claude_token_command.clone() else {
+            if cfg.files().pinned {
+                bail!(
+                    "session {session_id} was created with a token from claude_token_command, \
+                     which {} keeps out of reach by not reading the global config\n  \
+                     Set CLAUDE_CODE_OAUTH_TOKEN in the environment instead. {NOTHING}",
+                    crate::project::PIN_ENV
+                );
+            }
             bail!(
                 "session {session_id} was created with a token from claude_token_command, which \
                  the global config does not set\n  {NOTHING}"

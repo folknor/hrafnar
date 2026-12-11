@@ -74,6 +74,7 @@ mod layering {
                     local: Some("/p/.hrafnar.toml".into()),
                     global: Some("/home/u/.config/hrafnar/config.toml".into()),
                     global_loaded: true,
+                    pinned: false,
                 },
             )
             .unwrap_err()
@@ -299,6 +300,7 @@ model = \"m\"
             local: Some("/p/.hrafnar.toml".into()),
             global: Some("/home/u/.config/hrafnar/config.toml".into()),
             global_loaded: false,
+            pinned: false,
         };
         let mut files = files;
         let cfg = resolve(local(""), None, "h", files.clone()).unwrap();

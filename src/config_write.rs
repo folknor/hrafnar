@@ -115,6 +115,13 @@ const INIT_TEMPLATE_PREFIX: &str = "\
 /// Create a starter config in the selected directory itself, never in an
 /// ancestor, whichever kind of selection it is.
 pub fn init(sel: &Selection) -> Result<()> {
+    if let Selection::Pinned(file) = sel {
+        bail!(
+            "{} pins the config to {}; init has nothing to create",
+            crate::project::PIN_ENV,
+            file.display()
+        );
+    }
     let dir = sel.dir();
     let path = dir.join(CONFIG_FILENAME);
 

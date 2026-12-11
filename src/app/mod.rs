@@ -285,6 +285,17 @@ async fn dispatch(
     // asserted verbs pass the selector to their recorded-target checks. Never
     // turn a wrong-scope selector into None (which would select the cwd).
     let selector = cli.project.as_deref();
+    // Under a pin, before any verb reads stdin or touches a session:
+    // `project::select` refuses it too, but only once a verb gets that far.
+    if let Some(sel) = selector
+        && let Some(file) = project::pinned()?
+    {
+        bail!(
+            "-C {sel}: {} pins this command to {}; no other project can be selected",
+            project::PIN_ENV,
+            file.display()
+        );
+    }
 
     match &cli.command {
         Some(cli::Command::Man { topic }) => return Ok(man::run(topic.as_deref())),

@@ -7,6 +7,12 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **`HRAFNAR_CONFIG_FILE` pins every command to one config file.** Set to
+  an absolute path, that file is the whole config and its directory the
+  project: no `.hrafnar.toml` discovery, no global config, no `-C`, no
+  `init`, and `hrafnar message` continues only that project's sessions.
+  Nested calls inherit the pin. Use it to fix which profiles, and so which
+  models, a tree of agents can choose (`hrafnar man projects`).
 - **A message to a run in flight is continued by that run.** `hrafnar
   message` still interrupts the turn, but the `hrafnar` running the session
   now resumes it with the message itself, in its own environment, and

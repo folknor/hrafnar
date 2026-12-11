@@ -10,6 +10,8 @@ pub enum SearchBoundary {
     Exact(PathBuf),
     GitRoot(PathBuf),
     FilesystemRoot(PathBuf),
+    /// The file `project::PIN_ENV` names.
+    Pinned(PathBuf),
 }
 
 impl fmt::Display for SearchBoundary {
@@ -18,6 +20,7 @@ impl fmt::Display for SearchBoundary {
             Self::Exact(root) => write!(f, "no .hrafnar.toml in {}\n\nRun `hrafnar -C <project> init` to create one.", root.display()),
             Self::GitRoot(root) => write!(f, "no .hrafnar.toml found (searched up to git root: {})\n\nRun `hrafnar init` to create one.", root.display()),
             Self::FilesystemRoot(_) => f.write_str("no .hrafnar.toml found in current or parent directories\n\nRun `hrafnar init` to create one."),
+            Self::Pinned(file) => write!(f, "{} names {}, which does not exist", crate::project::PIN_ENV, file.display()),
         }
     }
 }

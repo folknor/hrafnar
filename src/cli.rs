@@ -49,7 +49,10 @@ Settings resolve from the command line, then the project's .hrafnar.toml, then
 the global config ($XDG_CONFIG_HOME/hrafnar/config.toml, else
 ~/.config/hrafnar/config.toml). `hrafnar list` shows the archetypes and profiles
 you can use; `hrafnar list --all` the whole result and where each value came
-from.
+from. With HRAFNAR_CONFIG_FILE set to an absolute path, that file is the whole
+config and its directory the project: no other .hrafnar.toml is looked for, the
+global config is not read, -C and init are refused, and `hrafnar message` continues only
+that project's sessions. Nested calls inherit it (`hrafnar man projects`).
 
 Another project (-C): `hrafnar -C <name>` acts on a project registered on this
 host in the global config, under [_projects.<host>] as `name = \"path\"`; the
@@ -197,7 +200,8 @@ The session must come from a run on this host: its harness is read from the
 record that run left (`hrafnar sessions` lists them), and an ID with no record
 is refused. A launch id (the `launch:` line) is refused naming its session.
 The run continues in the project the session was started in,
-whatever the current directory; -C only asserts it. There is no -a, -p or --harness. Stdin is sent as-is, with no
+whatever the current directory; -C only asserts it. Under HRAFNAR_CONFIG_FILE
+-C is refused and the session must belong to the pinned project. There is no -a, -p or --harness. Stdin is sent as-is, with no
 archetype prime, and the session keeps the sandbox, model, effort and claude
 credential source it was started with.
 
@@ -237,7 +241,8 @@ plain `-p <name>` would pick marked `*` (none when the choice is ambiguous),
 and the default profile marked; profiles with no installed harness are named.
 --all adds everything: the files consulted, harness availability,
 [_defaults].prefer, each value's source, and every harness entry's settings. Env vars are listed by name only, never by value. Outside
-a project it shows the global layer alone.";
+a project it shows the global layer alone. Under HRAFNAR_CONFIG_FILE it shows
+that file alone: the global config is not read.";
 
 #[derive(Parser)]
 #[command(

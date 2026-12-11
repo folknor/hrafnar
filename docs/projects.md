@@ -104,3 +104,35 @@ Each command treats `-C` in one of three ways:
   must be that one, or the command fails.
 - **Refuses -C**: `hrafnar interrupt`, `hrafnar incidents`,
   `hrafnar sessions --all` and `hrafnar man`, which act on the whole host.
+
+With `HRAFNAR_CONFIG_FILE` set, every command that would select or assert
+a project refuses `-C`.
+
+## Pinning one config file
+
+Set `HRAFNAR_CONFIG_FILE` to the absolute path of a config file to make it
+the only config any `hrafnar` you start may use. The file can have any name.
+Its directory is the project, the directory of the path as given even when
+that path is a symlink to a file elsewhere, and its `[_audit]` block
+identifies it as usual. While the variable is set:
+
+- No `.hrafnar.toml` is looked for, wherever the command runs.
+- The global config is not read. Its profiles, defaults, `[_projects]` and
+  `claude_token_command` are all out of reach, so `-p` can only choose among
+  the profiles in the pinned file.
+- `-C` is an error on every command, and so is `hrafnar init`.
+- `hrafnar message` continues only sessions recorded in the pinned project.
+  A continued session keeps the settings it was started with, so sessions
+  that are still warm keep their model after you edit the file.
+- `hrafnar sessions` and `--usage` default to the pinned project.
+
+A relative or empty value is an error, and so is a path to a file that does
+not exist. A session's own `hrafnar` calls run in the environment of the
+`hrafnar` that launched the session, so every call under a pinned run is
+pinned the same way, whatever the session's shell sets.
+
+Pinning restricts what can be chosen, not what a choice leaves open. A
+profile entry without a `model` lets the harness choose its own, so to fix
+the model give every entry one. `hrafnar` writes the audit id into the file
+on the first run if it lacks one, so either give the file an id or leave it
+writable.

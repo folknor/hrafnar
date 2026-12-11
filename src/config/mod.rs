@@ -294,6 +294,9 @@ pub struct ConfigFiles {
     pub global: Option<PathBuf>,
     /// Whether that global file existed and was read.
     pub global_loaded: bool,
+    /// `local` is the file `project::PIN_ENV` names, and the global layer
+    /// was not looked for.
+    pub pinned: bool,
 }
 
 /// The effective configuration: local and global layers resolved, for this

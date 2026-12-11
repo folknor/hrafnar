@@ -49,7 +49,12 @@ pub fn load(sel: &Selection) -> Result<HrafnarConfig> {
         Located::Found(path) => path,
         Located::Missing(boundary) => return Err(ConfigError::NotFound { boundary }),
     };
-    load_layers(Some(local_path))
+    load_layers(Some(local_path), with_global(sel))
+}
+
+/// A pinned file is the whole config (`project::PIN_ENV` says why).
+fn with_global(sel: &Selection) -> bool {
+    !matches!(sel, Selection::Pinned(_))
 }
 
 /// Like `load`, but a missing `.hrafnar.toml` is not an error: the config is the
@@ -59,13 +64,13 @@ pub fn load(sel: &Selection) -> Result<HrafnarConfig> {
 /// one would downgrade a private project to the public log.
 pub fn load_optional(sel: &Selection) -> Result<HrafnarConfig> {
     match locate_config(sel)? {
-        Located::Found(path) => load_layers(Some(path)),
-        // An exact root was chosen as the project; showing the global layer
-        // alone would describe a project that is not there.
-        Located::Missing(boundary) if matches!(sel, Selection::Exact(_)) => {
+        Located::Found(path) => load_layers(Some(path), with_global(sel)),
+        // An exact root or a pinned file was chosen as the project; showing
+        // the global layer alone would describe a project that is not there.
+        Located::Missing(boundary) if matches!(sel, Selection::Exact(_) | Selection::Pinned(_)) => {
             Err(ConfigError::NotFound { boundary })
         }
-        Located::Missing(_) => load_layers(None),
+        Located::Missing(_) => load_layers(None, true),
     }
 }
 
@@ -74,11 +79,16 @@ pub fn load_optional(sel: &Selection) -> Result<HrafnarConfig> {
 pub fn project_root(sel: &Selection) -> Result<Option<ProjectRoot>> {
     match locate_config(sel)? {
         Located::Found(path) => Ok(Some(ProjectRoot::from_config_path(&path)?)),
+        // A pin names its project; a missing pinned file is a broken pin,
+        // never "no project here".
+        Located::Missing(boundary @ SearchBoundary::Pinned(_)) => {
+            Err(ConfigError::NotFound { boundary })
+        }
         Located::Missing(_) => Ok(None),
     }
 }
 
-fn load_layers(local_path: Option<PathBuf>) -> Result<HrafnarConfig> {
+fn load_layers(local_path: Option<PathBuf>, with_global: bool) -> Result<HrafnarConfig> {
     let local = match local_path {
         Some(ref p) => {
             let raw = std::fs::read_to_string(p).map_err(|source| ConfigError::Read {
@@ -90,7 +100,7 @@ fn load_layers(local_path: Option<PathBuf>) -> Result<HrafnarConfig> {
         None => ConfigFile::default(),
     };
 
-    let global_path = global_config_path();
+    let global_path = global_config_path().filter(|_| with_global);
     let global = match global_path {
         Some(ref p) => read_optional_file(p)?
             .map(|raw| parse_file(&raw, &p.display().to_string(), Layer::Global))
@@ -103,6 +113,7 @@ fn load_layers(local_path: Option<PathBuf>) -> Result<HrafnarConfig> {
         local: local_path,
         global: global_path,
         global_loaded,
+        pinned: !with_global,
     };
     resolve(local, global, &hostname(), files)
 }
@@ -162,6 +173,14 @@ pub(crate) fn locate_config(sel: &Selection) -> Result<Located> {
             return Ok(match config_in(root)? {
                 Some(path) => Located::Found(path),
                 None => Located::Missing(SearchBoundary::Exact(root.clone())),
+            });
+        }
+        // The file itself, under whatever name: the operator named it.
+        Selection::Pinned(file) => {
+            return Ok(if entry_exists(file)? {
+                Located::Found(file.clone())
+            } else {
+                Located::Missing(SearchBoundary::Pinned(file.clone()))
             });
         }
         Selection::Discover(start) => start.clone(),
@@ -285,6 +304,50 @@ mod tests {
         };
         assert!(matches!(&error, ConfigError::BothConfigs { dir } if *dir == root));
         std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_pinned_file_is_the_whole_config_under_any_name() {
+        let base = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(format!("config-pinned-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let work = base.join("work");
+        std::fs::create_dir_all(&work).expect("fixture");
+        // A project file the pin must not discover in place of its own.
+        std::fs::write(work.join(CONFIG_FILENAME), "[_audit]\nid = 'ambient'\n").expect("ambient");
+        let file = work.join("owner.toml");
+        std::fs::write(&file, "[_audit]\nid = 'pinned'\n").expect("pinned");
+        let sel = Selection::Pinned(file.clone());
+
+        let cfg = load(&sel).expect("pinned load");
+        assert_eq!(
+            cfg.audit.id.as_ref().map(crate::data::AuditId::as_str),
+            Some("pinned")
+        );
+        assert_eq!(cfg.files().local.as_deref(), Some(file.as_path()));
+        assert!(cfg.files().pinned);
+        assert_eq!(cfg.files().global, None, "the global layer is not read");
+        assert_eq!(
+            cfg.require_project_root().expect("root").as_path(),
+            ProjectRoot::observe(&work).as_path()
+        );
+        assert!(crate::config_write::init(&sel).is_err());
+
+        let gone = Selection::Pinned(work.join("missing.toml"));
+        assert!(
+            project_root(&gone).is_err(),
+            "a broken pin is not no project"
+        );
+        for result in [load(&gone), load_optional(&gone)] {
+            assert!(matches!(
+                result,
+                Err(ConfigError::NotFound {
+                    boundary: SearchBoundary::Pinned(_)
+                })
+            ));
+        }
+        std::fs::remove_dir_all(base).expect("cleanup");
     }
 
     #[test]

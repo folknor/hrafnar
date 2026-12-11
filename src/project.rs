@@ -133,8 +133,52 @@ fn is_path(selector: &str) -> bool {
             .any(|p| selector.starts_with(p))
 }
 
+/// The variable that pins every command to one config file.
+///
+/// Set, the file it names is the whole configuration: its directory is the
+/// project, no other `.hrafnar.toml` is looked for, `-C` is refused, and the
+/// global layer is not read, since a global profile under a name the file
+/// does not use would otherwise be selectable with `-p`. It is the operator's
+/// choice of what any `hrafnar` they start, and so anything those start, may
+/// resolve: a relayed call runs in the environment of the `hrafnar` that
+/// relays it (`app::brokered`), so it holds the same pin as every call up
+/// the tree, as a call typed by hand there would. Selection and loading
+/// only: what a run records, and where, is unchanged.
+pub const PIN_ENV: &str = "HRAFNAR_CONFIG_FILE";
+
+/// The pinned config file, if `PIN_ENV` is set.
+pub fn pinned() -> Result<Option<PathBuf>> {
+    pin_from(std::env::var_os(PIN_ENV))
+}
+
+/// An empty or relative value is an error rather than unset or resolved
+/// against the cwd: either would quietly turn the pin into discovery.
+fn pin_from(value: Option<std::ffi::OsString>) -> Result<Option<PathBuf>> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    let path = PathBuf::from(value);
+    if !path.is_absolute() {
+        bail!("{PIN_ENV} must be an absolute path to a config file, not {path:?}");
+    }
+    if path.file_name().is_none() {
+        bail!("{PIN_ENV} names {}, which is not a file", path.display());
+    }
+    Ok(Some(path))
+}
+
 /// Resolve `-C`. `None` is the invoking directory, as without the flag.
+/// Under `PIN_ENV` the pinned file, and any `-C` is an error.
 pub fn select(selector: Option<&str>) -> Result<Selection> {
+    if let Some(file) = pinned()? {
+        if let Some(selector) = selector {
+            bail!(
+                "-C {selector}: {PIN_ENV} pins this command to {}; no other project can be selected",
+                file.display()
+            );
+        }
+        return Ok(Selection::Pinned(file));
+    }
     let Some(selector) = selector else {
         return Selection::cwd();
     };
@@ -249,11 +293,12 @@ pub fn same_project(recorded: &str, root: &Path) -> bool {
 /// project, a registered name or a session's recorded root: its config must sit
 /// directly in it. Walking up from one would let a registered or recorded root
 /// whose config had gone adopt an ancestor's: another project's audit id and
-/// privacy setting.
+/// privacy setting. `Pinned` is the config file `PIN_ENV` names, read alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Selection {
     Discover(PathBuf),
     Exact(PathBuf),
+    Pinned(PathBuf),
 }
 
 impl Selection {
@@ -268,6 +313,7 @@ impl Selection {
     pub fn dir(&self) -> &std::path::Path {
         match self {
             Selection::Discover(d) | Selection::Exact(d) => d,
+            Selection::Pinned(file) => file.parent().unwrap_or(file),
         }
     }
 }
@@ -413,6 +459,18 @@ mod tests {
             ProjectRoot::from_config_path(Path::new("/")),
             Err(crate::config::ConfigError::InvalidPath { .. })
         ));
+    }
+
+    #[test]
+    fn a_pin_must_be_an_absolute_file_path() {
+        assert_eq!(pin_from(None).unwrap(), None);
+        assert_eq!(
+            pin_from(Some("/w/.hrafnar.toml".into())).unwrap(),
+            Some(PathBuf::from("/w/.hrafnar.toml"))
+        );
+        for bad in ["", "rel/.hrafnar.toml", "/"] {
+            assert!(pin_from(Some(bad.into())).is_err(), "{bad:?}");
+        }
     }
 
     #[test]

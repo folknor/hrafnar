@@ -48,6 +48,10 @@ pub enum View {
 /// Works outside a project too: with no `.hrafnar.toml` it shows the global
 /// layer, which is what an orchestrator needs before it has picked a project.
 pub fn run(sel: &config::Selection, view: View) -> Result<()> {
+    if let (config::Selection::Pinned(_), View::Projects) = (sel, &view) {
+        out!("{}", registry_off());
+        return Ok(());
+    }
     let cfg = config::load_optional(sel)?;
     let avail = &crate::harness::is_available;
     out!(
@@ -198,7 +202,18 @@ fn harness_names(harnesses: impl Iterator<Item = Harness>) -> String {
 }
 
 /// `hrafnar list --projects`: this host's `-C` registry.
+/// The registry view under a pin, which needs no config read at all.
+fn registry_off() -> String {
+    format!(
+        "projects: none ({} pins the config, so -C is refused)\n",
+        crate::project::PIN_ENV
+    )
+}
+
 pub fn render_projects(cfg: &HrafnarConfig) -> String {
+    if cfg.files().pinned {
+        return registry_off();
+    }
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -239,6 +254,11 @@ fn write_text(out: &mut String, cfg: &HrafnarConfig, avail: Availability) -> std
         None => writeln!(out, "  local:   none (not in a project; global layer only)")?,
     }
     match cfg.files().global {
+        None if cfg.files().pinned => writeln!(
+            out,
+            "  global:  not read ({} pins the config to the local file)",
+            crate::project::PIN_ENV
+        )?,
         Some(ref g) if cfg.files().global_loaded => writeln!(out, "  global:  {}", g.display())?,
         Some(ref g) => writeln!(out, "  global:  {} (absent)", g.display())?,
         None => writeln!(
@@ -253,18 +273,7 @@ fn write_text(out: &mut String, cfg: &HrafnarConfig, avail: Availability) -> std
     }
 
     writeln!(out)?;
-    writeln!(
-        out,
-        "projects (for -C, global [_projects.{}]):",
-        config::toml_key(&cfg.hostname)
-    )?;
-    if cfg.projects.is_empty() {
-        writeln!(out, "  (none)")?;
-    }
-    let nw = cfg.projects.keys().map(String::len).max().unwrap_or(0);
-    for (name, path) in &cfg.projects {
-        writeln!(out, "  {name:<nw$}  {path}")?;
-    }
+    out.push_str(&render_projects(cfg));
 
     writeln!(out)?;
     writeln!(out, "harnesses:")?;
