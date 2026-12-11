@@ -222,6 +222,11 @@ pub struct SessionRow {
     /// (`launches::Tags::caller`). Absent when not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<crate::callers::Caller>,
+    /// When this invocation began: admitted to its launch, after any launch
+    /// lock wait (`launches::Launch::attempt`). Absent on rows written before
+    /// it was recorded. `epoch_secs` is when it ended.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_epoch: Option<u64>,
     /// When this invocation last showed the model answering a request
     /// (`harness::ModelEvidence`): `{"at": EPOCH}`, or `{"at": null}` when it
     /// showed none. Absent on rows written before it was recorded, whose
@@ -298,6 +303,7 @@ impl SessionRow {
             labels: std::collections::BTreeMap::new(),
             claude_code_session: None,
             caller: None,
+            started_epoch: None,
             // What a panicked launch knew included no model evidence.
             warmth: Some(Warmth::default()),
         }

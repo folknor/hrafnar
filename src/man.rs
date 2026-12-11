@@ -70,6 +70,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/sessions.md"),
     },
     Topic {
+        name: "session-log",
+        summary: "the session log: every field of a recorded row, and querying it with jq",
+        path: "docs/session-log.md",
+        content: include_str!("../docs/session-log.md"),
+    },
+    Topic {
         name: "usage",
         summary: "hrafnar sessions --usage: what claude and codex runs spent, per harness and model",
         path: "docs/usage.md",

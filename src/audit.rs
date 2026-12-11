@@ -51,6 +51,9 @@ pub(crate) struct AuditEntry {
     /// Which Claude Code agent sent the launch, as in the session log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<crate::callers::Caller>,
+    /// When the invocation began, as in the session log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_epoch: Option<u64>,
 }
 
 pub(crate) fn log_result(
@@ -110,6 +113,7 @@ fn log_entry(
         launch: row.launch.clone(),
         served_model: row.served_model.clone(),
         caller: row.caller.clone(),
+        started_epoch: row.started_epoch,
     };
 
     let line = match serde_json::to_string(&entry) {

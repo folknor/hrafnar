@@ -7,6 +7,11 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **Every invocation records when it began.** `started_epoch` is on each
+  attempt in `hrafnar sessions --launch ID --json`, on `--run`, the session
+  view's invocations, the listing and the session log: after any wait for
+  the launch lock, so a recovery or a claude token retry has its own start
+  rather than its launch's (`hrafnar man tree`).
 - **Launches record which Claude Code agent sent them.** `hrafnar hook
   claude-pretooluse`, run as Claude Code's `PreToolUse` hook on Bash,
   records the calling agent against each `--launch-id` a command names; the

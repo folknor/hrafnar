@@ -140,6 +140,7 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
                     served_model: node.served_model.as_deref(),
                     digest: node.digest.as_ref(),
                     caller: node.caller.as_ref(),
+                    started_epoch: node.started_epoch,
                     operator_prompt: Preview::of(node.operator_prompt.as_deref()),
                     assembled_prompt: Preview::of(node.assembled_prompt.as_deref()),
                     children: index
@@ -418,6 +419,9 @@ fn print_launch(view: &crate::launches::LaunchView, depth: usize) {
         } else if !a.recorded {
             outln!("{pad}    no outcome recorded");
         }
+        if let Some(started) = a.started_epoch {
+            outln!("{pad}    started: {}", crate::audit::chrono_utc(started));
+        }
         if let Some(model) = &a.model {
             outln!("{pad}    model: {model}");
         }
@@ -553,6 +557,8 @@ struct InvocationView<'a> {
     /// Which Claude Code agent sent this invocation's launch; null when not
     /// known.
     caller: Option<&'a crate::callers::Caller>,
+    /// When the invocation began; null on records older than it.
+    started_epoch: Option<u64>,
     /// What the operator asked; null on an audit line older than its record.
     operator_prompt: Option<Preview>,
     /// What the invocation was sent: for a recovery, its nudge.
@@ -888,6 +894,8 @@ struct Listed<'a> {
     /// this row's own, never inherited from its session's opener. Null when
     /// not known.
     caller: Option<&'a crate::callers::Caller>,
+    /// When this row's invocation began; null on rows older than it.
+    started_epoch: Option<u64>,
 }
 
 impl<'a> Listed<'a> {
@@ -906,6 +914,7 @@ impl<'a> Listed<'a> {
             claude_code_session: row.claude_code_session.as_deref(),
             usage_ledger: row.usage_ledger.as_ref(),
             caller: row.caller.as_ref(),
+            started_epoch: row.started_epoch,
         }
     }
 }

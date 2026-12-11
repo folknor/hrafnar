@@ -689,6 +689,9 @@ fn panicked_result(harness: harness::Harness, why: &str) -> harness::HarnessResu
         transcript_span: None,
         digest: None,
         completed_epoch: harness::now_epoch_secs(),
+        // Only printed: each attempt's own start is on the rows its
+        // reconciliation wrote.
+        started_epoch: None,
         // A task can panic after spawning. Its effective launch facts are
         // unavailable here; do not replace them with requested permissions
         // and claim they were granted.

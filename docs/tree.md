@@ -2,7 +2,7 @@
 
 This page covers how `hrafnar` records which run started which, how to name
 a launch, and how to read a job's whole tree back, as text or as JSON. What
-each session row holds is in `hrafnar man sessions`.
+each session row holds is in `hrafnar man session-log`.
 
 ## How a nested run is linked
 
@@ -42,13 +42,13 @@ text:
   `touches`, `opened`, `model`, `effort`, `served_model`, `sandbox`,
   `parent`, `transcript`, and the latest row's `digest`, `response` and
   `error` as recorded. `invocations` lists each invocation with its
-  `run_id`, `parent_run`, `kind`, `timestamp`, `source`, `launch`,
-  `served_model`, `digest`, `caller`, `operator_prompt` and
+  `run_id`, `parent_run`, `kind`, `timestamp`, `started_epoch`, `source`,
+  `launch`, `served_model`, `digest`, `caller`, `operator_prompt` and
   `assembled_prompt`, and its `children`
 - **a run**: the invocation's `run_id`, `parent_run`, `session`, `harness`,
-  `project`, `kind`, `timestamp`, `source`, `launch`, `served_model`,
-  `digest`, `usage_ledger`, `caller`, `response`, `error`, `operator_prompt`
-  and `assembled_prompt`, with its `parent` and `children`
+  `project`, `kind`, `timestamp`, `started_epoch`, `source`, `launch`,
+  `served_model`, `digest`, `usage_ledger`, `caller`, `response`, `error`,
+  `operator_prompt` and `assembled_prompt`, with its `parent` and `children`
 - **the invocations a listing selects**: under "Listing invocations" below
 - **a launch**: under "Reading a job back" below
 
@@ -61,7 +61,10 @@ log only before it kept the brief has a null `operator_prompt`, and one a
 crashed `hrafnar` recorded without knowing what it was sent has both null.
 A session's `opened` is the brief of the run that opened it, null when it
 has no `run` row or more than one. `usage_ledger` is what the invocation
-spent, per model (`hrafnar man usage`).
+spent, per model (`hrafnar man usage`). `timestamp` is when an invocation
+ended; `started_epoch` is when it began, in seconds: after any wait for the
+launch lock, so a recovery or a retry has its own. It is null on records
+older than it, and on an invocation refused before it began.
 
 `parent` has the parent's `run_id`, its `session`, and `resolved`, which is
 false when that run was not recorded. Each child has its `run_id`, `session`
@@ -86,8 +89,9 @@ Every match is listed; `--limit N` keeps the most recent `N`. No match is an
 empty list.
 
 Each has `run_id` (null on rows recorded before run ids were), `session`,
-`harness`, `kind`, `timestamp`, `epoch_secs`, `project`, `launch`,
-`parent_run`, `labels`, `claude_code_session`, `usage_ledger` and `caller`.
+`harness`, `kind`, `timestamp`, `epoch_secs`, `started_epoch`, `project`,
+`launch`, `parent_run`, `labels`, `claude_code_session`, `usage_ledger` and
+`caller`.
 `labels` are those a query counts the invocation under, inherited ones
 included; `caller` is always the row's own, never its session opener's.
 `usage_ledger` is that row's own spend, null where none was recorded, so
@@ -184,10 +188,11 @@ inside a session may report to its own caller differently, and whether it
 `settled`; null while it runs or if it died), `owner` (the
 `hrafnar` that runs it: `alive`, `gone` or `unknown`, sampled when you ask),
 `caller` (when known), `interrupted` and `attempts`. Each attempt has
-`run_id`, `predecessor`, `start`, `session`, `harness`, `kind`, `model`,
-`effort`, `served_model`, `cost_usd`, `digest`, `usage_ledger`, `error`,
-`panicked`, `recorded`, `audit`, `sidecar`, `handoff`, `transcript` and
-`children`, the launches it ran.
+`run_id`, `predecessor`, `start` (`fresh` or `resume`), `started_epoch`,
+`session`, `harness`, `kind`, `model`, `effort`, `served_model`,
+`cost_usd`, `digest`, `usage_ledger`, `error`, `panicked`, `recorded`,
+`audit`, `sidecar`, `handoff`, `transcript` and `children`, the launches it
+ran.
 
 An attempt's `usage_ledger` is what that attempt alone spent, per model
 (`hrafnar man usage`), and null when none was recorded. A codex digest's

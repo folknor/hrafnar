@@ -51,6 +51,8 @@ pub struct Node {
     pub usage_ledger: Option<crate::harness::UsageLedger>,
     /// Which Claude Code agent sent the invocation's launch, when known.
     pub caller: Option<crate::callers::Caller>,
+    /// When the invocation began; `timestamp` is when it ended.
+    pub started_epoch: Option<u64>,
     pub response: Option<String>,
     pub error: Option<String>,
     /// What the operator asked; absent on audit lines written before it
@@ -100,6 +102,7 @@ impl Index {
                 digest: row.digest.clone(),
                 usage_ledger: row.usage_ledger.clone(),
                 caller: row.caller.clone(),
+                started_epoch: row.started_epoch,
                 response: row.response.clone(),
                 error: row.error.clone(),
                 operator_prompt: Some(row.operator_prompt.clone()),
@@ -124,6 +127,7 @@ impl Index {
                 digest: entry.digest,
                 usage_ledger: None,
                 caller: entry.caller,
+                started_epoch: entry.started_epoch,
                 response: entry.response,
                 error: entry.error,
                 operator_prompt: entry.operator_prompt,
@@ -225,6 +229,7 @@ mod tests {
             digest: None,
             usage_ledger: None,
             caller: None,
+            started_epoch: None,
             response: None,
             error: None,
             operator_prompt: None,

@@ -342,6 +342,10 @@ pub struct HarnessResult {
     /// cold-cache clock reads the turn's model evidence instead
     /// (`Turn::model_evidence`).
     pub completed_epoch: u64,
+    /// UNIX seconds when this invocation was admitted to its launch
+    /// (`launches::Launch::attempt`), the value its journal line holds.
+    /// `None` for one refused before admission.
+    pub started_epoch: Option<u64>,
     /// The harness-specific permission decision for this invocation. Failed
     /// setup retains the request; successful setup carries its prepared selector. The sidecar normalizes known levels and saves
     /// this native selector separately for exact resume. Recorded because the

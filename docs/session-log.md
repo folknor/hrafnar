@@ -1,0 +1,81 @@
+# The session log
+
+The session log has one JSON object per line, so `jq` answers what
+`hrafnar sessions` doesn't. A line left incomplete by a failed write is
+closed off before the next row, and readers skip any malformed line with a
+warning while keeping the rows around it.
+
+## The fields of a row
+
+- **`session_id`**, **`kind`**, **`timestamp`**, **`epoch_secs`**: the
+  session, the row kind, and the completion time as text and as seconds
+- **`started_epoch`**: when the invocation began, after any wait for the
+  launch lock
+- **`provider`**: the harness
+- **`project`**, **`hostname`**, **`audit_id`**: where the run happened
+- **`archetype`**, **`model`**, **`effort`**: what was requested
+- **`profile_origin`**: the config layer and table the profile came from,
+  absent for a manual message
+- **`env_keys`**: the names of the profile's env variables, never values
+- **`sandbox`**: the sandbox level, absent for claude and maki
+- **`provider_sandbox`**: grok's own permission selector, grok rows only
+- **`writable_roots`**: roots granted beyond the harness's defaults
+- **`codex_home`**: the codex home the run used, codex rows only
+- **`claude_config_dir`**: the claude config directory the run used, claude
+  rows only
+- **`run_id`**: the invocation, the node a nested run's parent names
+- **`parent_run`**: the invocation that ran this command from inside its
+  session, absent for a command you typed
+- **`launch`**: the launch the invocation belongs to
+- **`operator_prompt`**, **`assembled_prompt`**: the two prompts
+- **`response`**, **`error`**: the answer, or why there was none
+- **`digest`**: the flat run summary: exit, capture, turns and token usage.
+  Codex, claude and maki record it on every turn; grok only when something
+  went wrong. `usage_unreported` is true when the harness never reported its
+  totals, so the zeros beside it mean unknown. A codex digest's tokens are
+  the session's running total, earlier invocations included; the
+  invocation's own are its `usage_ledger`. Its `permission_denials` counts
+  the tool calls claude's or maki's permission gate refused, and `denied`
+  describes the first few
+- **`served_model`**, **`cost_usd`**, **`grok_trust`**, **`leftovers`**:
+  what the harness reported serving, and what the run left running. For
+  claude with a `usage_ledger`, `cost_usd` is its sum; without one, it can
+  include the session's earlier spend
+- **`prompt_cache_ttl`**: claude only, the prompt cache TTL `hrafnar` set,
+  absent when none was
+- **`labels`**: the launch's `--label`s, as given
+- **`claude_code_session`**: the Claude Code session that started this
+  `hrafnar` tree (`hrafnar man usage`)
+- **`caller`**: which agent of a Claude Code session sent the launch, when
+  known (`hrafnar man tree`)
+- **`usage_ledger`**: claude and codex. What the invocation spent, per model:
+  `input` (uncached only), `cache_read`, `cache_write`, `cache_write_5m`,
+  `cache_write_1h`, `output`, `reasoning_output` (part of `output`) and
+  `cost_usd`. `complete` is false when the run was interrupted or some of its
+  usage went unreported or could not be reconciled (`hrafnar man usage`).
+  For claude, the digest's token usage is the main agent's; the ledger also
+  counts subagents
+- **`transcript_span`**: claude and codex. The part of the session's
+  transcript the invocation appended, `path`, `start`, `end` and `sha256`
+  (`hrafnar man transcript`); absent when it could not be established
+- **`warmth`**: `{"at": EPOCH}`, when the invocation last showed the model
+  answering, which is what the idle cutoff for `hrafnar message` counts
+  from; `{"at": null}` when it showed none. Absent on older rows, for which
+  `epoch_secs` stands in
+- **`credential`**: `token_command` on every row of a claude session created
+  with a token from the global `claude_token_command`
+- **`hrafnar_version`**: the `hrafnar` version that wrote the row
+
+Some rows on disk lack the optional fields; a missing field means it wasn't
+recorded. A message inherits only the requested settings from a row: the
+served model, cost, trust and leftovers are evidence, never settings.
+
+## Querying it
+
+These queries select runs that captured no answer, and runs at the
+`workspace-write` sandbox level, from the default data directory:
+
+```sh
+jq 'select(.digest.captured == false)' ~/.local/share/hrafnar/sessions.jsonl
+jq 'select(.sandbox == "workspace-write")' ~/.local/share/hrafnar/sessions.jsonl
+```

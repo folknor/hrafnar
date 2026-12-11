@@ -106,7 +106,7 @@ ledger is the per-invocation figure, and the report sums ledgers only.
 invocation:` line for each of its invocations, oldest first, so what the
 session's first run spent stays visible after a message. Its `--json`
 carries the same as `spend`, each entry with `cost_usd` and `usage_ledger`;
-the row fields are in `hrafnar man sessions`. In a ledger and in the report,
-`input` is uncached input only, and `reasoning_output` is present where
-nonzero. The report's JSON adds `total_input` and `cache_write_unclassified`
-beside each model's figures.
+the row fields are in `hrafnar man session-log`. In a ledger and in the
+report, `input` is uncached input only, and `reasoning_output` is present
+where nonzero. The report's JSON adds `total_input` and
+`cache_write_unclassified` beside each model's figures.

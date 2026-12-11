@@ -269,6 +269,9 @@ pub async fn invoke(
     // Admitted to its launch once reserved, before anything of it can be
     // observed or spawned (`crate::launches`): an attempt its launch cannot
     // name must not run. A reservation failure admits nothing.
+    // When this invocation began: after any launch lock wait, before
+    // anything spawns. One value for its journal line and its rows.
+    let started_epoch = now_epoch_secs();
     if reservation_error.is_none()
         && let Some(owner) = &invocation_runtime.launch
         && let Err(e) = owner.attempt(
@@ -276,6 +279,7 @@ pub async fn invoke(
             invocation_runtime.predecessor.as_ref(),
             &launch.start,
             invocation_runtime.reservation.clone(),
+            started_epoch,
         )
     {
         reservation_error = Some(anyhow::anyhow!(
@@ -305,6 +309,8 @@ pub async fn invoke(
         {
             owner.launched_nothing(&runtime.run_id);
         }
+        // Refused before admission: it never began.
+        let admitted = reservation_error.is_none();
         return HarnessResult {
             credential,
             prompt_cache_ttl,
@@ -324,6 +330,7 @@ pub async fn invoke(
             transcript_span: None,
             digest: None,
             completed_epoch: now_epoch_secs(),
+            started_epoch: admitted.then_some(started_epoch),
             permissions: None,
             writable_roots: Vec::new(),
             model: None,
@@ -445,6 +452,7 @@ pub async fn invoke(
             transcript_span: run.transcript_span,
             digest: run.digest,
             completed_epoch,
+            started_epoch: Some(started_epoch),
             permissions: Some(plan.permissions.clone()),
             writable_roots: root_paths.clone(),
             model: selection.model().map(str::to_string),
@@ -471,6 +479,7 @@ pub async fn invoke(
             transcript_span: None,
             digest: None,
             completed_epoch,
+            started_epoch: Some(started_epoch),
             // A launch that failed still launched with these permissions
             // requested, and a row that omitted them would read as a run with
             // none.

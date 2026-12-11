@@ -153,7 +153,7 @@ and through raw `config` entries. `hrafnar` records the selector codex uses:
 
 The final raw override for either key must be a TOML string. If neither a
 field nor a raw override sets a selector, the harness chooses. What each
-session records is covered in `hrafnar man sessions`.
+session records is covered in `hrafnar man session-log`.
 
 ## Refusals and the fix
 

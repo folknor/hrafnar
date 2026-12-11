@@ -33,6 +33,7 @@ fn result(run: &RunId, session: &str) -> crate::harness::HarnessResult {
         transcript_span: None,
         digest: None,
         completed_epoch: 0,
+        started_epoch: None,
         permissions: None,
         writable_roots: Vec::new(),
         model: None,
@@ -179,7 +180,9 @@ fn an_attempt_carries_its_own_usage_ledger_from_the_outcome() {
         .resolve(LogFamily::Public, Path::new("/p"), None)
         .expect("resolve");
     let run = RunId::default();
-    launch.attempt(&run, None, &fresh(), None).expect("attempt");
+    launch
+        .attempt(&run, None, &fresh(), None, 7)
+        .expect("attempt");
     let mut with_ledger = row(&run, "s1");
     let ledger = crate::harness::UsageLedger {
         complete: true,
@@ -214,12 +217,12 @@ fn the_tree_holds_attempts_outcomes_and_committed_children_only() {
     let first = RunId::default();
     let second = RunId::default();
     parent
-        .attempt(&first, None, &fresh(), None)
+        .attempt(&first, None, &fresh(), None, 7)
         .expect("attempt");
     parent.outcome(&row(&first, "s1"), &result(&first, "s1"));
     parent.settle(Some(&first), Obligation::Audit, State::Done);
     parent
-        .attempt(&second, Some(&first), &fresh(), None)
+        .attempt(&second, Some(&first), &fresh(), None, 7)
         .expect("attempt");
     // A child relayed by the first attempt, one by the second, and a
     // candidate whose receipt never committed.
@@ -322,7 +325,7 @@ fn a_panic_records_each_owed_attempt_keeps_its_claim_and_wakes_waiters_with_a_re
     let resume =
         crate::harness::SessionStart::Resume(crate::harness::SessionId::parse("sess").expect("id"));
     launch
-        .attempt(&run, None, &resume, reservation)
+        .attempt(&run, None, &resume, reservation, 7)
         .expect("attempt");
     let audited = std::cell::RefCell::new(Vec::new());
     launch.reconcile_panic("task panicked: boom", &|r| {
@@ -375,26 +378,32 @@ fn a_panic_during_recovery_keeps_the_returned_attempts_real_outcome() {
         .expect("resolve");
     let (first, second) = (RunId::default(), RunId::default());
     launch
-        .attempt(&first, None, &fresh(), None)
+        .attempt(&first, None, &fresh(), None, 7)
         .expect("attempt");
     // The dead run's outcome is journaled before the auto-resume starts.
     launch.outcome(&row(&first, "s"), &result(&first, "s"));
+    // The recovery began later than its launch did.
     launch
-        .attempt(&second, Some(&first), &fresh(), None)
+        .attempt(&second, Some(&first), &fresh(), None, 9)
         .expect("attempt");
     let rows = std::cell::RefCell::new(Vec::new());
     launch.reconcile_panic("boom", &|r| {
-        rows.borrow_mut()
-            .push((r.run.clone(), r.row.map(|row| row.model.clone())));
+        rows.borrow_mut().push((
+            r.run.clone(),
+            r.row.map(|row| row.model.clone()),
+            r.started_epoch,
+        ));
         true
     });
     let rows = rows.into_inner();
-    assert_eq!(rows[0], (first.clone(), Some(Some("m".to_owned()))));
-    assert_eq!(rows[1], (second.clone(), None));
+    assert_eq!(rows[0], (first.clone(), Some(Some("m".to_owned())), 7));
+    assert_eq!(rows[1], (second.clone(), None, 9), "its own start");
     let view = tree(&data, launch.id()).expect("tree");
     assert!(!view.attempts[0].panicked, "the first attempt returned");
     assert_eq!(view.attempts[0].model.as_deref(), Some("m"));
+    assert_eq!(view.attempts[0].started_epoch, Some(7));
     assert!(view.attempts[1].panicked);
+    assert_eq!(view.attempts[1].started_epoch, Some(9));
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -406,7 +415,9 @@ fn an_attempt_with_no_outcome_keeps_the_tree_incomplete() {
         .resolve(LogFamily::Public, Path::new("/p"), None)
         .expect("resolve");
     let run = RunId::default();
-    launch.attempt(&run, None, &fresh(), None).expect("attempt");
+    launch
+        .attempt(&run, None, &fresh(), None, 7)
+        .expect("attempt");
     // Its processes are confirmed over, so the seal certifies: what keeps
     // the tree incomplete is the missing outcome alone.
     launch.verdict(&run, Ok(()), Vec::new());
@@ -429,7 +440,9 @@ fn a_handoff_already_published_before_the_panic_is_not_republished() {
         .resolve(LogFamily::Public, Path::new("/p"), None)
         .expect("resolve");
     let run = RunId::default();
-    launch.attempt(&run, None, &fresh(), None).expect("attempt");
+    launch
+        .attempt(&run, None, &fresh(), None, 7)
+        .expect("attempt");
     launch.outcome(&row(&run, "s"), &result(&run, "s"));
     launch.settle(Some(&run), Obligation::Audit, State::Done);
     launch.settle(Some(&run), Obligation::Sidecar, State::Done);
@@ -457,7 +470,9 @@ fn recorded_attempt(launch: &Launch, sid: &crate::harness::SessionId) -> RunId {
         .expect("resolve");
     launch.claim(sid).expect("claim");
     let run = RunId::default();
-    launch.attempt(&run, None, &fresh(), None).expect("attempt");
+    launch
+        .attempt(&run, None, &fresh(), None, 7)
+        .expect("attempt");
     launch.settle(Some(&run), Obligation::Audit, State::Done);
     launch.settle(Some(&run), Obligation::Sidecar, State::Done);
     launch.settle(Some(&run), Obligation::Handoff, State::Done);
@@ -584,6 +599,7 @@ fn a_child_launch_settles_its_parent_only_when_certified_or_empty() {
                 predecessor: None,
                 start: "resume".into(),
                 session: None,
+                started_epoch: None,
             };
             crate::fsutil::append_jsonl(&path, &serde_json::to_vec(&event).expect("encode"))
                 .expect("journal");

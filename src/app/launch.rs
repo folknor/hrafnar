@@ -84,6 +84,7 @@ impl RecordCtx {
         let mut row = sessions::SessionRow {
             timestamp: audit::chrono_utc(result.completed_epoch),
             epoch_secs: Some(result.completed_epoch),
+            started_epoch: result.started_epoch,
             project: self.project_root.to_string_lossy().into_owned(),
             hostname: crate::config::hostname(),
             audit_id: self.scope.id().as_str().to_owned(),
@@ -313,8 +314,10 @@ impl RecordCtx {
         harness: harness::Harness,
         why: &str,
         prompts: Option<Prompts<'_>>,
+        started_epoch: u64,
     ) -> bool {
         let mut row = sessions::SessionRow::blank();
+        row.started_epoch = Some(started_epoch);
         row.project = self.project_root.to_string_lossy().into_owned();
         row.audit_id = self.scope.id().as_str().to_owned();
         row.harness = harness.as_str().to_owned();
@@ -364,6 +367,7 @@ impl RecordCtx {
                     r.harness.unwrap_or(harness),
                     r.why,
                     known.then_some(prompts),
+                    r.started_epoch,
                 )
             }
         });
@@ -987,6 +991,7 @@ mod tests {
                 ..harness::Digest::default()
             }),
             completed_epoch: 0,
+            started_epoch: None,
             permissions: None,
             writable_roots: Vec::new(),
             model: None,

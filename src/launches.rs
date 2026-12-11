@@ -259,6 +259,10 @@ pub enum Event {
         start: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
+        /// When the attempt was admitted (`Launch::attempt`); absent in
+        /// journals written before it was recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        started_epoch: Option<u64>,
     },
     /// What the attempt's row says, minus prompts and response, written
     /// before that row. `panicked` when the launch died before it ended.
@@ -346,6 +350,9 @@ pub fn read_seal(data: &DataDir, id: &LaunchId) -> std::io::Result<Option<Seal>>
 pub struct Attempt {
     pub run_id: RunId,
     pub requested_session: Option<String>,
+    /// When it was admitted: the same value its journal line and every row
+    /// of it carry, a panicked attempt's included.
+    started_epoch: u64,
     reservation: Option<Arc<crate::inflight::Reservation>>,
     outcome: State,
     audit: State,
@@ -804,13 +811,17 @@ impl Launch {
 
     /// Admit one attempt. Called after its run id is reserved and before
     /// anything of it can be observed or spawned; an attempt this cannot
-    /// record must not run.
+    /// record must not run. `started_epoch` is the instant it began, which
+    /// its result carries too (`harness::invoke`): one value for the journal
+    /// and every row, so they cannot disagree. Taken after any launch lock
+    /// wait, it is when this invocation began, not when its launch did.
     pub fn attempt(
         &self,
         run_id: &RunId,
         predecessor: Option<&RunId>,
         start: &crate::harness::SessionStart,
         reservation: Option<Arc<crate::inflight::Reservation>>,
+        started_epoch: u64,
     ) -> std::io::Result<()> {
         let session = match start {
             crate::harness::SessionStart::Resume(id) => Some(id.as_str().to_owned()),
@@ -824,10 +835,12 @@ impl Launch {
                 crate::harness::SessionStart::Fresh { .. } => "fresh".into(),
             },
             session: session.clone(),
+            started_epoch: Some(started_epoch),
         })?;
         lock(&self.0.attempts).push(Attempt {
             run_id: run_id.clone(),
             requested_session: session,
+            started_epoch,
             reservation,
             outcome: State::NotAttempted,
             audit: State::NotAttempted,
@@ -1100,6 +1113,7 @@ impl Launch {
         if a.outcome == State::NotAttempted {
             let mut row = crate::sessions::SessionRow::blank();
             self.0.tags.stamp(&mut row);
+            row.started_epoch = Some(a.started_epoch);
             row.run_id = Some(run.as_str().to_owned());
             row.session_id = session.clone().unwrap_or_default();
             row.harness = harness.map(|h| h.as_str().to_owned()).unwrap_or_default();
@@ -1126,6 +1140,7 @@ impl Launch {
                     row: a.result.as_ref().map(|r| &r.row),
                     why,
                     first,
+                    started_epoch: a.started_epoch,
                 }) {
                     State::Done
                 } else {
@@ -1236,6 +1251,8 @@ pub struct PanicRecord<'a> {
     /// launch's own. A later one (a recovery, a taken message) was sent
     /// something the launch did not keep.
     pub first: bool,
+    /// When the attempt was admitted (`Attempt::started_epoch`).
+    pub started_epoch: u64,
 }
 
 /// Writes the audit row for an attempt the launch could not record itself.
@@ -1378,6 +1395,9 @@ pub struct AttemptView {
     pub run_id: String,
     pub predecessor: Option<String>,
     pub start: String,
+    /// When the attempt began, after any launch lock wait; null in journals
+    /// written before it was recorded.
+    pub started_epoch: Option<u64>,
     /// The session the attempt asked for (a resume), or ran in.
     pub session: Option<String>,
     pub harness: Option<String>,
@@ -1489,10 +1509,12 @@ fn view(data: &DataDir, receipt: Receipt, depth: usize) -> LaunchView {
                 predecessor,
                 start,
                 session: s,
+                started_epoch,
             } => attempts.push(AttemptView {
                 run_id,
                 predecessor,
                 start,
+                started_epoch,
                 session: s,
                 harness: None,
                 kind: None,
