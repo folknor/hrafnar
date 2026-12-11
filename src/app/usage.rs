@@ -484,6 +484,37 @@ pub(super) fn invocation_lines(rows: &[&sessions::SessionRow]) -> Vec<String> {
         .collect()
 }
 
+/// One launch attempt's usage line for `hrafnar sessions --launch`. The ledger
+/// is the attempt's own spend, so it wins even when partial or empty. Without
+/// one, the digest stands in: labelled as the session's total where the
+/// harness reports cumulative usage, and as not reported where its zeros
+/// mean unknown. A harness name missing or unparsed never hides a ledger.
+pub(super) fn attempt_usage(
+    harness: Option<&str>,
+    ledger: Option<&UsageLedger>,
+    digest: Option<&crate::harness::DigestSummary>,
+) -> Option<String> {
+    if let Some(ledger) = ledger {
+        return Some(ledger_line(harness.unwrap_or(""), "usage", ledger));
+    }
+    let d = digest?;
+    if d.usage_unreported {
+        return Some("usage: not reported".to_owned());
+    }
+    let total = harness
+        .and_then(|h| h.parse::<Harness>().ok())
+        .is_some_and(Harness::digest_usage_is_session_total);
+    let head = if total {
+        "usage: no ledger; session total"
+    } else {
+        "usage:"
+    };
+    Some(format!(
+        "{head} input={} cached={} output={} reasoning={}",
+        d.input_tokens, d.cached_input_tokens, d.output_tokens, d.reasoning_output_tokens
+    ))
+}
+
 fn ledger_line(harness: &str, head: &str, ledger: &UsageLedger) -> String {
     let partial = if ledger.complete { "" } else { " (partial)" };
     let models: Vec<String> = ledger
@@ -705,6 +736,44 @@ mod tests {
                 },
             )]),
         }
+    }
+
+    fn digest(unreported: bool) -> crate::harness::DigestSummary {
+        serde_json::from_value(serde_json::json!({
+            "captured": true, "turns": 3, "input_tokens": 1000,
+            "cached_input_tokens": 800, "output_tokens": 50,
+            "reasoning_output_tokens": 10, "usage_unreported": unreported,
+        }))
+        .expect("digest")
+    }
+
+    #[test]
+    fn an_attempt_ledger_wins_over_the_digest_even_without_a_harness() {
+        let ledger = codex_ledger("gpt", true);
+        let line =
+            attempt_usage(Some("codex"), Some(&ledger), Some(&digest(false))).expect("usage line");
+        assert!(line.starts_with("usage: gpt: "), "{line}");
+        assert!(!line.contains("1000"), "the session total leaked: {line}");
+        let line = attempt_usage(None, Some(&ledger), None).expect("usage line");
+        assert!(line.starts_with("usage: gpt: "), "{line}");
+    }
+
+    #[test]
+    fn a_codex_attempt_without_a_ledger_names_the_digest_a_session_total() {
+        let line = attempt_usage(Some("codex"), None, Some(&digest(false))).expect("usage line");
+        assert_eq!(
+            line,
+            "usage: no ledger; session total input=1000 cached=800 output=50 reasoning=10"
+        );
+        let line = attempt_usage(Some("claude"), None, Some(&digest(false))).expect("usage line");
+        assert_eq!(line, "usage: input=1000 cached=800 output=50 reasoning=10");
+    }
+
+    #[test]
+    fn unreported_digest_usage_is_never_shown_as_zeros() {
+        let line = attempt_usage(Some("codex"), None, Some(&digest(true))).expect("usage line");
+        assert_eq!(line, "usage: not reported");
+        assert_eq!(attempt_usage(Some("codex"), None, None), None);
     }
 
     fn with_harness(mut row: sessions::SessionRow, harness: &str) -> sessions::SessionRow {

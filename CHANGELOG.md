@@ -7,6 +7,11 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **Launch trees show what each attempt spent.** In `hrafnar sessions
+  --launch ID --json` every attempt carries its `usage_ledger`, null when
+  none was recorded. The text view prints that ledger instead of the digest
+  tokens, which for codex are the whole session's total; read per-attempt
+  codex spend from the ledger, not the digest (`hrafnar man tree`).
 - **`hrafnar transcript` reads claude subagents.** `--agents` lists a
   session's subagent streams with the tool call claude records as starting
   each and the stream seen holding that call; `--agent AGENT` pages one of

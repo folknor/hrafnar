@@ -106,6 +106,39 @@ fn a_launch_refused_before_its_project_reads_ended_not_open() {
 }
 
 #[test]
+fn an_attempt_carries_its_own_usage_ledger_from_the_outcome() {
+    let (root, data) = scratch();
+    let launch = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    launch
+        .resolve(LogFamily::Public, Path::new("/p"), None)
+        .expect("resolve");
+    let run = RunId::default();
+    launch.attempt(&run, None, &fresh(), None).expect("attempt");
+    let mut with_ledger = row(&run, "s1");
+    let ledger = crate::harness::UsageLedger {
+        complete: true,
+        models: std::collections::BTreeMap::from([(
+            "gpt".to_owned(),
+            crate::harness::ModelUsage {
+                input: 7,
+                output: 3,
+                ..Default::default()
+            },
+        )]),
+    };
+    with_ledger.usage_ledger = Some(ledger.clone());
+    launch.outcome(&with_ledger, &result(&run, "s1"));
+    let view = tree(&data, launch.id()).expect("tree");
+    assert_eq!(view.attempts[0].usage_ledger.as_ref(), Some(&ledger));
+    let json = serde_json::to_value(&view).expect("json");
+    assert_eq!(
+        json["attempts"][0]["usage_ledger"]["models"]["gpt"]["input"],
+        7
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn the_tree_holds_attempts_outcomes_and_committed_children_only() {
     let (root, data) = scratch();
     let parent = Launch::admit(&data, None, Verb::Run, None).expect("admit");

@@ -107,6 +107,17 @@ impl Harness {
         }
     }
 
+    /// Whether a row's digest token counts are the session's running total
+    /// rather than the invocation's own: codex reports cumulative usage, so a
+    /// resumed codex session's digest includes every earlier turn. Its
+    /// per-invocation spend is the row's `UsageLedger`.
+    pub fn digest_usage_is_session_total(self) -> bool {
+        match self {
+            Harness::Codex => true,
+            Harness::Claude | Harness::Grok | Harness::Maki => false,
+        }
+    }
+
     /// The interruptible harnesses, as `claude, codex or maki`, for help and
     /// refusal text.
     pub fn interruptible_names() -> String {

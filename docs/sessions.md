@@ -199,8 +199,8 @@ The fields of a row are:
   `denied` describes the first few
 - **`served_model`**, **`cost_usd`**, **`grok_trust`**, **`leftovers`**:
   what the harness reported serving, and what the run left running. For
-  claude, `cost_usd` is the sum of `usage_ledger`, this invocation's own
-  spend
+  claude with a `usage_ledger`, `cost_usd` is its sum; without one, it can
+  include the session's earlier spend
 - **`prompt_cache_ttl`**: claude only, the prompt cache TTL `hrafnar` set,
   absent when none was
 - **`labels`**: the launch's `--label`s, as given

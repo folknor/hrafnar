@@ -130,8 +130,17 @@ inside a session may report to its own caller differently, and whether it
 `hrafnar` that runs it: `alive`, `gone` or `unknown`, sampled when you ask),
 `interrupted` and `attempts`. Each attempt has `run_id`, `predecessor`,
 `start`, `session`, `harness`, `kind`, `model`, `effort`, `served_model`,
-`cost_usd`, `digest`, `error`, `panicked`, `recorded`, `audit`, `sidecar`,
-`handoff`, `transcript` and `children`, the launches it ran.
+`cost_usd`, `digest`, `usage_ledger`, `error`, `panicked`, `recorded`,
+`audit`, `sidecar`, `handoff`, `transcript` and `children`, the launches it
+ran.
+
+An attempt's `usage_ledger` is what that attempt alone spent, per model
+(`hrafnar man usage`), and null when none was recorded. A codex digest's
+token counts are the session's running total, so for codex the ledger is
+the only per-attempt figure. The text view shows the ledger; without one it
+shows the digest's tokens, marked as the session total for codex, or says
+usage was not reported when the digest marks it so. An attempt with neither
+shows no usage line.
 
 `complete` is true once the launch and every launch below it have ended and
 settled: nothing more can join the tree, and each command they ran was seen

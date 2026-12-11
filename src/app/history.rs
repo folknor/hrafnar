@@ -328,9 +328,98 @@ pub(super) fn run_launch_show(launch: &str, json: bool) -> Result<()> {
     if json {
         outln!("{}", serde_json::to_string_pretty(&view)?);
     } else {
-        crate::launches::print(&view);
+        print_launch(&view, 0);
     }
     Ok(())
+}
+
+/// A launch tree as text, indented by depth.
+fn print_launch(view: &crate::launches::LaunchView, depth: usize) {
+    use crate::launches::{Liveness, Verb};
+    let pad = "  ".repeat(depth);
+    let state = match (&view.end, view.complete) {
+        (Some(_), true) => "complete".to_string(),
+        (Some(end), false) if !end.settled => "ended, subtree not confirmed settled".into(),
+        (Some(_), false) => "ended, subtree open".into(),
+        (None, _) => match view.owner {
+            Liveness::Alive => "running".into(),
+            Liveness::Gone => "owner gone without recording its end".into(),
+            Liveness::Unknown => "open, owner state unknown".into(),
+        },
+    };
+    let verb = match view.verb {
+        Verb::Run => "run",
+        Verb::Message => "message",
+    };
+    outln!("{pad}launch: {} ({verb}, {state})", view.launch);
+    if let Some(end) = &view.end {
+        outln!("{pad}  exit: {}", end.exit_code);
+    }
+    if let Some(project) = &view.project {
+        outln!("{pad}  project: {project}");
+    }
+    if let Some(parent) = &view.parent_run {
+        outln!("{pad}  parent run: {parent}");
+    }
+    for (key, value) in &view.tags.labels {
+        outln!("{pad}  label: {key}={value}");
+    }
+    if let Some(session) = &view.tags.claude_code_session {
+        outln!("{pad}  claude code session: {session}");
+    }
+    for i in &view.interrupted {
+        let effect = match i.effective {
+            Some(true) => "interrupted",
+            Some(false) => "had already finished",
+            None => "outcome not recorded",
+        };
+        outln!(
+            "{pad}  interrupted run {} of session {} ({effect})",
+            i.run_id,
+            i.session
+        );
+    }
+    for a in &view.attempts {
+        let session = a.session.as_deref().unwrap_or("(none)");
+        let harness = a.harness.as_deref().unwrap_or("?");
+        let kind = a.kind.as_deref().unwrap_or(&a.start);
+        outln!(
+            "{pad}  run: {} {harness} {kind} session {session}",
+            a.run_id
+        );
+        if a.panicked {
+            outln!("{pad}    the launch panicked before this attempt ended");
+        } else if !a.recorded {
+            outln!("{pad}    no outcome recorded");
+        }
+        if let Some(model) = &a.model {
+            outln!("{pad}    model: {model}");
+        }
+        if let Some(served) = &a.served_model {
+            outln!("{pad}    served model: {served}");
+        }
+        if let Some(usage) = super::usage::attempt_usage(
+            a.harness.as_deref(),
+            a.usage_ledger.as_ref(),
+            a.digest.as_ref(),
+        ) {
+            outln!("{pad}    {usage}");
+        }
+        if let Some(e) = &a.error {
+            outln!("{pad}    error: {e}");
+        }
+        if let Some(t) = &a.transcript
+            && let Some(path) = &t.path
+        {
+            outln!("{pad}    transcript (whole session): {path}");
+        }
+        for child in &a.children {
+            print_launch(child, depth + 2);
+        }
+    }
+    for u in &view.unreadable {
+        outln!("{pad}  unreadable: {u}");
+    }
 }
 
 /// The run that relayed a command, and its session when it was recorded.
