@@ -3237,7 +3237,27 @@ async fn claude_launch_argv_table_keeps_permissions_and_session_modes_explicit()
             .into_iter()
             .map(str::to_owned)
             .collect();
-            assert_eq!(normalized_args(&scratch, &result), expected);
+            let mut args = normalized_args(&scratch, &result);
+            // Last, hrafnar's caller hook (`app::hook`): this attempt's run,
+            // exec form, on every claude start.
+            let settings: serde_json::Value =
+                serde_json::from_str(&args.pop().expect("settings")).expect("settings json");
+            assert_eq!(args.pop().as_deref(), Some("--settings"));
+            let group = &settings["hooks"]["PreToolUse"][0];
+            assert_eq!(group["matcher"], "Bash");
+            let hook_args = &group["hooks"][0]["args"];
+            assert_eq!(hook_args[0], "hook");
+            assert_eq!(hook_args[1], "claude-pretooluse");
+            assert_eq!(hook_args[2], "--run");
+            assert_eq!(
+                hook_args[3].as_str(),
+                result
+                    .run_id
+                    .as_ref()
+                    .map(hrafnar::sessions::handoff::RunId::as_str)
+            );
+            assert_eq!(hook_args[4], "--data");
+            assert_eq!(args, expected);
             assert_eq!(
                 std::fs::read_to_string(scratch.root.join("prompt")).expect("prompt"),
                 "prompt with spaces\nand a second line"

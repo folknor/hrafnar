@@ -368,22 +368,27 @@ fn print_launch(view: &crate::launches::LaunchView, depth: usize) {
     if let Some(session) = &view.tags.claude_code_session {
         outln!("{pad}  claude code session: {session}");
     }
+    // With its session: a relayed launch's caller is its worker's agent,
+    // in another session than the claude code session above.
     if let Some(caller) = &view.tags.caller {
         let who = match caller {
-            crate::callers::Caller::Main { agent_type, .. } => match agent_type {
-                Some(t) => format!("the main conversation ({t})"),
-                None => "the main conversation".to_owned(),
+            crate::callers::Caller::Main {
+                session,
+                agent_type,
+            } => match agent_type {
+                Some(t) => format!("the main conversation ({t}) of {session}"),
+                None => format!("the main conversation of {session}"),
             },
             crate::callers::Caller::Agent {
+                session,
                 agent_id,
                 agent_type,
-                ..
             } => match agent_type {
-                Some(t) => format!("subagent {agent_id} ({t})"),
-                None => format!("subagent {agent_id}"),
+                Some(t) => format!("subagent {agent_id} ({t}) of {session}"),
+                None => format!("subagent {agent_id} of {session}"),
             },
-            crate::callers::Caller::Ambiguous { .. } => {
-                "ambiguous: more than one Bash call named this launch id".to_owned()
+            crate::callers::Caller::Ambiguous { session } => {
+                format!("ambiguous: more than one Bash call in {session} named this launch id")
             }
         };
         outln!("{pad}  sent by: {who}");

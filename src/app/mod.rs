@@ -15,6 +15,7 @@ mod history;
 mod hook;
 mod launch;
 mod message;
+mod provision;
 mod transcript;
 mod usage;
 
@@ -193,6 +194,14 @@ pub async fn run() -> Result<CommandExit> {
     // waited, not just what the harnesses spent.
     let started = std::time::Instant::now();
     let cli = Cli::parse_checked();
+    // The hook runs before every Bash call of a Claude Code session, inside
+    // a worker hrafnar started too. It never relays: the broker's request
+    // slots are for launches, and a hook has nothing to run there. It writes
+    // its observation itself, into the store `--data` names, and is quiet.
+    if let Some(cli::Command::Hook { event, run, data }) = &cli.command {
+        hook::run(*event, run.as_deref(), data.as_deref());
+        return Ok(CommandExit::Success);
+    }
     // Inside a session hrafnar launched: launches go through the hrafnar
     // that launched it (`crate::broker`). Instead of the signal supervisor:
     // the client passes its signals on to the command, which has its own.
@@ -207,6 +216,17 @@ pub async fn run() -> Result<CommandExit> {
         let _ = crate::data::DataDir::process();
     }
     let seal = admit(&cli)?;
+    // A launch from a Claude Code session the operator started (not one
+    // hrafnar started, whose hook is on its command line): make sure that
+    // session runs the caller hook from now on. After admission, so a
+    // refused id changes nothing.
+    if seal.is_some()
+        && crate::broker::relay_context().parent_run.is_none()
+        && !crate::broker::inside_worker()
+        && std::env::var_os(crate::launches::Tags::SESSION_VAR).is_some_and(|v| !v.is_empty())
+    {
+        provision::ensure_hook();
+    }
     let result = dispatch(&cli, started, seal.as_ref().map(|s| &s.0)).await;
     // What reached stdout is part of the status the launch is sealed with: a
     // success whose output was lost seals as the failure it exits with.
@@ -301,9 +321,8 @@ async fn dispatch(
 
     match &cli.command {
         Some(cli::Command::Man { topic }) => return Ok(man::run(topic.as_deref())),
-        Some(cli::Command::Hook { event }) => {
-            hook::run(*event);
-            return Ok(CommandExit::Success);
+        Some(cli::Command::Hook { .. }) => {
+            unreachable!("run handles the hook before dispatch")
         }
         Some(cli::Command::Init) => {
             config_write::init(&project::select(selector)?)?;

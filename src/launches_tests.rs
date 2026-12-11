@@ -100,6 +100,7 @@ fn admission_takes_its_caller_from_the_hook_observation_of_its_id() {
         tool_use_id: "toolu_1".into(),
         agent_id: agent.map(Into::into),
         agent_type: None,
+        run: None,
         observed_epoch: 1,
     };
     crate::callers::record(&data, "by-agent", &seen(Some("a1"))).expect("record");
@@ -127,6 +128,29 @@ fn admission_takes_its_caller_from_the_hook_observation_of_its_id() {
         Launch::admit_tagged(&data, id("relayed"), Verb::Run, Some(&parent), tags.clone())
             .expect("admit");
     assert_eq!(relayed.tags().caller, None);
+    // Its parent's worker hook did: an observation scoped to that run.
+    let worker = crate::callers::Observation {
+        session: "worker".into(),
+        run: Some(parent.as_str().to_owned()),
+        ..seen(Some("w1"))
+    };
+    crate::callers::record(&data, "from-worker", &worker).expect("record");
+    let from_worker = Launch::admit_tagged(
+        &data,
+        id("from-worker"),
+        Verb::Run,
+        Some(&parent),
+        tags.clone(),
+    )
+    .expect("admit");
+    assert_eq!(
+        from_worker.tags().caller,
+        Some(crate::callers::Caller::Agent {
+            session: "worker".into(),
+            agent_id: "w1".into(),
+            agent_type: None,
+        })
+    );
     // No observation of a minted id: unknown, never main.
     let minted = Launch::admit_tagged(&data, None, Verb::Run, None, tags).expect("admit");
     assert_eq!(minted.tags().caller, None);

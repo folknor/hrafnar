@@ -131,9 +131,24 @@ The evidence comes from `hrafnar hook claude-pretooluse`, run by Claude Code
 as a `PreToolUse` hook on Bash. It reads each command before it runs and
 records the calling agent against every `--launch-id` the command gives a
 `hrafnar` run or message; the launch takes it when it starts. It prints
-nothing and never blocks a call. So a launch has a caller only when:
+nothing and never blocks a call. `hrafnar` puts it in place itself:
 
-- the hook was registered in the Claude Code session that ran the command
+- a claude session `hrafnar` starts gets it on its command line, so a
+  command one of its agents relays names that agent, in that session. A
+  codex, grok or maki session gets none
+- a launch from a Claude Code session you started adds it to your user
+  settings file, `$CLAUDE_CONFIG_DIR/settings.json` or
+  `~/.claude/settings.json`, when its directory exists and the hook is not
+  there, and says so on stderr. It serves only the calls after it, once
+  Claude Code reloads the file, which it does for a running session
+  unless another setting stops it. The edit goes into the file as written,
+  through a symlink, and is skipped when the file is not plain JSON, hooks
+  are disabled, or the file changed while being edited. A write Claude Code
+  makes in the instant before the replacement can still be lost
+
+So a launch has a caller only when:
+
+- the hook ran in the Claude Code session that ran the command
 - the command gave `--launch-id`. Use a fresh id for every Bash call: an id
   two calls named is `ambiguous`, and a call whose hook did not run cannot
   be told apart
@@ -142,8 +157,6 @@ nothing and never blocks a call. So a launch has a caller only when:
   continuation or array subscript in the command or anywhere that could
   hide where it ends. Quotes, pipes, `&&`, `;`, redirections and heredocs
   are fine
-- it entered `hrafnar` from Claude Code directly. A command relayed from a
-  session `hrafnar` launched has its `parent_run` instead
 
 What is read is the command as written. An alias or a shell function named
 `hrafnar` is not seen, and a launch that never ran leaves only an inert

@@ -50,6 +50,17 @@ pub fn own_depth() -> u32 {
         .unwrap_or(0)
 }
 
+/// Set on every harness hrafnar starts, to that run's id
+/// (`harness::lifecycle`): a process that sees it runs inside a session
+/// hrafnar launched, broker or none. Never removed on capture: it is the
+/// harness's own, and each level sets its own.
+pub const WORKER_ENV: &str = "HRAFNAR_WORKER_RUN";
+
+/// Whether this process runs inside a harness hrafnar started.
+pub fn inside_worker() -> bool {
+    std::env::var_os(WORKER_ENV).is_some_and(|v| !v.is_empty())
+}
+
 /// The invocation (`RunId`) of the run whose harness asked for a relayed
 /// command. Set by `relay` alone, on the process it spawns.
 pub const PARENT_ENV: &str = "HRAFNAR_PARENT_RUN";

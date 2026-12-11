@@ -105,8 +105,42 @@ const MAKI_IGNORED_FLAGS: [&str; 15] = [
     "--thinking-display",
 ];
 
+/// The `--settings` a claude worker runs with: hrafnar's `PreToolUse` hook
+/// on Bash (`app::hook`), so a launch one of the worker's agents relays
+/// records which agent sent it (`crate::callers`). Exec form, this very
+/// binary, with the invocation's run id and the absolute store it records
+/// into, so the hook writes where the relayed launch will look and never
+/// touches the broker. Claude merges it with the operator's own hooks.
+/// `None` when either is unknown: the worker then runs without it.
+fn worker_hook_settings(runtime: &HarnessRuntime) -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    let base = runtime.data.absolute_base()?;
+    let hook = serde_json::json!({
+        "type": "command",
+        "command": exe.to_str()?,
+        "args": [
+            "hook", "claude-pretooluse",
+            "--run", runtime.run_id.as_str(),
+            "--data", base.to_str()?,
+        ],
+    });
+    Some(
+        serde_json::json!({
+            "hooks": { "PreToolUse": [ { "matcher": "Bash", "hooks": [hook] } ] }
+        })
+        .to_string(),
+    )
+}
+
 /// The argv for one launch, after the harness command's own leading args.
-fn launch_args(dialect: Dialect, session: &SessionStart, selection: &ModelSpec) -> Vec<String> {
+/// `settings` is claude's `--settings` overlay; maki ignores the flag, so it
+/// is never given one.
+fn launch_args(
+    dialect: Dialect,
+    session: &SessionStart,
+    selection: &ModelSpec,
+    settings: Option<&str>,
+) -> Vec<String> {
     let id = session
         .id()
         .expect("validated caller-minted identity")
@@ -166,6 +200,10 @@ fn launch_args(dialect: Dialect, session: &SessionStart, selection: &ModelSpec) 
     // is refused at config parsing because maki ignores `--effort`. Without a
     // model maki takes the last one it used, then its configured default.
     args.extend_from_slice(selection.args());
+    if let (Dialect::Claude, Some(settings)) = (dialect, settings) {
+        args.push("--settings".to_string());
+        args.push(settings.to_string());
+    }
     args
 }
 
@@ -250,7 +288,10 @@ pub(super) async fn run_claude_compat(
     // Entry validation also protects direct runner callers.
     selection.validate(harness)?;
     session.validate(harness)?;
-    let args = launch_args(dialect, session, selection);
+    let hook_settings = (dialect == Dialect::Claude)
+        .then(|| worker_hook_settings(runtime))
+        .flatten();
+    let args = launch_args(dialect, session, selection, hook_settings.as_deref());
     // Open the attempt's span of the session transcript (`span`). Only
     // claude's transcript is located. A fresh session's file must not exist
     // yet; a resume's must be found exactly once. Anything else leaves the

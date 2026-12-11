@@ -12,8 +12,11 @@ output. Each entry says what to do if you relied on the old behaviour.
   records the calling agent against each `--launch-id` a command names; the
   launch's `caller` is then the main conversation, a subagent by its
   `agent_id`, or ambiguous. It appears on the launch, every row it writes,
-  the listing and the run and session views. Give every Bash call a fresh
-  `--launch-id`; a launch without one has no caller (`hrafnar man tree`).
+  the listing and the run and session views. `hrafnar` installs the hook
+  itself: on the command line of every claude session it starts, and in
+  your Claude Code user settings on a launch from a session you started,
+  saying so on stderr. Give every Bash call a fresh `--launch-id`; a launch
+  without one has no caller (`hrafnar man tree`).
 - **The `hrafnar sessions --json` listing carries each row's spend.** Every
   listed invocation has its `usage_ledger`, null when none was recorded, so
   one read gives membership and spend, rows without a `run_id` included. A

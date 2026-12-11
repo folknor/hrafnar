@@ -583,6 +583,15 @@ pub enum Command {
     Hook {
         #[arg(value_enum, value_name = "EVENT")]
         event: HookEvent,
+
+        /// Set by hrafnar on the hook it registers in a claude worker: the
+        /// invocation the worker belongs to
+        #[arg(long, value_name = "RUN_ID", hide = true, requires = "data")]
+        run: Option<String>,
+
+        /// Set with --run: the data directory that invocation records into
+        #[arg(long, value_name = "DIR", hide = true, requires = "run")]
+        data: Option<std::path::PathBuf>,
     },
 }
 
@@ -654,6 +663,8 @@ fn project_refusals() -> String {
         Command::Man { topic: None },
         Command::Hook {
             event: HookEvent::ClaudePretooluse,
+            run: None,
+            data: None,
         },
         Command::Sessions {
             id: None,

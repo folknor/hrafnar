@@ -35,7 +35,24 @@ pub struct Observation {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agent_type: Option<String>,
+    /// The hrafnar invocation whose claude worker made the call, for a hook
+    /// hrafnar registered in a worker it started (`--run`). Absent for a hook
+    /// in a Claude Code session hrafnar did not start.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run: Option<String>,
     pub observed_epoch: u64,
+}
+
+/// Whose observations a launch is resolved from.
+#[derive(Clone, Copy, Debug)]
+pub enum Scope<'a> {
+    /// A launch entering hrafnar from Claude Code: the run-less observations
+    /// of that session.
+    Root { session: &'a str },
+    /// A launch relayed from invocation `run`: the observations of the hook
+    /// hrafnar registered in that invocation's claude worker, in whatever
+    /// session it ran.
+    Run { run: &'a str },
 }
 
 /// Who sent a launch, as resolved at its admission.
@@ -114,14 +131,24 @@ pub fn record(data: &DataDir, launch: &str, observation: &Observation) -> anyhow
     })
 }
 
-/// The caller of a launch admitted as `launch` from Claude Code session
-/// `session`, resolved from its observations. `None` is unknown: no
-/// observation from that session, or one that cannot be trusted.
-pub fn resolve(observations: &[Observation], session: &str) -> Option<Caller> {
+/// The caller of a launch, resolved from the observations of its id that
+/// `scope` covers. `None` is unknown: none in scope, or evidence that cannot
+/// be trusted.
+pub fn resolve(observations: &[Observation], scope: Scope<'_>) -> Option<Caller> {
     let mine: Vec<&Observation> = observations
         .iter()
-        .filter(|o| o.session == session)
+        .filter(|o| match scope {
+            Scope::Root { session } => o.run.is_none() && o.session == session,
+            Scope::Run { run } => o.run.as_deref() == Some(run),
+        })
         .collect();
+    let first = mine.first()?;
+    // One invocation's worker is one claude session; observations of a run
+    // from two sessions say two things, and are none.
+    if mine.iter().any(|o| o.session != first.session) {
+        return None;
+    }
+    let session = first.session.as_str();
     let mut calls: Vec<&str> = mine.iter().map(|o| o.tool_use_id.as_str()).collect();
     calls.sort_unstable();
     calls.dedup();
@@ -167,8 +194,8 @@ pub struct Held {
 impl Held {
     /// The caller from what this lock saw; unknown when the observations
     /// could not be read.
-    pub fn caller(&self, session: &str) -> Option<Caller> {
-        resolve(self.observations.as_deref()?, session)
+    pub fn caller(&self, scope: Scope<'_>) -> Option<Caller> {
+        resolve(self.observations.as_deref()?, scope)
     }
 }
 
@@ -243,6 +270,7 @@ fn parse(text: &str) -> Option<Vec<Observation>> {
                 tool_use_id: call.to_owned(),
                 agent_id: optional("agent_id", is_safe_id)?,
                 agent_type: optional("agent_type", is_safe_label)?,
+                run: optional("run", is_safe_id)?,
                 observed_epoch: v.get("observed_epoch")?.as_u64()?,
             })
         })
@@ -317,20 +345,60 @@ impl<'de> serde::de::Visitor<'de> for StrictVisitor {
 mod tests {
     use super::*;
 
+    const S: Scope<'static> = Scope::Root { session: "s" };
+
     fn seen(session: &str, call: &str, agent: Option<&str>) -> Observation {
         Observation {
             session: session.to_owned(),
             tool_use_id: call.to_owned(),
             agent_id: agent.map(str::to_owned),
             agent_type: agent.map(|_| "general-purpose".to_owned()),
+            run: None,
             observed_epoch: 1,
         }
+    }
+
+    fn in_run(session: &str, call: &str, agent: Option<&str>, run: &str) -> Observation {
+        Observation {
+            run: Some(run.to_owned()),
+            ..seen(session, call, agent)
+        }
+    }
+
+    #[test]
+    fn a_run_scope_takes_only_that_runs_worker_observations() {
+        let run = Scope::Run { run: "r1" };
+        let all = [
+            seen("entry", "t0", None),
+            in_run("worker", "t1", Some("a1"), "r1"),
+            in_run("other", "t2", None, "r2"),
+        ];
+        assert_eq!(
+            resolve(&all, run),
+            Some(Caller::Agent {
+                session: "worker".into(),
+                agent_id: "a1".into(),
+                agent_type: Some("general-purpose".into()),
+            })
+        );
+        // The entry session's run-less observation is not a worker's.
+        assert_eq!(resolve(&all, Scope::Root { session: "worker" }), None);
+        assert!(matches!(
+            resolve(&all, Scope::Root { session: "entry" }),
+            Some(Caller::Main { .. })
+        ));
+        // A run seen from two sessions says two things.
+        let split = [
+            in_run("w1", "t1", None, "r1"),
+            in_run("w2", "t2", None, "r1"),
+        ];
+        assert_eq!(resolve(&split, run), None);
     }
 
     #[test]
     fn one_call_names_main_or_its_agent() {
         assert_eq!(
-            resolve(&[seen("s", "t1", None)], "s"),
+            resolve(&[seen("s", "t1", None)], S),
             Some(Caller::Main {
                 session: "s".into(),
                 agent_type: None,
@@ -340,14 +408,14 @@ mod tests {
         let mut typed = seen("s", "t1", None);
         typed.agent_type = Some("reviewer".into());
         assert_eq!(
-            resolve(&[typed], "s"),
+            resolve(&[typed], S),
             Some(Caller::Main {
                 session: "s".into(),
                 agent_type: Some("reviewer".into()),
             })
         );
         assert_eq!(
-            resolve(&[seen("s", "t1", Some("a1"))], "s"),
+            resolve(&[seen("s", "t1", Some("a1"))], S),
             Some(Caller::Agent {
                 session: "s".into(),
                 agent_id: "a1".into(),
@@ -358,15 +426,15 @@ mod tests {
 
     #[test]
     fn another_session_or_nothing_is_unknown_never_main() {
-        assert_eq!(resolve(&[], "s"), None);
-        assert_eq!(resolve(&[seen("other", "t1", None)], "s"), None);
+        assert_eq!(resolve(&[], S), None);
+        assert_eq!(resolve(&[seen("other", "t1", None)], S), None);
     }
 
     #[test]
     fn two_calls_naming_one_id_are_ambiguous() {
         let both = [seen("s", "t1", None), seen("s", "t2", Some("a1"))];
         assert_eq!(
-            resolve(&both, "s"),
+            resolve(&both, S),
             Some(Caller::Ambiguous {
                 session: "s".into()
             })
@@ -376,9 +444,9 @@ mod tests {
     #[test]
     fn copies_of_one_call_that_disagree_are_unusable() {
         let copies = [seen("s", "t1", None), seen("s", "t1", Some("a1"))];
-        assert_eq!(resolve(&copies, "s"), None);
+        assert_eq!(resolve(&copies, S), None);
         let same = [seen("s", "t1", Some("a1")), seen("s", "t1", Some("a1"))];
-        assert!(matches!(resolve(&same, "s"), Some(Caller::Agent { .. })));
+        assert!(matches!(resolve(&same, S), Some(Caller::Agent { .. })));
     }
 
     #[test]
@@ -392,24 +460,24 @@ mod tests {
         record(&data, "job", &o).expect("duplicate delivery");
         let held = hold(&data, "job").expect("lock");
         assert_eq!(held.observations.as_ref().map(Vec::len), Some(1));
-        assert!(matches!(held.caller("s"), Some(Caller::Agent { .. })));
+        assert!(matches!(held.caller(S), Some(Caller::Agent { .. })));
         drop(held);
         let path = dir(&data).expect("dir").join(file_name("job"));
         std::fs::write(&path, "[{\"session\":").expect("damage");
-        assert_eq!(hold(&data, "job").expect("lock").caller("s"), None);
+        assert_eq!(hold(&data, "job").expect("lock").caller(S), None);
         // An explicit null is not an absent key: not main, unknown.
         std::fs::write(
             &path,
             r#"[{"session":"s","tool_use_id":"t1","agent_id":null,"observed_epoch":1}]"#,
         )
         .expect("null id");
-        assert_eq!(hold(&data, "job").expect("lock").caller("s"), None);
+        assert_eq!(hold(&data, "job").expect("lock").caller(S), None);
         assert!(record(&data, "job", &o).is_err(), "damage stays damage");
         // A truncated file is damage too, not a fresh id.
         std::fs::write(&path, "").expect("truncate");
         assert!(record(&data, "job", &o).is_err());
-        assert_eq!(hold(&data, "job").expect("lock").caller("s"), None);
-        assert_eq!(hold(&data, "none").expect("lock").caller("s"), None);
+        assert_eq!(hold(&data, "job").expect("lock").caller(S), None);
+        assert_eq!(hold(&data, "none").expect("lock").caller(S), None);
         let _ = std::fs::remove_dir_all(root);
     }
 }

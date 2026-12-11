@@ -452,14 +452,21 @@ impl Launch {
         // A caller-chosen id is what a Claude Code hook could have seen on
         // the command line (`crate::callers`). Held until the receipt is
         // published, so the receipt reflects every observation made before
-        // it. Only a launch entering hrafnar from Claude Code takes one: a
-        // relayed launch's entry session is not the session that sent it.
-        let held = match (&requested, &tags.claude_code_session, parent_run) {
-            (Some(id), Some(_), None) => crate::callers::hold(data, id.as_str()),
+        // it. A launch entering from Claude Code is resolved against its
+        // entry session; a relayed one against the hook hrafnar registered
+        // in its parent invocation's claude worker, never the entry session,
+        // which did not send it.
+        let scope = match (parent_run, &tags.claude_code_session) {
+            (Some(run), _) => Some(crate::callers::Scope::Run { run: run.as_str() }),
+            (None, Some(session)) => Some(crate::callers::Scope::Root { session }),
+            (None, None) => None,
+        };
+        let held = match (&requested, scope) {
+            (Some(id), Some(_)) => crate::callers::hold(data, id.as_str()),
             _ => None,
         };
-        if let (Some(held), Some(session)) = (&held, &tags.claude_code_session) {
-            tags.caller = held.caller(session);
+        if let (Some(held), Some(scope)) = (&held, scope) {
+            tags.caller = held.caller(scope);
         }
         let id = requested.unwrap_or_else(LaunchId::mint);
         let dir = ids_dir(data).ok_or_else(|| anyhow::anyhow!("no data directory for launches"))?;

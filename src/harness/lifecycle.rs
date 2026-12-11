@@ -115,13 +115,22 @@ impl ProcessSpec {
 
 /// The broker variable a run's harness gets: this process's socket path, so
 /// a `hrafnar` the harness runs is relayed here, and never a value inherited
-/// from whatever launched this hrafnar.
+/// from whatever launched this hrafnar. Beside it, whatever the broker's
+/// fate, `WORKER_ENV`: this run's id, so a `hrafnar` inside a harness
+/// hrafnar started knows it is not in a session the operator started, even
+/// when no broker serves it.
 fn broker_env(runtime: &HarnessRuntime) -> Vec<(std::ffi::OsString, Option<std::ffi::OsString>)> {
     let path = runtime
         .broker
         .as_ref()
         .map(|broker| broker.path().as_os_str().to_owned());
-    vec![(crate::broker::client::ENV.into(), path)]
+    vec![
+        (crate::broker::client::ENV.into(), path),
+        (
+            crate::broker::WORKER_ENV.into(),
+            Some(runtime.run_id.as_str().into()),
+        ),
+    ]
 }
 
 /// The in-flight marker state behind a `Lease`.

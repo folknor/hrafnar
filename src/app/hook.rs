@@ -20,7 +20,20 @@ use crate::cli::{Cli, HookEvent};
 /// is not read, and nothing is recorded.
 const MAX_PAYLOAD: u64 = 16 * 1024 * 1024;
 
-pub(super) fn run(event: HookEvent) {
+/// `run` and `data` come together, from the handler hrafnar registers in a
+/// claude worker it started: the observation is that invocation's, and goes
+/// to the store it records into. Without them, the process's own store.
+pub(super) fn run(event: HookEvent, run: Option<&str>, data: Option<&std::path::Path>) {
+    // A worker registration with a bad run id records nothing: dropped to
+    // none, it would become a root observation in that store.
+    if run.is_some_and(|r| !crate::callers::is_safe_id(r)) {
+        return;
+    }
+    let store = match data {
+        Some(base) if base.is_absolute() => crate::data::DataDir::at(base.to_path_buf()),
+        Some(_) => return,
+        None => crate::data::DataDir::process().clone(),
+    };
     match event {
         HookEvent::ClaudePretooluse => {
             // One byte past the cap, so an oversized payload is seen as such
@@ -34,12 +47,12 @@ pub(super) fn run(event: HookEvent) {
             {
                 return;
             }
-            for (launch, observation) in observations(&text, crate::harness::now_epoch_secs()) {
-                if let Err(e) =
-                    crate::callers::record(crate::data::DataDir::process(), &launch, &observation)
-                {
-                    errln!("hrafnar hook: could not record launch {launch}: {e}");
-                }
+            // Quiet on failure too: anything it printed would surface on
+            // every Bash call, and an unrecorded launch is unknown, which its
+            // view says.
+            for (launch, mut observation) in observations(&text, crate::harness::now_epoch_secs()) {
+                observation.run = run.map(str::to_owned);
+                let _ = crate::callers::record(&store, &launch, &observation);
             }
         }
     }
@@ -89,6 +102,7 @@ fn observations(payload: &str, now: u64) -> Vec<(String, crate::callers::Observa
                     tool_use_id: call.to_owned(),
                     agent_id: agent_id.clone(),
                     agent_type: agent_type.clone(),
+                    run: None,
                     observed_epoch: now,
                 },
             )

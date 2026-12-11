@@ -777,7 +777,8 @@ fn maki_argv_never_carries_a_flag_maki_would_drop() {
     };
     let resume = SessionStart::Resume(SessionId::parse("1111114bZ6BZRUqUqZeo").expect("id"));
     let selection = ModelSpec::new(Harness::Maki, Some("openrouter/qwen"), None, &[]);
-    let fresh_args = super::launch_args(Dialect::Maki, &fresh, &selection);
+    // Offered the hook overlay, maki still never gets `--settings`.
+    let fresh_args = super::launch_args(Dialect::Maki, &fresh, &selection, Some("{}"));
     assert_eq!(
         fresh_args,
         [
@@ -790,7 +791,7 @@ fn maki_argv_never_carries_a_flag_maki_would_drop() {
             "openrouter/qwen"
         ]
     );
-    let resume_args = super::launch_args(Dialect::Maki, &resume, &selection);
+    let resume_args = super::launch_args(Dialect::Maki, &resume, &selection, Some("{}"));
     assert_eq!(resume_args[..2], ["--resume", "1111114bZ6BZRUqUqZeo"]);
     for args in [fresh_args, resume_args] {
         for arg in &args {
@@ -805,6 +806,24 @@ fn maki_argv_never_carries_a_flag_maki_would_drop() {
         }
     }
     assert!(super::forced_env(Dialect::Maki).is_empty());
+}
+
+#[test]
+fn a_claude_worker_gets_the_hook_overlay_on_fresh_and_resume() {
+    let selection = ModelSpec::new(Harness::Claude, None, None, &[]);
+    for start in [
+        SessionStart::Fresh {
+            id: Some(SessionId::parse("0b6c1f3e-4a2d-4e8b-9c51-7d2f8a6e3b10").expect("id")),
+        },
+        SessionStart::Resume(SessionId::parse("0b6c1f3e-4a2d-4e8b-9c51-7d2f8a6e3b10").expect("id")),
+    ] {
+        let args = super::launch_args(Dialect::Claude, &start, &selection, Some("{\"hooks\":{}}"));
+        let at = args
+            .iter()
+            .position(|a| a == "--settings")
+            .expect("--settings");
+        assert_eq!(args[at + 1], "{\"hooks\":{}}");
+    }
 }
 
 /// The events claude 2.1.330 printed for an expired, unrefreshable login,
