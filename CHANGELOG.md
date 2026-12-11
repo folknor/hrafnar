@@ -145,6 +145,16 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Changed
 
+- **A claude transcript seen beside a search that could not finish is no
+  longer `found`.** One copy seen while a project or config directory could
+  not be searched or resolved is `unreadable` in `hrafnar sessions ID` and
+  the launch view, their JSON `paths` holding the copy seen, and
+  `hrafnar transcript ID` refuses it with an error naming the copy and the
+  failures, as `--agent` now does too. A failed project no longer hides
+  copies past it. A launch view's `transcript` is located over the whole
+  session log, as `hrafnar sessions ID` locates it, and is null for a
+  session with no row there. If you read `found` as settled while an old
+  config directory was unreadable, fix or remove that directory.
 - **`hrafnar sessions --usage` splits each group by harness, then model.**
   The JSON report's groups now hold `harnesses`, each with its counts and
   `models`, where they held the counts and `models` directly. Read the

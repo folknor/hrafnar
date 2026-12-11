@@ -33,12 +33,11 @@ pub(crate) fn session_artifacts(
                 None => transcript::Lookup::UnknownHome,
             })
         }
-        Ok(Harness::Claude) => SessionArtifacts::Claude(combine(
-            claude_config_dirs(rows)
-                .into_iter()
-                .map(|dir| transcript::find_claude_transcript(dir.as_deref(), &latest.session_id)),
-            false,
-        )),
+        Ok(Harness::Claude) => {
+            SessionArtifacts::Claude(combine(claude_config_dirs(rows).into_iter().map(|dir| {
+                transcript::find_claude_transcript(dir.as_deref(), &latest.session_id)
+            })))
+        }
         // Historical names are still displayed even when their harness was removed.
         Ok(Harness::Grok | Harness::Maki) | Err(_) => SessionArtifacts::None,
     }
@@ -63,8 +62,7 @@ fn claude_config_dirs(rows: &[&SessionRecord]) -> Vec<Option<std::path::PathBuf>
 /// Where a recorded claude session's streams are: its main transcript path,
 /// found by the main file or, with that gone, by its surviving subagent
 /// directory (`transcript::find_claude_session_streams`), across every
-/// config directory its rows used. Strict: a scan that failed anywhere could
-/// hide a second copy, so one hit beside a failure is not unique.
+/// config directory its rows used.
 pub(crate) fn claude_session_streams(
     session_id: &str,
     rows: &[&SessionRecord],
@@ -73,60 +71,51 @@ pub(crate) fn claude_session_streams(
         claude_config_dirs(rows)
             .into_iter()
             .map(|dir| transcript::find_claude_session_streams(dir.as_deref(), session_id)),
-        true,
     )
 }
 
-/// One answer from the scans of every directory a session used: all matches
-/// together decide found or ambiguous; without a match, a failed scan means
-/// absence was not established; only clean misses everywhere are absent.
-/// `strict`: a failed scan, or a directory that could not be resolved, also
-/// keeps a single match from counting as found and a miss from counting as
-/// absent.
+/// One verdict from the scans of every directory a session used, decided
+/// once over everything they observed (`ClaudeTranscript::decide`). Every
+/// reader of the main transcript takes this one answer, so it is never found
+/// by one command and refused by another (a streams search, which also
+/// counts subagent directories, can differ): a scan that failed anywhere, or a directory that
+/// could not even be resolved and so was not searched, could hide a second
+/// copy, and keeps a single hit from counting as found and a miss from
+/// counting as absent. Only when no directory resolved at all is the home
+/// unknown.
 fn combine(
     scans: impl IntoIterator<Item = transcript::ClaudeTranscript>,
-    strict: bool,
 ) -> transcript::ClaudeTranscript {
     use transcript::ClaudeTranscript as T;
     let mut found: Vec<std::path::PathBuf> = Vec::new();
-    let mut failed = None;
-    let mut resolved = false;
+    let mut failures = Vec::new();
+    let (mut resolved, mut unresolved) = (false, false);
     for scan in scans {
         match scan {
-            T::Found(path) => {
-                resolved = true;
-                found.push(path);
+            T::Found(path) => found.push(path),
+            T::Ambiguous(paths) => found.extend(paths),
+            T::Absent => {}
+            T::Incomplete { seen, failures: f } => {
+                found.extend(seen);
+                failures.extend(f);
             }
-            T::Ambiguous(paths) => {
-                resolved = true;
-                found.extend(paths);
+            T::UnknownHome => {
+                unresolved = true;
+                continue;
             }
-            T::Absent => resolved = true,
-            T::Unreadable(e) => {
-                resolved = true;
-                failed.get_or_insert(e);
-            }
-            // Strict: a directory that could not even be resolved was not
-            // searched, so it may hold a copy too.
-            T::UnknownHome if strict => {
-                resolved = true;
-                failed.get_or_insert(std::io::Error::other(
-                    "a claude config directory the session used could not be resolved",
-                ));
-            }
-            T::UnknownHome => {}
         }
+        resolved = true;
     }
-    found.sort();
-    found.dedup();
-    match (found.len(), failed) {
-        (1, Some(e)) if strict => T::Unreadable(e),
-        (1, _) => T::Found(found.remove(0)),
-        (n, _) if n > 1 => T::Ambiguous(found),
-        (_, Some(e)) => T::Unreadable(e),
-        _ if resolved => T::Absent,
-        _ => T::UnknownHome,
+    if !resolved {
+        return T::UnknownHome;
     }
+    if unresolved {
+        failures.push(
+            "the claude config directory of a row that recorded none could not be resolved"
+                .to_owned(),
+        );
+    }
+    T::decide(found, failures)
 }
 
 /// The transcript's location for machine readers: a status, and the path or
@@ -183,11 +172,17 @@ impl SessionArtifacts {
             | Self::Claude(transcript::ClaudeTranscript::Absent) => {
                 TranscriptView::status("absent")
             }
-            Self::Codex(transcript::Lookup::Unreadable(e))
-            | Self::Claude(transcript::ClaudeTranscript::Unreadable(e)) => TranscriptView {
+            Self::Codex(transcript::Lookup::Unreadable(e)) => TranscriptView {
                 error: Some(e.to_string()),
                 ..TranscriptView::status("unreadable")
             },
+            Self::Claude(transcript::ClaudeTranscript::Incomplete { seen, failures }) => {
+                TranscriptView {
+                    paths: seen.iter().map(|p| display(p)).collect(),
+                    error: Some(failures.join("; ")),
+                    ..TranscriptView::status("unreadable")
+                }
+            }
             Self::Codex(transcript::Lookup::UnknownHome)
             | Self::Claude(transcript::ClaudeTranscript::UnknownHome) => {
                 TranscriptView::status("unknown_home")
@@ -225,8 +220,11 @@ impl SessionArtifacts {
                     outln!("  {}", path.display());
                 }
             }
-            Self::Claude(transcript::ClaudeTranscript::Unreadable(error)) => {
-                outln!("transcript: (unreadable: {error})");
+            Self::Claude(transcript::ClaudeTranscript::Incomplete { seen, failures }) => {
+                outln!("transcript: (unreadable: {})", failures.join("; "));
+                if let Some(path) = seen {
+                    outln!("  seen at {}", path.display());
+                }
             }
             Self::Claude(transcript::ClaudeTranscript::UnknownHome) => {
                 outln!("transcript: (claude config directory could not be resolved)");
@@ -381,19 +379,107 @@ mod tests {
     }
 
     #[test]
-    fn a_strict_combine_does_not_call_one_hit_beside_a_failed_scan_unique() {
+    fn a_project_that_cannot_be_searched_neither_hides_nor_ends_the_scan() {
         use transcript::ClaudeTranscript as T;
-        let scans = || {
-            [
-                T::Found("/a/s.jsonl".into()),
-                T::Unreadable(std::io::Error::other("denied")),
-            ]
+        let root = scratch("claude-scan");
+        let config = root.join("config");
+        let sid = "0b7a4c2e-1111-4222-8333-944455556688";
+        let at = |project: &str| {
+            config
+                .join("projects")
+                .join(project)
+                .join(format!("{sid}.jsonl"))
         };
-        assert!(matches!(combine(scans(), false), T::Found(_)));
-        assert!(matches!(combine(scans(), true), T::Unreadable(_)));
-        // An unresolved directory was not searched: not a clean miss.
-        let unresolved = || [T::Absent, T::UnknownHome];
-        assert!(matches!(combine(unresolved(), false), T::Absent));
-        assert!(matches!(combine(unresolved(), true), T::Unreadable(_)));
+        for project in ["-a", "-b"] {
+            std::fs::create_dir_all(at(project).parent().expect("dir")).expect("project");
+        }
+        std::fs::write(at("-a"), "{}\n").expect("a");
+        // Project b's candidate is a symlink loop: undecidable.
+        std::os::unix::fs::symlink(at("-b"), at("-b")).expect("loop");
+        match transcript::find_claude_transcript(Some(&config), sid) {
+            T::Incomplete {
+                seen: Some(path),
+                failures,
+            } => {
+                assert_eq!(path, at("-a"));
+                assert_eq!(failures.len(), 1);
+                assert!(failures[0].contains("-b"), "{failures:?}");
+            }
+            _ => panic!("one hit beside a failed probe must be incomplete"),
+        }
+        // A second copy past the failure is still seen.
+        std::fs::create_dir_all(at("-c").parent().expect("dir")).expect("c");
+        std::fs::write(at("-c"), "{}\n").expect("c");
+        assert!(matches!(
+            transcript::find_claude_transcript(Some(&config), sid),
+            T::Ambiguous(paths) if paths.len() == 2
+        ));
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn a_non_utf8_project_directory_is_found_byte_for_byte() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = scratch("claude-bytes");
+        let config = root.join("config");
+        let sid = "0b7a4c2e-1111-4222-8333-9444555566aa";
+        let project = config
+            .join("projects")
+            .join(std::ffi::OsStr::from_bytes(b"-p\xff"));
+        std::fs::create_dir_all(&project).expect("project");
+        let file = project.join(format!("{sid}.jsonl"));
+        std::fs::write(&file, "{}\n").expect("transcript");
+        let row: SessionRecord = serde_json::from_value(serde_json::json!({
+            "timestamp":"t","hostname":"h","audit_id":"a","provider":"claude",
+            "archetype":"bare","session_id":sid,"project":root,
+            "operator_prompt":"p","assembled_prompt":"p","hrafnar_version":"0",
+            "claude_config_dir":config,
+        }))
+        .expect("row");
+        match session_artifacts(&row, &[&row]) {
+            SessionArtifacts::Claude(transcript::ClaudeTranscript::Found(path)) => {
+                assert_eq!(path, file);
+            }
+            _ => panic!("not found"),
+        }
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    #[test]
+    fn combine_does_not_call_one_hit_beside_a_failed_scan_unique() {
+        use transcript::ClaudeTranscript as T;
+        let failed = || T::Incomplete {
+            seen: None,
+            failures: vec!["denied".into()],
+        };
+        assert!(matches!(
+            combine([T::Found("/a/s.jsonl".into()), failed()]),
+            T::Incomplete { seen: Some(_), .. }
+        ));
+        // Two locations are ambiguous whatever else failed.
+        assert!(matches!(
+            combine([
+                T::Found("/a/s.jsonl".into()),
+                failed(),
+                T::Found("/b/s.jsonl".into())
+            ]),
+            T::Ambiguous(paths) if paths.len() == 2
+        ));
+        // The same location seen twice is one.
+        assert!(matches!(
+            combine([T::Found("/a/s.jsonl".into()), T::Found("/a/s.jsonl".into())]),
+            T::Found(_)
+        ));
+        // An unresolved directory was not searched: not a clean miss, and
+        // not a unique hit either.
+        assert!(matches!(
+            combine([T::Absent, T::UnknownHome]),
+            T::Incomplete { seen: None, .. }
+        ));
+        assert!(matches!(
+            combine([T::Found("/a/s.jsonl".into()), T::UnknownHome]),
+            T::Incomplete { seen: Some(_), .. }
+        ));
+        assert!(matches!(combine([T::UnknownHome]), T::UnknownHome));
     }
 }

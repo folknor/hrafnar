@@ -18,7 +18,8 @@ session:
 
 A grok or maki session is refused: `hrafnar` does not read their transcripts.
 A transcript that is missing or unreadable, or a claude transcript found in
-more than one place, is an error that says which. For a codex session the
+more than one place, or in one while another could not be searched, is an
+error that says which. For a codex session the
 first file that identifies itself as the session is read. `-C` asserts the
 recorded session's project, as for `hrafnar sessions ID`.
 

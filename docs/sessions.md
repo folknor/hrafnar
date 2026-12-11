@@ -122,7 +122,9 @@ flight. For a claude session, it is the path of the session's transcript
 under the claude config directory saved with each row, or under the current
 environment's for rows without one. When the transcript can't be found, the
 section says whether it was not found, unreadable, matched more than once, or
-the directory couldn't be resolved.
+the directory couldn't be resolved. A claude transcript is found only when
+every one of those directories was searched: one seen while another could
+not be searched or resolved is unreadable, with the path it was seen at.
 
 A codex transcript's final answer, when it has one, is shown in place of the
 recorded response. It is marked `(recovered final answer from transcript)`

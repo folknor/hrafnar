@@ -27,7 +27,9 @@ mod session;
 pub(crate) mod span;
 mod stream;
 
-pub(crate) use artifacts::{TranscriptView, claude_session_streams, session_artifacts};
+pub(crate) use artifacts::{
+    SessionArtifacts, TranscriptView, claude_session_streams, session_artifacts,
+};
 use claude_compat::{Dialect, run_claude_compat};
 pub use kind::{Harness, UnknownHarness};
 pub use launch::{InheritedSettings, LaunchSpec, ProfileOrigin, PromptCacheTtl, RunSettings};

@@ -132,16 +132,20 @@ pub(crate) fn codex_home(
     home_override: Option<&str>,
     working_dir: &Path,
 ) -> Option<PathBuf> {
+    use std::ffi::OsStr;
+    // Inherited values are read as OS strings: a non-UTF-8 home is a home,
+    // not an unset variable that would send the search elsewhere.
+    let override_home = override_home.map(OsStr::new);
     let code_home = if override_home.is_some() {
         None
     } else {
-        std::env::var("CODEX_HOME").ok()
+        std::env::var_os("CODEX_HOME")
     };
-    let home = std::env::var("HOME").ok();
-    let effective_home = home_override.or(home.as_deref());
-    let needs_passwd_home = override_home.is_none_or(str::is_empty)
-        && code_home.as_deref().is_none_or(str::is_empty)
-        && effective_home.is_none_or(str::is_empty);
+    let home = std::env::var_os("HOME");
+    let effective_home = home_override.map(OsStr::new).or(home.as_deref());
+    let needs_passwd_home = override_home.is_none_or(OsStr::is_empty)
+        && code_home.as_deref().is_none_or(OsStr::is_empty)
+        && effective_home.is_none_or(OsStr::is_empty);
     let passwd_home = needs_passwd_home.then(home_directory_from_passwd).flatten();
     resolve_codex_home(
         override_home,
@@ -153,9 +157,9 @@ pub(crate) fn codex_home(
 }
 
 fn resolve_codex_home(
-    override_home: Option<&str>,
-    code_home: Option<&str>,
-    home: Option<&str>,
+    override_home: Option<&std::ffi::OsStr>,
+    code_home: Option<&std::ffi::OsStr>,
+    home: Option<&std::ffi::OsStr>,
     passwd_home: Option<&Path>,
     working_dir: &Path,
 ) -> Option<PathBuf> {
@@ -188,10 +192,12 @@ pub(crate) fn claude_config_dir(
     profile_env: Option<&std::collections::BTreeMap<String, String>>,
     working_dir: &Path,
 ) -> Option<PathBuf> {
+    // Inherited values are read as OS strings: a non-UTF-8 directory is a
+    // directory, not an unset variable that would send the search elsewhere.
     let var = |name: &str| {
         profile_env
-            .and_then(|env| env.get(name).cloned())
-            .or_else(|| std::env::var(name).ok())
+            .and_then(|env| env.get(name).map(std::ffi::OsString::from))
+            .or_else(|| std::env::var_os(name))
             .filter(|v| !v.is_empty())
     };
     let path = match var("CLAUDE_CONFIG_DIR") {
@@ -214,11 +220,37 @@ pub(crate) fn claude_config_dir(
 pub enum ClaudeTranscript {
     Found(PathBuf),
     Absent,
-    /// The same session file under more than one project directory.
+    /// The session under more than one location: the distinct ones observed,
+    /// which a failed part of the search may leave short of all of them.
     Ambiguous(Vec<PathBuf>),
-    /// Part of the scan failed, so neither absence nor uniqueness holds.
-    Unreadable(io::Error),
+    /// Part of the search failed, or a config directory it should have
+    /// covered could not be resolved, so neither absence nor uniqueness
+    /// holds. `seen` is the one location the rest of the search found, if
+    /// any; each failure names the path or directory it concerns.
+    Incomplete {
+        seen: Option<PathBuf>,
+        failures: Vec<String>,
+    },
     UnknownHome,
+}
+
+impl ClaudeTranscript {
+    /// The verdict from everything a search observed: every distinct
+    /// location, and every part of it that failed. Two locations are
+    /// ambiguous whatever else failed; otherwise a failure leaves the search
+    /// incomplete, and only clean misses are absent.
+    pub(crate) fn decide(mut found: Vec<PathBuf>, failures: Vec<String>) -> Self {
+        found.sort();
+        found.dedup();
+        if found.len() > 1 {
+            return Self::Ambiguous(found);
+        }
+        match (found.pop(), failures.is_empty()) {
+            (Some(path), true) => Self::Found(path),
+            (None, true) => Self::Absent,
+            (seen, false) => Self::Incomplete { seen, failures },
+        }
+    }
 }
 
 /// Find `<config>/projects/<any>/<SESSION>.jsonl`. Claude names the project
@@ -253,16 +285,29 @@ fn find_claude_session(config: Option<&Path>, session_id: &str, streams: bool) -
         return ClaudeTranscript::UnknownHome;
     };
     let file = format!("{}.jsonl", id.as_str());
-    let entries = match std::fs::read_dir(config.join("projects")) {
+    let projects = config.join("projects");
+    let entries = match std::fs::read_dir(&projects) {
         Ok(entries) => entries,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return ClaudeTranscript::Absent,
-        Err(e) => return ClaudeTranscript::Unreadable(e),
+        Err(e) => {
+            return ClaudeTranscript::Incomplete {
+                seen: None,
+                failures: vec![format!("{}: {e}", projects.display())],
+            };
+        }
     };
+    // Every hit and every failure is kept to the end: a failure part way
+    // through must neither discard a hit already seen nor stop the scan
+    // before a second copy.
     let mut found = Vec::new();
+    let mut failures = Vec::new();
     for entry in entries {
         let entry = match entry {
             Ok(entry) => entry,
-            Err(e) => return ClaudeTranscript::Unreadable(e),
+            Err(e) => {
+                failures.push(format!("{}: {e}", projects.display()));
+                continue;
+            }
         };
         let candidate = entry.path().join(&file);
         // Followed through symlinks, as every read of these files is; a
@@ -286,17 +331,12 @@ fn find_claude_session(config: Option<&Path>, session_id: &str, streams: bool) -
         match (main, subagents) {
             (Ok(true), _) | (_, Ok(true)) => found.push(candidate),
             (Ok(false), Ok(false)) => {}
-            (Err(e), _) | (_, Err(e)) => return ClaudeTranscript::Unreadable(e),
+            (Err(e), _) | (_, Err(e)) => {
+                failures.push(format!("{}: {e}", entry.path().display()));
+            }
         }
     }
-    match found.len() {
-        0 => ClaudeTranscript::Absent,
-        1 => ClaudeTranscript::Found(found.remove(0)),
-        _ => {
-            found.sort();
-            ClaudeTranscript::Ambiguous(found)
-        }
-    }
+    ClaudeTranscript::decide(found, failures)
 }
 
 /// Claude writes each subagent's transcript to its own file,

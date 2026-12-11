@@ -13,6 +13,13 @@ impl Snapshot {
             rows: super::read_all(),
         }
     }
+    /// The session log of `data`, for a reader whose other records come from
+    /// there rather than the process data directory.
+    pub fn read_in(data: &crate::data::DataDir) -> Self {
+        Self {
+            rows: super::read_all_in(data),
+        }
+    }
     pub fn empty() -> Self {
         Self { rows: Vec::new() }
     }

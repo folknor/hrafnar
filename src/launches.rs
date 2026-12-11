@@ -1429,14 +1429,23 @@ pub fn tree(data: &DataDir, id: &LaunchId) -> anyhow::Result<LaunchView> {
     let Some(receipt) = read_receipt(data, id)? else {
         anyhow::bail!("no launch {id} recorded on this host");
     };
-    Ok(view(data, receipt, 0))
+    // One snapshot of the session log for the whole tree: each attempt's
+    // transcript is then the same session-wide lookup `hrafnar sessions ID`
+    // and `hrafnar transcript ID` make.
+    let snapshot = crate::sessions::query::Snapshot::read_in(data);
+    Ok(view(data, &snapshot, receipt, 0))
 }
 
 /// Nesting is bounded by the broker's depth limit; this only guards the
 /// reader against a damaged store that loops.
 const MAX_DEPTH: usize = 32;
 
-fn view(data: &DataDir, receipt: Receipt, depth: usize) -> LaunchView {
+fn view(
+    data: &DataDir,
+    snapshot: &crate::sessions::query::Snapshot,
+    receipt: Receipt,
+    depth: usize,
+) -> LaunchView {
     let id = receipt.launch.clone();
     let mut unreadable = Vec::new();
     // The seal first: read before the journal and the edges, a positive seal
@@ -1553,9 +1562,6 @@ fn view(data: &DataDir, receipt: Receipt, depth: usize) -> LaunchView {
                     a.error = row.error.clone();
                     a.panicked = panicked;
                     a.recorded = true;
-                    if !panicked && !row.session_id.is_empty() {
-                        a.transcript = crate::harness::session_artifacts(&row, &[&*row]).view();
-                    }
                 }
             }
             Event::Disposition {
@@ -1571,6 +1577,22 @@ fn view(data: &DataDir, receipt: Receipt, depth: usize) -> LaunchView {
                     }
                 }
             }
+        }
+    }
+    // An attempt's transcript is its session's, however the attempt ended,
+    // and only for a session the log holds: the journal's own row is not
+    // session evidence (a resume that never ran a turn, an attempt abandoned
+    // for a retry, are left out of the log on purpose), and a lookup over it
+    // alone could call a transcript found that the session-wide one refuses.
+    for a in &mut attempts {
+        if let Some(session) = a
+            .session
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .and_then(|s| snapshot.find(s))
+        {
+            a.transcript =
+                crate::harness::session_artifacts(session.latest(), &session.rows).view();
         }
     }
     // Every attempt must have its outcome: one whose line was never written
@@ -1610,7 +1632,7 @@ fn view(data: &DataDir, receipt: Receipt, depth: usize) -> LaunchView {
             };
             match read_receipt(data, &child) {
                 Ok(Some(r)) if r.parent_run.as_deref() == Some(attempt.run_id.as_str()) => {
-                    children.push(view(data, r, depth + 1));
+                    children.push(view(data, snapshot, r, depth + 1));
                 }
                 // Never committed, or committed under another parent.
                 Ok(_) => {}

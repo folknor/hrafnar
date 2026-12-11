@@ -159,6 +159,57 @@ fn admission_takes_its_caller_from_the_hook_observation_of_its_id() {
 }
 
 #[test]
+fn an_attempts_transcript_is_its_sessions_lookup_over_the_session_log() {
+    let (root, data) = scratch();
+    let sid = "0b7a4c2e-1111-4222-8333-944455556699";
+    // Config a holds the transcript; config b's projects cannot be listed.
+    let (a, b) = (root.join("config-a"), root.join("config-b"));
+    let file = a.join("projects/-p").join(format!("{sid}.jsonl"));
+    std::fs::create_dir_all(file.parent().expect("dir")).expect("a");
+    std::fs::write(&file, "{}\n").expect("transcript");
+    std::fs::create_dir_all(&b).expect("b");
+    std::fs::write(b.join("projects"), "not a directory").expect("b projects");
+    let claude_row = |run: &RunId, config: &Path| {
+        let mut r = row(run, sid);
+        r.harness = "claude".into();
+        r.project = root.to_string_lossy().into_owned();
+        r.claude_config_dir = Some(config.to_string_lossy().into_owned());
+        r
+    };
+    let launch = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    launch
+        .resolve(LogFamily::Public, Path::new("/p"), None)
+        .expect("resolve");
+    let run = RunId::default();
+    launch
+        .attempt(&run, None, &fresh(), None, 7)
+        .expect("attempt");
+    launch.outcome(&claude_row(&run, &a), &result(&run, sid));
+    // Not in the session log yet: the journal row alone is no session.
+    let view = tree(&data, launch.id()).expect("tree");
+    assert!(view.attempts[0].transcript.is_none());
+    // The session ran under both directories: one copy seen beside a
+    // directory that could not be searched is not found.
+    let scope =
+        crate::data::LogScope::new(crate::data::AuditId::from_record("x").expect("id"), false);
+    assert!(crate::sessions::append(
+        &data,
+        &scope,
+        &claude_row(&RunId::default(), &b)
+    ));
+    assert!(crate::sessions::append(
+        &data,
+        &scope,
+        &claude_row(&run, &a)
+    ));
+    let view = tree(&data, launch.id()).expect("tree");
+    let transcript = view.attempts[0].transcript.as_ref().expect("transcript");
+    assert_eq!(transcript.status, "unreadable");
+    assert_eq!(transcript.paths, vec![file.to_string_lossy().into_owned()]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_launch_refused_before_its_project_reads_ended_not_open() {
     let (root, data) = scratch();
     let launch = Launch::admit(&data, None, Verb::Message, None).expect("admit");

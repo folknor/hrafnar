@@ -97,7 +97,15 @@ struct Source {
 /// the path is where the main transcript is or was, from which the subagent
 /// directory and every continuation key derive.
 fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
-    let snapshot = sessions::query::Snapshot::read();
+    locate_in(&sessions::query::Snapshot::read(), id, selector, streams)
+}
+
+fn locate_in(
+    snapshot: &sessions::query::Snapshot,
+    id: &str,
+    selector: Option<&str>,
+    streams: bool,
+) -> Result<Source> {
     let Some(session) = snapshot.find(id) else {
         // Not one hrafnar recorded: a claude session started elsewhere, found
         // under this environment's claude config directory.
@@ -135,8 +143,8 @@ fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            crate::transcript::ClaudeTranscript::Unreadable(e) => {
-                bail!("the claude config directory could not be searched: {e}")
+            crate::transcript::ClaudeTranscript::Incomplete { seen, failures } => {
+                bail!("{}", incomplete(id, seen.as_deref(), &failures))
             }
             // Says where it looked, not only that hrafnar has no record.
             crate::transcript::ClaudeTranscript::Absent => match &config {
@@ -179,10 +187,9 @@ fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
-            T::Unreadable(e) => bail!(
-                "a claude config directory of session {id} could not be searched, so which \
-                 copy holds its streams is not known: {e}"
-            ),
+            T::Incomplete { seen, failures } => {
+                bail!("{}", incomplete(id, seen.as_deref(), &failures))
+            }
             T::Absent => bail!(
                 "session {id} has neither a transcript nor a subagent directory under the \
                  claude config directories it used"
@@ -196,29 +203,59 @@ fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
             spans: spans_of(&session.rows),
         });
     }
-    let view = harness::session_artifacts(latest, &session.rows).view();
-    let path = match view {
-        Some(view) if view.status == "found" => view.path,
-        Some(view) if view.status == "ambiguous" => bail!(
+    // The path is taken as found, never through the display view: a
+    // non-UTF-8 component must reach the read and the continuation key intact.
+    use crate::transcript::{ClaudeTranscript as T, Lookup};
+    let path = match harness::session_artifacts(latest, &session.rows) {
+        harness::SessionArtifacts::Codex(Lookup::Found(t)) => t.path,
+        harness::SessionArtifacts::Claude(T::Found(path)) => path,
+        harness::SessionArtifacts::Claude(T::Ambiguous(paths)) => bail!(
             "session {id} has more than one transcript: {}",
-            view.paths.join(", ")
+            paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
         ),
-        Some(view) => bail!(
-            "the transcript of session {id} is {}{}",
-            view.status.replace('_', " "),
-            view.error.map(|e| format!(": {e}")).unwrap_or_default()
-        ),
-        None => None,
-    };
-    let Some(path) = path else {
-        bail!("the transcript of session {id} could not be located");
+        harness::SessionArtifacts::Claude(T::Incomplete { seen, failures }) => {
+            bail!("{}", incomplete(id, seen.as_deref(), &failures))
+        }
+        harness::SessionArtifacts::Codex(Lookup::Unreadable(e)) => {
+            bail!("the transcript of session {id} is unreadable: {e}")
+        }
+        harness::SessionArtifacts::Codex(Lookup::Absent)
+        | harness::SessionArtifacts::Claude(T::Absent) => {
+            bail!("the transcript of session {id} is absent")
+        }
+        harness::SessionArtifacts::Codex(Lookup::UnknownHome)
+        | harness::SessionArtifacts::Claude(T::UnknownHome) => {
+            bail!(
+                "the transcript of session {id} cannot be located: its harness home could not be resolved"
+            )
+        }
+        harness::SessionArtifacts::None => {
+            bail!("the transcript of session {id} could not be located")
+        }
     };
     Ok(Source {
-        path: path.into(),
+        path,
         harness,
         format,
         spans: spans_of(&session.rows),
     })
+}
+
+/// Why a claude session whose search did not finish cleanly is refused: which
+/// copy is the session's is not known, even with one seen.
+fn incomplete(id: &str, seen: Option<&std::path::Path>, failures: &[String]) -> String {
+    let seen = seen
+        .map(|p| format!(" (seen at {})", p.display()))
+        .unwrap_or_default();
+    format!(
+        "the search for claude session {id} could not finish, so which copy is the session's \
+         is not known{seen}: {}",
+        failures.join("; ")
+    )
 }
 
 /// The spans recorded for a session's invocations, with their run ids.
@@ -774,6 +811,37 @@ mod tests {
         assert_eq!(c.token(), "12:abc");
         assert!(Continuation::parse("12").is_err());
         assert!(Continuation::parse("x:abc").is_err());
+    }
+
+    // The main read and its continuation key take the path as the search
+    // found it, byte for byte, never a display string of it.
+    #[test]
+    fn a_recorded_main_transcript_keeps_a_non_utf8_path() {
+        use std::os::unix::ffi::OsStrExt;
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        let config = root.join("config");
+        let sid = "0b7a4c2e-1111-4222-8333-9444555566bb";
+        let project = config
+            .join("projects")
+            .join(std::ffi::OsStr::from_bytes(b"-p\xff"));
+        std::fs::create_dir_all(&project).expect("project");
+        let file = project.join(format!("{sid}.jsonl"));
+        std::fs::write(&file, "{}\n").expect("transcript");
+        let mut row = sessions::SessionRow::blank();
+        row.session_id = sid.into();
+        row.harness = "claude".into();
+        row.project = root.to_string_lossy().into_owned();
+        row.claude_config_dir = Some(config.to_string_lossy().into_owned());
+        let snapshot = sessions::query::Snapshot { rows: vec![row] };
+        let source = locate_in(&snapshot, sid, None, false).expect("located");
+        assert_eq!(source.path, file);
+        assert_eq!(
+            source_key(&source.path, &Stream::Main),
+            source_key(&file, &Stream::Main)
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
     // An empty prefix is the same in every stream, so only the source key

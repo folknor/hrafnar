@@ -72,9 +72,10 @@ false when that run was not recorded. Each child has its `run_id`, `session`
 is `session_log`, or `audit` for an invocation recorded in the audit log
 only. A session's `served_model` and each invocation's are what the harness
 reported serving. `transcript` has a `status`: `found` with a `path`,
-`ambiguous` with `paths`, `absent`, `unreadable` with an `error`, or
-`unknown_home`. It is null for a harness whose transcript `hrafnar` doesn't
-locate.
+`ambiguous` with the `paths` seen, `absent`, `unreadable` with an `error`
+(and, for claude, the one path the rest of the search saw, if any, in
+`paths`), or `unknown_home`. It is null for a harness whose transcript
+`hrafnar` doesn't locate.
 
 ## Listing invocations
 
@@ -174,7 +175,8 @@ what the launch recorded as it went:
 - every invocation it made, in order, each with its session, harness, model,
   served model, usage, error and transcript. An invocation the launch started
   but never saw end says so. The transcript is the whole session's, and can
-  hold other launches' turns
+  hold other launches' turns; it is located as `hrafnar sessions ID` locates
+  it, and is null while the session has no row in the session log
 - what became of each invocation's audit row, session row and handoff:
   `done`, `skipped`, `failed`, or `unknown` when the launch died while
   writing it
