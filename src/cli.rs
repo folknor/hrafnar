@@ -241,11 +241,16 @@ Claude and codex sessions are served; a grok or maki session is refused as
 unsupported. A claude session hrafnar did not start is looked up under the
 claude config directory of this environment.
 
+Claude subagents: each writes a stream of its own. --agents lists them, with
+the tool call claude records as having started each and which stream, if any,
+was seen holding that call; --agent AGENT reads one. In a subagent stream `user` is what its parent agent sent,
+and run_id is always null.
+
 Paging: --from and --limit select entries. Each page prints a continuation;
-pass it with --expect on the next call to read the same bytes, so a page
-never shifts under a file that grew or was rewritten in between. A refused
-continuation means start again from --from 0. Without --expect each call reads
-the file as it is now. More in `hrafnar man transcript`.";
+pass it with --expect on the next call to read the same stream's same bytes,
+so a page never shifts under a file that grew or was rewritten in between. A
+refused continuation means start again from --from 0. Without --expect each
+call reads the file as it is now. More in `hrafnar man transcript`.";
 
 const LIST_AFTER_HELP: &str = "\
 This is the authoritative view of what a run in this directory can use. It
@@ -540,8 +545,19 @@ pub enum Command {
 
         /// Continue a paged read: the `continuation` the previous page printed.
         /// The read is then held to the same bytes, and refused if they changed
+        /// or the token is from another session or stream
         #[arg(long, value_name = "TOKEN")]
         expect: Option<String>,
+
+        /// Read the claude subagent stream AGENT instead of the main one;
+        /// `--agents` lists them
+        #[arg(long, value_name = "AGENT")]
+        agent: Option<String>,
+
+        /// List the session's claude subagent streams: each agent id, the
+        /// tool call recorded as starting it, and the stream seen holding it
+        #[arg(long, conflicts_with_all = ["agent", "from", "limit", "expect"])]
+        agents: bool,
     },
 
     /// List recent forensic bundles written for suspicious codex runs

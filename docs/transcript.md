@@ -22,12 +22,52 @@ more than one place, is an error that says which. For a codex session the
 first file that identifies itself as the session is read. `-C` asserts the
 recorded session's project, as for `hrafnar sessions ID`.
 
+## Subagents
+
+Claude writes each subagent's transcript to a file of its own beside the
+session's. Each is a separate stream: `hrafnar transcript ID` reads the main
+one, and `hrafnar transcript ID --agent AGENT` reads subagent `AGENT`'s, with
+the same entries, paging and coverage. An agent id is letters, digits, `_`
+and `-`. `--agent` and `--agents` refuse a codex session.
+
+In a subagent's stream every entry's `run_id` is null: what each run
+appended is recorded for the main file only.
+
+`hrafnar transcript ID --agents` lists the subagent streams as they are now.
+For each: `agent_id`, `path`, `description` and `agent_type`, the
+`spawn_call_id` of the tool call claude records as having started it, and
+`meta`, which says whether that record (claude's sidecar file) was `ok`,
+`missing`, `unreadable` or `malformed`. A sidecar is malformed when a field
+it has is not a non-empty string; a field it lacks is null under `ok`, and
+every field is null otherwise. A subagent whose own file could not be read
+carries an `error`.
+
+`parent` says which stream holds a decoded tool call with that
+`spawn_call_id`, among the streams read:
+
+- **`main`**: the main stream
+- **`agent`**: one other subagent's stream, named in `parent_agent_id`
+- **`self`**: only the subagent's own stream, so it is not where it started
+- **`ambiguous`**: more than one stream
+- **`not_found`**: no stream, and every stream was read
+- **`unknown`**: no stream read, but not every stream was read
+- **`no_call_id`**: there is no call to look for
+
+`complete` is true when the subagent files were listed in full and every
+stream, the main one included, was read through its last complete record;
+`errors` says what kept it false, beyond a subagent's own `error`. Records
+the decoder could not read do not make it false: a call in one is not seen,
+as in a page's coverage. A parent is what that read saw: a call or a
+subagent written after it shows on a later listing. The listing is not
+paged and takes no `--expect`.
+
 ## Entries
 
 Entries are numbered from 0 in the order the harness wrote them. Each has a
 `kind`:
 
-- **`user`**: what the operator sent
+- **`user`**: the stream's input: what the operator sent, or in a
+  subagent's stream, what its parent agent sent
 - **`context`**: instructions the harness injected, such as its system
   prompt, the project's agent instructions, or a compaction summary
 - **`unconfirmed`**: a user-role message whose source the transcript does not
@@ -42,10 +82,9 @@ Text, arguments and results are as the harness recorded them; a harness that
 cut a long tool result before writing it leaves it cut. An entry also has
 the byte `offset` and `end` of the record it came from, its `timestamp` when
 recorded, and for claude whether it is from a subagent (`sidechain`) and that
-subagent's `agent_id`. Claude subagents that write a file of their own are not
-read.
+subagent's `agent_id`.
 
-A `user` entry is the operator's prompt as the harness confirmed it; how a
+A `user` entry is that input as the harness confirmed it; how a
 message is told apart from injected text is the harness's own record, never
 the look of the text. While a turn is still being written, an `unconfirmed`
 entry can become `user` or `context` on a later read; its number does not
@@ -87,17 +126,20 @@ mistaken for a complete one:
 ## Paging
 
 `--from N` starts at entry `N` and `--limit N` caps the page. A read covers
-the file up to the end of its last complete record. Each page prints a
-`continuation`; pass it with `--expect` to read the next page from exactly the
-same bytes, so the numbering and every entry's kind stay as the earlier pages
-saw them. When those bytes changed, the read is refused, and the transcript
+the stream's file up to the end of its last complete record. Each page prints
+a `continuation`; pass it with `--expect` to read the next page of the same
+stream from exactly the same bytes, so the numbering and every entry's kind
+stay as the earlier pages saw them. When those bytes changed, or the token
+came from another session or stream, the read is refused, and the stream
 must be read again from the start. Without `--expect`, each call reads the
 file as it is now.
 
 ## Output
 
 The text form prints one line per entry, long text cut, then the coverage and
-the continuation. `--json` prints one object: `session`, `harness`, `path`,
+the continuation. `--json` prints one object: `session`, `harness`, `agent`
+(null for the main stream, else the subagent's `agent_id` with its listing
+fields `meta`, `description`, `agent_type` and `spawn_call_id`), `path`,
 `bytes` (how much of the file the read covers), `continuation`, `total` (the
 entries in the whole view), `from`, `entries`, and `coverage` with `skipped`,
 `malformed`, `spans` (each with `run_id`, `start`, `end` and `verified`) and

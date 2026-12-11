@@ -174,8 +174,13 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
 }
 
 /// Hex sha256 of `bytes`.
-pub(crate) fn sha256(bytes: &[u8]) -> String {
-    hex(&Sha256::digest(bytes))
+/// The digest of the parts concatenated, without copying them together.
+pub(crate) fn sha256_parts(parts: &[&[u8]]) -> String {
+    let mut hasher = Sha256::new();
+    for part in parts {
+        hasher.update(part);
+    }
+    hex(&hasher.finalize())
 }
 
 #[cfg(test)]
@@ -234,7 +239,7 @@ mod tests {
             path: "t".into(),
             start: 4,
             end: 8,
-            sha256: sha256(b"bbb\n"),
+            sha256: sha256_parts(&[b"bbb\n"]),
         };
         assert!(span.verifies(b"aaa\nbbb\n"));
         // The shift-and-replace rewrite: same size, same line boundaries.

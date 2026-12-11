@@ -264,6 +264,92 @@ pub(crate) fn find_claude_transcript(config: Option<&Path>, session_id: &str) ->
     }
 }
 
+/// Claude writes each subagent's transcript to its own file,
+/// `<SESSION>/subagents/agent-<AGENT>.jsonl`, beside the main
+/// `<SESSION>.jsonl`, with an `agent-<AGENT>.meta.json` sidecar. This is the
+/// directory for the main transcript at `main`.
+pub(crate) fn claude_subagents_dir(main: &Path) -> PathBuf {
+    main.with_extension("").join("subagents")
+}
+
+/// An agent id as claude names it in a subagent file name. Only these
+/// characters are accepted, so an id can never steer a path join.
+pub(crate) fn is_agent_id(id: &str) -> bool {
+    !id.is_empty()
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+/// The transcript file of subagent `agent` in `dir`.
+pub(crate) fn claude_subagent_file(dir: &Path, agent: &str) -> PathBuf {
+    dir.join(format!("agent-{agent}.jsonl"))
+}
+
+/// The sidecar of subagent `agent` in `dir`.
+pub(crate) fn claude_subagent_meta(dir: &Path, agent: &str) -> PathBuf {
+    dir.join(format!("agent-{agent}.meta.json"))
+}
+
+/// The agent ids with a transcript file in `dir`, sorted, and the first
+/// error that kept the listing from being complete. A missing directory is a
+/// session with no subagent files. Only a regular file is a transcript.
+pub(crate) fn claude_subagent_ids(dir: &Path) -> (Vec<String>, Option<io::Error>) {
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return (Vec::new(), None),
+        Err(e) => return (Vec::new(), Some(e)),
+    };
+    let mut ids = Vec::new();
+    let mut error = None;
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                error.get_or_insert(e);
+                continue;
+            }
+        };
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        let Some(id) = name
+            .strip_prefix("agent-")
+            .and_then(|rest| rest.strip_suffix(".jsonl"))
+            .filter(|id| is_agent_id(id))
+        else {
+            continue;
+        };
+        match std::fs::metadata(entry.path()) {
+            Ok(meta) if meta.is_file() => ids.push(id.to_owned()),
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                error.get_or_insert(e);
+            }
+        }
+    }
+    ids.sort();
+    (ids, error)
+}
+
+/// Read a file only if it is a regular one: opened without blocking, so a
+/// FIFO in its place is refused rather than waited on.
+pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "not a regular file",
+        ));
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
 fn home_directory_from_passwd() -> Option<PathBuf> {
     let uid = unsafe { libc::geteuid() };
     let mut capacity = 16 * 1024;
@@ -905,6 +991,59 @@ mod tests {
         );
         let offset = u64::try_from(rollout.len() + 1000).expect("fits");
         assert!(parse_from(&rollout, Some(offset)).final_answer.is_none());
+    }
+}
+
+#[cfg(test)]
+mod subagent_tests {
+    use super::*;
+
+    #[test]
+    fn subagent_files_sit_beside_the_main_transcript() {
+        assert_eq!(
+            claude_subagents_dir(Path::new("/c/projects/p/abc.jsonl")),
+            Path::new("/c/projects/p/abc/subagents")
+        );
+    }
+
+    #[test]
+    fn agent_ids_cannot_steer_a_path() {
+        assert!(is_agent_id("a4e8b27ed7202a92a"));
+        assert!(is_agent_id("acompact-1_x"));
+        for bad in ["", "..", "a/b", "a.b", "a b", "a\0"] {
+            assert!(!is_agent_id(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn subagent_ids_come_from_transcript_files_only() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::config::generate_uuid());
+        let (none, error) = claude_subagent_ids(&dir);
+        assert!(none.is_empty() && error.is_none(), "missing is empty");
+        std::fs::create_dir_all(dir.join("agent-d.jsonl")).expect("scratch");
+        let fifo = dir.join("agent-f.jsonl");
+        let cpath = std::ffi::CString::new(fifo.as_os_str().as_bytes()).expect("path");
+        assert_eq!(unsafe { libc::mkfifo(cpath.as_ptr(), 0o600) }, 0);
+        assert_eq!(
+            read_regular(&fifo).expect_err("FIFO refused").kind(),
+            io::ErrorKind::InvalidData
+        );
+        for name in [
+            "agent-b.jsonl",
+            "agent-b.meta.json",
+            "agent-a.jsonl",
+            "agent-x.y.jsonl",
+            "other.jsonl",
+            "agent-.jsonl",
+        ] {
+            std::fs::write(dir.join(name), "").expect("write");
+        }
+        let (ids, error) = claude_subagent_ids(&dir);
+        assert!(error.is_none());
+        assert_eq!(ids, vec!["a", "b"]);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

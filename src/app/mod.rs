@@ -382,8 +382,19 @@ async fn dispatch(
             from,
             limit,
             expect,
+            agent,
+            agents,
         }) => {
-            transcript::run(id, *json, *from, *limit, expect.as_deref(), selector)?;
+            transcript::run(&transcript::Request {
+                id,
+                json: *json,
+                from: *from,
+                limit: *limit,
+                expect: expect.as_deref(),
+                selector,
+                agent: agent.as_deref(),
+                agents: *agents,
+            })?;
             return Ok(CommandExit::Success);
         }
         Some(cli::Command::Incidents { limit }) => {

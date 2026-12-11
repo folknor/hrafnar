@@ -7,6 +7,13 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **`hrafnar transcript` reads claude subagents.** `--agents` lists a
+  session's subagent streams with the tool call claude records as starting
+  each and the stream seen holding that call; `--agent AGENT` pages one of
+  them. A
+  continuation is now bound to its session and stream, so a token printed
+  before this change no longer matches: read again from `--from 0`
+  (`hrafnar man transcript`).
 - **`HRAFNAR_CONFIG_FILE` pins every command to one config file.** Set to
   an absolute path, that file is the whole config and its directory the
   project: no `.hrafnar.toml` discovery, no global config, no `-C`, no
