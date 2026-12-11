@@ -226,6 +226,26 @@ pub enum ClaudeTranscript {
 /// to reproduce, so every project directory is checked; the session id is a
 /// uuid, so more than one hit is not expected and is reported as such.
 pub(crate) fn find_claude_transcript(config: Option<&Path>, session_id: &str) -> ClaudeTranscript {
+    find_claude_session(config, session_id, false)
+}
+
+/// Like `find_claude_transcript`, but a project directory also holds the
+/// session when it has the session's subagent directory
+/// (`claude_subagents_dir`) and no main file: a session whose main
+/// transcript is gone while its subagent streams survive. `Found` is then the
+/// main transcript's path whether or not the file exists, so the subagents
+/// directory, and a continuation token bound to that path, are the same as
+/// when it did. Each project directory counts once, so a main file and its
+/// own subagents are one hit, and a main file in one project with subagents
+/// in another are two.
+pub(crate) fn find_claude_session_streams(
+    config: Option<&Path>,
+    session_id: &str,
+) -> ClaudeTranscript {
+    find_claude_session(config, session_id, true)
+}
+
+fn find_claude_session(config: Option<&Path>, session_id: &str, streams: bool) -> ClaudeTranscript {
     let Ok(id) = crate::harness::SessionId::parse(session_id) else {
         return ClaudeTranscript::Absent;
     };
@@ -245,13 +265,28 @@ pub(crate) fn find_claude_transcript(config: Option<&Path>, session_id: &str) ->
             Err(e) => return ClaudeTranscript::Unreadable(e),
         };
         let candidate = entry.path().join(&file);
-        match std::fs::metadata(&candidate) {
-            Ok(meta) if meta.is_file() => found.push(candidate),
-            Ok(_) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        // Followed through symlinks, as every read of these files is; a
+        // dangling link or another kind of entry is no evidence.
+        let is = |path: &Path, dir: bool| match std::fs::metadata(path) {
+            Ok(meta) => Ok(if dir { meta.is_dir() } else { meta.is_file() }),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
             // A project directory that vanished mid-scan holds nothing.
-            Err(e) if e.kind() == io::ErrorKind::NotADirectory => {}
-            Err(e) => return ClaudeTranscript::Unreadable(e),
+            Err(e) if e.kind() == io::ErrorKind::NotADirectory => Ok(false),
+            Err(e) => Err(e),
+        };
+        // Either artifact puts the session in this project, which counts
+        // once, so a probe that failed beside one that succeeded hides
+        // nothing; only both failing leaves the project undecided.
+        let main = is(&candidate, false);
+        let subagents = if streams {
+            is(&claude_subagents_dir(&candidate), true)
+        } else {
+            Ok(false)
+        };
+        match (main, subagents) {
+            (Ok(true), _) | (_, Ok(true)) => found.push(candidate),
+            (Ok(false), Ok(false)) => {}
+            (Err(e), _) | (_, Err(e)) => return ClaudeTranscript::Unreadable(e),
         }
     }
     match found.len() {

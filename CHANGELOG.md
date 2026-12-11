@@ -7,6 +7,10 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **`hrafnar transcript --agent` and `--agents` read a session whose main
+  transcript is gone.** The session is found by its surviving subagent
+  directory; `--agents` then reports the missing main file and leaves the
+  parents only it could show `unknown` (`hrafnar man transcript`).
 - **Every invocation records when it began.** `started_epoch` is on each
   attempt in `hrafnar sessions --launch ID --json`, on `--run`, the session
   view's invocations, the listing and the session log: after any wait for

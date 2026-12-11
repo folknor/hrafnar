@@ -91,7 +91,12 @@ struct Source {
     spans: Vec<(String, harness::TranscriptSpan)>,
 }
 
-fn locate(id: &str, selector: Option<&str>) -> Result<Source> {
+/// Where session `id`'s transcript is. `streams` is a read of its subagent
+/// streams (`--agent`, `--agents`): the session is then found by its main
+/// transcript or, with that gone, by its surviving subagent directory, and
+/// the path is where the main transcript is or was, from which the subagent
+/// directory and every continuation key derive.
+fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
     let snapshot = sessions::query::Snapshot::read();
     let Some(session) = snapshot.find(id) else {
         // Not one hrafnar recorded: a claude session started elsewhere, found
@@ -99,9 +104,18 @@ fn locate(id: &str, selector: Option<&str>) -> Result<Source> {
         if selector.is_some() {
             bail!("no recorded session {id}; -C applies only to a session hrafnar recorded");
         }
+        // Not a session id at all: nothing was searched, so no miss to name.
+        if harness::SessionId::parse(id).is_err() {
+            return Err(sessions::query::not_found(id));
+        }
         let cwd = std::env::current_dir()?;
         let config = crate::transcript::claude_config_dir(None, &cwd);
-        return match crate::transcript::find_claude_transcript(config.as_deref(), id) {
+        let lookup = if streams {
+            crate::transcript::find_claude_session_streams(config.as_deref(), id)
+        } else {
+            crate::transcript::find_claude_transcript(config.as_deref(), id)
+        };
+        return match lookup {
             crate::transcript::ClaudeTranscript::Found(path) => Ok(Source {
                 path,
                 harness: harness::Harness::Claude,
@@ -109,7 +123,12 @@ fn locate(id: &str, selector: Option<&str>) -> Result<Source> {
                 spans: Vec::new(),
             }),
             crate::transcript::ClaudeTranscript::Ambiguous(paths) => bail!(
-                "claude session {id} has more than one transcript: {}",
+                "claude session {id} has more than one {}: {}",
+                if streams {
+                    "transcript or subagent directory"
+                } else {
+                    "transcript"
+                },
                 paths
                     .iter()
                     .map(|p| p.display().to_string())
@@ -119,10 +138,20 @@ fn locate(id: &str, selector: Option<&str>) -> Result<Source> {
             crate::transcript::ClaudeTranscript::Unreadable(e) => {
                 bail!("the claude config directory could not be searched: {e}")
             }
-            crate::transcript::ClaudeTranscript::Absent
-            | crate::transcript::ClaudeTranscript::UnknownHome => {
-                Err(sessions::query::not_found(id))
-            }
+            // Says where it looked, not only that hrafnar has no record.
+            crate::transcript::ClaudeTranscript::Absent => match &config {
+                Some(config) => bail!(
+                    "no recorded session {id}, and no claude {} for it under {}",
+                    if streams {
+                        "transcript or subagent directory"
+                    } else {
+                        "transcript"
+                    },
+                    config.display()
+                ),
+                None => Err(sessions::query::not_found(id)),
+            },
+            crate::transcript::ClaudeTranscript::UnknownHome => Err(sessions::query::not_found(id)),
         };
     };
     let latest = session.latest();
@@ -138,6 +167,35 @@ fn locate(id: &str, selector: Option<&str>) -> Result<Source> {
             bail!("hrafnar does not read {harness} transcripts: only claude and codex are served")
         }
     };
+    if streams && harness == harness::Harness::Claude {
+        use crate::transcript::ClaudeTranscript as T;
+        let path = match harness::claude_session_streams(id, &session.rows) {
+            T::Found(path) => path,
+            T::Ambiguous(paths) => bail!(
+                "session {id} has more than one transcript or subagent directory: {}",
+                paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            T::Unreadable(e) => bail!(
+                "a claude config directory of session {id} could not be searched, so which \
+                 copy holds its streams is not known: {e}"
+            ),
+            T::Absent => bail!(
+                "session {id} has neither a transcript nor a subagent directory under the \
+                 claude config directories it used"
+            ),
+            T::UnknownHome => bail!("the transcript of session {id} could not be located"),
+        };
+        return Ok(Source {
+            path,
+            harness,
+            format,
+            spans: spans_of(&session.rows),
+        });
+    }
     let view = harness::session_artifacts(latest, &session.rows).view();
     let path = match view {
         Some(view) if view.status == "found" => view.path,
@@ -155,17 +213,19 @@ fn locate(id: &str, selector: Option<&str>) -> Result<Source> {
     let Some(path) = path else {
         bail!("the transcript of session {id} could not be located");
     };
-    let spans = session
-        .rows
-        .iter()
-        .filter_map(|row| Some((row.run_id.clone()?, row.transcript_span.clone()?)))
-        .collect();
     Ok(Source {
         path: path.into(),
         harness,
         format,
-        spans,
+        spans: spans_of(&session.rows),
     })
+}
+
+/// The spans recorded for a session's invocations, with their run ids.
+fn spans_of(rows: &[&sessions::SessionRow]) -> Vec<(String, harness::TranscriptSpan)> {
+    rows.iter()
+        .filter_map(|row| Some((row.run_id.clone()?, row.transcript_span.clone()?)))
+        .collect()
 }
 
 #[derive(serde::Serialize)]
@@ -310,7 +370,7 @@ fn subagents_of(source: &Source, flag: &str) -> Result<PathBuf> {
 }
 
 pub(super) fn run(req: &Request) -> Result<()> {
-    let source = locate(req.id, req.selector)?;
+    let source = locate(req.id, req.selector, req.agents || req.agent.is_some())?;
     if req.agents {
         return inventory(req, &source);
     }

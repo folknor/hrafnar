@@ -33,6 +33,16 @@ and `-`. `--agent` and `--agents` refuse a codex session.
 In a subagent's stream every entry's `run_id` is null: what each run
 appended is recorded for the main file only.
 
+`--agent` and `--agents` find the session by either its main transcript or
+its subagent directory, so they still work once the main file is gone,
+under every claude config directory the session used. A session found in
+two places, or in one while another could not be searched, is refused
+rather than guessed. With the main file gone, `--agents` reports it in
+`errors` and is not `complete`, so a parent only the main stream could show
+is `unknown`. A subagent page's continuation still reads as long as the
+session is found at the same place and the subagent's bytes it covered are
+unchanged.
+
 `hrafnar transcript ID --agents` lists the subagent streams as they are now.
 For each: `agent_id`, `path`, `description` and `agent_type`, the
 `spawn_call_id` of the tool call claude records as having started it, and
