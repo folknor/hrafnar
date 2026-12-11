@@ -98,6 +98,17 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
         .flatten()
         .map(|run| ParentView::of(run, &index));
     let invocations = index.of_session(session_id);
+    // The brief that opened the session: only a session's unique `run` row
+    // opened it, so a resume or an ambiguous history has no opening brief.
+    let opened = {
+        let mut runs = records
+            .iter()
+            .filter(|r| r.kind == sessions::SessionKind::Run);
+        match (runs.next(), runs.next()) {
+            (Some(run), None) => Preview::of(Some(&run.operator_prompt)),
+            _ => None,
+        }
+    };
 
     if json {
         let view = SessionView {
@@ -107,6 +118,7 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
             archetype: &opener.archetype,
             kind: opener.kind.to_string(),
             touches: records.len(),
+            opened,
             model: latest.model.as_deref(),
             effort: latest.effort.as_deref(),
             served_model: latest.served_model.as_deref(),
@@ -127,6 +139,8 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
                     launch: node.launch.as_deref(),
                     served_model: node.served_model.as_deref(),
                     digest: node.digest.as_ref(),
+                    operator_prompt: Preview::of(node.operator_prompt.as_deref()),
+                    assembled_prompt: Preview::of(node.assembled_prompt.as_deref()),
                     children: index
                         .children(&node.run_id)
                         .into_iter()
@@ -203,7 +217,11 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
     if let Some(ref d) = latest.digest {
         harness::print_digest_summary(d);
     }
-    if latest.harness == harness::Harness::Claude.as_str() {
+    if latest
+        .harness
+        .parse::<harness::Harness>()
+        .is_ok_and(harness::Harness::accounts_usage)
+    {
         outln!("spend per invocation:");
         for line in super::usage::invocation_lines(records) {
             outln!("  {line}");
@@ -253,11 +271,15 @@ pub(super) fn run_run_show(run_id: &str, json: bool, selector: Option<&str>) -> 
         struct RunView<'a> {
             #[serde(flatten)]
             node: &'a tree::Node,
+            operator_prompt: Option<Preview>,
+            assembled_prompt: Option<Preview>,
             parent: Option<ParentView>,
             children: Vec<ChildView<'a>>,
         }
         let view = RunView {
             node,
+            operator_prompt: Preview::of(node.operator_prompt.as_deref()),
+            assembled_prompt: Preview::of(node.assembled_prompt.as_deref()),
             parent,
             children,
         };
@@ -376,6 +398,33 @@ impl<'a> ChildView<'a> {
     }
 }
 
+/// How many characters of a prompt the JSON views publish. A brief is
+/// usually far shorter; an assembled prompt carrying an archetype can be far
+/// longer, and the audit log holds the whole of it.
+const PREVIEW_CHARS: usize = 2000;
+
+/// The start of a prompt, its full length, and whether it was cut. `chars`
+/// counts Unicode scalar values. An empty prompt is a zero-length preview,
+/// never a missing one.
+#[derive(serde::Serialize)]
+struct Preview {
+    text: String,
+    chars: usize,
+    truncated: bool,
+}
+
+impl Preview {
+    fn of(prompt: Option<&str>) -> Option<Self> {
+        let prompt = prompt?;
+        let chars = prompt.chars().count();
+        Some(Self {
+            text: prompt.chars().take(PREVIEW_CHARS).collect(),
+            chars,
+            truncated: chars > PREVIEW_CHARS,
+        })
+    }
+}
+
 #[derive(serde::Serialize)]
 struct InvocationView<'a> {
     run_id: &'a str,
@@ -386,6 +435,10 @@ struct InvocationView<'a> {
     launch: Option<&'a str>,
     served_model: Option<&'a str>,
     digest: Option<&'a harness::DigestSummary>,
+    /// What the operator asked; null on an audit line older than its record.
+    operator_prompt: Option<Preview>,
+    /// What the invocation was sent: for a recovery, its nudge.
+    assembled_prompt: Option<Preview>,
     children: Vec<ChildView<'a>>,
 }
 
@@ -400,6 +453,8 @@ struct SessionView<'a> {
     archetype: &'a str,
     kind: String,
     touches: usize,
+    /// The opening run's brief; null without exactly one `run` row.
+    opened: Option<Preview>,
     model: Option<&'a str>,
     effort: Option<&'a str>,
     served_model: Option<&'a str>,
@@ -620,6 +675,102 @@ pub(super) fn run_sessions(
         outln!();
     }
 
+    Ok(())
+}
+
+/// `hrafnar sessions --json` with no ID: every recorded invocation in scope
+/// that the selection matches, one object per session-log row.
+///
+/// The selection holds on each row itself: the text listing lifts a matching
+/// row to its whole session, which here would publish invocations that did
+/// not match. Labels resolve over every row before any filter, so a message
+/// still inherits from an opener outside the scope (`sessions::labels`).
+/// Oldest first, by completion time, and by recording order within one
+/// second: rows are appended in the order their invocations were made, so a
+/// recovery stays after the run it followed. `--limit` keeps the most recent.
+/// Audit-only attempts are not listed: they carry no labels or launching
+/// session, and `--launch` shows them.
+pub(super) fn run_invocation_list(
+    all: bool,
+    limit: Option<usize>,
+    selector: Option<&str>,
+    selection: &super::usage::Selection,
+) -> Result<()> {
+    let root = if all {
+        None
+    } else {
+        let sel = project::select(selector)?;
+        Some(match config::project_root(&sel)? {
+            Some(root) => root.to_path_buf(),
+            None => sel.dir().to_path_buf(),
+        })
+    };
+    let snapshot = sessions::query::Snapshot::read();
+    let index = sessions::labels::Index::new(&snapshot.rows);
+    let mut rows: Vec<&sessions::SessionRow> = snapshot
+        .rows
+        .iter()
+        .filter(|row| {
+            root.as_ref()
+                .is_none_or(|root| project::same_project(&row.project, root))
+        })
+        .filter(|row| selection.matches(row, &index))
+        .collect();
+    // Stable: equal epochs keep recording order.
+    rows.sort_by_key(|row| row.epoch_secs);
+    if let Some(limit) = limit {
+        let drop = rows.len().saturating_sub(limit);
+        rows.drain(..drop);
+    }
+
+    #[derive(serde::Serialize)]
+    struct Listed<'a> {
+        /// Null on rows written before run ids were recorded.
+        run_id: Option<&'a str>,
+        session: &'a str,
+        harness: &'a str,
+        kind: String,
+        timestamp: &'a str,
+        epoch_secs: Option<u64>,
+        project: &'a str,
+        launch: Option<&'a str>,
+        parent_run: Option<&'a str>,
+        /// The labels a query counts the invocation under, inherited ones
+        /// included (`hrafnar man usage`).
+        labels: std::collections::BTreeMap<String, String>,
+        claude_code_session: Option<&'a str>,
+    }
+    fn no_selection(selection: &&super::usage::Selection) -> bool {
+        selection.is_empty()
+    }
+    #[derive(serde::Serialize)]
+    struct Listing<'a> {
+        all_projects: bool,
+        #[serde(skip_serializing_if = "no_selection")]
+        selected: &'a super::usage::Selection,
+        invocations: Vec<Listed<'a>>,
+    }
+    let listing = Listing {
+        all_projects: all,
+        selected: selection,
+        invocations: rows
+            .into_iter()
+            .map(|row| Listed {
+                run_id: row.run_id.as_deref(),
+                session: &row.session_id,
+                harness: &row.harness,
+                kind: row.kind.to_string(),
+                timestamp: &row.timestamp,
+                epoch_secs: row.epoch_secs,
+                project: &row.project,
+                launch: row.launch.as_deref(),
+                parent_run: row.parent_run.as_deref(),
+                labels: index.effective(row),
+                claude_code_session: row.claude_code_session.as_deref(),
+            })
+            .collect(),
+    };
+    outln!("{}", serde_json::to_string_pretty(&listing)?);
     Ok(())
 }
 

@@ -251,6 +251,28 @@ pub(super) async fn run_claude_compat(
     selection.validate(harness)?;
     session.validate(harness)?;
     let args = launch_args(dialect, session, selection);
+    // Open the attempt's span of the session transcript (`span`). Only
+    // claude's transcript is located. A fresh session's file must not exist
+    // yet; a resume's must be found exactly once. Anything else leaves the
+    // attempt's bytes unattributed rather than guessed.
+    let transcript_dir = (dialect == Dialect::Claude)
+        .then(|| crate::transcript::claude_config_dir(launch.settings.env.as_ref(), &launch.root))
+        .flatten();
+    let opening = match (dialect, session.id()) {
+        (Dialect::Claude, Some(id)) => {
+            match crate::transcript::find_claude_transcript(transcript_dir.as_deref(), id.as_str())
+            {
+                crate::transcript::ClaudeTranscript::Absent if session.is_fresh() => {
+                    Some(super::span::Opening::fresh())
+                }
+                crate::transcript::ClaudeTranscript::Found(path) if !session.is_fresh() => {
+                    super::span::Opening::existing(&path).ok()
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
 
     // Launched under a keeper (`contained::spawn`), which gives the harness
     // its own process group and tears down every shell it started when the
@@ -540,7 +562,23 @@ pub(super) async fn run_claude_compat(
         }
         None => (text, outcome, served, session_id, leftovers),
     };
+    // Sealed after teardown: nothing of this attempt writes to it any more.
+    let transcript_span = match (&opening, session.id()) {
+        (Some(opening), Some(id)) => {
+            match crate::transcript::find_claude_transcript(transcript_dir.as_deref(), id.as_str())
+            {
+                crate::transcript::ClaudeTranscript::Found(path) => {
+                    super::span::seal(opening, &path)
+                        .ok()
+                        .map(|sealed| sealed.span)
+                }
+                _ => None,
+            }
+        }
+        _ => None,
+    };
     Ok(RunOutput {
+        transcript_span,
         text,
         digest: Some(digest),
         outcome,

@@ -32,14 +32,18 @@ pub(super) struct RecordCtx {
 impl RecordCtx {
     #[cfg(test)]
     pub(super) fn record(&self, result: &harness::HarnessResult, prompt: &str) {
-        let _ = self.record_as(result, sessions::SessionKind::Run, prompt);
+        let _ = self.record_as(result, sessions::SessionKind::Run, prompt, None);
     }
 
+    /// `brief` is the operator prompt of this invocation when it is not the
+    /// launch's own: a message the running process took over is its sender's
+    /// brief, not the launch's (`RecordedInvocation::brief`).
     pub(super) fn record_as(
         &self,
         result: &harness::HarnessResult,
         kind: sessions::SessionKind,
         prompt: &str,
+        brief: Option<&str>,
     ) -> bool {
         // A resume that never established a turn writes no row; a requested
         // ID is not proof a turn ran. Every turn that ran writes one, a death
@@ -53,7 +57,7 @@ impl RecordCtx {
         let refused =
             outcome_of(result).is_some_and(|o| o.auth == Some(harness::AuthFailure::BeforeWork));
         let sidecar = !refused && (kind != sessions::SessionKind::Resume || result.output.is_ok());
-        self.record_policy(result, kind, prompt, sidecar).1
+        self.record_policy(result, kind, prompt, brief, sidecar).1
     }
 
     /// Journal an attempt's outcome now, ahead of its rows: for an attempt
@@ -66,7 +70,7 @@ impl RecordCtx {
         prompt: &str,
     ) {
         if let Some(launch) = &self.launch {
-            launch.outcome(&self.row(result, kind, prompt), result);
+            launch.outcome(&self.row(result, kind, prompt, None), result);
         }
     }
 
@@ -75,6 +79,7 @@ impl RecordCtx {
         result: &harness::HarnessResult,
         kind: sessions::SessionKind,
         prompt: &str,
+        brief: Option<&str>,
     ) -> sessions::SessionRow {
         sessions::SessionRow {
             timestamp: audit::chrono_utc(result.completed_epoch),
@@ -104,13 +109,14 @@ impl RecordCtx {
             served_model: result.served.model_label(),
             cost_usd: result.served.cost_usd,
             grok_trust: result.grok_trust.clone(),
-            operator_prompt: self.operator_prompt.clone(),
+            operator_prompt: brief.unwrap_or(&self.operator_prompt).to_owned(),
             assembled_prompt: prompt.to_owned(),
             response: result.output.as_ref().ok().map(|t| t.text.clone()),
             error: result.output.as_ref().err().map(ToString::to_string),
             hrafnar_version: env!("CARGO_PKG_VERSION").to_owned(),
             digest: summary_of(result),
             leftovers: (!result.leftovers.is_empty()).then(|| result.leftovers.clone()),
+            transcript_span: result.transcript_span.clone(),
             codex_home: result
                 .harness_home
                 .clone()
@@ -155,9 +161,10 @@ impl RecordCtx {
         result: &harness::HarnessResult,
         kind: sessions::SessionKind,
         prompt: &str,
+        brief: Option<&str>,
         sidecar: bool,
     ) -> (bool, bool) {
-        let row = self.row(result, kind, prompt);
+        let row = self.row(result, kind, prompt, brief);
         use crate::launches::{Obligation, State};
         let run = result.run_id.as_ref();
         // The launch's journal first: a panic between here and the rows
@@ -217,6 +224,7 @@ impl RecordCtx {
                 &invocation.result,
                 invocation.kind.clone(),
                 &invocation.prompt,
+                invocation.brief.as_deref(),
             );
             if invocation.result.run_id.is_some() {
                 final_run = &invocation.result;
@@ -237,15 +245,18 @@ impl RecordCtx {
     /// published, in which case the replacement must not launch: the
     /// abandoned attempt would be unaccounted for, or its waiters stuck.
     fn settle_abandoned(&self, result: &harness::HarnessResult, prompt: &str) -> bool {
-        let (audited, _) = self.record_policy(result, sessions::SessionKind::Run, prompt, false);
+        let (audited, _) =
+            self.record_policy(result, sessions::SessionKind::Run, prompt, None, false);
         let published = self.publish(result, result, false);
         audited && published
     }
 
+    /// A message's brief is its own text, including one this process took
+    /// over from another sender.
     pub(super) fn record_message(&self, result: &harness::HarnessResult, prompt: &str) -> bool {
         // A launch failure never warmed the cache, so it must not become the
         // latest row used by the age gate or inheritance.
-        self.record_as(result, sessions::SessionKind::Resume, prompt)
+        self.record_as(result, sessions::SessionKind::Resume, prompt, Some(prompt))
     }
     pub(super) fn publish(
         &self,
@@ -302,7 +313,7 @@ impl RecordCtx {
         session: Option<&str>,
         harness: harness::Harness,
         why: &str,
-        prompt: &str,
+        prompts: Option<Prompts<'_>>,
     ) -> bool {
         let mut row = sessions::SessionRow::blank();
         row.project = self.project_root.to_string_lossy().into_owned();
@@ -310,8 +321,10 @@ impl RecordCtx {
         row.harness = harness.as_str().to_owned();
         row.archetype = self.archetype.clone();
         row.session_id = session.unwrap_or_default().to_owned();
-        row.operator_prompt = self.operator_prompt.clone();
-        row.assembled_prompt = prompt.to_owned();
+        if let Some(prompts) = prompts {
+            row.operator_prompt = prompts.brief.unwrap_or(&self.operator_prompt).to_owned();
+            row.assembled_prompt = prompts.sent.to_owned();
+        }
         row.error = Some(why.to_owned());
         row.run_id = Some(run.as_str().to_owned());
         row.parent_run = self.parent_run.as_ref().map(|id| id.as_str().to_owned());
@@ -320,25 +333,61 @@ impl RecordCtx {
             row.labels = launch.tags().labels.clone();
             row.claude_code_session = launch.tags().claude_code_session.clone();
         }
-        audit::log_result(&self.data, &self.scope, &row)
+        match prompts {
+            Some(_) => audit::log_result(&self.data, &self.scope, &row),
+            None => audit::log_result_without_prompts(&self.data, &self.scope, &row),
+        }
     }
 
     /// Settle what a panicked launch task left owed (`crate::launches`).
-    pub(super) fn reconcile_panic(&self, harness: harness::Harness, why: &str, prompt: &str) {
+    /// `prompts` are those of the attempt in flight when it panicked, the
+    /// only one without a row of its own; `PanicSource` says which attempt
+    /// that is.
+    pub(super) fn reconcile_panic(
+        &self,
+        harness: harness::Harness,
+        why: &str,
+        prompts: Prompts<'_>,
+        source: PanicSource,
+    ) {
         let Some(launch) = &self.launch else {
             return;
         };
         launch.reconcile_panic(why, &|r| match r.row {
             Some(row) => audit::log_result(&self.data, &self.scope, row),
-            None => self.record_panicked(
-                r.run,
-                r.session,
-                r.harness.unwrap_or(harness),
-                r.why,
-                prompt,
-            ),
+            None => {
+                let known = match source {
+                    PanicSource::Message => true,
+                    PanicSource::Launch => r.first,
+                };
+                self.record_panicked(
+                    r.run,
+                    r.session,
+                    r.harness.unwrap_or(harness),
+                    r.why,
+                    known.then_some(prompts),
+                )
+            }
         });
     }
+}
+
+/// What an attempt was sent, and its brief when it is not the launch's.
+#[derive(Clone, Copy)]
+pub(super) struct Prompts<'a> {
+    pub(super) sent: &'a str,
+    pub(super) brief: Option<&'a str>,
+}
+
+/// Which loop a panic came from. A message's loop records each attempt as
+/// it returns and tracks the prompt of the one in flight, so that attempt's
+/// prompts are known. A run's launch knows only its first attempt's: a
+/// recovery's nudge or a taken message is recorded with null prompts rather
+/// than with the launch's.
+#[derive(Clone, Copy)]
+pub(super) enum PanicSource {
+    Launch,
+    Message,
 }
 
 fn done(written: bool) -> crate::launches::State {
@@ -398,6 +447,10 @@ struct RecordedInvocation {
     result: harness::HarnessResult,
     kind: sessions::SessionKind,
     prompt: String,
+    /// The operator prompt, when it is not the launch's: a message the
+    /// running process took over. A recovery keeps the launch's brief,
+    /// whatever nudge it was sent.
+    brief: Option<String>,
 }
 
 pub(super) struct TaskOutcome {
@@ -415,6 +468,7 @@ impl TaskOutcome {
                 result,
                 kind: sessions::SessionKind::Run,
                 prompt,
+                brief: None,
             }],
             selected: 0,
             prerecorded: 0,
@@ -524,11 +578,13 @@ fn after_auto_resume(
                 result: first,
                 kind: sessions::SessionKind::Run,
                 prompt: first_prompt,
+                brief: None,
             },
             RecordedInvocation {
                 result: second,
                 kind: sessions::SessionKind::Resume,
                 prompt: second_prompt,
+                brief: None,
             },
         ],
         selected,
@@ -610,6 +666,7 @@ async fn claude_auth_retry(
             result: first,
             kind: sessions::SessionKind::Run,
             prompt: launch.spec.prompt.clone(),
+            brief: None,
         }],
         selected: 0,
         prerecorded: 1,
@@ -689,11 +746,13 @@ async fn claude_auth_retry(
                 result: first,
                 kind: sessions::SessionKind::Run,
                 prompt: launch.spec.prompt.clone(),
+                brief: None,
             },
             RecordedInvocation {
                 result: second,
                 kind: sessions::SessionKind::Run,
                 prompt: launch.spec.prompt.clone(),
+                brief: None,
             },
         ],
         selected: 1,
@@ -795,6 +854,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             invocations: vec![RecordedInvocation {
                 result: continued_by_message(next, sid.as_str()),
                 kind: sessions::SessionKind::Resume,
+                brief: Some(message.clone()),
                 prompt: message,
             }],
             selected: 0,
@@ -922,6 +982,7 @@ mod tests {
             }),
             session_id: Some(sid.into()),
             harness_home: None,
+            transcript_span: None,
             digest: Some(harness::Digest {
                 exit: crate::process::Exit::Code(i32::from(!answered)),
                 turns: 1,
@@ -1032,7 +1093,7 @@ mod tests {
         };
         let mut result = codex_run("session", false, true);
         result.credential = Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND);
-        let row = ctx.row(&result, sessions::SessionKind::Run, "p");
+        let row = ctx.row(&result, sessions::SessionKind::Run, "p", None);
         assert_eq!(
             row.credential.as_deref(),
             Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND)
@@ -1062,7 +1123,7 @@ mod tests {
             };
             let result = codex_run(sid, true, false);
             ctx.record(&result, "assembled");
-            ctx.record_as(&result, sessions::SessionKind::Resume, "followup");
+            ctx.record_as(&result, sessions::SessionKind::Resume, "followup", None);
             let rows =
                 std::fs::read_to_string(data.sessions(scope.family()).expect("test fixture"))
                     .expect("test fixture");

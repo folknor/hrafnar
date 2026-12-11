@@ -28,6 +28,7 @@
 //! attribute an earlier turn's bytes to this run.
 
 pub(crate) mod forensics;
+mod ledger;
 pub(crate) mod rollout;
 mod roots;
 pub(crate) mod watch;
@@ -495,6 +496,9 @@ async fn run_codex_json(
         project_root,
     );
     let mut baseline_problem = None;
+    // The same measurement opens the attempt's transcript span (`span`), with
+    // a digest of the prefix the seal checks after teardown.
+    let mut opening = None;
     let rollout_baseline: Option<u64> = match (codex_home.as_deref(), known_session_id.as_ref()) {
         (None, _) => {
             baseline_problem = Some("Codex home is unknown".to_string());
@@ -502,23 +506,33 @@ async fn run_codex_json(
         }
         // Fresh run: a new session id, so its rollout does not exist yet and
         // every byte in it will be ours. Zero is exact here, not a fallback.
-        (Some(_), None) => Some(0),
+        (Some(_), None) => {
+            opening = Some(super::span::Opening::fresh());
+            Some(0)
+        }
         // Resume: the rollout already holds earlier turns, so we must know
-        // exactly where they end. If we cannot stat it, we do not guess.
+        // exactly where they end. If we cannot read it, we do not guess.
         (Some(home), Some(sid)) => {
             match crate::transcript::find_transcript_path_checked_in_home(sid, home) {
-                crate::transcript::Lookup::Found(path) => match std::fs::metadata(path) {
-                    Ok(metadata) => Some(metadata.len()),
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                        baseline_problem =
-                            Some("the rollout disappeared before it could be read".to_string());
-                        None
+                crate::transcript::Lookup::Found(path) => {
+                    match super::span::Opening::existing(&path) {
+                        Ok(opened) => {
+                            let start = opened.start();
+                            opening = Some(opened);
+                            Some(start)
+                        }
+                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                            baseline_problem =
+                                Some("the rollout disappeared before it could be read".to_string());
+                            None
+                        }
+                        Err(error) => {
+                            baseline_problem =
+                                Some(format!("the rollout could not be read: {error}"));
+                            None
+                        }
                     }
-                    Err(error) => {
-                        baseline_problem = Some(format!("the rollout could not be read: {error}"));
-                        None
-                    }
-                },
+                }
                 crate::transcript::Lookup::Absent => {
                     baseline_problem = Some("the rollout was not found".to_string());
                     None
@@ -837,12 +851,47 @@ async fn run_codex_json(
     if let Some(stop) = stop.filter(|_| !captured) {
         outcome = outcome.stop(stop);
     }
+    // Killed by the watchdog: whatever it spent after its last record is
+    // unaccounted, so its ledger cannot be complete.
+    let killed = terminated_by_hrafnar.is_some();
     let outcome = outcome.ended(
         interrupt_requested,
         stopped_by_signal,
         terminated_by_hrafnar,
     );
     let interrupted = outcome.interrupted();
+
+    // Seal the attempt's span of the rollout now, after teardown and before
+    // any recovery attempt appends to the same file, and read what it spent
+    // from its own records (`ledger`).
+    let sealed = match (&opening, session_id.as_deref(), codex_home.as_deref()) {
+        (Some(opening), Some(sid), Some(home)) => {
+            match crate::transcript::find_transcript_path_in_home_lookup(sid, home) {
+                crate::transcript::Lookup::Found(path) => super::span::seal(opening, &path),
+                _ => Err("the rollout was not found when the run ended".to_owned()),
+            }
+        }
+        (None, _, _) => Err("the rollout start was unknown".to_owned()),
+        _ => Err("the session or Codex home is unknown".to_owned()),
+    };
+    let (transcript_span, ledger) = match sealed {
+        Ok(sealed) => {
+            let ended_cleanly = !interrupted && !killed && !stopped_by_signal;
+            let ledger = ledger::ledger(
+                sealed.before(),
+                sealed.own(),
+                opening.as_ref().is_some_and(super::span::Opening::is_fresh),
+                ended_cleanly,
+            );
+            (Some(sealed.span), Some(ledger))
+        }
+        Err(why) => {
+            if session_id.is_some() {
+                errln!("warning: this run's part of the rollout is not attributed: {why}");
+            }
+            (None, None)
+        }
+    };
 
     // Whether to bundle is this adapter's policy over its own evidence, not a
     // property of the outcome: a suspicious codex run is bundled even when it
@@ -967,8 +1016,9 @@ async fn run_codex_json(
         model_evidence: evidence.stamp.at(),
         session_id,
         harness_home: codex_home.map(|path| path.to_string_lossy().into_owned()),
+        transcript_span,
         digest: Some(digest),
-        served: Served::default(),
+        served: Served::ledger_only(ledger),
         leftovers,
     })
 }

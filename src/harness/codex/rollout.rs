@@ -344,14 +344,21 @@ pub(crate) fn stream(content: &str) -> Stream {
                     turn_error = Some(m.to_string());
                 }
             }
+            // The usage is the thread's running total, not the turn's
+            // (codex exec's `usage_from_last_total`), seeded from the rollout
+            // on a resume: the latest one stands, and summing would count
+            // every earlier turn again. What this invocation alone spent is
+            // the ledger (`super::ledger`).
             Some("turn.completed") => {
                 turns += 1;
                 if let Some(u) = val.get("usage") {
                     let get = |k: &str| u.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
-                    usage.total_input += get("input_tokens");
-                    usage.cached_input += get("cached_input_tokens");
-                    usage.output += get("output_tokens");
-                    usage.reasoning_output += get("reasoning_output_tokens");
+                    usage = Usage {
+                        total_input: get("input_tokens"),
+                        cached_input: get("cached_input_tokens"),
+                        output: get("output_tokens"),
+                        reasoning_output: get("reasoning_output_tokens"),
+                    };
                 }
             }
             _ => {}

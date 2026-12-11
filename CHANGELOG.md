@@ -82,7 +82,43 @@ output. Each entry says what to do if you relied on the old behaviour.
   started it and a message under the session it continues
   (`hrafnar man usage`).
 
+- **`hrafnar transcript ID` prints a session's transcript as decoded
+  entries**: user and assistant text, reasoning, every tool call with its
+  arguments and every result, numbered in order, with injected instructions
+  marked `context`. Each entry names the run that appended it, from the part
+  of the file every claude and codex invocation now records
+  (`transcript_span`) and that is checked on every read. Pages are held to
+  the same bytes with `--expect`. Claude sessions `hrafnar` did not start
+  are served too (`hrafnar man transcript`). `transcript` is now a reserved
+  word: rename a profile or archetype of that name.
+- **Codex spend, per invocation.** Every codex row now records a
+  `usage_ledger`, from the per-response usage codex writes into its
+  rollout, checked against codex's running totals. `hrafnar sessions
+  --usage` counts codex invocations beside claude's, and `hrafnar sessions
+  ID` shows each codex invocation's spend (`hrafnar man usage`).
+- **Prompts in the session and run JSON.** Each invocation in
+  `hrafnar sessions ID --json`, and `--run RUN_ID --json`, carries a
+  preview of its `operator_prompt` and `assembled_prompt`, with the full
+  length; a session carries `opened`, its opening brief. The run JSON also
+  carries `usage_ledger` (`hrafnar man tree`).
+- **`hrafnar sessions --json` lists invocations.** Without an ID it prints
+  every recorded invocation in scope, oldest first, each with its run,
+  session, launch, parent and effective labels; `--label` and
+  `--claude-session` select invocations, and `--limit` keeps the most recent
+  (`hrafnar man tree`).
+
 ### Changed
+
+- **`hrafnar sessions --usage` splits each group by harness, then model.**
+  The JSON report's groups now hold `harnesses`, each with its counts and
+  `models`, where they held the counts and `models` directly. Read the
+  claude figures under `harnesses.claude`.
+- **A codex digest's token figures are the session's running total**, as
+  codex reports them, no longer a sum over the invocation's turns. They
+  include every earlier invocation of the session; the invocation's own
+  figures are its `usage_ledger`.
+- **A message taken over by the running `hrafnar` records its own text as
+  its `operator_prompt`**, not the launch's original brief.
 
 - **A refused cold session is described as past the continuation limit**,
   sized to the harness's default prompt cache lifetime. A message to a

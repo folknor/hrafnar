@@ -24,6 +24,7 @@ mod prepare;
 mod result;
 mod runtime;
 mod session;
+pub(crate) mod span;
 mod stream;
 
 pub(crate) use artifacts::{TranscriptView, session_artifacts};
@@ -45,6 +46,7 @@ pub use result::{
 };
 pub use runtime::{HarnessCommand, HarnessCommands, HarnessRuntime};
 pub use session::{SessionId, SessionStart};
+pub use span::TranscriptSpan;
 
 use codex::run_codex;
 use result::{RunOutput, answered_status_digest, result_served, status_digest};
@@ -319,6 +321,7 @@ pub async fn invoke(
                 })),
             session_id: None,
             harness_home: None,
+            transcript_span: None,
             digest: None,
             completed_epoch: now_epoch_secs(),
             permissions: None,
@@ -439,6 +442,7 @@ pub async fn invoke(
             }),
             session_id: run.session_id,
             harness_home: run.harness_home,
+            transcript_span: run.transcript_span,
             digest: run.digest,
             completed_epoch,
             permissions: Some(plan.permissions.clone()),
@@ -464,6 +468,7 @@ pub async fn invoke(
                 SessionStart::Fresh { .. } => None,
             },
             harness_home: None,
+            transcript_span: None,
             digest: None,
             completed_epoch,
             // A launch that failed still launched with these permissions

@@ -1,13 +1,23 @@
-//! What claude invocations spent: `hrafnar sessions --usage`, and the
-//! per-invocation lines `hrafnar sessions ID` shows.
+//! What claude and codex invocations spent: `hrafnar sessions --usage`, and
+//! the per-invocation lines `hrafnar sessions ID` shows.
 //!
 //! The source is each row's `usage_ledger` (`harness::UsageLedger`), so the
 //! report covers recorded session invocations only: an attempt that left no
 //! session row (a refused login before any work, a failed automatic resume)
-//! is in the audit log, not here. Tokens and reported cost are per model, the
-//! model that incurred them; invocation and turn counts are per profile, since
-//! one invocation can spend on several models and the ledger does not say
-//! which of them served the main loop's turns.
+//! is in the audit log, not here. Only claude and codex keep a ledger, so
+//! only their rows are counted; grok and maki rows are left out rather than
+//! counted as invocations with no ledger, which they would all be.
+//!
+//! Each group is split by harness, then model, so a model name both harnesses
+//! use never pools: the figures mean different things (claude states cost and
+//! a cache TTL split, codex states neither). Tokens and reported cost are per
+//! model, the model that incurred them; invocation and turn counts are per
+//! harness within a group, since one invocation can spend on several models
+//! and the ledger does not say which of them served the main loop's turns.
+//!
+//! A codex digest's token figures are the session's running total, not the
+//! invocation's, so token figures here come from the ledger only, never from
+//! a digest. A digest's turn count is per invocation for both harnesses.
 //!
 //! A message carries no profile of its own, so it is charged to the profile
 //! of the `run` row that opened its session: the question answered is what
@@ -19,12 +29,35 @@ use std::collections::BTreeMap;
 
 use anyhow::{Result, bail};
 
-use crate::harness::{ModelUsage, UsageLedger};
+use crate::harness::{Harness, ModelUsage, UsageLedger};
 use crate::{config, project, sessions};
 
-/// Totals for one profile.
+/// A row is counted when its harness keeps a usage ledger; a harness name
+/// that does not parse is left out like grok and maki.
+fn is_counted(harness: &str) -> bool {
+    harness
+        .parse::<Harness>()
+        .is_ok_and(Harness::accounts_usage)
+}
+
+/// Whether a row's figures are in codex's terms (no cost, no cache TTL)
+/// rather than claude's. Exhaustive, so a new harness must be placed.
+fn is_codex(harness: &str) -> bool {
+    match harness.parse::<Harness>() {
+        Ok(Harness::Codex) => true,
+        Ok(Harness::Claude | Harness::Grok | Harness::Maki) | Err(_) => false,
+    }
+}
+
+/// Totals for one group (a profile, or a label value), split by harness.
 #[derive(Default, serde::Serialize)]
 struct ProfileUsage {
+    harnesses: BTreeMap<String, HarnessUsage>,
+}
+
+/// One harness's totals within a group.
+#[derive(Default, serde::Serialize)]
+struct HarnessUsage {
     invocations: u64,
     turns: u64,
     /// Invocations whose turn count was never reported.
@@ -38,12 +71,14 @@ struct ProfileUsage {
 
 #[derive(Default, serde::Serialize)]
 struct ModelTotals {
-    /// In claude's units: `input` is uncached input only.
+    /// `input` is uncached input only, for both harnesses; `reasoning_output`
+    /// (codex) is part of `output`.
     #[serde(flatten)]
     usage: ModelUsage,
     /// Every input token, cache reads and writes included.
     total_input: u64,
-    /// Cache writes claude put in neither TTL.
+    /// Cache writes claude put in neither TTL. Always zero for codex, whose
+    /// cache has no TTL to classify by.
     cache_write_unclassified: u64,
     /// Invocations that spent on this model.
     invocations: u64,
@@ -191,7 +226,7 @@ fn build(
     for session in snapshot.sessions() {
         let profile = opener_label(&session);
         for row in &session.rows {
-            if row.harness != crate::harness::Harness::Claude.as_str() || !in_scope(&row.project) {
+            if !is_counted(&row.harness) || !in_scope(&row.project) {
                 continue;
             }
             if !selection.matches(row, &index) {
@@ -230,24 +265,32 @@ fn build(
     report
 }
 
-fn add_row(profile: &mut ProfileUsage, row: &sessions::SessionRow) {
-    profile.invocations += 1;
+fn add_row(group: &mut ProfileUsage, row: &sessions::SessionRow) {
+    let codex = is_codex(&row.harness);
+    let usage = group.harnesses.entry(row.harness.clone()).or_default();
+    usage.invocations += 1;
+    // Only the digest's turn count is used: on codex its token figures are
+    // the session's running total, not this invocation's.
     match &row.digest {
-        Some(d) if !d.usage_unreported => profile.turns += u64::from(d.turns),
-        _ => profile.turns_unreported += 1,
+        Some(d) if !d.usage_unreported => usage.turns += u64::from(d.turns),
+        _ => usage.turns_unreported += 1,
     }
     let Some(ledger) = &row.usage_ledger else {
-        profile.without_ledger += 1;
+        usage.without_ledger += 1;
         return;
     };
     if !ledger.complete {
-        profile.partial += 1;
+        usage.partial += 1;
     }
-    for (model, usage) in &ledger.models {
-        let totals = profile.models.entry(model.clone()).or_default();
-        totals.usage.add(usage);
+    for (model, spent) in &ledger.models {
+        let totals = usage.models.entry(model.clone()).or_default();
+        totals.usage.add(spent);
         totals.total_input = totals.usage.total_input();
-        totals.cache_write_unclassified = unclassified(&totals.usage);
+        totals.cache_write_unclassified = if codex {
+            0
+        } else {
+            unclassified(&totals.usage)
+        };
         totals.invocations += 1;
         totals.partial |= !ledger.complete;
     }
@@ -304,11 +347,13 @@ fn render(report: &Report, root: Option<&std::path::Path>, since: Option<&str>) 
     let window = since.map(|s| format!(", last {s}")).unwrap_or_default();
     let _ = writeln!(
         out,
-        "claude usage of recorded session invocations {scope}{window}"
+        "claude and codex usage of recorded session invocations {scope}{window} \
+         (grok and maki report no usage and are left out)"
     );
     let _ = writeln!(
         out,
-        "input counts cache reads and writes; cost is as claude reported it"
+        "input counts cache reads and writes; output counts reasoning; cost is as \
+         claude reported it, and codex reports none"
     );
     for (key, value) in &report.selected.labels {
         let _ = writeln!(out, "selected: label {key}={value}");
@@ -337,26 +382,31 @@ fn render(report: &Report, root: Option<&std::path::Path>, since: Option<&str>) 
     if groups.is_empty() {
         let _ = writeln!(out, "(none)");
     }
-    for (label, p) in groups {
+    for (label, group) in groups {
         let _ = writeln!(out, "\n{label}");
-        let mut counts = format!("  {} invocations, {} turns", p.invocations, p.turns);
-        for (n, what) in [
-            (p.turns_unreported, "with turns unreported"),
-            (p.without_ledger, "without a usage ledger"),
-            (p.partial, "with a partial ledger"),
-        ] {
-            if n > 0 {
-                let _ = write!(counts, ", {n} {what}");
-            }
-        }
-        let _ = writeln!(out, "{counts}");
-        for (model, t) in &p.models {
-            let _ = writeln!(
-                out,
-                "  {model}{}: {}",
-                if t.partial { " (partial)" } else { "" },
-                usage_text(&t.usage)
+        for (harness, p) in &group.harnesses {
+            let mut counts = format!(
+                "  {harness}: {} invocations, {} turns",
+                p.invocations, p.turns
             );
+            for (n, what) in [
+                (p.turns_unreported, "with turns unreported"),
+                (p.without_ledger, "without a usage ledger"),
+                (p.partial, "with a partial ledger"),
+            ] {
+                if n > 0 {
+                    let _ = write!(counts, ", {n} {what}");
+                }
+            }
+            let _ = writeln!(out, "{counts}");
+            for (model, t) in &p.models {
+                let _ = writeln!(
+                    out,
+                    "    {model}{}: {}",
+                    if t.partial { " (partial)" } else { "" },
+                    usage_text(harness, &t.usage)
+                );
+            }
         }
     }
     if report.undated_excluded > 0 {
@@ -374,8 +424,23 @@ fn unclassified(u: &ModelUsage) -> u64 {
         .saturating_sub(u.cache_write_5m + u.cache_write_1h)
 }
 
-/// One model's usage on one line.
-fn usage_text(u: &ModelUsage) -> String {
+/// One model's usage on one line, in its harness's terms: codex states no
+/// cost and its cache has no TTL, so its line has neither.
+fn usage_text(harness: &str, u: &ModelUsage) -> String {
+    if is_codex(harness) {
+        let reasoning = if u.reasoning_output > 0 {
+            format!(" (reasoning {})", u.reasoning_output)
+        } else {
+            String::new()
+        };
+        return format!(
+            "input {} (cache read {}, cache write {}), output {}{reasoning}, no reported cost",
+            u.total_input(),
+            u.cache_read,
+            u.cache_write,
+            u.output
+        );
+    }
     let unclassified = unclassified(u);
     let mut line = format!(
         "input {} (cache read {}, cache write {}: 5m {}, 1h {}",
@@ -404,28 +469,27 @@ pub(super) fn invocation_lines(rows: &[&sessions::SessionRow]) -> Vec<String> {
     rows.iter()
         .map(|row| {
             let head = format!("{} {}", row.timestamp, row.kind);
-            match &row.usage_ledger {
-                // Written before the ledger: its cost was claude's session
-                // total, which on a message includes earlier spend.
-                None => match row.cost_usd {
-                    Some(cost) => format!(
-                        "{head}: no usage ledger; recorded cost ${cost:.4}, which may \
-                         include the session's earlier spend"
-                    ),
-                    None => format!("{head}: no usage ledger"),
-                },
-                Some(ledger) => ledger_line(&head, ledger),
+            match (&row.usage_ledger, row.cost_usd) {
+                // A claude row written before the ledger: its cost was
+                // claude's session total, which on a message includes
+                // earlier spend. Codex states no cost, so has no such note.
+                (None, Some(cost)) if !is_codex(&row.harness) => format!(
+                    "{head}: no usage ledger; recorded cost ${cost:.4}, which may \
+                     include the session's earlier spend"
+                ),
+                (None, _) => format!("{head}: no usage ledger"),
+                (Some(ledger), _) => ledger_line(&row.harness, &head, ledger),
             }
         })
         .collect()
 }
 
-fn ledger_line(head: &str, ledger: &UsageLedger) -> String {
+fn ledger_line(harness: &str, head: &str, ledger: &UsageLedger) -> String {
     let partial = if ledger.complete { "" } else { " (partial)" };
     let models: Vec<String> = ledger
         .models
         .iter()
-        .map(|(model, usage)| format!("{model}: {}", usage_text(usage)))
+        .map(|(model, usage)| format!("{model}: {}", usage_text(harness, usage)))
         .collect();
     if models.is_empty() {
         let none = if ledger.complete {
@@ -509,7 +573,7 @@ mod tests {
             &Selection::default(),
             &GroupBy::Profile,
         );
-        let p = &report.profiles["[profiles.p.claude] (global)"];
+        let p = &report.profiles["[profiles.p.claude] (global)"].harnesses["claude"];
         assert_eq!(p.invocations, 1, "only the message is in the window");
         assert_eq!(p.partial, 1);
         let opus = &p.models["opus"];
@@ -538,9 +602,13 @@ mod tests {
             &Selection::default(),
             &GroupBy::Profile,
         );
-        assert_eq!(report.profiles["(ambiguous opener)"].invocations, 2);
-        assert_eq!(report.profiles["(ambiguous opener)"].without_ledger, 2);
-        assert_eq!(report.profiles["(no opener recorded)"].invocations, 1);
+        let ambiguous = &report.profiles["(ambiguous opener)"].harnesses["claude"];
+        assert_eq!(ambiguous.invocations, 2);
+        assert_eq!(ambiguous.without_ledger, 2);
+        assert_eq!(
+            report.profiles["(no opener recorded)"].harnesses["claude"].invocations,
+            1
+        );
     }
 
     #[test]
@@ -587,11 +655,9 @@ mod tests {
             .iter()
             .find(|g| g.value.as_deref() == Some("BUG-717"))
             .expect("BUG-717");
-        assert_eq!(
-            tagged.usage.invocations, 2,
-            "the message counts with its worker"
-        );
-        assert!((tagged.usage.models["opus"].usage.cost_usd - 1.5).abs() < 1e-12);
+        let claude = &tagged.usage.harnesses["claude"];
+        assert_eq!(claude.invocations, 2, "the message counts with its worker");
+        assert!((claude.models["opus"].usage.cost_usd - 1.5).abs() < 1e-12);
         assert!(by.groups.iter().any(|g| g.value.is_none()));
         let selected = build(
             &snapshot,
@@ -603,7 +669,10 @@ mod tests {
             },
             &GroupBy::Profile,
         );
-        assert_eq!(selected.profiles["[p] (global)"].invocations, 2);
+        assert_eq!(
+            selected.profiles["[p] (global)"].harnesses["claude"].invocations,
+            2
+        );
         let by_session = build(
             &snapshot,
             |_| true,
@@ -615,9 +684,142 @@ mod tests {
             &GroupBy::Profile,
         );
         assert_eq!(
-            by_session.profiles["[p] (global)"].invocations, 1,
+            by_session.profiles["[p] (global)"].harnesses["claude"].invocations, 1,
             "the entry session is recorded, never inferred"
         );
+    }
+
+    fn codex_ledger(model: &str, complete: bool) -> UsageLedger {
+        UsageLedger {
+            complete,
+            models: BTreeMap::from([(
+                model.to_owned(),
+                ModelUsage {
+                    input: 5,
+                    cache_read: 20,
+                    cache_write: 7,
+                    output: 9,
+                    reasoning_output: 4,
+                    cost_unknown: true,
+                    ..ModelUsage::default()
+                },
+            )]),
+        }
+    }
+
+    fn with_harness(mut row: sessions::SessionRow, harness: &str) -> sessions::SessionRow {
+        row.harness = harness.to_owned();
+        row
+    }
+
+    fn mixed_snapshot() -> sessions::query::Snapshot {
+        sessions::query::Snapshot {
+            rows: vec![
+                row(
+                    "c",
+                    sessions::SessionKind::Run,
+                    Some(1),
+                    Some("[p]"),
+                    Some(ledger("shared", 1.0, true)),
+                ),
+                with_harness(
+                    row(
+                        "x",
+                        sessions::SessionKind::Run,
+                        Some(2),
+                        Some("[p]"),
+                        Some(codex_ledger("shared", true)),
+                    ),
+                    "codex",
+                ),
+                with_harness(
+                    row("x", sessions::SessionKind::Resume, Some(3), None, None),
+                    "codex",
+                ),
+                with_harness(
+                    row("g", sessions::SessionKind::Run, Some(4), Some("[p]"), None),
+                    "grok",
+                ),
+            ],
+        }
+    }
+
+    #[test]
+    fn codex_is_counted_apart_from_claude_and_grok_is_left_out() {
+        let report = build(
+            &mixed_snapshot(),
+            |_| true,
+            None,
+            &Selection::default(),
+            &GroupBy::Profile,
+        );
+        let group = &report.profiles["[p] (global)"];
+        assert_eq!(
+            group
+                .harnesses
+                .keys()
+                .map(String::as_str)
+                .collect::<Vec<_>>(),
+            ["claude", "codex"],
+            "grok rows are not counted"
+        );
+        let claude = &group.harnesses["claude"];
+        let codex = &group.harnesses["codex"];
+        assert_eq!(claude.invocations, 1);
+        assert_eq!(codex.invocations, 2);
+        assert_eq!(codex.without_ledger, 1, "a ledgerless codex row is counted");
+        let shared_claude = &claude.models["shared"];
+        let shared_codex = &codex.models["shared"];
+        assert_eq!(shared_claude.usage.output, 3, "same name does not pool");
+        assert_eq!(shared_codex.usage.output, 9);
+        assert_eq!(shared_codex.usage.reasoning_output, 4);
+        assert_eq!(shared_codex.total_input, 32);
+        assert_eq!(shared_codex.cache_write_unclassified, 0);
+        assert!(shared_codex.usage.cost_unknown);
+    }
+
+    #[test]
+    fn a_codex_line_has_no_cost_and_no_ttl_split() {
+        let report = build(
+            &mixed_snapshot(),
+            |_| true,
+            None,
+            &Selection::default(),
+            &GroupBy::Profile,
+        );
+        let text = render(&report, None, None);
+        let codex_line = text
+            .lines()
+            .find(|l| l.contains("shared") && l.contains("no reported cost"))
+            .expect("codex model line");
+        assert_eq!(
+            codex_line,
+            "    shared: input 32 (cache read 20, cache write 7), output 9 (reasoning 4), \
+             no reported cost"
+        );
+        assert!(!codex_line.contains('$'));
+        assert!(!codex_line.contains("5m"));
+        assert!(text.contains("grok and maki"));
+
+        let mut ledgerless = with_harness(
+            row("x", sessions::SessionKind::Resume, Some(3), None, None),
+            "codex",
+        );
+        ledgerless.cost_usd = Some(1.0);
+        let codex_run = with_harness(
+            row(
+                "x",
+                sessions::SessionKind::Run,
+                Some(2),
+                None,
+                Some(codex_ledger("gpt", false)),
+            ),
+            "codex",
+        );
+        let lines = invocation_lines(&[&codex_run, &ledgerless]);
+        assert!(lines[0].contains("(partial): gpt: input 32"));
+        assert!(lines[0].ends_with("no reported cost"));
+        assert!(lines[1].ends_with(": no usage ledger"), "{}", lines[1]);
     }
 
     #[test]

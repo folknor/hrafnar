@@ -16,7 +16,15 @@ pub(crate) struct AuditEntry {
     #[serde(rename = "provider")]
     pub harness: String,
     pub session: String,
-    pub prompt: String,
+    /// What the invocation was sent: the session row's `assembled_prompt`.
+    /// Null only on the line of an attempt a panicked launch recorded for
+    /// it without knowing what it was sent.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// What the operator asked: the session row's `operator_prompt`. Absent
+    /// on older lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operator_prompt: Option<String>,
     pub response: Option<String>,
     pub error: Option<String>,
     /// The flat run digest, when the run recorded one.
@@ -47,6 +55,25 @@ pub(crate) fn log_result(
     scope: &crate::data::LogScope,
     row: &crate::sessions::SessionRow,
 ) -> bool {
+    log_entry(data, scope, row, true)
+}
+
+/// The line of an attempt whose prompts are not known: both are recorded as
+/// null rather than as another attempt's.
+pub(crate) fn log_result_without_prompts(
+    data: &crate::data::DataDir,
+    scope: &crate::data::LogScope,
+    row: &crate::sessions::SessionRow,
+) -> bool {
+    log_entry(data, scope, row, false)
+}
+
+fn log_entry(
+    data: &crate::data::DataDir,
+    scope: &crate::data::LogScope,
+    row: &crate::sessions::SessionRow,
+    prompts_known: bool,
+) -> bool {
     let project_root = std::path::Path::new(&row.project);
     let dir = match data.audit(project_root, scope) {
         Some(d) => d,
@@ -68,7 +95,8 @@ pub(crate) fn log_result(
         archetype: row.archetype.clone(),
         harness: row.harness.clone(),
         session: row.session_id.clone(),
-        prompt: row.assembled_prompt.clone(),
+        prompt: prompts_known.then(|| row.assembled_prompt.clone()),
+        operator_prompt: prompts_known.then(|| row.operator_prompt.clone()),
         response: row.response.clone(),
         error: row.error.clone(),
         digest: row.digest.clone(),

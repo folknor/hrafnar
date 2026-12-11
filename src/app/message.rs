@@ -795,7 +795,15 @@ pub(super) async fn run_message(
             }
             Err(err) => {
                 let why = format!("task panicked: {err}");
-                ctx.reconcile_panic(harness_name, &why, &prompt);
+                ctx.reconcile_panic(
+                    harness_name,
+                    &why,
+                    super::launch::Prompts {
+                        sent: &prompt,
+                        brief: Some(&prompt),
+                    },
+                    super::launch::PanicSource::Message,
+                );
                 let mut result = super::panicked_result(harness_name, &why);
                 result.run_id = launch.and_then(|l| l.run_ids().pop());
                 break result;

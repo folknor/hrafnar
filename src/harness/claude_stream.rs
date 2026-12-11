@@ -252,6 +252,8 @@ impl ModelDelta {
             cache_write_5m: self.cache_creation_ephemeral5m_input_tokens,
             cache_write_1h: self.cache_creation_ephemeral1h_input_tokens,
             output: self.output_tokens,
+            // Claude reports no reasoning breakdown.
+            reasoning_output: 0,
             cost_usd: self.cost_usd.unwrap_or_default(),
             cost_unknown: self.cost_usd.is_none() || self.cost_basis.as_deref() == Some("unknown"),
         }

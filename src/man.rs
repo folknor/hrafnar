@@ -71,9 +71,15 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "usage",
-        summary: "hrafnar sessions --usage: what claude runs spent, per profile and model",
+        summary: "hrafnar sessions --usage: what claude and codex runs spent, per harness and model",
         path: "docs/usage.md",
         content: include_str!("../docs/usage.md"),
+    },
+    Topic {
+        name: "transcript",
+        summary: "hrafnar transcript: a session's transcript as decoded entries, by run",
+        path: "docs/transcript.md",
+        content: include_str!("../docs/transcript.md"),
     },
     Topic {
         name: "tree",

@@ -202,6 +202,7 @@ come from the command line itself, hidden commands and aliases included:
 | `ls` | a subcommand (alias of `list`) |
 | `config` | a subcommand (hidden alias of `list --all`) |
 | `sessions` | a subcommand |
+| `transcript` | a subcommand |
 | `incidents` | a subcommand |
 | `init` | a subcommand |
 | `man` | a subcommand |

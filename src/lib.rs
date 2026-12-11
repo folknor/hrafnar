@@ -11,15 +11,15 @@
 //! Each module's own `//!` comment says what it owns. Grouped from the command
 //! line down to the process a harness runs in:
 //!
-//! - **Command**: `cli`, `app` (`launch`, `message`, `history`),
-//!   `interrupt_cmd`, `config_cmd`, `man`, `exit`
+//! - **Command**: `cli`, `app` (`launch`, `message`, `history`, `usage`,
+//!   `transcript`), `interrupt_cmd`, `config_cmd`, `man`, `exit`
 //! - **Config**: `config`, `project`, `config_write`
 //! - **Harness**: `harness`, which turns a `LaunchSpec` into a classified
 //!   `HarnessResult`, with one adapter per wire protocol (`claude_compat` for
 //!   claude and maki, `codex`, `grok`)
 //! - **Containment**: `contained`, `keeper`, `supervisor`, `process`, `report`
 //! - **State**: `data`, `sessions`, `launches`, `claims`, `inflight`, `audit`,
-//!   `incident`, `transcript`, `lock`, `fsutil`
+//!   `incident`, `transcript`, `entries`, `lock`, `fsutil`
 //! - **Shared policy**: `writable_roots`, `git_watch`, `watchdog`, `timings`,
 //!   `prompt`, `input`, `ids`
 //! - **Output**: `out`, the one route to stdout and stderr
@@ -89,6 +89,7 @@ pub mod config_cmd;
 pub mod config_write;
 pub mod contained;
 pub mod data;
+pub mod entries;
 pub mod exit;
 mod fsutil;
 pub mod git_watch;

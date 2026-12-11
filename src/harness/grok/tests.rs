@@ -269,6 +269,7 @@ fn grok_run(outcome: super::Outcome, digest: Option<super::Digest>) -> super::Ru
         model_evidence: None,
         session_id: None,
         harness_home: None,
+        transcript_span: None,
         digest,
         served: super::Served::default(),
         leftovers: crate::contained::Leftovers::default(),

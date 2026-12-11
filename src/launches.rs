@@ -1042,13 +1042,13 @@ impl Launch {
             .panicked
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut attempts = std::mem::take(&mut *lock(&self.0.attempts));
-        for attempt in &mut attempts {
-            self.reconcile_one(attempt, why, record);
+        for (i, attempt) in attempts.iter_mut().enumerate() {
+            self.reconcile_one(attempt, why, record, i == 0);
         }
         *lock(&self.0.attempts) = attempts;
     }
 
-    fn reconcile_one(&self, a: &mut Attempt, why: &str, record: &Recorder<'_>) {
+    fn reconcile_one(&self, a: &mut Attempt, why: &str, record: &Recorder<'_>, first: bool) {
         let run = a.run_id.clone();
         let session = a
             .result
@@ -1091,6 +1091,7 @@ impl Launch {
                     harness,
                     row: a.result.as_ref().map(|r| &r.row),
                     why,
+                    first,
                 }) {
                     State::Done
                 } else {
@@ -1197,6 +1198,10 @@ pub struct PanicRecord<'a> {
     /// it is, since the attempt itself ended normally.
     pub row: Option<&'a crate::sessions::SessionRow>,
     pub why: &'a str,
+    /// The launch's first attempt: the only one whose prompts are the
+    /// launch's own. A later one (a recovery, a taken message) was sent
+    /// something the launch did not keep.
+    pub first: bool,
 }
 
 /// Writes the audit row for an attempt the launch could not record itself.

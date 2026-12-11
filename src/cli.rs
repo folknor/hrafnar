@@ -229,6 +229,24 @@ second signal skips that and tears the runs down at once, which can lose their
 records, and a third exits without waiting for the teardown to report. SIGKILL
 loses the session, though what the runs started is still torn down.";
 
+const TRANSCRIPT_AFTER_HELP: &str = "\
+Entries come in the order the harness wrote them, numbered from 0: user and
+assistant text, reasoning, each tool call with its full arguments and each
+tool result with its content, as the harness recorded them. Injected
+instructions are `context`, never `user`. An entry carries the run_id of the
+invocation that appended it when hrafnar recorded and can still verify that
+invocation's part of the file; otherwise its run_id is null.
+
+Claude and codex sessions are served; a grok or maki session is refused as
+unsupported. A claude session hrafnar did not start is looked up under the
+claude config directory of this environment.
+
+Paging: --from and --limit select entries. Each page prints a continuation;
+pass it with --expect on the next call to read the same bytes, so a page
+never shifts under a file that grew or was rewritten in between. A refused
+continuation means start again from --from 0. Without --expect each call reads
+the file as it is now. More in `hrafnar man transcript`.";
+
 const LIST_AFTER_HELP: &str = "\
 This is the authoritative view of what a run in this directory can use. It
 merges the project's .hrafnar.toml with the global config, so reading
@@ -462,13 +480,14 @@ pub enum Command {
         launch: Option<String>,
 
         /// Print the session, run, launch or usage report as one JSON object
-        /// instead of text
+        /// instead of text. Without an ID: every recorded invocation the
+        /// listing selects, oldest first (`hrafnar man tree`)
         #[arg(long)]
         json: bool,
 
-        /// Report what recorded claude invocations spent: tokens and reported
-        /// cost per model, invocations and turns per profile. A message counts
-        /// toward the profile its session was started under
+        /// Report what recorded claude and codex invocations spent: tokens
+        /// per harness and model, invocations and turns per profile. A message
+        /// counts toward the profile its session was started under
         #[arg(long, conflicts_with_all = ["id", "run", "launch"])]
         usage: bool,
 
@@ -492,9 +511,37 @@ pub enum Command {
         #[arg(long, conflicts_with = "id")]
         all: bool,
 
-        /// Maximum number of sessions to list (most recent first)
-        #[arg(long, default_value = "20")]
-        limit: usize,
+        /// Maximum number of sessions to list, most recent first (default 20);
+        /// with --json, of invocations, keeping the most recent (default all)
+        #[arg(long)]
+        limit: Option<usize>,
+    },
+
+    /// Print a session's transcript as decoded entries: what each side said,
+    /// each tool call and result, and the run each entry belongs to
+    #[command(after_help = TRANSCRIPT_AFTER_HELP)]
+    Transcript {
+        /// Session ID: one hrafnar recorded (claude or codex), or a claude
+        /// session hrafnar did not start
+        #[arg(value_name = "ID")]
+        id: String,
+
+        /// Print one JSON object instead of text
+        #[arg(long)]
+        json: bool,
+
+        /// Start at this entry number
+        #[arg(long, value_name = "N", default_value = "0")]
+        from: usize,
+
+        /// Print at most this many entries
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+
+        /// Continue a paged read: the `continuation` the previous page printed.
+        /// The read is then held to the same bytes, and refused if they changed
+        #[arg(long, value_name = "TOKEN")]
+        expect: Option<String>,
     },
 
     /// List recent forensic bundles written for suspicious codex runs
@@ -547,6 +594,8 @@ impl Command {
             | Self::Init
             | Self::List { .. }
             | Self::Config => ProjectScope::Selected,
+            // The session names its own project, as for `sessions ID`.
+            Self::Transcript { .. } => ProjectScope::Asserted,
             Self::Interrupt { .. } => ProjectScope::Unscoped("hrafnar interrupt"),
             Self::Incidents { .. } => ProjectScope::Unscoped("hrafnar incidents"),
             Self::Man { .. } => ProjectScope::Unscoped("hrafnar man"),
@@ -577,7 +626,7 @@ fn project_refusals() -> String {
             launch: None,
             json: false,
             all: true,
-            limit: 20,
+            limit: None,
             usage: false,
             since: None,
             by: None,
@@ -589,7 +638,7 @@ fn project_refusals() -> String {
             launch: Some(String::new()),
             json: false,
             all: false,
-            limit: 20,
+            limit: None,
             usage: false,
             since: None,
             by: None,

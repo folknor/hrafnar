@@ -106,9 +106,13 @@ output has:
   inside another session
 - one `nested:` line for each run the session's turns started
 - the run digest, when one was recorded
-- for a claude session, what each of its invocations spent, oldest first
+- for a claude or codex session, what each of its invocations spent, oldest
+  first
 - the transcript, for codex and claude sessions
 - the response, or the error when there was no response
+
+`hrafnar transcript ID` reads that transcript itself, entry by entry
+(`hrafnar man transcript`).
 
 For a codex session, the transcript comes from the codex home saved with the
 row. A row with no saved `codex_home` uses the current environment's
@@ -126,10 +130,11 @@ when the two differ. A completed transcript with no final answer gets a note
 that the turn produced no conclusion, and the recorded response follows it.
 
 `--json` prints the session as one JSON object instead, `--run RUN_ID`
-shows one invocation, and `--launch LAUNCH_ID` one launch. All three, and how
-nested runs are linked, are in `hrafnar man tree`. What claude sessions
-spent, `hrafnar sessions --usage`, and selecting sessions by `--label` or
-`--claude-session`, are in `hrafnar man usage`.
+shows one invocation, and `--launch LAUNCH_ID` one launch; without an ID,
+`--json` lists invocations. All of these, and how nested runs are linked, are
+in `hrafnar man tree`. What sessions spent, `hrafnar sessions --usage`, and
+selecting sessions by `--label` or `--claude-session`, are in
+`hrafnar man usage`.
 
 ## Listing incidents
 
@@ -187,7 +192,9 @@ The fields of a row are:
 - **`digest`**: the flat run summary: exit, capture, turns and token usage.
   Codex, claude and maki record it on every turn; grok only when something
   went wrong. `usage_unreported` is true when the harness never reported its
-  totals, so the zeros beside it mean unknown. Its `permission_denials`
+  totals, so the zeros beside it mean unknown. A codex digest's tokens are
+  the session's running total, earlier invocations included; the
+  invocation's own are its `usage_ledger`. Its `permission_denials`
   counts the tool calls claude's or maki's permission gate refused, and
   `denied` describes the first few
 - **`served_model`**, **`cost_usd`**, **`grok_trust`**, **`leftovers`**:
@@ -199,11 +206,16 @@ The fields of a row are:
 - **`labels`**: the launch's `--label`s, as given
 - **`claude_code_session`**: the Claude Code session that started this
   `hrafnar` tree (`hrafnar man usage`)
-- **`usage_ledger`**: claude only. What the invocation spent, per model:
+- **`usage_ledger`**: claude and codex. What the invocation spent, per model:
   `input` (uncached only), `cache_read`, `cache_write`, `cache_write_5m`,
-  `cache_write_1h`, `output` and `cost_usd`. `complete` is false when the
-  run was interrupted or some of its usage went unreported. The digest's
-  token usage is the main agent's; the ledger also counts subagents
+  `cache_write_1h`, `output`, `reasoning_output` (part of `output`) and
+  `cost_usd`. `complete` is false when the run was interrupted or some of its
+  usage went unreported or could not be reconciled (`hrafnar man usage`).
+  For claude, the digest's token usage is the main agent's; the ledger also
+  counts subagents
+- **`transcript_span`**: claude and codex. The part of the session's
+  transcript the invocation appended, `path`, `start`, `end` and `sha256`
+  (`hrafnar man transcript`); absent when it could not be established
 - **`credential`**: `token_command` on every row of a claude session created
   with a token from the global `claude_token_command`
 - **`hrafnar_version`**: the `hrafnar` version that wrote the row

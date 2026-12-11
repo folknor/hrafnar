@@ -14,6 +14,7 @@ mod brokered;
 mod history;
 mod launch;
 mod message;
+mod transcript;
 mod usage;
 
 use history::{run_incidents, run_launch_show, run_run_show, run_session_show, run_sessions};
@@ -362,19 +363,27 @@ async fn dispatch(
                      not one session, run or launch"
                 );
             }
-            if *json && *all {
-                bail!("--json shows one session, run or launch, or the --usage report");
-            }
             match (id, run, shown) {
                 (_, _, Some(shown)) => run_launch_show(shown, *json)?,
                 (_, Some(run), None) => run_run_show(run, *json, selector)?,
                 (Some(id), None, None) => run_session_show(id, *json, selector)?,
-                (None, None, None) if *json => bail!(
-                    "--json shows one session, run or launch: give an ID, --run <RUN_ID> \
-                     or --launch <LAUNCH_ID>"
-                ),
-                (None, None, None) => run_sessions(*all, *limit, selector, &selection)?,
+                (None, None, None) if *json => {
+                    history::run_invocation_list(*all, *limit, selector, &selection)?;
+                }
+                (None, None, None) => {
+                    run_sessions(*all, limit.unwrap_or(20), selector, &selection)?;
+                }
             }
+            return Ok(CommandExit::Success);
+        }
+        Some(cli::Command::Transcript {
+            id,
+            json,
+            from,
+            limit,
+            expect,
+        }) => {
+            transcript::run(id, *json, *from, *limit, expect.as_deref(), selector)?;
             return Ok(CommandExit::Success);
         }
         Some(cli::Command::Incidents { limit }) => {
@@ -592,7 +601,15 @@ async fn dispatch(
             let why = format!("task panicked: {err}");
             // Each attempt it admitted keeps its real run id, and what it
             // still owed is settled from what the launch saw.
-            ctx.reconcile_panic(prov_name, &why, &assembled);
+            ctx.reconcile_panic(
+                prov_name,
+                &why,
+                launch::Prompts {
+                    sent: &assembled,
+                    brief: None,
+                },
+                launch::PanicSource::Launch,
+            );
             let mut result = panicked_result(prov_name, &why);
             result.run_id = launch.and_then(|l| l.run_ids().pop());
             result
@@ -634,6 +651,7 @@ fn panicked_result(harness: harness::Harness, why: &str) -> harness::HarnessResu
         output: Err(anyhow::anyhow!("{why}")),
         session_id: None,
         harness_home: None,
+        transcript_span: None,
         digest: None,
         completed_epoch: harness::now_epoch_secs(),
         // A task can panic after spawning. Its effective launch facts are

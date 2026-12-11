@@ -329,6 +329,10 @@ pub struct HarnessResult {
     /// (transcript lookup). Persisted under the harness's own row field, so
     /// session forensics find the session even when a profile moved it.
     pub harness_home: Option<String>,
+    /// The bytes of the session transcript this attempt appended, sealed when
+    /// it ended (`span`): codex and claude, when the interval could be
+    /// established.
+    pub transcript_span: Option<super::TranscriptSpan>,
     /// Forensics: always for codex, for grok and claude only when the process
     /// status is worth keeping.
     pub digest: Option<Digest>,
@@ -394,15 +398,17 @@ pub struct Served {
     /// never `total_cost_usd`: a resumed claude restores the session's
     /// earlier spend into that, so it is not this invocation's.
     pub cost_usd: Option<f64>,
-    /// Claude only: what this invocation spent, per model.
+    /// Claude and codex: what this invocation spent, per model.
     pub ledger: Option<UsageLedger>,
 }
 
-/// What one claude invocation spent, per model that incurred it, summed from
-/// each `result` event's `model_usage_since_last_result`: claude's count of
+/// What one invocation spent, per model that incurred it. Claude: summed from
+/// each `result` event's `model_usage_since_last_result`, claude's count of
 /// this process's usage since its previous result, subagents and auxiliary
-/// calls included, restored `--resume` spend excluded. Distinct in scope from
-/// the digest's usage, which is the main loop's (`result.usage`).
+/// calls included, restored `--resume` spend excluded; distinct in scope from
+/// the digest's usage, which is the main loop's (`result.usage`). Codex:
+/// summed from the per-response usage records in the invocation's own span
+/// of the rollout (`codex::ledger`).
 #[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UsageLedger {
     /// Every result carried its delta, their `result_index`es ran from 0
@@ -414,8 +420,9 @@ pub struct UsageLedger {
 }
 
 /// One model's part of a `UsageLedger`, in claude's units: `input` is the
-/// uncached input only. Cache writes split by TTL where claude classified
-/// them; `cache_write` minus both is unclassified.
+/// uncached input only, cache reads and writes excluded. Cache writes split
+/// by TTL where claude classified them; `cache_write` minus both is
+/// unclassified, and codex, whose cache has no TTL, classifies none.
 #[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelUsage {
     pub input: u64,
@@ -424,10 +431,19 @@ pub struct ModelUsage {
     pub cache_write_5m: u64,
     pub cache_write_1h: u64,
     pub output: u64,
+    /// The part of `output` spent reasoning, where the harness says (codex):
+    /// a breakdown of `output`, never added to it.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub reasoning_output: u64,
     pub cost_usd: f64,
-    /// A contribution carried no `costUSD`: `cost_usd` is a lower bound.
+    /// A contribution carried no cost: `cost_usd` is a lower bound. Every
+    /// codex model has it, since codex states no cost at all.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cost_unknown: bool,
+}
+
+fn is_zero_u64(n: &u64) -> bool {
+    *n == 0
 }
 
 impl ModelUsage {
@@ -443,6 +459,7 @@ impl ModelUsage {
         self.cache_write_5m += other.cache_write_5m;
         self.cache_write_1h += other.cache_write_1h;
         self.output += other.output;
+        self.reasoning_output += other.reasoning_output;
         self.cost_usd += other.cost_usd;
         self.cost_unknown |= other.cost_unknown;
     }
@@ -461,6 +478,15 @@ impl Served {
             models: models.into_iter().collect(),
             cost_usd,
             ledger: None,
+        }
+    }
+
+    /// A ledger and nothing else: codex reports neither the served model nor
+    /// a cost, only per-response usage.
+    pub fn ledger_only(ledger: Option<UsageLedger>) -> Self {
+        Self {
+            ledger,
+            ..Self::default()
         }
     }
 
@@ -536,6 +562,8 @@ pub(super) struct RunOutput {
     pub session_id: Option<String>,
     /// The harness storage the run used (`HarnessResult::harness_home`).
     pub harness_home: Option<String>,
+    /// `HarnessResult::transcript_span`.
+    pub transcript_span: Option<super::TranscriptSpan>,
     pub digest: Option<Digest>,
     pub served: Served,
     /// What the run's processes left behind, across every invocation it made.

@@ -30,6 +30,7 @@ fn result(run: &RunId, session: &str) -> crate::harness::HarnessResult {
         output: Err(anyhow::anyhow!("x")),
         session_id: Some(session.into()),
         harness_home: None,
+        transcript_span: None,
         digest: None,
         completed_epoch: 0,
         permissions: None,

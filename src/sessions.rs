@@ -177,6 +177,11 @@ pub struct SessionRow {
     /// rows), so its transcript is found where it was written.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_config_dir: Option<String>,
+    /// The bytes of the session transcript this invocation appended
+    /// (`harness::span`). Codex and claude; absent on older rows and when the
+    /// interval could not be established.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_span: Option<crate::harness::TranscriptSpan>,
     /// This invocation's id, the node a nested run's `parent_run` names.
     /// Absent on older rows and on an invocation that never reserved one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -279,6 +284,7 @@ impl SessionRow {
             digest: None,
             codex_home: None,
             claude_config_dir: None,
+            transcript_span: None,
             run_id: None,
             parent_run: None,
             launch: None,

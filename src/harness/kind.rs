@@ -95,6 +95,18 @@ impl Harness {
         }
     }
 
+    /// Whether the harness's session rows carry a per-invocation usage ledger
+    /// (`UsageLedger`): claude reports one per result, and codex writes a
+    /// usage record per response into its rollout. grok and maki report
+    /// neither, so the usage report leaves them out rather than count every
+    /// one of their invocations as unaccounted.
+    pub fn accounts_usage(self) -> bool {
+        match self {
+            Harness::Claude | Harness::Codex => true,
+            Harness::Grok | Harness::Maki => false,
+        }
+    }
+
     /// The interruptible harnesses, as `claude, codex or maki`, for help and
     /// refusal text.
     pub fn interruptible_names() -> String {

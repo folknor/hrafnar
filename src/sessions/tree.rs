@@ -47,8 +47,17 @@ pub struct Node {
     pub launch: Option<String>,
     pub served_model: Option<String>,
     pub digest: Option<DigestSummary>,
+    /// What the invocation spent, per model (claude and codex rows).
+    pub usage_ledger: Option<crate::harness::UsageLedger>,
     pub response: Option<String>,
     pub error: Option<String>,
+    /// What the operator asked; absent on audit lines written before it
+    /// was recorded there. Published only as a bounded preview.
+    #[serde(skip)]
+    pub operator_prompt: Option<String>,
+    /// What the invocation was sent. Published only as a bounded preview.
+    #[serde(skip)]
+    pub assembled_prompt: Option<String>,
 }
 
 #[derive(Default)]
@@ -87,8 +96,11 @@ impl Index {
                 launch: row.launch.clone(),
                 served_model: row.served_model.clone(),
                 digest: row.digest.clone(),
+                usage_ledger: row.usage_ledger.clone(),
                 response: row.response.clone(),
                 error: row.error.clone(),
+                operator_prompt: Some(row.operator_prompt.clone()),
+                assembled_prompt: Some(row.assembled_prompt.clone()),
             });
         }
         for entry in read_audit(data) {
@@ -107,8 +119,11 @@ impl Index {
                 launch: entry.launch,
                 served_model: entry.served_model,
                 digest: entry.digest,
+                usage_ledger: None,
                 response: entry.response,
                 error: entry.error,
+                operator_prompt: entry.operator_prompt,
+                assembled_prompt: entry.prompt,
             });
         }
         index
@@ -204,8 +219,11 @@ mod tests {
             launch: None,
             served_model: None,
             digest: None,
+            usage_ledger: None,
             response: None,
             error: None,
+            operator_prompt: None,
+            assembled_prompt: None,
         }
     }
 

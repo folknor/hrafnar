@@ -35,18 +35,33 @@ nested runs, and one whose rows were never written never appears. Its
 
 ## Machine-readable output
 
-`--json` prints a session or a run as one JSON object instead of text:
+`--json` prints a session, a run or a listing as one JSON object instead of
+text:
 
 - **a session**: `session_id`, `harness`, `project`, `archetype`, `kind`,
-  `touches`, `model`, `effort`, `served_model`, `sandbox`, `parent`,
-  `transcript`, and the latest row's `digest`, `response` and `error` as
-  recorded. `invocations` lists each invocation with its `run_id`,
-  `parent_run`, `kind`, `timestamp`, `source`, `launch`, `served_model` and
-  `digest`, and its `children`
+  `touches`, `opened`, `model`, `effort`, `served_model`, `sandbox`,
+  `parent`, `transcript`, and the latest row's `digest`, `response` and
+  `error` as recorded. `invocations` lists each invocation with its
+  `run_id`, `parent_run`, `kind`, `timestamp`, `source`, `launch`,
+  `served_model`, `digest`, `operator_prompt` and `assembled_prompt`, and its
+  `children`
 - **a run**: the invocation's `run_id`, `parent_run`, `session`, `harness`,
   `project`, `kind`, `timestamp`, `source`, `launch`, `served_model`,
-  `digest`, `response` and `error`, with its `parent` and `children`
+  `digest`, `usage_ledger`, `response`, `error`, `operator_prompt` and
+  `assembled_prompt`, with its `parent` and `children`
+- **the invocations a listing selects**: under "Listing invocations" below
 - **a launch**: under "Reading a job back" below
+
+`operator_prompt` is what was asked: the brief a run was launched with, or
+the text of a message. `assembled_prompt` is what the invocation was sent,
+which for an automatic recovery is its nudge while the brief stays the
+original. Each is a preview: `text`, the first 2000 characters, `chars`, the
+whole prompt's length, and `truncated`. An invocation recorded in the audit
+log only before it kept the brief has a null `operator_prompt`, and one a
+crashed `hrafnar` recorded without knowing what it was sent has both null.
+A session's `opened` is the brief of the run that opened it, null when it
+has no `run` row or more than one. `usage_ledger` is what the invocation
+spent, per model (`hrafnar man usage`).
 
 `parent` has the parent's `run_id`, its `session`, and `resolved`, which is
 false when that run was not recorded. Each child has its `run_id`, `session`
@@ -57,6 +72,25 @@ reported serving. `transcript` has a `status`: `found` with a `path`,
 `ambiguous` with `paths`, `absent`, `unreadable` with an `error`, or
 `unknown_home`. It is null for a harness whose transcript `hrafnar` doesn't
 locate.
+
+## Listing invocations
+
+`hrafnar sessions --json` with no ID prints every recorded invocation of the
+current project, or of every project with `--all`, as `invocations`, oldest
+first by completion time. Invocations that completed in the same second keep
+the order the session log holds them in, which puts a recovery after the run
+it recovered; any other same-second order is arbitrary. `--label` and
+`--claude-session` select invocations (`hrafnar man usage`), each selector
+holding on the invocation itself, never on another turn of its session.
+Every match is listed; `--limit N` keeps the most recent `N`. No match is an
+empty list.
+
+Each has `run_id` (null on rows recorded before run ids were), `session`,
+`harness`, `kind`, `timestamp`, `epoch_secs`, `project`, `launch`,
+`parent_run`, `labels` and `claude_code_session`. `labels` are those a
+query counts the invocation under, inherited ones included. The object also
+has `all_projects` and, when selecting, `selected`. Invocations recorded in
+the audit log only are not listed; `--launch` shows them.
 
 ## Launches
 

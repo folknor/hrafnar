@@ -586,6 +586,7 @@ async fn run_grok_turn(
             model_evidence,
             session_id: keep_id(answer.session_id),
             harness_home: None,
+            transcript_span: None,
             served,
             leftovers,
             // A real answer from a process that nonetheless exited non-zero is
@@ -626,6 +627,7 @@ async fn run_grok_turn(
                 model_evidence,
                 session_id: keep_id(session_id),
                 harness_home: None,
+                transcript_span: None,
                 digest: Some(with_usage(status_digest(status))),
                 served,
                 leftovers,
