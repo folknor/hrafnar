@@ -348,7 +348,7 @@ fn render(report: &Report, root: Option<&std::path::Path>, since: Option<&str>) 
     let _ = writeln!(
         out,
         "claude and codex usage of recorded session invocations {scope}{window} \
-         (grok and maki report no usage and are left out)"
+         (grok and maki record no per-invocation spend and are left out)"
     );
     let _ = writeln!(
         out,

@@ -59,8 +59,9 @@
 //!   harness's name elsewhere.
 //! - **Config loads strictly** wherever its result decides something (see
 //!   `config::load`).
-//! - **Plain text everywhere, no JSON output**, for the reason in
-//!   `config_cmd`.
+//! - **Configuration is shown as plain text only**, never JSON, for the
+//!   reason in `config_cmd`. The record views (`sessions`, `transcript`)
+//!   print JSON on request: their readers are programs that join records.
 //! - **Every run starts a fresh session**: the archetype's prime, if any, then
 //!   stdin. Reviving a long-lived session on a cold cache reprocesses its whole
 //!   history, while a fresh one costs about one hrafnar's tokens and cannot act
