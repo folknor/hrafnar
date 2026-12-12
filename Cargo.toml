@@ -16,7 +16,7 @@ toml = "1.1.2"
 gethostname = "1"
 which = "8.0.4"
 toml_edit = "0.25.12"
-sha2 = "0.10"
+sha2 = "0.11"
 
 [lints.clippy]
 # Style: modern idiomatic Rust

@@ -47,7 +47,10 @@ Continue from exactly where you left off and produce your complete final respons
 /// not retried. `harness::recovery` applies the vetoes before this: a stated
 /// failure (codex's `error` + `turn.failed` pair) is a verdict on the request,
 /// so resending it costs a second run to hear the same refusal, and an
-/// operator interrupt is a decision, not a death.
+/// operator interrupt is a decision, not a death. A stall timeout is a death
+/// like any other, whatever stdout said before it: a turn that reported
+/// `turn.completed` and left no answer in `-o` or the rollout is nudged once
+/// for its answer, as it is when codex exits cleanly in that state.
 pub(super) fn recovery(r: &HarnessResult) -> Option<&'static str> {
     r.output
         .as_ref()
@@ -62,6 +65,8 @@ pub(super) struct CodexObserver {
     /// Still looking for `thread.started`.
     pub(super) scanning: bool,
     pub(super) evidence: CodexEvidence,
+    /// What the stall watchdog reads from stdout (`watch::StdoutProgress`).
+    pub(super) progress: std::sync::Arc<watch::StdoutProgress>,
 }
 
 impl super::stream::Observer for CodexObserver {
@@ -86,6 +91,9 @@ impl super::stream::Observer for CodexObserver {
             self.scanning = false;
         }
         self.evidence.observe(&val);
+        if let Some(notice) = self.progress.observe(&val) {
+            self.lease.retry_notice(&notice.message);
+        }
     }
 }
 
@@ -483,8 +491,9 @@ async fn run_codex_json(
     // completed in the same second as this run's launch would slip through a
     // time-based filter. The offset has no such race: it is exact. Zero for a
     // fresh run, whose rollout does not exist yet.
-    // An unknown baseline becomes Scope::Untrusted, which disables both the watchdog
-    // and transcript recovery for this run. It is emphatically not the same as
+    // An unknown baseline becomes Scope::Untrusted, which withholds every rollout
+    // answer for this run: the watchdog never strands it and recovery never reads
+    // one, though the stall timeout still bounds it. It is emphatically not the same as
     // Scope::From(0): falling back to zero for a *resume* whose rollout could not be
     // read would scope the scan to the entire session history, and an old
     // `final_answer` from a previous turn could then authorise killing a genuine
@@ -553,8 +562,9 @@ async fn run_codex_json(
     });
     if let Some(problem) = baseline_problem {
         errln!(
-            "warning: {problem} for session {}; completion watchdog and transcript recovery \
-             are disabled for this run",
+            "warning: {problem} for session {}; no answer can be read from the rollout \
+             for this run, so it is neither recovered nor taken as finished; the stall \
+             timeout still applies",
             known_session_id
                 .as_ref()
                 .map(SessionId::as_str)
@@ -626,6 +636,7 @@ async fn run_codex_json(
     // be interruptible, and because pipe EOF is *not* a reliable completion
     // signal; see the reaping comment further down.
     let evidence = CodexEvidence::new(super::now_epoch_secs());
+    let progress = std::sync::Arc::new(watch::StdoutProgress::default());
     let stdout_shared = new_shared_buf();
     let stderr_shared = new_shared_buf();
     let stdout_task = tokio::spawn(super::stream::read_stream(
@@ -635,6 +646,7 @@ async fn run_codex_json(
             lease: lease.clone(),
             scanning: scanning_for_session_id,
             evidence: evidence.clone(),
+            progress: std::sync::Arc::clone(&progress),
         },
     ));
     let stderr_task = tokio::spawn(read_capped(
@@ -653,6 +665,7 @@ async fn run_codex_json(
     let mut watchdog_answer: Option<String> = None;
     let mut quiet_secs: Option<u64> = None;
     let mut last_rollout_event: Option<crate::transcript::EventKind> = None;
+    let mut rollout_unobserved = false;
 
     // Wait for codex, but stay interruptible: the wait ends on reap, and the
     // watchdog can pre-empt it. Everything `hrafnar` knows about a run (digest,
@@ -668,6 +681,7 @@ async fn run_codex_json(
             lease.session_watch(),
             codex_home.clone(),
             rollout_scope,
+            std::sync::Arc::clone(&progress),
             runtime.timings,
         );
         async move {
@@ -681,11 +695,13 @@ async fn run_codex_json(
         watchdog_answer = verdict.final_answer;
         quiet_secs = Some(verdict.quiet_secs);
         last_rollout_event = verdict.last_event.clone();
+        rollout_unobserved = !verdict.source_observed;
     }
     // The keeper was waited for before the marker goes, so the session read
     // as in flight until nothing of the run was left. Whether the consumed
     // interrupt request *counts* waits until we know if an answer was produced.
     let ended = run.finish().await;
+    let ended_at = std::time::Instant::now();
     let interrupt_requested = ended.interrupt_requested;
     let stopped_by_signal = ended.stopped_by_signal;
     let mut leftovers = ended.leftovers;
@@ -739,8 +755,15 @@ async fn run_codex_json(
         usage,
         log_lines,
         turn_error,
+        retry_notice: parsed_retry_notice,
         stop,
     } = rollout::stream(&stdout);
+    // The live reader's copy knows when it arrived; the parsed one is the
+    // fallback for a reader cut off before it.
+    let retry_notice = progress
+        .retry_notice()
+        .map(|notice| notice.line_at(ended_at))
+        .or(parsed_retry_notice);
 
     // The -o file is written via a path separate from the NDJSON stream, only
     // on a real final message. A non-empty file is thus the authoritative
@@ -994,6 +1017,8 @@ async fn run_codex_json(
             transcript,
             quiet_secs,
             last_rollout_event,
+            retry_notice,
+            rollout_unobserved,
         })),
     };
 

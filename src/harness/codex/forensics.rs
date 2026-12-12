@@ -18,6 +18,12 @@ pub struct CodexForensics {
     /// `type/payload.type` of the last rollout event: what codex was doing when
     /// it went silent.
     pub last_rollout_event: Option<crate::transcript::EventKind>,
+    /// The last retry notice codex printed, with how long before the run
+    /// ended it arrived: why a run that got nowhere may have been waiting.
+    pub retry_notice: Option<String>,
+    /// The watchdog stopped the run without ever reading its rollout: its
+    /// verdict rests on codex's stdout alone.
+    pub rollout_unobserved: bool,
 }
 
 pub struct CodexIncident<'a> {

@@ -184,6 +184,14 @@ pub struct DigestSummary {
     pub quiet_secs: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_rollout_event: Option<String>,
+    /// The last retry notice codex printed (`Reconnecting... N/M (...)`), with
+    /// how long before the run ended it arrived. Never a turn error:
+    /// `jq 'select(.digest.retry_notice != null)'`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_notice: Option<String>,
+    /// The watchdog stopped codex without ever reading its rollout.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub rollout_unobserved: bool,
     /// Codex's own stated reason for the turn ending (stream `error` /
     /// `turn.failed`). Persisted so refusals are greppable and never confused
     /// with the hang class: `jq 'select(.digest.turn_error != null)'`.
@@ -254,6 +262,8 @@ impl Digest {
                 .codex()
                 .and_then(|c| c.last_rollout_event.as_ref())
                 .map(ToString::to_string),
+            retry_notice: self.codex().and_then(|c| c.retry_notice.clone()),
+            rollout_unobserved: self.codex().is_some_and(|c| c.rollout_unobserved),
             turn_error: outcome.stated.clone(),
             stopped: outcome.stopped.as_ref().map(|s| s.kind.token().to_owned()),
             stopped_raw: outcome.stopped.as_ref().map(|s| s.raw.clone()),
@@ -274,6 +284,8 @@ impl Digest {
                 .codex()
                 .and_then(|c| c.last_rollout_event.as_ref())
                 .map(|event| event as &dyn std::fmt::Display),
+            retry_notice: self.codex().and_then(|c| c.retry_notice.as_deref()),
+            rollout_unobserved: self.codex().is_some_and(|c| c.rollout_unobserved),
             task_complete: self
                 .codex()
                 .and_then(|c| c.transcript.as_ref())
@@ -301,6 +313,8 @@ impl DigestSummary {
                 .last_rollout_event
                 .as_ref()
                 .map(|event| event as &dyn std::fmt::Display),
+            retry_notice: self.retry_notice.as_deref(),
+            rollout_unobserved: self.rollout_unobserved,
             task_complete: self.task_complete,
         }
     }

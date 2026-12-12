@@ -45,6 +45,17 @@ pub fn render_result(result: &HarnessResult, blocked: Option<&str>) -> Rendered 
                 (Some(sid), true, None) => {
                     let _ = writeln!(stdout, "\n{}", resume_hint(result.harness, sid));
                 }
+                // A stall is a run that got nowhere, often a model at capacity:
+                // the caller reads only this, so it says what to do next.
+                (Some(sid), false, None)
+                    if !turn.outcome.has_answer()
+                        && matches!(
+                            turn.outcome.termination(),
+                            Some(Termination::Watchdog(WatchdogTermination::Stalled { .. }))
+                        ) =>
+                {
+                    let _ = writeln!(stdout, "\n{}", stall_hint(result.harness, sid));
+                }
                 (Some(sid), true, Some(why)) => {
                     let _ = writeln!(stdout, "\n{}", blocked_hint(sid, why));
                 }
@@ -54,6 +65,22 @@ pub fn render_result(result: &HarnessResult, blocked: Option<&str>) -> Rendered 
                     let _ = writeln!(
                         stdout,
                         "\nsession {sid} cannot be continued until this is resolved: {why}"
+                    );
+                }
+                // Stalled before codex named its session: nothing to continue,
+                // but the request can still go to another harness.
+                (None, false, None)
+                    if !turn.outcome.has_answer()
+                        && matches!(
+                            turn.outcome.termination(),
+                            Some(Termination::Watchdog(WatchdogTermination::Stalled { .. }))
+                        ) =>
+                {
+                    let _ = writeln!(
+                        stdout,
+                        "\nstalled before codex named its session; rerun the request, on \
+                         another of the profile's harnesses with --harness if a retry notice \
+                         above says the model is at capacity (`hrafnar list`)"
                     );
                 }
                 (None, _, Some(why)) => {
@@ -97,6 +124,18 @@ pub fn resume_hint(harness: Harness, session_id: &str) -> String {
     format!(
         "interrupted; continue within {cutoff}m with:\n  \
          echo \"<message>\" | hrafnar message {session_id}"
+    )
+}
+
+/// What to do after a stall: continue the session, or run the request on
+/// another of the profile's harnesses when the model was at capacity.
+pub fn stall_hint(harness: Harness, session_id: &str) -> String {
+    let cutoff = harness.stale_cutoff().as_secs() / 60;
+    format!(
+        "stalled; continue within {cutoff}m with:\n  \
+         echo \"<message>\" | hrafnar message {session_id}\n\
+         or, if a retry notice above says the model is at capacity, rerun the request \
+         on another of the profile's harnesses with --harness (`hrafnar list`)"
     )
 }
 

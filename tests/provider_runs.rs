@@ -674,6 +674,100 @@ sleep 3600
     );
 }
 
+/// A model at capacity: codex prints a retry notice and keeps writing
+/// `token_count` refreshes whose totals never change, so the rollout grows
+/// forever while nothing happens. The stall timeout must still end the run,
+/// with the notice in the report and not taken for a turn error.
+#[tokio::test]
+async fn a_capacity_retry_loop_trips_the_stall_timeout() {
+    let scratch = Scratch::new();
+    let stub = scratch.write_stub(&format!(
+        r#"{preamble}
+printf '%s\n' '{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":7}}}}}}}}' >> "$ROLL"
+printf '%s\n' '{{"type":"error","message":"Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)"}}'
+while true; do
+  printf '%s\n' '{{"type":"event_msg","payload":{{"type":"token_count","info":{{"total_token_usage":{{"input_tokens":7}}}},"rate_limits":{{}}}}}}' >> "$ROLL"
+  printf '%s\n' '{{"type":"event_msg","payload":{{"type":"token_count","info":null,"rate_limits":{{}}}}}}' >> "$ROLL"
+  sleep 0.05
+done
+"#,
+        preamble = stub_preamble()
+    ));
+
+    let run = run_stub(&scratch, stub).await.expect("run completes");
+    let summary = summary_of(&run);
+    assert!(
+        summary
+            .terminated_by_hrafnar
+            .as_deref()
+            .is_some_and(|why| why.contains("stall timeout")),
+        "a retry loop must end in the stall timeout, got {:?}",
+        summary.terminated_by_hrafnar
+    );
+    assert_eq!(
+        summary.turn_error, None,
+        "a retry notice is not the turn failing"
+    );
+    assert!(
+        summary.retry_notice.as_deref().is_some_and(
+            |notice| notice.starts_with("Reconnecting... 1/5 (Selected model is at capacity")
+        ),
+        "the report must name the retry, got {:?}",
+        summary.retry_notice
+    );
+}
+
+/// A retry codex recovers from is not a failure: the answer stands and no
+/// turn error is recorded, though the notice is kept as evidence.
+#[tokio::test]
+async fn a_recovered_retry_is_not_a_turn_failure() {
+    let scratch = Scratch::new();
+    let stub = scratch.write_stub(&format!(
+        r#"{preamble}
+printf '%s\n' '{{"type":"error","message":"Reconnecting... 4/5 (Selected model is at capacity. Please try a different model.)"}}'
+rollout_message "ANSWER" "final_answer"
+printf '%s\n' '{{"type":"event_msg","payload":{{"type":"task_complete"}}}}' >> "$ROLL"
+printf 'ANSWER' > "$LAST_MSG"
+printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":1}}}}'
+exit 0
+"#,
+        preamble = stub_preamble()
+    ));
+
+    let run = run_stub(&scratch, stub).await.expect("run completes");
+    assert_eq!(run.text, "ANSWER");
+    let summary = summary_of(&run);
+    assert!(summary.captured);
+    assert_eq!(summary.turn_error, None);
+    assert!(summary.terminated_by_hrafnar.is_none());
+}
+
+/// A fresh run that never says which session it is cannot be watched through
+/// its rollout, and must still be bounded.
+#[tokio::test]
+async fn a_run_that_never_names_its_session_is_bounded() {
+    let scratch = Scratch::new();
+    let stub = scratch.write_stub(
+        r#"
+cat > /dev/null
+printf '%s\n' '{"type":"error","message":"Reconnecting... 2/5 (Selected model is at capacity. Please try a different model.)"}'
+sleep 3600
+"#,
+    );
+
+    let run = run_stub(&scratch, stub).await.expect("run completes");
+    let summary = summary_of(&run);
+    assert!(
+        summary
+            .terminated_by_hrafnar
+            .as_deref()
+            .is_some_and(|why| why.contains("stall timeout")),
+        "got {:?}",
+        summary.terminated_by_hrafnar
+    );
+    assert_eq!(summary.turn_error, None);
+}
+
 /// A resumed run's incident excerpt and metadata must use the same byte scope
 /// and final-answer recognizer as recovery. Previous turns must not leak into
 /// this bundle, commentary is not an answer, and a trailing Codex phantom turn

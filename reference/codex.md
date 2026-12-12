@@ -85,10 +85,14 @@ aborts it within 46 ms; its shape and the rollback are on the fold in
 ## The stall timeout
 
 The stall verdict rests on an observed property, not a contract: codex
-wakes itself every 2 to 5 minutes even while waiting on a long tool call,
-and the observed wedge was silent for hours. The evidence and why the
-default is safe are on `harness/codex/watch.rs`. No other harness has a
-measured cadence, so the stall branch is off for them.
+makes progress every few minutes even while waiting on a long tool call.
+Progress is not rollout growth: a request codex retries against a model at
+capacity writes a `token_count` refresh every few minutes and nothing else
+(observed on 0.175.0, for 26 and 28 minutes), and its retry notice reaches
+only exec's stdout, as an `error` event whose `will_retry` flag exec drops.
+The evidence, what counts as progress and why the default is safe are on
+`harness/codex/watch.rs`. No other harness has a measured cadence, so the
+stall branch is off for them.
 
 ## Interrupting a run
 

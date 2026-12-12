@@ -88,6 +88,17 @@ pub struct Marker {
     /// row yet. Absent on markers written before it existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// Codex only: the latest retry notice the run printed, and when, so
+    /// `hrafnar sessions` can show a turn waiting on retries rather than
+    /// working. A diagnostic: the notice can predate a recovery.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_notice: Option<RetryNoticeMark>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RetryNoticeMark {
+    pub message: String,
+    pub epoch: u64,
 }
 // Old active markers remain visible. Their duplicate child_pid is readiness
 // evidence only when it names the keeper, never a second signal identity.
@@ -116,6 +127,8 @@ struct MarkerWire {
     launch: Option<String>,
     #[serde(default)]
     credential: Option<String>,
+    #[serde(default)]
+    retry_notice: Option<RetryNoticeMark>,
     #[serde(default)]
     pid: Option<u32>,
     #[serde(default)]
@@ -167,6 +180,7 @@ impl TryFrom<MarkerWire> for Marker {
             predecessor: w.predecessor,
             launch: w.launch,
             credential: w.credential,
+            retry_notice: w.retry_notice,
         })
     }
 }
@@ -349,6 +363,14 @@ impl Guard {
     pub fn record_keeper(&mut self, keeper: u32) {
         if let Some((path, marker)) = self.0.as_mut() {
             marker.keeper = crate::process::ProcessIdentity::observe(keeper);
+            if let Err(e) = write_marker(path, marker) {
+                errln!("warning: failed to update inflight marker: {e}");
+            }
+        }
+    }
+    pub fn record_retry_notice(&mut self, notice: &RetryNoticeMark) {
+        if let Some((path, marker)) = self.0.as_mut() {
+            marker.retry_notice = Some(notice.clone());
             if let Err(e) = write_marker(path, marker) {
                 errln!("warning: failed to update inflight marker: {e}");
             }
@@ -556,6 +578,7 @@ fn mark_checked(
         protocol: crate::sessions::handoff::PROTOCOL,
         launch: crate::launches::current().map(|id| id.as_str().to_owned()),
         credential: credential.map(str::to_owned),
+        retry_notice: None,
     };
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
@@ -960,6 +983,7 @@ mod tests {
                 keeper: keeper.and_then(|p| crate::process::ProcessIdentity::recorded(p, start)),
                 launch: None,
                 credential: None,
+                retry_notice: None,
             };
             let path = dir(Some(&root)).expect("dir").join(format!("{sid}.json"));
             std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");

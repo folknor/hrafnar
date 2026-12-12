@@ -42,12 +42,12 @@ pub const POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// to continue; firing late costs a few idle minutes, so it is set generously.
 pub const QUIET_GRACE: Duration = Duration::from_secs(180);
 
-/// Rollout silence, with *no* answer written, before a run is called stalled:
-/// killed, bundled, and reported as a failure.
+/// Time without progress, with *no* answer written, before a run is called
+/// stalled: killed, bundled, and reported as a failure.
 ///
-/// This one is a genuine timeout. It rests on codex's empirical wake cadence
-/// (2-5 minutes even while babysitting a long task) rather than any documented
-/// contract, so 15 minutes is 3-7x the worst legitimate silence. Overridable
+/// This one is a genuine timeout. It rests on codex's empirical progress
+/// cadence (2-5 minutes even while babysitting a long task, about 7 at worst
+/// on recent builds) rather than any documented contract. Overridable
 /// per project via `[_defaults].stall_timeout_secs`, and disableable with `0`,
 /// because a future codex could change that cadence. See `watchdog`'s module
 /// docs for the full argument.

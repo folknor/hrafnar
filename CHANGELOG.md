@@ -5,6 +5,25 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+### Changed
+
+- **A codex run stuck retrying is stopped by the stall timeout.** Codex
+  retrying a model at capacity, a rate limit or a dropped connection no longer
+  counts as progress, so such a run ends after `stall_timeout_secs` (15 minutes
+  by default) instead of holding its caller for as long as codex retries. A
+  run whose transcript can't be found or read is now bounded too. The digest
+  says `no progress for` where it said `rollout silent for`, and
+  `terminated_by_hrafnar` reads `stall timeout (Ns without progress)`. If you
+  rely on a codex run outlasting a long capacity wait, raise
+  `stall_timeout_secs` (`hrafnar man failures`).
+- **A retry notice is no longer a turn failure.** codex's `Reconnecting...
+  N/M (...)` notices used to be recorded as `turn failed`, even on runs that
+  recovered and answered, and stopped the one auto-resume. They are now
+  `last retry notice:` in the digest of a run with no answer, `retry_notice`
+  in every row that saw one, and on `hrafnar sessions` under a turn in flight.
+  A stalled run's output ends with how to continue it, and a run whose
+  auto-resume also ended without an answer says so above the reported text.
+
 ### Added
 
 - **`hrafnar transcript --agents` shows each subagent's model and whether it

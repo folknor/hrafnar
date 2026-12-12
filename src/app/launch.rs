@@ -576,6 +576,31 @@ fn after_auto_resume(
             turn.text
         );
     }
+    // Neither attempt answered. The caller reads only the reported one, so it
+    // says the other happened and how it ended: two stall timeouts in a row
+    // are two budgets of waiting, and the caller must be able to tell.
+    let mut first = first;
+    if !answered {
+        let (reported, other, note) = if selected == 1 {
+            (
+                &mut second,
+                &first,
+                "the initial run, auto-resumed by this one,",
+            )
+        } else {
+            (&mut first, &second, "its one auto-resume")
+        };
+        let how = outcome_of(other).map_or_else(
+            || "did not start".to_owned(),
+            |o| match o.termination() {
+                Some(why) => format!("was ended by hrafnar ({why})"),
+                None => "ended without a final answer".to_owned(),
+            },
+        );
+        if let Ok(turn) = reported.output.as_mut() {
+            turn.text = format!("({note} {how})\n\n{}", turn.text);
+        }
+    }
     TaskOutcome {
         invocations: vec![
             RecordedInvocation {
@@ -1260,14 +1285,17 @@ mod tests {
             "initial".into(),
             "nudge".into(),
         );
-        assert_eq!(
-            outcome
-                .result()
-                .output
-                .as_ref()
-                .ok()
-                .map(|t| t.text.as_str()),
-            Some("text of second")
+        let reported = outcome
+            .result()
+            .output
+            .as_ref()
+            .ok()
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
+        assert!(
+            reported.starts_with("(the initial run, auto-resumed by this one, ")
+                && reported.ends_with("text of second"),
+            "got {reported:?}"
         );
         assert!(
             outcome.invocations[0]
@@ -1286,14 +1314,18 @@ mod tests {
             "initial".into(),
             "nudge".into(),
         );
+        // The death is reported, and says a resume was tried: the caller
+        // reads only this, and two failed attempts are two waits.
+        let reported = outcome
+            .result()
+            .output
+            .as_ref()
+            .ok()
+            .map(|t| t.text.clone())
+            .unwrap_or_default();
         assert_eq!(
-            outcome
-                .result()
-                .output
-                .as_ref()
-                .ok()
-                .map(|t| t.text.as_str()),
-            Some("text of first")
+            reported,
+            "(its one auto-resume ended without a final answer)\n\ntext of first"
         );
     }
 
@@ -1314,7 +1346,7 @@ mod tests {
         );
         let result = outcome.into_result();
         let turn = result.output.expect("text");
-        assert_eq!(turn.text, "text of second");
+        assert!(turn.text.ends_with("text of second"), "{:?}", turn.text);
         assert!(turn.outcome.stopped.is_some());
     }
 

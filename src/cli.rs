@@ -105,7 +105,11 @@ digest between the session line and the response:
   hrafnar failed     hrafnar could not verify the result (`hrafnar man failures`);
                     the run fails even if an answer was captured
   terminated by hrafnar
-                    the stall watchdog killed a codex run that went silent
+                    the stall watchdog stopped a codex run that made no
+                    progress, retrying a model at capacity included
+  last retry notice on a run with no answer, the latest request codex said
+                    it was retrying, and how long before the end; codex may
+                    have recovered since. Never a turn failure
   recovered         the final answer was restored from codex's transcript
   permission denied how many tool calls claude's or maki's permission gate
                     refused, and the first few; an answer beside it stands,

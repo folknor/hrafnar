@@ -108,9 +108,11 @@ The `[_defaults]` table takes four keys:
 - **`prefer`**: harnesses in order of preference. A run without `--harness`
   takes the first one listed that the profile defines and this host has
   installed (see `hrafnar man profiles`).
-- **`stall_timeout_secs`**: seconds of silence after which a codex run counts
-  as stalled (see `hrafnar man failures`). `0` disables the check; omitting it
-  keeps the built-in default. Only codex runs use it.
+- **`stall_timeout_secs`**: seconds without progress after which a codex run
+  counts as stalled, codex retrying a request included (see
+  `hrafnar man failures`). `0` disables the check, and then nothing bounds a
+  codex run stuck retrying; omitting it keeps the built-in default. Only
+  codex runs use it.
 - **`claude_token_command`**: global file only. A shell command that prints
   a Claude OAuth token, described under "Claude credentials".
 

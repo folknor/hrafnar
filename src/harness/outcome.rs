@@ -64,7 +64,9 @@ pub enum Termination {
 pub enum WatchdogTermination {
     /// The answer was on disk and the process would not exit.
     Stranded,
-    /// No answer, and observed progress stayed unchanged this long.
+    /// No answer, and progress stayed unchanged this long. Rows written
+    /// before progress replaced rollout length say `silent`, and are kept as
+    /// `Termination::Recorded`.
     Stalled { quiet_secs: u64 },
 }
 
@@ -81,7 +83,10 @@ impl std::fmt::Display for Termination {
             // Named a stall *timeout* on purpose: it is one, and saying so
             // keeps a future codex cadence change diagnosable.
             Self::Watchdog(WatchdogTermination::Stalled { quiet_secs }) => {
-                write!(f, "watchdog: stall timeout ({quiet_secs}s silent)")
+                write!(
+                    f,
+                    "watchdog: stall timeout ({quiet_secs}s without progress)"
+                )
             }
             Self::Recorded(text) => f.write_str(text),
         }
@@ -95,7 +100,7 @@ impl Termination {
     pub fn parse(text: &str) -> Self {
         let stalled = text
             .strip_prefix("watchdog: stall timeout (")
-            .and_then(|rest| rest.strip_suffix("s silent)"))
+            .and_then(|rest| rest.strip_suffix("s without progress)"))
             .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|digits| digits.parse::<u64>().ok())
             .map(|quiet_secs| Self::Watchdog(WatchdogTermination::Stalled { quiet_secs }));
@@ -404,11 +409,30 @@ impl Outcome {
         if let Some(why) = self.termination() {
             out.push(format!("terminated by hrafnar: {why}"));
             if let Some(secs) = f.quiet_secs {
-                out.push(format!("  rollout silent for: {secs}s"));
+                // The stranded clock is the rollout's length; the stall clock
+                // is progress, stdout included.
+                if matches!(why, Termination::Watchdog(WatchdogTermination::Stranded)) {
+                    out.push(format!("  rollout quiet for: {secs}s"));
+                } else {
+                    out.push(format!("  no progress for: {secs}s"));
+                }
+            }
+            if f.rollout_unobserved {
+                out.push(
+                    "  rollout never read: progress was judged from codex's output alone".into(),
+                );
             }
             if let Some(ev) = f.last_event {
                 out.push(format!("  last rollout event: {ev}"));
             }
+        }
+        // Why a run that got nowhere may have been waiting: codex retrying a
+        // model at capacity, a rate limit or a dropped connection. Evidence,
+        // not a cause: the notice can predate a recovery.
+        if !self.has_answer()
+            && let Some(notice) = f.retry_notice
+        {
+            out.push(format!("last retry notice: {notice}"));
         }
         match self.answer {
             Answer::Recovered => out.push(
@@ -451,6 +475,10 @@ pub struct StatusFacts<'a> {
     pub signaled: bool,
     pub quiet_secs: Option<u64>,
     pub last_event: Option<&'a dyn std::fmt::Display>,
+    /// The last retry notice codex printed, with its age at the end of the run.
+    pub retry_notice: Option<&'a str>,
+    /// The watchdog stopped the run without ever reading its rollout.
+    pub rollout_unobserved: bool,
     pub task_complete: Option<bool>,
 }
 
@@ -506,18 +534,71 @@ mod tests {
         }
         assert_eq!(
             Termination::Watchdog(WatchdogTermination::Stalled { quiet_secs: 5 }).to_string(),
-            "watchdog: stall timeout (5s silent)"
+            "watchdog: stall timeout (5s without progress)"
         );
-        // Near misses stay verbatim rather than being normalised.
+        // Near misses stay verbatim rather than being normalised, and so do
+        // rows from before progress replaced rollout length.
         for text in [
-            "watchdog: stall timeout (05s silent)",
-            "watchdog: stall timeout (+5s silent)",
+            "watchdog: stall timeout (05s without progress)",
+            "watchdog: stall timeout (+5s without progress)",
+            "watchdog: stall timeout (5s silent)",
             "watchdog",
             "watchdog: stranded completion ",
         ] {
             assert_eq!(Termination::parse(text), Termination::Recorded(text.into()));
             assert_eq!(Termination::parse(text).to_string(), text);
         }
+    }
+
+    // What a caller blocked on a capacity stall reads: the stop, why it may
+    // have been waiting, and whether the rollout was ever seen. A notice on
+    // an answered run is not shown.
+    #[test]
+    fn a_stall_names_its_retry_notice_and_observability() {
+        let facts = StatusFacts {
+            exit_code: None,
+            signaled: true,
+            quiet_secs: Some(900),
+            last_event: None,
+            retry_notice: Some("Reconnecting... 1/5 (at capacity) (received 4m before)"),
+            rollout_unobserved: true,
+            task_complete: None,
+        };
+        let stalled = Outcome::no_answer().ended(
+            false,
+            false,
+            Some(Termination::Watchdog(WatchdogTermination::Stalled {
+                quiet_secs: 900,
+            })),
+        );
+        let lines = stalled.lines(&facts);
+        for expected in [
+            "terminated by hrafnar: watchdog: stall timeout (900s without progress)",
+            "  no progress for: 900s",
+            "  rollout never read: progress was judged from codex's output alone",
+            "last retry notice: Reconnecting... 1/5 (at capacity) (received 4m before)",
+        ] {
+            assert!(
+                lines.iter().any(|l| l == expected),
+                "{expected:?} in {lines:?}"
+            );
+        }
+        assert!(
+            stalled.stated_failure().is_none(),
+            "a notice is no stated failure"
+        );
+
+        let stranded = Outcome::answered(Answer::Recovered).ended(
+            false,
+            false,
+            Some(Termination::Watchdog(WatchdogTermination::Stranded)),
+        );
+        let lines = stranded.lines(&facts);
+        assert!(
+            lines.iter().any(|l| l == "  rollout quiet for: 900s"),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.starts_with("last retry notice")));
     }
 
     #[test]

@@ -694,6 +694,13 @@ pub(super) fn run_sessions(
                 outln!("[in flight] {} / turn in flight since {since}", m.harness);
             }
             outln!("       session: {}", m.session_id);
+            if let Some(notice) = &m.retry_notice {
+                outln!(
+                    "       last retry notice, {} ago: {}",
+                    sessions::format_age(now.saturating_sub(notice.epoch)),
+                    notice.message
+                );
+            }
             if all {
                 outln!("       project: {}", m.project);
             }

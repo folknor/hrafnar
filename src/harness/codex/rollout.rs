@@ -240,6 +240,64 @@ pub(crate) fn fold(content: &str) -> Rollout {
     }
 }
 
+/// Whether one rollout line is progress, for the stall watchdog: every line
+/// counts except a `token_count` event that adds no tokens. Codex writes a
+/// `token_count` per model request, a failed one included, carrying the
+/// thread's cumulative usage and refreshed rate limits, so a request retried
+/// against a model at capacity writes one every few minutes for as long as it
+/// retries (observed on 0.175.0: 26 and 28 minutes of nothing else). Its
+/// total is null on a request that never got usage, or equal to the last one
+/// seen. Only those two are excluded; a total that changed, compaction resetting
+/// it included, is a response the model produced. A line that does not parse
+/// counts, since nothing says what it was.
+///
+/// `last_total` is the latest non-null total seen, seeded from before the
+/// run's own bytes on a resume, so the first refresh of a resumed turn is not
+/// taken for new usage.
+pub(crate) fn is_progress(line: &str, last_total: &mut Option<serde_json::Value>) -> bool {
+    let Ok(event) = serde_json::from_str::<serde_json::Value>(line) else {
+        return true;
+    };
+    let Some(payload) = event.get("payload") else {
+        return true;
+    };
+    if payload.get("type").and_then(|t| t.as_str()) != Some("token_count") {
+        return true;
+    }
+    let total = payload
+        .get("info")
+        .and_then(|info| info.get("total_token_usage"))
+        .filter(|total| !total.is_null());
+    match total {
+        None => false,
+        Some(total) if last_total.as_ref() == Some(total) => false,
+        Some(total) => {
+            *last_total = Some(total.clone());
+            true
+        }
+    }
+}
+
+/// The latest non-null cumulative usage total in `content`, to seed
+/// `is_progress` with what came before a run's own bytes.
+pub(crate) fn last_usage_total(content: &str) -> Option<serde_json::Value> {
+    let mut last = None;
+    for line in content.lines() {
+        is_progress(line, &mut last);
+    }
+    last
+}
+
+/// What every codex retry notice starts with: `codex exec` prints a retried
+/// request as an `error` event reading `Reconnecting... N/M (detail)`, for a
+/// model at capacity, a rate limit or a dropped connection alike. Exec drops
+/// the `will_retry` flag the notification carries, so this text is the only
+/// sign the error was not the turn ending (codex-rs `core/src/responses_retry.rs`,
+/// `exec/src/event_processor_with_jsonl_output.rs`).
+pub(crate) fn is_retry_notice(message: &str) -> bool {
+    message.starts_with("Reconnecting... ")
+}
+
 /// Exec JSON is a different protocol from rollout JSON. Unphased stream text
 /// is diagnostic fallback only, never PhaseAnswer and never proof of success.
 pub(crate) struct Stream {
@@ -249,6 +307,9 @@ pub(crate) struct Stream {
     pub usage: super::super::Usage,
     pub log_lines: Vec<String>,
     pub turn_error: Option<String>,
+    /// The last retry notice codex printed (`is_retry_notice`). Never a turn
+    /// error: codex said it would try again, not that the turn ended.
+    pub retry_notice: Option<String>,
     /// The classified stop a `turn.failed` stated (`incomplete_stop`).
     pub stop: Option<super::super::Stop>,
 }
@@ -286,6 +347,7 @@ pub(crate) fn stream(content: &str) -> Stream {
     let mut usage = Usage::default();
     let mut log_lines: Vec<String> = Vec::new();
     let mut turn_error: Option<String> = None;
+    let mut retry_notice: Option<String> = None;
     let mut stop = None;
     for line in content.lines() {
         if line.trim().is_empty() {
@@ -328,10 +390,19 @@ pub(crate) fn stream(content: &str) -> Stream {
             // promptly on its own). `turn.failed` nests the message; the bare `error` event carries it
             // at the top level. They arrive as a pair saying the same thing, so
             // last-writer-wins is fine; a genuine second failure is more
-            // informative than the first anyway.
+            // informative than the first anyway. A retry notice is also an
+            // `error` event, but says the turn goes on: taking it for the
+            // turn's end made a turn that later died, or answered, read as
+            // failed with "Reconnecting... 1/5". A `turn.failed` whose text is
+            // a stale notice (exec falls back to its last error) still ends
+            // the turn, and is kept as codex gave it.
             Some("error") => {
                 if let Some(m) = val.get("message").and_then(|m| m.as_str()) {
-                    turn_error = Some(m.to_string());
+                    if is_retry_notice(m) {
+                        retry_notice = Some(m.to_string());
+                    } else {
+                        turn_error = Some(m.to_string());
+                    }
                 }
             }
             Some("turn.failed") => {
@@ -372,7 +443,70 @@ pub(crate) fn stream(content: &str) -> Stream {
         usage,
         log_lines,
         turn_error,
+        retry_notice,
         stop,
+    }
+}
+
+#[cfg(test)]
+mod progress_tests {
+    use super::*;
+
+    fn refresh(total: &str) -> String {
+        format!(
+            r#"{{"type":"event_msg","payload":{{"type":"token_count","info":{total},"rate_limits":{{}}}}}}"#
+        )
+    }
+
+    #[test]
+    fn only_usage_that_did_not_change_is_not_progress() {
+        let mut last = None;
+        let first = refresh(r#"{"total_token_usage":{"input_tokens":7}}"#);
+        assert!(is_progress(&first, &mut last), "new usage is a response");
+        assert!(!is_progress(&first, &mut last), "the same total again");
+        assert!(!is_progress(&refresh("null"), &mut last), "no usage at all");
+        assert!(
+            is_progress(
+                &refresh(r#"{"total_token_usage":{"input_tokens":2}}"#),
+                &mut last
+            ),
+            "a reset total, as compaction leaves, is a response"
+        );
+        assert!(is_progress(
+            r#"{"type":"response_item","payload":{"type":"custom_tool_call"}}"#,
+            &mut last
+        ));
+        assert!(is_progress(
+            r#"{"type":"world_state","payload":{}}"#,
+            &mut last
+        ));
+        assert!(is_progress("not json", &mut last), "unknown counts");
+    }
+
+    // A resumed turn's first refresh repeats the earlier turns' total.
+    #[test]
+    fn the_seed_keeps_a_resumed_refresh_from_counting() {
+        let before = refresh(r#"{"total_token_usage":{"input_tokens":7}}"#);
+        let mut last = last_usage_total(&format!("{before}\n{}\n", refresh("null")));
+        assert!(!is_progress(&before, &mut last));
+    }
+
+    #[test]
+    fn a_retry_notice_is_not_a_turn_error_but_a_failure_still_is() {
+        let notice = r#"{"type":"error","message":"Reconnecting... 1/5 (Selected model is at capacity. Please try a different model.)"}"#;
+        let s = stream(&format!("{notice}\n"));
+        assert_eq!(s.turn_error, None);
+        assert!(s.retry_notice.is_some_and(|n| n.contains("at capacity")));
+
+        let failed = r#"{"type":"turn.failed","error":{"message":"Reconnecting... 5/5 (exceeded retry limit, last status: 429 Too Many Requests)"}}"#;
+        let s = stream(&format!("{notice}\n{failed}\n"));
+        assert_eq!(
+            s.turn_error.as_deref(),
+            Some("Reconnecting... 5/5 (exceeded retry limit, last status: 429 Too Many Requests)"),
+            "a turn.failed ends the turn whatever its text"
+        );
+        let s = stream("{\"type\":\"error\",\"message\":\"boom\"}\n");
+        assert_eq!(s.turn_error.as_deref(), Some("boom"));
     }
 }
 

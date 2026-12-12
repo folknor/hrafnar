@@ -150,6 +150,7 @@ async fn codex_first_byte_and_session_facts_survive_reader_abort() {
             lease: lease.clone(),
             scanning: true,
             evidence: crate::harness::codex::CodexEvidence::new(0),
+            progress: std::sync::Arc::default(),
         },
     ));
     writer

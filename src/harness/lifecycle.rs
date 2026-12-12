@@ -143,6 +143,8 @@ struct LeaseState {
     admission_error: Option<String>,
     closed: bool,
     keeper: Option<u32>,
+    /// The latest retry notice, carried onto a marker that goes up after it.
+    retry_notice: Option<crate::inflight::RetryNoticeMark>,
 }
 
 struct LeaseInner {
@@ -215,6 +217,7 @@ impl Lease {
                 admission_error,
                 closed: false,
                 keeper: None,
+                retry_notice: None,
             }),
             ready: tokio::sync::watch::channel(false).0,
             session: tokio::sync::watch::channel(None).0,
@@ -379,8 +382,29 @@ impl Lease {
         let Ok(id) = crate::harness::SessionId::parse(session_id) else {
             return;
         };
-        let guard = self.marker(&id, state.keeper, state.reservation.as_deref());
+        let mut guard = self.marker(&id, state.keeper, state.reservation.as_deref());
+        if let Some(notice) = &state.retry_notice {
+            guard.record_retry_notice(notice);
+        }
         state.guards.push((id, guard));
+    }
+
+    /// Codex printed a retry notice: show it on every marker this lease
+    /// holds, and on any it puts up later.
+    pub fn retry_notice(&self, message: &str) {
+        let Ok(mut state) = self.0.state.lock() else {
+            return;
+        };
+        let notice = crate::inflight::RetryNoticeMark {
+            message: message.to_owned(),
+            epoch: crate::harness::now_epoch_secs(),
+        };
+        if !state.closed {
+            for (_, guard) in &mut state.guards {
+                guard.record_retry_notice(&notice);
+            }
+        }
+        state.retry_notice = Some(notice);
     }
 
     /// Hold a marker for a second id the run also answers to (grok echoing a
