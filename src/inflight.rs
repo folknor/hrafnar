@@ -93,6 +93,12 @@ pub struct Marker {
     /// working. A diagnostic: the notice can predate a recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_notice: Option<RetryNoticeMark>,
+    /// Where the harness keeps this session's transcript (codex's home,
+    /// claude's config directory), exactly as the run resolved it before
+    /// launch: the only record of it until the invocation's row is written,
+    /// so `hrafnar transcript` can read a first turn in flight.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub home: Option<crate::recorded_path::RecordedPath>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -129,6 +135,8 @@ struct MarkerWire {
     credential: Option<String>,
     #[serde(default)]
     retry_notice: Option<RetryNoticeMark>,
+    #[serde(default)]
+    home: Option<crate::recorded_path::RecordedPath>,
     #[serde(default)]
     pid: Option<u32>,
     #[serde(default)]
@@ -181,6 +189,7 @@ impl TryFrom<MarkerWire> for Marker {
             launch: w.launch,
             credential: w.credential,
             retry_notice: w.retry_notice,
+            home: w.home,
         })
     }
 }
@@ -521,9 +530,11 @@ pub(crate) fn mark_in(
         &crate::sessions::handoff::RunId::default(),
         None,
         None,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn mark_for(
     session_id: &crate::harness::SessionId,
     harness: crate::harness::Harness,
@@ -532,6 +543,7 @@ pub(crate) fn mark_for(
     run_id: &crate::sessions::handoff::RunId,
     predecessor: Option<&crate::sessions::handoff::RunId>,
     credential: Option<&str>,
+    home: Option<&Path>,
 ) -> Guard {
     mark_checked(
         session_id,
@@ -541,9 +553,11 @@ pub(crate) fn mark_for(
         run_id,
         predecessor,
         credential,
+        home,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn mark_checked(
     session_id: &crate::harness::SessionId,
     harness: crate::harness::Harness,
@@ -552,6 +566,7 @@ fn mark_checked(
     run_id: &crate::sessions::handoff::RunId,
     predecessor: Option<&crate::sessions::handoff::RunId>,
     credential: Option<&str>,
+    home: Option<&Path>,
 ) -> Guard {
     let session_id = session_id.as_str();
     let Some(dir) = data.inflight() else {
@@ -579,6 +594,7 @@ fn mark_checked(
         launch: crate::launches::current().map(|id| id.as_str().to_owned()),
         credential: credential.map(str::to_owned),
         retry_notice: None,
+        home: home.map(Into::into),
     };
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
@@ -613,6 +629,17 @@ fn mark_checked(
 /// `data_root` is `None` everywhere but tests: `hrafnar sessions` and `hrafnar
 /// interrupt` are operator-facing and read the real location.
 pub fn read_live(data_root: Option<&Path>) -> Vec<Live> {
+    scan_live(data_root, true)
+}
+
+/// `read_live` for a reader that must leave the directory as it found it: a
+/// marker it would remove (owner and keeper both gone) is left in place and
+/// left out.
+pub fn observe_live(data_root: Option<&Path>) -> Vec<Live> {
+    scan_live(data_root, false)
+}
+
+fn scan_live(data_root: Option<&Path>, sweep: bool) -> Vec<Live> {
     let Some(dir) = dir(data_root) else {
         return Vec::new();
     };
@@ -657,7 +684,7 @@ pub fn read_live(data_root: Option<&Path>) -> Vec<Live> {
                 marker: latest,
                 state: RunState::CleanupPending,
             });
-        } else {
+        } else if sweep {
             let _ = std::fs::remove_file(&path);
         }
     }
@@ -877,6 +904,7 @@ mod tests {
             &id,
             None,
             None,
+            None,
         );
         let collision = mark_for(
             &checked,
@@ -884,6 +912,7 @@ mod tests {
             "/p",
             &data,
             &id,
+            None,
             None,
             None,
         );
@@ -984,6 +1013,7 @@ mod tests {
                 launch: None,
                 credential: None,
                 retry_notice: None,
+                home: None,
             };
             let path = dir(Some(&root)).expect("dir").join(format!("{sid}.json"));
             std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");
@@ -1066,6 +1096,7 @@ mod exact_run_tests {
             &crate::sessions::handoff::RunId::default(),
             None,
             None,
+            None,
         );
         let second = mark_for(
             &sid,
@@ -1073,6 +1104,7 @@ mod exact_run_tests {
             "/p",
             &data,
             &crate::sessions::handoff::RunId::default(),
+            None,
             None,
             None,
         );

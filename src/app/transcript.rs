@@ -97,7 +97,139 @@ struct Source {
 /// the path is where the main transcript is or was, from which the subagent
 /// directory and every continuation key derive.
 fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
+    let snapshot = sessions::query::Snapshot::read();
+    if snapshot.find(id).is_some() {
+        return locate_in(&snapshot, id, selector, streams);
+    }
+    // A first turn in flight has no row yet; its marker says where the
+    // transcript is. Observed the way `hrafnar sessions` observes it, so the
+    // two markers of a run and its auto-resume resolve to the one in flight.
+    // A reader: the observation removes nothing, stale markers included.
+    let observation = sessions::query::Observation::observe(None);
+    match observation.state(id, &snapshot) {
+        sessions::query::State::InFlight(m) => {
+            return in_flight(m, "turn in flight", id, selector, streams);
+        }
+        sessions::query::State::HandoffPending(m) => {
+            return in_flight(
+                m,
+                "turn that returned and is being recorded",
+                id,
+                selector,
+                streams,
+            );
+        }
+        sessions::query::State::CleanupPending(m) => {
+            return in_flight(
+                m,
+                "run whose hrafnar is gone while its processes are torn down",
+                id,
+                selector,
+                streams,
+            );
+        }
+        sessions::query::State::Ambiguous => bail!(
+            "session {id} has no record yet, and its in-flight markers on this host do not \
+             single out one run (a scan can catch one mid-change); try again shortly"
+        ),
+        _ => {}
+    }
+    // No marker. The run may have recorded and ended since the rows were read:
+    // read them again before deciding the session is not hrafnar's.
     locate_in(&sessions::query::Snapshot::read(), id, selector, streams)
+}
+
+/// Where the transcript of a session with no row yet is, from its in-flight
+/// marker: the harness home the run resolved, searched as a row's would be.
+/// Nothing is attributed: spans are sealed only when an attempt returns.
+fn in_flight(
+    marker: &crate::inflight::Marker,
+    state: &str,
+    id: &str,
+    selector: Option<&str>,
+    streams: bool,
+) -> Result<Source> {
+    if let Some(sel) = selector {
+        let selected = super::selected_root(sel)?;
+        sessions::query::assert_project(id, &marker.project, selected.as_path(), sel)?;
+    }
+    let harness: harness::Harness = marker.harness.parse()?;
+    let what = format!("session {id} has a {harness} {state} and no record yet");
+    let format = match harness {
+        harness::Harness::Claude => entries::Format::Claude,
+        harness::Harness::Codex => entries::Format::Codex,
+        harness::Harness::Grok | harness::Harness::Maki => {
+            bail!("hrafnar does not read {harness} transcripts: only claude and codex are served")
+        }
+    };
+    if streams && harness != harness::Harness::Claude {
+        bail!("--agent and --agents apply to a claude session; this is a {harness} session");
+    }
+    let Some(home) = marker.home.as_deref() else {
+        bail!("{what}, and the hrafnar running it did not record where its transcript is");
+    };
+    let path = match harness {
+        harness::Harness::Codex => {
+            use crate::transcript::Lookup;
+            match crate::transcript::find_transcript_path_in_home_lookup(id, home) {
+                Lookup::Found(path) => path,
+                Lookup::Absent => bail!(
+                    "{what}; no rollout for it was found under {}",
+                    home.display()
+                ),
+                Lookup::Unreadable(e) => bail!(
+                    "{what}; the search for its rollout under {} failed: {e}",
+                    home.display()
+                ),
+                Lookup::UnknownHome => bail!(
+                    "{what}; its codex home {} could not be searched",
+                    home.display()
+                ),
+            }
+        }
+        _ => {
+            use crate::transcript::ClaudeTranscript as T;
+            let lookup = if streams {
+                crate::transcript::find_claude_session_streams(Some(home), id)
+            } else {
+                crate::transcript::find_claude_transcript(Some(home), id)
+            };
+            match lookup {
+                T::Found(path) => path,
+                T::Ambiguous(paths) => bail!(
+                    "{what}, and it has more than one transcript under {}: {}",
+                    home.display(),
+                    paths
+                        .iter()
+                        .map(|p| p.display().to_string())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                ),
+                T::Incomplete { seen, failures } => {
+                    bail!("{}", incomplete(id, seen.as_deref(), &failures))
+                }
+                T::Absent => bail!(
+                    "{what}; no {} for it was found under {}",
+                    if streams {
+                        "transcript or subagent directory"
+                    } else {
+                        "transcript"
+                    },
+                    home.display()
+                ),
+                T::UnknownHome => bail!(
+                    "{what}; its claude config directory {} could not be searched",
+                    home.display()
+                ),
+            }
+        }
+    };
+    Ok(Source {
+        path,
+        harness,
+        format,
+        spans: Vec::new(),
+    })
 }
 
 fn locate_in(
@@ -865,6 +997,116 @@ mod tests {
         let back: harness::TranscriptSpan = serde_json::from_str(&json).expect("back");
         assert!(!span_holds(&back, &fe, bytes));
         assert!(span_holds(&back, &ff, bytes));
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    fn marker(sid: &str, harness: &str, home: Option<&std::path::Path>) -> crate::inflight::Marker {
+        let mut marker: crate::inflight::Marker = serde_json::from_value(serde_json::json!({
+            "session_id": sid, "provider": harness, "project": "/p", "started_epoch": 1,
+            "pid": std::process::id(), "run_id": "first", "protocol": 1,
+        }))
+        .expect("marker");
+        marker.home = home.map(Into::into);
+        // The home survives the marker file exactly, as a row's does.
+        let json = serde_json::to_string(&marker).expect("json");
+        serde_json::from_str(&json).expect("back")
+    }
+
+    fn scratch() -> PathBuf {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        std::fs::create_dir_all(&root).expect("root");
+        root
+    }
+
+    fn in_flight_now(
+        marker: &crate::inflight::Marker,
+        id: &str,
+        selector: Option<&str>,
+        streams: bool,
+    ) -> Result<Source> {
+        in_flight(marker, "turn in flight", id, selector, streams)
+    }
+
+    fn error_of(result: Result<Source>) -> String {
+        match result {
+            Ok(source) => panic!("expected an error, got {}", source.path.display()),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    // A first codex turn in flight has no row: its marker's home finds the
+    // rollout, unattributed, and says why not when it cannot.
+    #[test]
+    fn a_codex_turn_in_flight_is_read_from_its_markers_home() {
+        let root = scratch();
+        let sid = "01a26abc-ec1d-71f0-b32f-fbd36b0193a4";
+        let home = root.join("custom-codex");
+        let dir = home.join("sessions/2026/12/12");
+        std::fs::create_dir_all(&dir).expect("sessions");
+
+        let early = in_flight_now(&marker(sid, "codex", Some(&home)), sid, None, false);
+        let early = error_of(early);
+        assert!(
+            early.contains("has a codex turn in flight")
+                && early.contains("no rollout for it was found under"),
+            "{early}"
+        );
+
+        let rollout = dir.join(format!("rollout-2026-12-12T15-00-00-{sid}.jsonl"));
+        std::fs::write(
+            &rollout,
+            format!("{}\n", crate::codex_fixtures::metadata(sid)),
+        )
+        .expect("rollout");
+        let source = in_flight_now(&marker(sid, "codex", Some(&home)), sid, None, false)
+            .expect("found through the marker");
+        assert_eq!(source.path, rollout);
+        assert_eq!(source.harness, harness::Harness::Codex);
+        assert!(
+            source.spans.is_empty(),
+            "an attempt in flight has no sealed span"
+        );
+
+        let streams = error_of(in_flight_now(
+            &marker(sid, "codex", Some(&home)),
+            sid,
+            None,
+            true,
+        ));
+        assert!(streams.contains("apply to a claude session"), "{streams}");
+
+        let unrecorded = error_of(in_flight_now(&marker(sid, "codex", None), sid, None, false));
+        assert!(
+            unrecorded.contains("did not record where its transcript is"),
+            "{unrecorded}"
+        );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    // A first claude turn in flight is found in the config directory the run
+    // used, not the reader's.
+    #[test]
+    fn a_claude_turn_in_flight_is_read_from_its_markers_config_dir() {
+        let root = scratch();
+        let sid = "0b7a4c2e-1111-4222-8333-9444555566cc";
+        let config = root.join("profile-claude");
+        let project = config.join("projects").join("-p");
+        std::fs::create_dir_all(&project).expect("project");
+        let file = project.join(format!("{sid}.jsonl"));
+        std::fs::write(&file, "{}\n").expect("transcript");
+        let source = in_flight_now(&marker(sid, "claude", Some(&config)), sid, None, false)
+            .expect("found through the marker");
+        assert_eq!(source.path, file);
+        assert_eq!(source.harness, harness::Harness::Claude);
+        let maki = error_of(in_flight_now(
+            &marker(sid, "maki", Some(&config)),
+            sid,
+            None,
+            false,
+        ));
+        assert!(maki.contains("does not read maki"), "{maki}");
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 

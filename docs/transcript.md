@@ -12,6 +12,10 @@ session:
 
 - a claude or codex session `hrafnar` recorded, from wherever its rows say
   the harness kept it
+- a claude or codex session with no record yet because its first run on
+  this host has not been recorded, from where that run keeps it; its
+  entries are attributed as "Runs" describes, so none until a record is
+  written
 - a claude session `hrafnar` did not start, looked up under the claude config
   directory of the current environment (`CLAUDE_CONFIG_DIR`, else
   `~/.claude`)
@@ -19,9 +23,12 @@ session:
 A grok or maki session is refused: `hrafnar` does not read their transcripts.
 A transcript that is missing or unreadable, or a claude transcript found in
 more than one place, or in one while another could not be searched, is an
-error that says which. For a codex session the
-first file that identifies itself as the session is read. `-C` asserts the
-recorded session's project, as for `hrafnar sessions ID`.
+error that says which. For a session with no record yet, a transcript not
+found says where it was looked for. A fresh codex run cannot be found until
+codex has named its session to `hrafnar`, which `hrafnar sessions` then lists
+it under. For a codex session the first file that identifies itself as the
+session is read. `-C` asserts the session's project: the recorded one, or for
+a session with no record yet the project its run was launched in.
 
 ## Subagents
 

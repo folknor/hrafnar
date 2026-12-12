@@ -26,6 +26,12 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **`hrafnar transcript` reads a session whose first turn is in flight.**
+  A claude or codex run's first turn has no record until it ends; the
+  transcript is now found where that run keeps it, instead of failing as a
+  claude session hrafnar never saw. Its entries carry no run until its record
+  is written (`hrafnar man transcript`).
+
 - **`hrafnar transcript --agents` shows each subagent's model and whether it
   finished**, as claude's sidecar records them, in `model` and `finished`
   (also on an `--agent` page's `agent`). Each is null when the sidecar does

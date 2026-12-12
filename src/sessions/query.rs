@@ -152,8 +152,19 @@ impl Observation {
     /// it can neither be interrupted again nor make the session ambiguous.
     /// What follows such a run is its launch's claim (`crate::claims`).
     pub fn capture(data_root: Option<&std::path::Path>) -> Self {
+        Self::capture_with(data_root, crate::inflight::read_live(data_root))
+    }
+
+    /// `capture` for a reader: it removes no stale marker.
+    pub fn observe(data_root: Option<&std::path::Path>) -> Self {
+        Self::capture_with(data_root, crate::inflight::observe_live(data_root))
+    }
+
+    fn capture_with(
+        data_root: Option<&std::path::Path>,
+        mut live: Vec<crate::inflight::Live>,
+    ) -> Self {
         let data = crate::data::DataDir::from_override(data_root);
-        let mut live = crate::inflight::read_live(data_root);
         live.retain(|m| {
             crate::sessions::handoff::RunId::try_from(m.run_id.clone())
                 .ok()

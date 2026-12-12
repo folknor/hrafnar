@@ -598,8 +598,10 @@ async fn run_codex_json(
         Some(sid) => SessionStart::Resume(sid.clone()),
         None => SessionStart::Fresh { id: None },
     };
+    // The marker carries the resolved home: until this run's row is written,
+    // it is the only record of where `hrafnar transcript` finds the rollout.
     let owner = match session.id() {
-        Some(sid) => Lease::known(
+        Some(sid) => Lease::known_as(
             sid,
             Harness::Codex,
             project_root,
@@ -607,14 +609,17 @@ async fn run_codex_json(
             &runtime.run_id,
             runtime.reservation.clone(),
             runtime.predecessor.as_ref(),
+            None,
+            codex_home.as_deref(),
         ),
-        None => Lease::learned(
+        None => Lease::learned_in(
             Harness::Codex,
             project_root,
             &runtime.data,
             &runtime.run_id,
             runtime.reservation.clone(),
             runtime.predecessor.as_ref(),
+            codex_home.as_deref(),
         ),
     };
     let lease = Lease::clone(&owner);

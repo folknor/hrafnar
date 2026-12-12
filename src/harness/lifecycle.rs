@@ -156,6 +156,9 @@ struct LeaseInner {
     /// The session's credential source, written on every marker
     /// (`inflight::Marker::credential`).
     credential: Option<&'static str>,
+    /// The harness home the run resolved, written on every marker
+    /// (`inflight::Marker::home`).
+    home: Option<std::path::PathBuf>,
     state: Mutex<LeaseState>,
     ready: tokio::sync::watch::Sender<bool>,
     // Raw protocol evidence is deliberately not SessionId: a malformed first
@@ -187,6 +190,7 @@ impl std::ops::Deref for LeaseOwner {
 }
 
 impl Lease {
+    #[allow(clippy::too_many_arguments)]
     fn open(
         harness: Harness,
         project: &Path,
@@ -195,6 +199,7 @@ impl Lease {
         reserved: Option<std::sync::Arc<crate::inflight::Reservation>>,
         predecessor: Option<&crate::sessions::handoff::RunId>,
         credential: Option<&'static str>,
+        home: Option<&Path>,
     ) -> Lease {
         let (reservation, admission_error) = if let Some(reserved) = reserved {
             (Some(reserved), None)
@@ -211,6 +216,7 @@ impl Lease {
             run_id: run_id.clone(),
             predecessor: predecessor.cloned(),
             credential,
+            home: home.map(Path::to_path_buf),
             state: Mutex::new(LeaseState {
                 guards: Vec::new(),
                 reservation,
@@ -244,11 +250,12 @@ impl Lease {
             reserved,
             predecessor,
             None,
+            None,
         )
     }
 
     /// `known`, for a run whose markers declare the session's credential
-    /// source (a claude run).
+    /// source (a claude run) and where its transcript is kept.
     #[allow(clippy::too_many_arguments)]
     pub fn known_as(
         session_id: &crate::harness::SessionId,
@@ -259,6 +266,7 @@ impl Lease {
         reserved: Option<std::sync::Arc<crate::inflight::Reservation>>,
         predecessor: Option<&crate::sessions::handoff::RunId>,
         credential: Option<&'static str>,
+        home: Option<&Path>,
     ) -> LeaseOwner {
         let lease = Self::open(
             harness,
@@ -268,6 +276,7 @@ impl Lease {
             reserved,
             predecessor,
             credential,
+            home,
         );
         if let Ok(mut state) = lease.0.state.lock() {
             lease
@@ -285,6 +294,7 @@ impl Lease {
 
     /// A run that learns its session id from its stream (a fresh codex run).
     /// The marker goes up when `set_session` is first called.
+    #[cfg(test)]
     pub fn learned(
         harness: Harness,
         project: &Path,
@@ -292,6 +302,19 @@ impl Lease {
         run_id: &crate::sessions::handoff::RunId,
         reserved: Option<std::sync::Arc<crate::inflight::Reservation>>,
         predecessor: Option<&crate::sessions::handoff::RunId>,
+    ) -> LeaseOwner {
+        Self::learned_in(harness, project, data, run_id, reserved, predecessor, None)
+    }
+
+    /// `learned`, for a run whose markers say where its transcript is kept.
+    pub fn learned_in(
+        harness: Harness,
+        project: &Path,
+        data: &crate::data::DataDir,
+        run_id: &crate::sessions::handoff::RunId,
+        reserved: Option<std::sync::Arc<crate::inflight::Reservation>>,
+        predecessor: Option<&crate::sessions::handoff::RunId>,
+        home: Option<&Path>,
     ) -> LeaseOwner {
         LeaseOwner(Self::open(
             harness,
@@ -301,6 +324,7 @@ impl Lease {
             reserved,
             predecessor,
             None,
+            home,
         ))
     }
 
@@ -318,6 +342,7 @@ impl Lease {
             &self.0.run_id,
             self.0.predecessor.as_ref(),
             self.0.credential,
+            self.0.home.as_deref(),
         );
         if let Some(keeper) = keeper {
             guard.record_keeper(keeper);
@@ -893,6 +918,27 @@ mod tests {
         let m = marker(&root, "s1").expect("marker up");
         assert_eq!(m["keeper"]["pid"], 4242);
         assert_eq!(m["signal_ready"], true);
+    }
+
+    // The home goes up with the marker, before any row exists, and so does a
+    // retry notice that arrived before the session id did.
+    #[test]
+    fn a_marker_carries_the_home_and_an_earlier_retry_notice() {
+        let root = scratch("home");
+        let owner = Lease::learned_in(
+            Harness::Codex,
+            Path::new("/p"),
+            &crate::data::DataDir::at(root.clone()),
+            &crate::sessions::handoff::RunId::default(),
+            None,
+            None,
+            Some(Path::new("/profile/codex-home")),
+        );
+        owner.retry_notice("Reconnecting... 1/5 (x)");
+        owner.set_session("s3");
+        let m = marker(&root, "s3").expect("marker");
+        assert_eq!(m["home"], "/profile/codex-home");
+        assert_eq!(m["retry_notice"]["message"], "Reconnecting... 1/5 (x)");
     }
 
     #[test]

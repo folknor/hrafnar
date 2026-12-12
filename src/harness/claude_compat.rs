@@ -358,6 +358,7 @@ pub(super) async fn run_claude_compat(
         runtime.reservation.clone(),
         runtime.predecessor.as_ref(),
         launch.settings.credential_policy(harness),
+        transcript_dir.as_deref(),
     );
     let lease = Lease::clone(&owner);
     let (mut run, pipes) = Run::spawn(harness, &spec, session, LeaseUse::Owned(owner), runtime)?;

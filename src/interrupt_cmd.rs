@@ -341,6 +341,7 @@ mod handoff_tests {
             &id,
             None,
             None,
+            None,
         );
         reserved.register(&guard);
         guard.handoff();
