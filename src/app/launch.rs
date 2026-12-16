@@ -1042,7 +1042,11 @@ fn cache_is_warm(data: &crate::data::DataDir, session: &str, harness: harness::H
     warm_by_clock(clock, crate::harness::now_epoch_secs(), harness)
 }
 
-fn warm_by_clock(clock: sessions::query::CacheClock, now: u64, harness: harness::Harness) -> bool {
+pub(super) fn warm_by_clock(
+    clock: sessions::query::CacheClock,
+    now: u64,
+    harness: harness::Harness,
+) -> bool {
     if clock == sessions::query::CacheClock::Unanchored {
         return false;
     }

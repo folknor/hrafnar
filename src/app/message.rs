@@ -388,18 +388,44 @@ struct Gate {
     cold: bool,
 }
 
+/// `why`, saying the turn in flight was interrupted when `ended` says
+/// steering ended one to claim the session.
+fn interrupted_note(why: anyhow::Error, ended: bool) -> anyhow::Error {
+    if ended {
+        let text = format!("{why:#}");
+        let sent = if text.contains("Nothing was sent") {
+            ""
+        } else {
+            " Nothing was sent."
+        };
+        anyhow::anyhow!("{text}\n  The turn that was in flight was interrupted.{sent}")
+    } else {
+        why
+    }
+}
+
 /// The continuation limit (see its comment in `run_message`), refusing or
 /// saying what it found. `reprocessed` is what a cold continuation costs,
-/// worded for the session's cache.
+/// worded for the session's cache. Whether the session is warm is
+/// `launch::warm_by_clock`'s to decide; this adds the wording and `--cold`.
 fn continuation_gate(
     session_id: &str,
     clock: Option<sessions::query::CacheClock>,
-    age: &sessions::Age,
+    now: u64,
     harness_name: harness::Harness,
     reprocessed: &str,
     cold: bool,
 ) -> Result<Gate> {
-    if clock == Some(sessions::query::CacheClock::Unanchored) {
+    let Some(clock) = clock else {
+        // No session to judge: its age is unknown, and an unknown age
+        // proceeds.
+        return Ok(Gate {
+            line: None,
+            cold: false,
+        });
+    };
+    let age = sessions::Age::at_epoch(clock.epoch(), now);
+    if clock == sessions::query::CacheClock::Unanchored {
         if !cold {
             bail!(
                 "session {session_id} has no usable record of when it was opened, and no turn \
@@ -415,14 +441,14 @@ fn continuation_gate(
             cold: true,
         });
     }
-    let warmth_unknown = matches!(clock, Some(sessions::query::CacheClock::Unknown { .. }));
-    let Some(elapsed) = age.elapsed_secs() else {
-        return Ok(Gate {
-            line: None,
-            cold: false,
-        });
-    };
-    if elapsed <= harness_name.stale_cutoff().as_secs() {
+    let warmth_unknown = matches!(clock, sessions::query::CacheClock::Unknown { .. });
+    if super::launch::warm_by_clock(clock, now, harness_name) {
+        if age.elapsed_secs().is_none() {
+            return Ok(Gate {
+                line: None,
+                cold: false,
+            });
+        }
         let line = if warmth_unknown {
             format!(
                 "session opened {age}; cache warmth: unknown; continuation may reprocess the \
@@ -653,8 +679,14 @@ pub(super) async fn run_message(
         // was lifted, and nothing can advance the session while ours stands.
         snapshot = sessions::query::Snapshot::read();
     }
+    // Every refusal from here to the spawn follows the claim: when steering
+    // interrupted a turn to get it, the refusal says so, since that turn is
+    // lost whatever this command does next. The exit stays 1: exit 5 belongs
+    // to `--no-continue` and `--launch`, which never reach this far.
+    let refuse = |e: anyhow::Error| interrupted_note(e, ended_turn);
     // Looked up once and reused by the cache-age gate and inheritance below.
-    let (record, harness_name) = resume_record(session_id, snapshot.latest(session_id).cloned())?;
+    let (record, harness_name) =
+        resume_record(session_id, snapshot.latest(session_id).cloned()).map_err(refuse)?;
     errln!("harness: {harness_name} (from the session record)");
     let archetype = record.archetype.as_str();
 
@@ -663,21 +695,21 @@ pub(super) async fn run_message(
     // only just written its first row, which `run_message` could not see. The
     // config decides whether this resume's rows go to the private log, so one
     // that does not parse is an error, never treated as absent.
-    let target = message_target(session_id, Some(&record), None, selector)?;
-    let actual = target.identity()?;
+    let target = message_target(session_id, Some(&record), None, selector).map_err(refuse)?;
+    let actual = target.identity().map_err(refuse)?;
     let cfg = target.config;
     let project_root = actual.root.to_path_buf();
     // And it must still be the project validated before the interrupt: the
     // row the interrupted run wrote is checked against its own config above,
     // which on its own would accept a row naming some other valid project.
     if expected != actual {
-        bail!(
+        return Err(refuse(anyhow::anyhow!(
             "session {session_id} now records {} (audit id {}), not {} as it did before \
              the interrupt\n  Nothing was sent.",
             project_root.display(),
             cfg.audit.id.as_deref().unwrap_or("none"),
             expected.root.as_path().display()
-        );
+        )));
     }
 
     if dry_run {
@@ -697,10 +729,10 @@ pub(super) async fn run_message(
     let token_command = harness_name == harness::Harness::Claude
         && token_command_session(None, &snapshot, Some(&record), &project_root);
     if harness_name != prepared.harness || token_command != prepared.token_command {
-        bail!(
+        return Err(refuse(anyhow::anyhow!(
             "session {session_id} now records a different harness or credential source than \
              was prepared before steering it\n  Nothing was sent."
-        );
+        )));
     }
 
     // Continuation limit. The session's rows say when the model last answered
@@ -723,8 +755,13 @@ pub(super) async fn run_message(
     // than restating it, as for a long run cut short by a usage limit. It is
     // a per-message waiver, never a setting, so the warm path stays the
     // default. What is said instead follows the evidence the clock has, and
-    // never promises a bill. Only this command's own turn is gated: a message
-    // a run in flight takes (`launch::take_message`) is not age-checked.
+    // never promises a bill. Whether the session is warm is decided once, by
+    // `launch::warm_by_clock`, the same rule a run in flight applies before it
+    // takes a message (`launch::take_message`): it takes one only when the
+    // persisted clock, its own just-ended turn included, allows continuing,
+    // and never continues cold. A message it declines after a recorded
+    // handoff falls to this gate, where `--cold` can waive the limit;
+    // `--no-continue` and `--launch` stop at the decline instead.
     let inherited = harness::InheritedSettings::from_record(Some(&record), harness_name);
     let five_minute_ttl = inherited.prompt_cache_ttl == Some(harness::PromptCacheTtl::FiveMinutes);
     let reprocessed = if five_minute_ttl {
@@ -735,8 +772,10 @@ pub(super) async fn run_message(
     let clock = snapshot
         .find(session_id)
         .map(|session| session.cache_clock());
-    let age = sessions::Age::since_epoch(clock.and_then(sessions::query::CacheClock::epoch));
-    let gate = continuation_gate(session_id, clock, &age, harness_name, reprocessed, cold)?;
+    let now = harness::now_epoch_secs();
+    let age = sessions::Age::at_epoch(clock.and_then(sessions::query::CacheClock::epoch), now);
+    let gate = continuation_gate(session_id, clock, now, harness_name, reprocessed, cold)
+        .map_err(refuse)?;
     if let Some(line) = &gate.line {
         errln!("{line}");
     }
@@ -761,8 +800,8 @@ pub(super) async fn run_message(
     // Held to the end, past the sidecar row: see `run_launch`.
     let _unrecorded = lifecycle.unrecorded_for(harness_name);
     let lock_path = std::env::temp_dir().join("hrafnar.lock");
-    let lock_file = lock::open_lock_file(&lock_path)?;
-    lock::acquire_blocking(&lock_file)?;
+    let lock_file = lock::open_lock_file(&lock_path).map_err(refuse)?;
+    lock::acquire_blocking(&lock_file).map_err(refuse)?;
     // Persist an id before launching so every concurrent resume records the
     // same project identity, and a write failure cannot leave an unidentifiable
     // session behind.
@@ -771,7 +810,7 @@ pub(super) async fn run_message(
         .local
         .clone()
         .unwrap_or_else(|| project_root.join(crate::config::CONFIG_FILENAME));
-    let audit_id = config_write::ensure_audit_id(&local_config_path)?;
+    let audit_id = config_write::ensure_audit_id(&local_config_path).map_err(refuse)?;
     let scope = crate::data::LogScope::new(audit_id, cfg.audit.private);
     let data = crate::data::DataDir::process().clone();
     // A resumed session calls `hrafnar` like a fresh one, on every turn.
@@ -831,7 +870,7 @@ pub(super) async fn run_message(
     // A token-command session continues as one, on the fetched token or on
     // the one the environment supplies.
     let mut settings = harness::RunSettings::from_inherited(harness_name, inherited, &project_root)
-        .map_err(|e| anyhow::anyhow!("{e}\n  Nothing was sent."))?;
+        .map_err(|e| refuse(anyhow::anyhow!("{e}\n  Nothing was sent.")))?;
     if prepared.token_command {
         settings = settings.in_token_command_session();
     }
@@ -892,9 +931,17 @@ pub(super) async fn run_message(
             Ok(result) => {
                 // A message sent to this turn while it ran continues the
                 // session here, as it would in the run it was sent to
-                // (`launch::take_message`); taken before the receipt.
-                let next = super::launch::take_message(&ctx, &harness_runtime, &result, taken);
+                // (`launch::take_message`). Rows, then the message, then the
+                // receipt, as in `launch::run_launch`: the age gate must see
+                // this turn's row, and the receipt tells the sender the
+                // decision is made. A turn whose row was not written is
+                // never continued.
                 let recorded = ctx.record_message(&result, &prompt);
+                let next = if recorded {
+                    super::launch::take_message(&ctx, &harness_runtime, &result, taken)
+                } else {
+                    None
+                };
                 let _ = ctx.publish(&result, &result, recorded);
                 let Some((sid, message)) = next else {
                     break result;
@@ -1432,7 +1479,10 @@ async fn steer(
                 launch.interrupted(session_id, outcome.interrupted);
                 ended |= outcome.interrupted;
                 if !outcome.recorded {
-                    bail!("{}", interrupt_cmd::unrecorded_message(session_id));
+                    return Err(interrupted_note(
+                        anyhow::anyhow!("{}", interrupt_cmd::unrecorded_message(session_id)),
+                        outcome.interrupted,
+                    ));
                 }
                 if no_continue {
                     return Ok(Steered::Refused {
@@ -1589,16 +1639,13 @@ mod tests {
         assert_eq!(codex.credential_policy(harness::Harness::Codex), None);
     }
 
-    fn gate(
-        clock: Option<sessions::query::CacheClock>,
-        ago: Option<u64>,
-        cold: bool,
-    ) -> Result<Gate> {
-        let epoch = ago.map(|secs| harness::now_epoch_secs() - secs);
+    const NOW: u64 = 2_000_000_000;
+
+    fn gate(clock: Option<sessions::query::CacheClock>, cold: bool) -> Result<Gate> {
         continuation_gate(
             "s",
             clock,
-            &sessions::Age::since_epoch(epoch),
+            NOW,
             harness::Harness::Codex,
             "REPROCESSED",
             cold,
@@ -1606,13 +1653,25 @@ mod tests {
     }
 
     #[test]
+    fn the_continuation_limit_ends_exactly_at_the_cutoff() {
+        use sessions::query::CacheClock;
+        let cutoff = harness::Harness::Codex.stale_cutoff().as_secs();
+        let at = gate(Some(CacheClock::Warm(NOW - cutoff)), false).expect("at the cutoff");
+        assert!(!at.cold);
+        assert!(gate(Some(CacheClock::Warm(NOW - cutoff - 1)), false).is_err());
+        let legacy = gate(Some(CacheClock::Unknown { opener: None }), false).expect("unknown age");
+        assert!(legacy.line.is_none() && !legacy.cold);
+        assert!(gate(None, false).expect("no session").line.is_none());
+    }
+
+    #[test]
     fn cold_lifts_the_continuation_limit_and_says_so() {
         use sessions::query::CacheClock;
-        let hours = Some(5 * 3600);
-        let warm = Some(CacheClock::Warm(0));
-        let err = gate(warm, hours, false).err().expect("refused").to_string();
+        let hours_ago = NOW - 5 * 3600;
+        let warm = Some(CacheClock::Warm(hours_ago));
+        let err = gate(warm, false).err().expect("refused").to_string();
         assert!(err.contains("--cold"), "{err}");
-        let ok = gate(warm, hours, true).expect("cold continues");
+        let ok = gate(warm, true).expect("cold continues");
         assert!(ok.cold);
         let line = ok.line.expect("says how cold");
         assert!(
@@ -1620,28 +1679,27 @@ mod tests {
             "{line}"
         );
 
-        let unknown = Some(CacheClock::Unknown { opener: Some(0) });
-        assert!(gate(unknown, hours, false).is_err());
-        let line = gate(unknown, hours, true)
-            .expect("cold")
-            .line
-            .expect("line");
+        let unknown = Some(CacheClock::Unknown {
+            opener: Some(hours_ago),
+        });
+        assert!(gate(unknown, false).is_err());
+        let line = gate(unknown, true).expect("cold").line.expect("line");
         assert!(
             line.contains("opened") && line.contains("unknown"),
             "{line}"
         );
 
         let unanchored = Some(CacheClock::Unanchored);
-        assert!(gate(unanchored, None, false).is_err());
-        let ok = gate(unanchored, None, true).expect("cold");
+        assert!(gate(unanchored, false).is_err());
+        let ok = gate(unanchored, true).expect("cold");
         assert!(ok.cold && ok.line.expect("line").contains("unknown"));
     }
 
     #[test]
     fn cold_on_a_warm_session_changes_nothing() {
-        let warm = Some(sessions::query::CacheClock::Warm(0));
+        let warm = Some(sessions::query::CacheClock::Warm(NOW - 60));
         for cold in [false, true] {
-            let ok = gate(warm, Some(60), cold).expect("within the limit");
+            let ok = gate(warm, cold).expect("within the limit");
             assert!(!ok.cold);
             assert!(!ok.line.expect("line").contains("REPROCESSED"));
         }

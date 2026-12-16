@@ -7,6 +7,16 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Changed
 
+- **A run in flight no longer continues a session past its continuation limit
+  with a message.** A run, including one `hrafnar message` started, takes a
+  message sent to it only while the session is within the limit, judged with
+  the turn it just ended. Otherwise the sender decides: it refuses, or with
+  `--cold` continues the session itself and says so; under `--no-continue` or
+  `--launch` the message is not delivered (exit 4, or 5 when the turn was
+  recorded interrupted). When `hrafnar message` interrupted a turn and then
+  refuses to continue the session, for instance past the continuation limit,
+  the refusal now says the turn was interrupted and nothing was sent.
+
 - **An in-flight marker that cannot be read no longer makes its session look
   idle.** `hrafnar message` and `hrafnar interrupt` to that session now refuse
   with exit 1 instead of treating it as having no run in flight, and
