@@ -131,7 +131,9 @@ fn grok_cancelled_turn_is_not_an_answer() {
 
 #[test]
 fn grok_turns_and_usage_are_read_from_the_result() {
-    // Trimmed from a real grok 1.0.40 run. Before this was read, every grok
+    // Trimmed from a real grok 1.0.40 run, with the cache-write counter grok's
+    // result projection always prints set to a made-up nonzero value so its
+    // place in the sum is pinned. Before this was read, every grok
     // digest said 0 turns and 0 tokens, which reads as "nothing ran" on a run
     // that spent real money.
     let out = r#"{
@@ -140,6 +142,7 @@ fn grok_turns_and_usage_are_read_from_the_result() {
       "sessionId": "01a0c86b-18a3-7c70-9851-66dd509787b0",
       "usage": {
         "input_tokens": 6716,
+        "cache_creation_input_tokens": 40,
         "cache_read_input_tokens": 30592,
         "output_tokens": 154,
         "reasoning_tokens": 82
@@ -149,11 +152,11 @@ fn grok_turns_and_usage_are_read_from_the_result() {
     let counts = super::grok_counts(out);
     assert_eq!(counts.turns, Some(2));
     assert!(counts.generated);
-    let usage = counts.usage.expect("all four counters");
+    let usage = counts.usage.expect("all five counters");
     assert_eq!(
         usage.total_input,
-        6716 + 30592,
-        "codex-shaped: input includes cached"
+        6716 + 40 + 30592,
+        "codex-shaped: input includes cache writes and reads"
     );
     assert_eq!(usage.cached_input, 30592);
     assert_eq!(usage.output, 154);
@@ -178,6 +181,15 @@ fn grok_counts_it_cannot_read_are_unknown_not_zero() {
     // A mistyped count does not reject the result itself.
     let outcome = super::interpret_grok_output(partial, "").expect("a result");
     assert!(matches!(outcome, super::GrokOutcome::Answered(_)));
+    // Four of five counters: the cache writes are unknown, so the usage is.
+    let no_writes = r#"{"numTurns":1,"usage":{"input_tokens":5,"cache_read_input_tokens":0,"output_tokens":3,"reasoning_tokens":0}}"#;
+    assert_eq!(super::grok_counts(no_writes).usage, None);
+    // A bill grok marks incomplete is a lower bound: usage unknown, the
+    // recorded turn count kept.
+    let short = r#"{"numTurns":2,"usage_is_incomplete":true,"usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3,"reasoning_tokens":0}}"#;
+    let counts = super::grok_counts(short);
+    assert_eq!((counts.turns, counts.usage), (Some(2), None));
+    assert!(counts.generated);
 }
 
 #[test]

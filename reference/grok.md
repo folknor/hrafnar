@@ -153,4 +153,8 @@ guaranteed present. When it is, it is the authority for the facts above:
 `xai-grok-pager/src/app/cli.rs` for the hidden `--trust` and
 `--background-wait-timeout` flags, `headless.rs` for what `-p` mode waits
 for, `trust.rs` and `folder_trust` for the trust key, and `profiles.rs` for
-the built-in sandbox profiles.
+the built-in sandbox profiles. A result's `usage`, `num_turns` and
+`total_cost_usd` are that process's own prompt, resumed or not: they come
+from the per-prompt ledger in `xai-chat-state` (`prompt_usage`, reset by
+`increment_prompt_index`), projected by `project_result_usage` in
+`xai-grok-shell/src/extensions/notification.rs`.

@@ -678,15 +678,25 @@ fn explain_grok_no_answer(
 
 /// One grok process's counts, each read on its own from the result object
 /// so that one unreadable field does not take the others with it.
+///
+/// Every figure here is that process's own prompt, never the session's
+/// running total, on a resumed process too: grok builds the result from a
+/// per-prompt usage ledger that starts empty in each process and resets at
+/// every prompt (grok-build `ChatState.prompt_usage`, reset by
+/// `increment_prompt_index`; checked in the 1.0.38, 1.0.41 and 1.0.45
+/// sources). That is why `GrokTurn::absorb` sums wake turns and
+/// `Harness::digest_usage_is_session_total` is false for grok.
 #[derive(Debug, Default, PartialEq)]
 struct GrokCounts {
     /// `numTurns`; `None` when absent or not a count.
     turns: Option<u32>,
     /// The token usage mapped onto the codex-shaped `Usage`: codex's
     /// `input_tokens` includes the cached part, so grok's separately reported
-    /// cache reads are added back in. `None` unless all four counters are
-    /// readable: a real grok 1.0.40 result carries all four, and a missing
-    /// one is unknown, never zero.
+    /// cache reads and cache writes, disjoint from its `input_tokens`, are
+    /// added back in. `None` unless all five counters are readable (grok's
+    /// result projection prints all five, zeros included), and `None` when
+    /// grok marks the usage incomplete: a missing or short figure is
+    /// unknown, never zero or a lower bound.
     usage: Option<Usage>,
     /// The model generated tokens: positive output or reasoning, read even
     /// when the rest of the usage is not.
@@ -707,15 +717,25 @@ fn grok_counts(stdout: &str) -> GrokCounts {
             .and_then(|u| u.get(key))
             .and_then(serde_json::Value::as_u64)
     };
-    let (input, cache_read, output, reasoning) = (
+    let (input, cache_creation, cache_read, output, reasoning) = (
         counter("input_tokens"),
+        counter("cache_creation_input_tokens"),
         counter("cache_read_input_tokens"),
         counter("output_tokens"),
         counter("reasoning_tokens"),
     );
     let generated = output.is_some_and(|n| n > 0) || reasoning.is_some_and(|n| n > 0);
-    // Grok reports no cache writes; nothing is inferred for them.
-    let usage = (|| Usage::from_parts(input?, 0, cache_read?, output?, reasoning?))();
+    // Grok flags a bill it knows to be short (a subagent's spend that never
+    // folded in, a drain that timed out) with `usage_is_incomplete`; its
+    // counters are then a lower bound, so the usage is unknown. `numTurns`
+    // is still the count of main-loop calls grok recorded, read as is.
+    let incomplete = raw.get("usage_is_incomplete") == Some(&serde_json::Value::Bool(true));
+    let usage = (|| {
+        if incomplete {
+            return None;
+        }
+        Usage::from_parts(input?, cache_creation?, cache_read?, output?, reasoning?)
+    })();
     GrokCounts {
         turns,
         usage,
