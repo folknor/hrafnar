@@ -678,6 +678,20 @@ impl Observer for AgyObserver {
 /// last denial as its stated reason.
 const AGY_MAX_CONTINUATIONS: u32 = 5;
 
+/// Notes that stderr was read to its end, so the capture's prefix is all of
+/// it when it is under the cap.
+struct StderrEnd(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Observer for StderrEnd {
+    fn line_cap(&self) -> Option<usize> {
+        None
+    }
+    fn line(&mut self, _: &[u8]) {}
+    fn eof(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// Run agy, and continue the session past every turn agy cuts short on a
 /// permission denial, up to `AGY_MAX_CONTINUATIONS`.
 ///
@@ -707,20 +721,6 @@ const AGY_MAX_CONTINUATIONS: u32 = 5;
 /// Recovery runs here, not after the run: a cut turn is a stated failure,
 /// which vetoes every outer retry, and a turn `hrafnar message` starts on an
 /// idle session never passes through the launch's recovery at all.
-/// Notes that stderr was read to its end, so the capture's prefix is all of
-/// it when it is under the cap.
-struct StderrEnd(std::sync::Arc<std::sync::atomic::AtomicBool>);
-
-impl Observer for StderrEnd {
-    fn line_cap(&self) -> Option<usize> {
-        None
-    }
-    fn line(&mut self, _: &[u8]) {}
-    fn eof(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 pub(super) async fn run_agy(
     launch: &super::LaunchSpec,
     plan: &permissions::PermissionPlan,

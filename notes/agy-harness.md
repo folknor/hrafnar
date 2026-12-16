@@ -52,13 +52,6 @@ what the code does not use yet, and the open questions. Read against agy
    next `result.usage` running total, which the adapter never differences.
    Whether a later step or the stream carries the cut turn's usage is
    unprobed.
-10. Two doc comments are misplaced or stale in the agy footprint. The
-    `run_agy` doc block in `src/harness/agy.rs` is followed directly by the
-    `///` lines of `struct StderrEnd`, so rustdoc attaches the whole block
-    to `StderrEnd` and `run_agy` itself has no doc; move the block below
-    the struct. The doc on `harness::settled_so_far` still says it gates
-    only "before grok wakes the same session again", though agy's
-    continuation loop uses it too.
 13. Whether a `toolPermission` saved in the operator's agy settings files
     overrides the `--settings` one `workspace-write` passes. Unprobed: it
     needs a settings file written under `~/.gemini/`. A mismatch would
@@ -70,3 +63,9 @@ what the code does not use yet, and the open questions. Read against agy
     from `reference/` or `src/` exists (`src/timings.rs` cites
     `scripts/agy-probe-cache.py`, `reference/agy.md` cites the other agy
     probes), so renaming a probe leaves its citations stale silently.
+18. `scripts/agy-probe.py` writes its captures under the relative path
+    `target/agy-probe/<pid>` (the `repo` fixture path is absolute), so run
+    from any directory but the repository root the captures land under that
+    directory instead, and a later look for them under the repository's
+    `target/` finds nothing. Anchor the capture root to the repository, or
+    refuse to run elsewhere.

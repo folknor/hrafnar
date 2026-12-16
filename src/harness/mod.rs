@@ -583,8 +583,8 @@ async fn settle_nested(
     pending
 }
 
-/// Whether everything an invocation has started so far is confirmed over:
-/// the gate before grok wakes the same session again inside one invocation.
+/// Confirm that everything started so far has settled before resuming the
+/// same session within one invocation, as in grok wakes and agy continuations.
 pub(crate) async fn settled_so_far(runtime: &HarnessRuntime) -> Result<(), String> {
     runtime.evidence.verdict()?;
     let settlements = runtime

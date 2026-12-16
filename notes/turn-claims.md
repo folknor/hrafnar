@@ -16,8 +16,9 @@ keeper are gone, were doing a gate's job.
 - `fences/SESSION/LAUNCH.claim`: owned by the launch (the hrafnar process),
   one per session for the launch's whole life. Content: owner identity,
   launch id, state `held` or `blocked` with a reason.
-- Taken under the session flock (`inflight/SESSION.launch`, never unlinked),
-  check-then-write; another claim found means refuse without writing.
+- Check and write the claim under the session flock (`inflight/SESSION.launch`).
+  If another claim exists, refuse without writing. The holder unlinks the file
+  while still holding the lock. See [Steering](../reference/steering.md).
 - Rule R: before `go` of every `SessionStart::Resume` (message, auto-resume,
   grok wake). Failure refuses the launch.
 - Rule F: a fresh-produced id (codex learned id, grok echo) is bound at the
@@ -76,6 +77,3 @@ interrupt. All steering waits are stop-aware.
 
 - Mutual cross-tree steering wait graph.
 - Collecting stale launch lock files safely.
-- Stale: the Claims section says the session flock is "never unlinked", but
-  the lock's holder now unlinks it on release, still holding it; the settled
-  fact is in `reference/steering.md`. Reword that line.
