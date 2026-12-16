@@ -353,7 +353,7 @@ mod tests {
             "archetype": "bare", "session_id": "session", "model": "selected",
             "effort": "high", "sandbox": "workspace-write",
             "writable_roots": ["/cache"], "env_keys": ["SECRET"],
-            "codex_home": "/saved/codex", "operator_prompt": "p",
+            "codex_home": "/saved/codex", "context_window": 400000, "operator_prompt": "p",
             "assembled_prompt": "p", "hrafnar_version": "0.0.0",
             "profile_origin": {"layer": "global", "table": "[codex.old]"}
         }))
@@ -415,6 +415,17 @@ mod tests {
         );
         assert!(settings.config.is_empty());
         assert!(settings.origin().is_none());
+        // A codex message keeps the session's window: this read and the
+        // row's field are all that carry it, codex having no profile env.
+        assert_eq!(
+            settings.context_window().map(ContextWindow::tokens),
+            Some(400_000)
+        );
+        assert_eq!(
+            serde_json::to_value(&record).expect("row json")["context_window"],
+            400_000,
+            "written back under the same key"
+        );
         let mismatched = RunSettings::from_inherited(
             Harness::Grok,
             InheritedSettings::from_record(Some(&record), Harness::Grok),
@@ -425,6 +436,7 @@ mod tests {
         assert!(mismatched.writable_roots.is_empty());
         assert!(mismatched.selection.model().is_none());
         assert!(mismatched.permissions.selector().is_none());
+        assert!(mismatched.context_window().is_none());
     }
 
     #[test]

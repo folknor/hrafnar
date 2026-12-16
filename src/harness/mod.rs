@@ -322,8 +322,10 @@ pub async fn invoke(
         let admitted = reservation_error.is_none();
         return HarnessResult {
             credential,
-            prompt_cache_ttl,
-            context_window,
+            // Launch settings, like the model below: nothing was launched
+            // with them, so none is recorded.
+            prompt_cache_ttl: None,
+            context_window: None,
             run_id: reservation_error.is_none().then(|| runtime.run_id.clone()),
             _reservation: runtime.reservation.clone(),
             harness,
@@ -494,7 +496,8 @@ pub async fn invoke(
             started_epoch: Some(started_epoch),
             // A launch that failed still launched with these permissions
             // requested, and a row that omitted them would read as a run with
-            // none.
+            // none. The same holds for the model, effort, prompt cache TTL
+            // and context window.
             permissions: Some(plan.permissions.clone()),
             writable_roots: root_paths.clone(),
             model: selection.model().map(str::to_string),

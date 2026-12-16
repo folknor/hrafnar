@@ -143,10 +143,11 @@ every harness:
 - **`context_window`**: claude and codex only, a number of tokens: how full
   the conversation may get before the harness compacts it into a summary
   and carries on. `hrafnar` sets it for the run and for every message to the
-  session, over any value in its own environment, and records it. Unset, the
-  harness uses its own default; claude's is a per-model value Anthropic
-  changes over time, so set it where you want a run to behave the same from
-  one week to the next.
+  session, over any value in its own environment, and records it. Unset,
+  claude uses whatever `CLAUDE_CODE_AUTO_COMPACT_WINDOW` its environment
+  says, or its own default, and codex its own default. Claude's default is
+  a per-model value Anthropic changes over time, so set it where you want a
+  run to behave the same from one week to the next.
   - Claude: at least `100000`. Claude caps it at the model's real context
     size and compacts a little below it, at about 92% of a 400000 window.
     Setting `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` as well is an error.

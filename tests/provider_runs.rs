@@ -2436,6 +2436,7 @@ async fn invalid_model_selection_is_refused_before_a_session_launches() {
                     effort: Some("high".into()),
                     env: None,
                     config: vec!["model_reasoning_effort=123".into()],
+                    context_window: Some(hrafnar::harness::ContextWindow::new(400_000)),
                     ..Default::default()
                 },
             ),
@@ -2456,6 +2457,10 @@ async fn invalid_model_selection_is_refused_before_a_session_launches() {
     assert!(result.permissions.is_none());
     assert!(result.model.is_none());
     assert!(result.effort.is_none());
+    assert!(
+        result.context_window.is_none(),
+        "nothing was launched with the window"
+    );
     assert!(!scratch.codex_home().join("pid").exists());
 }
 
