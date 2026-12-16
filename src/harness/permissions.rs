@@ -88,7 +88,9 @@ const AGY_CONTAINED: &str = r#"{"toolPermission":"proceed-in-sandbox"}"#;
 ///   both denied a plain `ls`, ending the turn, and `plan` steers the model
 ///   into writing a plan artifact and stopping for approval. A reviewer
 ///   that cannot run `git diff` is no `read-only`, so `read-only` is
-///   refused, never mapped.
+///   refused, never mapped. agy's proto fields `read_only_sandbox` and
+///   `disable_sandbox_bypass` are no way out: `--settings` rejects both as
+///   unknown settings before any turn, and the saved settings list neither.
 /// - `--dangerously-skip-permissions` unsandboxes the shell even with
 ///   `--sandbox`, so `danger-full-access` passes the one without the other.
 /// - `reference/agy.md` has the probes, under "Leaving the sandbox".

@@ -110,7 +110,16 @@ prompt as a `-p` argument.
 
 No known agy configuration runs shell reads while refusing writes: both
 `plan` and `accept-edits` under `request-review` deny a plain `ls` and end
-the turn. So `read-only` has no agy mapping and is refused.
+the turn. So `read-only` has no agy mapping and is refused. The binary's
+`RunCommandToolConfig` proto carries `read_only_sandbox` and
+`disable_sandbox_bypass`, but no setting reaches them: `--settings`
+validates its keys and fails before any turn with `unknown setting` for
+`readOnlySandbox`, `read_only_sandbox`, `disableSandboxBypass` and a
+nested `runCommand`, and `agy -p=/config --output-format json` lists
+neither among the saved keys. Even a reachable read-only shell sandbox
+would cover the shell only, not the file tools. Re-test: `repo -- --mode
+accept-edits --sandbox --settings '{"readOnlySandbox":true}'`, which
+costs no turn.
 
 ### The sandbox and the file tools
 
