@@ -117,14 +117,16 @@ every harness:
   thinking level in maki's own config instead. A custom OpenAI-compatible
   model in maki receives a thinking level only if its maki config declares
   the model's thinking fields.
-- **`sandbox`**: what the run may modify, `read-only` when omitted. Codex and
-  grok entries take it; claude, maki and agy entries must omit it, so
-  configure those harnesses' own permissions instead. See
-  `hrafnar man sandbox` for what each level means per harness.
+- **`sandbox`**: what the run may modify. Codex and grok entries take any
+  level, `read-only` when omitted. Agy entries take `workspace-write` or
+  `danger-full-access`, and run on agy's own settings when it is omitted.
+  Claude and maki entries must omit it, so configure those harnesses' own
+  permissions instead. See `hrafnar man sandbox` for what each level means
+  per harness.
 - **`writable_roots`**: extra paths a `workspace-write` run may write, added
   to the roots `hrafnar` derives for builds. `~`, `$VAR` and `${VAR}` expand.
-  A non-empty list needs `sandbox = "workspace-write"` on codex or grok (grok
-  also accepts its native `workspace`). Claude, maki and agy entries must
+  A non-empty list needs `sandbox = "workspace-write"` on codex, grok or agy
+  (grok also accepts its native `workspace`). Claude and maki entries must
   omit it.
   See `hrafnar man sandbox` for which entries are dropped at launch.
 - **`config`**: codex only. Each string goes to codex verbatim as a `-c`

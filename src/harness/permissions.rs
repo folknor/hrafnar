@@ -41,11 +41,11 @@ pub struct Permissions(NativePermissions);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NativePermissions {
-    /// claude, maki and agy run on their own permission configuration;
+    /// claude and maki run on their own permission configuration;
     /// `hrafnar` grants nothing and claims no filesystem enforcement for them.
     Claude,
     Maki,
-    Agy,
+    Agy(AgyPermissions),
     Codex(SandboxLevel),
     Grok(GrokPermissions),
 }
@@ -64,6 +64,34 @@ enum GrokPermissions {
     InheritSaved,
 }
 
+/// agy has a terminal sandbox but no read-only mode, so it honours two of
+/// hrafnar's levels and runs on its own settings when the level is omitted.
+///
+/// - `--mode` is pinned on both managed levels, because the stream never
+///   reports the Agent Mode and a saved `plan` or `accept-edits` would deny
+///   every shell command, and a denial ends a headless turn.
+/// - `--sandbox` is the shell-sandbox switch: under `accept-edits` a granted
+///   `touch ../x` wrote without it and was refused `Read-only file system`
+///   with it. `auto` turns it on implicitly, so passing it states the
+///   containment instead of relying on that.
+/// - `--mode plan` is not read-only: it denied the first `ls`, and with file
+///   tools alone it wrote a plan artifact and stopped for approval. Nothing
+///   else makes agy's shell read-only, so `read-only` is refused, never
+///   mapped.
+/// - `--dangerously-skip-permissions` unsandboxes the shell even with
+///   `--sandbox`, so `danger-full-access` passes the one without the other.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum AgyPermissions {
+    /// No level: agy's own settings and saved mode, no flags, no record.
+    Own,
+    Workspace,
+    FullAccess,
+    /// A level agy cannot honour. Config refuses it at load; a restored row
+    /// carrying one, or any other caller, gets a refused launch rather than
+    /// agy's own settings, which could be wider than what was asked for.
+    Refused(String),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RootPolicy {
     Derive,
@@ -72,13 +100,20 @@ enum RootPolicy {
 }
 
 impl Permissions {
-    /// Resolve an omitted profile level here, never in a runner.
+    /// Resolve an omitted profile level here, never in a runner. Omitted is
+    /// read-only on codex and grok, and agy's own settings on agy.
     pub fn profile(harness: Harness, level: Option<&SandboxLevel>) -> Self {
+        let agy = match level {
+            None => AgyPermissions::Own,
+            Some(SandboxLevel::WorkspaceWrite) => AgyPermissions::Workspace,
+            Some(SandboxLevel::DangerFullAccess) => AgyPermissions::FullAccess,
+            Some(other) => AgyPermissions::Refused(other.as_str().to_owned()),
+        };
         let level = level.cloned().unwrap_or_default();
         Self(match harness {
             Harness::Claude => NativePermissions::Claude,
             Harness::Maki => NativePermissions::Maki,
-            Harness::Agy => NativePermissions::Agy,
+            Harness::Agy => NativePermissions::Agy(agy),
             Harness::Codex => NativePermissions::Codex(level),
             Harness::Grok => NativePermissions::Grok(match level {
                 SandboxLevel::ReadOnly => GrokPermissions::ReadOnly,
@@ -108,7 +143,14 @@ impl Permissions {
         Self(match harness {
             Harness::Claude => NativePermissions::Claude,
             Harness::Maki => NativePermissions::Maki,
-            Harness::Agy => NativePermissions::Agy,
+            // A row with no level ran on agy's own settings. An unknown level
+            // is refused, never relaxed to those settings.
+            Harness::Agy => NativePermissions::Agy(match level {
+                None => AgyPermissions::Own,
+                Some("workspace-write") => AgyPermissions::Workspace,
+                Some("danger-full-access") => AgyPermissions::FullAccess,
+                Some(other) => AgyPermissions::Refused(other.to_owned()),
+            }),
             Harness::Codex => {
                 NativePermissions::Codex(level.map(SandboxLevel::from).unwrap_or_default())
             }
@@ -132,15 +174,22 @@ impl Permissions {
         match self.0 {
             NativePermissions::Claude => Harness::Claude,
             NativePermissions::Maki => Harness::Maki,
-            NativePermissions::Agy => Harness::Agy,
+            NativePermissions::Agy(_) => Harness::Agy,
             NativePermissions::Codex(_) => Harness::Codex,
             NativePermissions::Grok(_) => Harness::Grok,
         }
     }
 
+    /// The native token that tells the levels apart. For agy that is the flag
+    /// beside the pinned `--mode auto`; `agy_args` renders the whole set.
     pub fn selector(&self) -> Option<&str> {
         match &self.0 {
-            NativePermissions::Claude | NativePermissions::Maki | NativePermissions::Agy => None,
+            NativePermissions::Claude | NativePermissions::Maki => None,
+            NativePermissions::Agy(agy) => match agy {
+                AgyPermissions::Workspace => Some("--sandbox"),
+                AgyPermissions::FullAccess => Some("--dangerously-skip-permissions"),
+                AgyPermissions::Own | AgyPermissions::Refused(_) => None,
+            },
             NativePermissions::Codex(level) => Some(level.as_str()),
             NativePermissions::Grok(selection) => match selection {
                 GrokPermissions::ReadOnly => Some("read-only"),
@@ -160,9 +209,35 @@ impl Permissions {
             NativePermissions::Grok(_) => self.selector(),
             NativePermissions::Claude
             | NativePermissions::Maki
-            | NativePermissions::Agy
+            | NativePermissions::Agy(_)
             | NativePermissions::Codex(_) => None,
         }
+    }
+
+    /// agy's permission flags, placed before `-p=`. A refused level fails
+    /// the launch here, in the runner, so no path reaches agy with it.
+    pub(super) fn agy_args(&self, roots: &[String]) -> anyhow::Result<Vec<String>> {
+        let mut args: Vec<String> = match &self.0 {
+            NativePermissions::Agy(AgyPermissions::Own) => return Ok(Vec::new()),
+            NativePermissions::Agy(AgyPermissions::Workspace) => {
+                vec!["--mode".into(), "auto".into(), "--sandbox".into()]
+            }
+            NativePermissions::Agy(AgyPermissions::FullAccess) => vec![
+                "--mode".into(),
+                "auto".into(),
+                "--dangerously-skip-permissions".into(),
+            ],
+            NativePermissions::Agy(AgyPermissions::Refused(level)) => anyhow::bail!(
+                "agy has no '{level}' sandbox; use workspace-write or danger-full-access, \
+                 or omit sandbox to run on agy's own settings"
+            ),
+            other => anyhow::bail!("agy launched with {other:?} permissions"),
+        };
+        for root in roots {
+            args.push("--add-dir".into());
+            args.push(root.clone());
+        }
+        Ok(args)
     }
 
     pub(crate) fn accepts_profile_roots(&self) -> bool {
@@ -171,9 +246,9 @@ impl Permissions {
 
     fn roots(&self) -> RootPolicy {
         match &self.0 {
-            NativePermissions::Claude | NativePermissions::Maki | NativePermissions::Agy => {
-                RootPolicy::Ignore
-            }
+            NativePermissions::Claude | NativePermissions::Maki => RootPolicy::Ignore,
+            NativePermissions::Agy(AgyPermissions::Workspace) => RootPolicy::Derive,
+            NativePermissions::Agy(_) => RootPolicy::Ignore,
             NativePermissions::Codex(SandboxLevel::WorkspaceWrite) => RootPolicy::Derive,
             NativePermissions::Codex(_) => RootPolicy::Ignore,
             NativePermissions::Grok(selection) => match selection {
@@ -192,7 +267,7 @@ impl Permissions {
         match &self.0 {
             NativePermissions::Claude
             | NativePermissions::Maki
-            | NativePermissions::Agy
+            | NativePermissions::Agy(_)
             | NativePermissions::Codex(_) => None,
             NativePermissions::Grok(selection) => match selection {
                 GrokPermissions::FreshWorkspace => Some(grok::GrokWrite::Fresh),
@@ -212,7 +287,15 @@ impl Permissions {
     /// launch syntax. An omitted saved Grok selector makes no permission claim.
     pub fn recorded_level(&self) -> Option<&str> {
         match &self.0 {
-            NativePermissions::Claude | NativePermissions::Maki | NativePermissions::Agy => None,
+            NativePermissions::Claude | NativePermissions::Maki => None,
+            NativePermissions::Agy(agy) => match agy {
+                AgyPermissions::Own => None,
+                AgyPermissions::Workspace => Some("workspace-write"),
+                AgyPermissions::FullAccess => Some("danger-full-access"),
+                // A refused launch records what it asked for, and restores
+                // as refused again.
+                AgyPermissions::Refused(level) => Some(level),
+            },
             NativePermissions::Codex(level) => Some(level.as_str()),
             NativePermissions::Grok(selection) => match selection {
                 GrokPermissions::ReadOnly => Some("read-only"),
@@ -265,9 +348,13 @@ pub(super) struct PermissionPlan {
 /// `config` and `hooks` are not carved back read-only inside the grant: git
 /// rewrites `config` by renaming `config.lock` over it, so a read-only
 /// `config` breaks creating a branch from a remote one, and claude and maki
-/// can write all of `.git` anyway, so the audit is needed regardless. Codex
-/// only, because grok selects writable paths through its own profile.
-fn codex_git_grant(root: &Path) -> Option<GrantedRoot> {
+/// can write all of `.git` anyway, so the audit is needed regardless.
+///
+/// agy's terminal sandbox keeps `.git` read-only the same way (`git commit`:
+/// `.git/index.lock: Read-only file system`), and `--add-dir <project>/.git`
+/// lifts it (probed on agy 1.5.32), so agy gets the same grant. Not grok,
+/// which selects writable paths through its own profile.
+fn project_git_grant(harness: Harness, root: &Path) -> Option<GrantedRoot> {
     use crate::git_watch::Layout;
     let dirs = crate::git_watch::locate(root)?;
     if dirs.layout != Layout::Direct {
@@ -281,7 +368,7 @@ fn codex_git_grant(root: &Path) -> Option<GrantedRoot> {
         // A profile `config` override can still grant it, so this states the
         // automatic decision rather than predicting the commit.
         errln!(
-            "note: codex: the project's git metadata was not granted writable, {why}; \
+            "note: {harness}: the project's git metadata was not granted writable, {why}; \
              git commit needs it"
         );
         return None;
@@ -301,18 +388,21 @@ impl PermissionPlan {
         // recorded project `.git` would reach the generic filter, which
         // resolves symlinks before its inside-the-workspace check: a `.git`
         // replaced by a symlink to a sibling would be granted there. Drop it
-        // by spelling first, so only `codex_git_grant` decides on `.git`.
+        // by spelling first, so only `project_git_grant` decides on `.git`.
         let project_git = [
             Some(root.join(".git")),
             std::fs::canonicalize(root).ok().map(|r| r.join(".git")),
         ];
-        // Codex only: grok has no automatic `.git` grant, so an explicit or
-        // recorded one there goes through the generic filter.
-        let is_codex = matches!(permissions.0, NativePermissions::Codex(_));
+        // Codex and agy only: grok has no automatic `.git` grant, so an
+        // explicit or recorded one there goes through the generic filter.
+        let grants_git = matches!(
+            permissions.0,
+            NativePermissions::Codex(_) | NativePermissions::Agy(_)
+        );
         let profile_roots: Vec<String> = profile_roots
             .iter()
             .filter(|r| {
-                !is_codex
+                !grants_git
                     || !project_git
                         .iter()
                         .flatten()
@@ -337,9 +427,9 @@ impl PermissionPlan {
         };
         let mut git_grant = None;
         match &permissions.0 {
-            NativePermissions::Codex(_) => {
+            NativePermissions::Codex(_) | NativePermissions::Agy(_) => {
                 if policy == RootPolicy::Derive
-                    && let Some(grant) = codex_git_grant(root)
+                    && let Some(grant) = project_git_grant(permissions.harness(), root)
                     && !paths.contains(&grant.path)
                 {
                     paths.push(grant.path.clone());
@@ -352,11 +442,30 @@ impl PermissionPlan {
                     paths = grok::RootSet::new(&paths).paths().to_vec();
                 }
             }
-            NativePermissions::Claude | NativePermissions::Maki | NativePermissions::Agy => {}
+            NativePermissions::Claude | NativePermissions::Maki => {}
+        }
+        // agy silently grants nothing for an `--add-dir` that is not an
+        // existing directory (a missing one stayed `Read-only file system`
+        // with the run started normally, agy 1.5.32), so such a root is
+        // dropped here rather than announced and recorded as a grant the
+        // shell never got. The record holds effective roots only, so a resume
+        // does not carry it either; a fresh launch or a later derivation
+        // grants it once it exists. A directory removed between this check
+        // and agy's start is still announced and recorded; agy reports
+        // nothing that could confirm the grant.
+        if matches!(permissions.0, NativePermissions::Agy(_)) {
+            paths.retain(|p| {
+                let exists = Path::new(p).is_dir();
+                if !exists {
+                    errln!("note: agy: not granted, not an existing directory: {p}");
+                }
+                exists
+            });
+            granted.retain(|g| paths.contains(&g.path));
         }
         if policy == RootPolicy::Ignore && !profile_roots.is_empty() {
             errln!(
-                "warning: profile writable_roots ignored: they apply only to a codex or grok workspace-write profile (this run: {} {})",
+                "warning: profile writable_roots ignored: they apply only to a codex, grok or agy workspace-write profile (this run: {} {})",
                 permissions.harness(),
                 permissions.selector().unwrap_or("unspecified")
             );
@@ -484,5 +593,43 @@ mod tests {
             let restored = Permissions::restore(harness, Some("workspace-write"), None, &[]);
             assert_eq!(restored.recorded_level(), None);
         }
+    }
+
+    #[test]
+    fn agy_honours_two_levels_and_never_relaxes_a_refused_one() {
+        let own = Permissions::profile(Harness::Agy, None);
+        assert_eq!(own.recorded_level(), None);
+        assert_eq!(own.agy_args(&[]).expect("own"), Vec::<String>::new());
+        let write = Permissions::profile(Harness::Agy, Some(&SandboxLevel::WorkspaceWrite));
+        assert_eq!(write.roots(), RootPolicy::Derive);
+        assert_eq!(
+            write.agy_args(&["/r".into()]).expect("write"),
+            ["--mode", "auto", "--sandbox", "--add-dir", "/r"]
+        );
+        let full = Permissions::profile(Harness::Agy, Some(&SandboxLevel::DangerFullAccess));
+        assert_eq!(full.roots(), RootPolicy::Ignore);
+        assert_eq!(
+            full.agy_args(&[]).expect("full"),
+            ["--mode", "auto", "--dangerously-skip-permissions"]
+        );
+        for refused in [
+            Permissions::profile(Harness::Agy, Some(&SandboxLevel::ReadOnly)),
+            Permissions::profile(Harness::Agy, Some(&SandboxLevel::Custom("x".into()))),
+            Permissions::restore(Harness::Agy, Some("read-only"), None, &[]),
+        ] {
+            assert_eq!(refused.selector(), None);
+            assert!(refused.agy_args(&[]).is_err());
+            let again = Permissions::restore(Harness::Agy, refused.recorded_level(), None, &[]);
+            assert!(again.agy_args(&[]).is_err(), "a refusal survives a resume");
+        }
+        for p in [write, full] {
+            let again = Permissions::restore(Harness::Agy, p.recorded_level(), None, &[]);
+            assert_eq!(again, p);
+        }
+        assert_eq!(
+            Permissions::restore(Harness::Agy, None, None, &[]),
+            own,
+            "a row with no level ran on agy's own settings"
+        );
     }
 }

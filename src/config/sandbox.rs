@@ -20,6 +20,8 @@
 //! harness can reinterpret it.
 //!
 //! Claude and maki have no filesystem sandbox; their profiles omit the level.
+//! agy honours `workspace-write` and `danger-full-access` only, and an omitted
+//! level there means agy's own settings (`harness::Permissions`).
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 /// hrafnar's reserved permission vocabulary. Other names belong to the harness.

@@ -22,7 +22,8 @@ Where to read further:
   `hrafnar interrupt` coordinate on one session.
 - How each harness is driven: [reference/codex.md](reference/codex.md),
   [reference/claude.md](reference/claude.md), [reference/grok.md](reference/grok.md),
-  [reference/maki.md](reference/maki.md).
+  [reference/maki.md](reference/maki.md),
+  [reference/agy.md](reference/agy.md).
 - [reference/sandbox.md](reference/sandbox.md) - permissions and writable roots.
 - [reference/teardown.md](reference/teardown.md) - the keeper every run runs under.
 - `docs/` - the `hrafnar man` topics: observable behaviour, and the binding

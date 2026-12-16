@@ -1,7 +1,7 @@
 # What a run can touch
 
-A profile entry's `sandbox` sets what a codex or grok run may modify, and
-its `writable_roots` adds paths outside the project to a write run. This
+A profile entry's `sandbox` sets what a codex, grok or agy run may modify,
+and its `writable_roots` adds paths outside the project to a write run. This
 page covers each level per harness, the roots a write run is granted, the
 git metadata check every run gets, what a resumed session keeps, and what
 to do when a write fails. The profile fields themselves are in
@@ -10,13 +10,16 @@ to do when a write fails. The profile fields themselves are in
 ## Levels per harness
 
 The levels are `hrafnar`'s own names, and each harness gets its own
-spelling of them. An entry that omits `sandbox` runs `read-only`:
+spelling of them. A codex or grok entry that omits `sandbox` runs
+`read-only`:
 
 | `sandbox` | codex | grok | claude | maki | agy |
 |---|---|---|---|---|---|
 | `read-only` | `read-only` | `read-only` | unsupported | unsupported | unsupported |
-| `workspace-write` | `workspace-write` | `workspace` | unsupported | unsupported | unsupported |
-| `danger-full-access` | `danger-full-access` | `none` | unsupported | unsupported | unsupported |
+| `workspace-write` | `workspace-write` | `workspace` | unsupported | unsupported | `--sandbox` |
+| `danger-full-access` | `danger-full-access` | `none` | unsupported | unsupported | `--dangerously-skip-permissions` |
+
+Both agy levels also pin `--mode auto`.
 
 `danger-full-access` turns the harness's sandbox off: the run can write
 anything you can.
@@ -28,13 +31,13 @@ always mean the levels in the table, so a grok profile of your own named
 `workspace-write` can't be selected. On grok, `workspace` and `none` are
 read as `workspace-write` and `danger-full-access`.
 
-A codex or grok profile entry fails to load when it sets `writable_roots`
-at any level but `workspace-write`.
+A codex, grok or agy profile entry fails to load when it sets
+`writable_roots` at any level but `workspace-write`.
 
-## Claude, maki and agy runs
+## Claude and maki runs
 
-Claude, maki and agy have no filesystem sandbox that `hrafnar` controls,
-so their entries must omit `sandbox` and `writable_roots`, and their runs
+Claude and maki have no filesystem sandbox that `hrafnar` controls, so
+their entries must omit `sandbox` and `writable_roots`, and their runs
 record no level. A profile that sets either fails to load.
 
 - **Claude**: the run uses Claude Code's own permission settings in
@@ -42,9 +45,6 @@ record no level. A profile that sets either fails to load.
   is denied.
 - **Maki**: the run uses maki's own `permissions.toml`. Anything that would
   ask for approval is denied, since nobody is there to answer.
-- **Agy**: the run uses agy's own permission settings and mode. A tool call
-  that would ask for approval is denied, and agy ends the turn there; the
-  run fails with the denied action named (`hrafnar man failures`).
 
 A maki run isn't read-only by default. Maki's built-in rules allow its
 file-writing tools inside the working directory, so a maki run with no
@@ -56,6 +56,23 @@ trust you gave it: an answer in an interactive maki session, or a
 `trust.paths` pattern in maki's own config. In an untrusted project the
 project's `.maki` configuration can tighten maki's permissions but not
 loosen them. In a trusted one it can do both.
+
+## Agy runs
+
+agy sandboxes its shell commands but not its file tools, and has no
+read-only mode, so an agy entry takes `workspace-write` or
+`danger-full-access` or omits `sandbox`.
+
+- **Omitted**: agy's own settings and saved mode; no level is recorded.
+- **`workspace-write`**: shell commands can write only the project and
+  the writable roots. File tools can still create new files elsewhere, and
+  by default can't edit existing ones. Shell commands run with umask 000.
+- **`danger-full-access`**: every call is approved and the shell is
+  unsandboxed, short of agy's deny rules and blocked commands.
+
+agy's own permission rules apply at every level. A call that would ask
+for approval is denied and ends the turn, and the run fails naming it
+(`hrafnar man failures`).
 
 ## Read-only
 
@@ -78,13 +95,14 @@ profile that doesn't.
 
 A `workspace-write` run can write inside the project directory, plus the
 roots in Writable roots below, plus what the harness always grants:
-temporary directories on both, and grok's own home on grok. A codex write
-run also has network access, which lets build and test suites use unix
-sockets.
+temporary directories on codex and grok, and grok's own home on grok. Agy
+bounds only its shell this way. A codex write run also has network access,
+which lets build and test suites use unix sockets.
 
 Codex keeps some paths inside the project read-only on its own account:
-`.git`, `.agents`, `.codex` and `.aws`. `hrafnar` lifts that for `.git`
-only, as Git metadata below describes.
+`.git`, `.agents`, `.codex` and `.aws`, and agy's sandbox keeps `.git`
+read-only. `hrafnar` lifts that for `.git` only, as Git metadata below
+describes.
 
 ### Grok write runs
 
@@ -108,7 +126,7 @@ grants it says so. The run is refused instead when the project:
 ## Writable roots
 
 A build needs to write outside the project, so a `workspace-write` run on
-codex or grok is also granted these paths, when they lie outside the
+codex, grok or agy is also granted these paths, when they lie outside the
 project:
 
 - brokkr's build lock and worktree directory, `$HOME/.brokkr`
@@ -121,8 +139,9 @@ project:
   when that store exists
 
 A path that doesn't exist yet is granted as written, since a build may
-create it. Every grant is printed at launch with its reason, and recorded
-with the run.
+create it. Agy can't grant a directory that doesn't exist, so an agy run
+drops it with a note, and a fresh launch grants it once it exists. Every
+grant is printed at launch with its reason, and recorded with the run.
 
 A profile's `writable_roots` adds to these and never replaces them. Each
 entry may use bare `~`, `~/`, `$VAR` and `${VAR}`, and must be absolute
@@ -142,10 +161,11 @@ lists. Those paths pass none of the filters. The run records what it got.
 
 ## Git metadata
 
-A codex `workspace-write` run can `git add` and `git commit`, because the
-project's `.git` is granted writable. Only a real `.git` directory in the
-project root is granted. Nothing is granted, and a note at launch says so,
-when:
+A codex or agy `workspace-write` run can `git add` and `git commit`,
+because the project's `.git` is granted writable. Commit signing can still
+fail on agy, whose sandbox hides `~/.ssh`. Only a real `.git` directory
+in the project root is granted. Nothing is granted, and a note at launch
+says so, when:
 
 - `.git` is a pointer file: a linked worktree, a submodule or a separate
   git directory
@@ -159,7 +179,8 @@ happen outside the run. Grok gets no automatic `.git` grant.
 A writable `.git` lets a run leave behind something git executes later,
 outside any sandbox, the next time anyone runs git in that repository: a
 hook, or a config entry naming a program. Claude and maki runs can always
-write `.git`. So every run, on every harness and level, is checked.
+write `.git`, and agy's file tools aren't sandboxed. So every run, on
+every harness and level, is checked.
 
 At launch `hrafnar` notes these files, in both the git directory and the
 shared one:
@@ -206,6 +227,8 @@ for it, so a `workspace-write` session stays writable.
   this host. A root that came from a `config` override is recorded like any
   other, so it carries over if it passes the filters. The override itself
   doesn't: its replacing the whole set, and its exemption from the filters.
+- **Agy**: as codex. A session with no recorded level resumes on agy's own
+  settings.
 - **Grok**: grok fixes a session's sandbox for its lifetime. A session
   started under a `hrafnar-ws-` profile resumes under exactly that profile
   and its recorded roots. A session recorded under grok's plain `workspace`

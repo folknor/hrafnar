@@ -3444,6 +3444,25 @@ async fn agy_launch_argv_table_learns_fresh_ids_and_sends_the_prompt_on_stdin() 
             let (launch, runtime) =
                 protocol_fixture(&scratch, Harness::Agy, resume, requested.clone(), "answer");
             let result = invoke(launch, None, &runtime, None).await;
+            let recorded = result
+                .permissions
+                .as_ref()
+                .and_then(|p| p.recorded_level())
+                .map(str::to_owned);
+            assert_eq!(
+                recorded.as_deref(),
+                requested
+                    .as_ref()
+                    .map(hrafnar::config::SandboxLevel::as_str)
+            );
+            // agy has no read-only sandbox: the launch is refused, never
+            // relaxed to agy's own settings.
+            if requested == Some(hrafnar::config::SandboxLevel::ReadOnly) {
+                let error = result.output.as_ref().expect_err("refused").to_string();
+                assert!(error.contains("no 'read-only' sandbox"), "{error}");
+                assert!(!scratch.root.join("argv").exists(), "agy never started");
+                continue;
+            }
             assert_eq!(result.session_id.as_deref(), Some(STUB_SESSION));
             let turn = result.output.as_ref().expect("turn");
             assert_eq!(turn.text, "fixture answer");
@@ -3451,13 +3470,36 @@ async fn agy_launch_argv_table_learns_fresh_ids_and_sends_the_prompt_on_stdin() 
             assert!(turn.model_evidence.is_some());
             assert_eq!(result.model.as_deref(), Some("gemini-4-neon-medium"));
             assert_eq!(result.effort, None);
-            assert_eq!(result.permissions.as_ref().and_then(|p| p.selector()), None);
-            assert!(result.writable_roots.is_empty());
             let digest = result.digest.as_ref().expect("digest");
             assert_eq!(digest.turns, 1);
             assert_eq!(digest.usage.total_input, 4);
             assert_eq!(digest.usage.cached_input, 1);
             let mut expected: Vec<String> = Vec::new();
+            match requested {
+                Some(hrafnar::config::SandboxLevel::WorkspaceWrite) => {
+                    // The argv carries exactly the recorded roots, the
+                    // profile's among them.
+                    let external = scratch.root.join("external root");
+                    assert!(
+                        result
+                            .writable_roots
+                            .contains(&external.to_string_lossy().into_owned()),
+                        "{:?}",
+                        result.writable_roots
+                    );
+                    expected.extend(["--mode", "auto", "--sandbox"].map(str::to_owned));
+                    for root in &result.writable_roots {
+                        expected.extend(["--add-dir".to_owned(), root.clone()]);
+                    }
+                }
+                Some(hrafnar::config::SandboxLevel::DangerFullAccess) => {
+                    assert!(result.writable_roots.is_empty());
+                    expected.extend(
+                        ["--mode", "auto", "--dangerously-skip-permissions"].map(str::to_owned),
+                    );
+                }
+                _ => assert!(result.writable_roots.is_empty()),
+            }
             if resume {
                 expected.extend(["--conversation".into(), "<session>".into()]);
             }
@@ -3609,14 +3651,12 @@ async fn grok_launch_argv_table_checks_generated_policy_and_prompt_transport() {
 async fn every_adapter_shares_launch_stop_pending_and_death_contracts() {
     use hrafnar::config::SandboxLevel;
     for harness in Harness::all() {
+        // agy has no read-only level and refuses one; its own settings stand
+        // in as the narrowest it runs.
+        let level = (*harness != Harness::Agy).then_some(SandboxLevel::ReadOnly);
         let scratch = Scratch::new();
-        let (launch, runtime) = protocol_fixture(
-            &scratch,
-            *harness,
-            true,
-            Some(SandboxLevel::ReadOnly),
-            "barrier",
-        );
+        let (launch, runtime) =
+            protocol_fixture(&scratch, *harness, true, level.clone(), "barrier");
         let (tx, rx) = tokio::sync::oneshot::channel();
         let observer = async {
             rx.await.expect("launch handshake");
@@ -3662,13 +3702,8 @@ async fn every_adapter_shares_launch_stop_pending_and_death_contracts() {
         assert!(hrafnar::inflight::read_live(Some(&scratch.data_root())).is_empty());
 
         let scratch = Scratch::new();
-        let (launch, runtime) = protocol_fixture(
-            &scratch,
-            *harness,
-            false,
-            Some(SandboxLevel::ReadOnly),
-            "answer",
-        );
+        let (launch, runtime) =
+            protocol_fixture(&scratch, *harness, false, level.clone(), "answer");
         runtime.lifecycle.request_stop();
         let (tx, rx) = tokio::sync::oneshot::channel();
         let result = invoke(launch, Some(tx), &runtime, None).await;
@@ -3682,13 +3717,7 @@ async fn every_adapter_shares_launch_stop_pending_and_death_contracts() {
         assert!(hrafnar::inflight::read_live(Some(&scratch.data_root())).is_empty());
 
         let scratch = Scratch::new();
-        let (launch, runtime) = protocol_fixture(
-            &scratch,
-            *harness,
-            false,
-            Some(SandboxLevel::ReadOnly),
-            "death",
-        );
+        let (launch, runtime) = protocol_fixture(&scratch, *harness, false, level.clone(), "death");
         let result = invoke(launch, None, &runtime, None).await;
         match harness {
             Harness::Codex | Harness::Claude | Harness::Maki | Harness::Agy => {

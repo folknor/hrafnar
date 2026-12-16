@@ -35,7 +35,7 @@ impl Prepared {
                 .await
             }
             Self::Grok(prepared) => prepared.run(launch, sandbox, launched, runtime).await,
-            Self::Agy => agy::run_agy(launch, launched, runtime).await,
+            Self::Agy => agy::run_agy(launch, plan, launched, runtime).await,
         }
     }
 

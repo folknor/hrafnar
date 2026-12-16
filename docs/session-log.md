@@ -17,7 +17,8 @@ warning while keeping the rows around it.
 - **`profile_origin`**: the config layer and table the profile came from,
   absent for a manual message
 - **`env_keys`**: the names of the profile's env variables, never values
-- **`sandbox`**: the sandbox level, absent for claude, maki and agy
+- **`sandbox`**: the sandbox level, absent for claude and maki, and for an
+  agy run on agy's own settings
 - **`provider_sandbox`**: grok's own permission selector, grok rows only
 - **`writable_roots`**: roots granted beyond the harness's defaults
 - **`codex_home`**: the codex home the run used, codex rows only

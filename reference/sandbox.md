@@ -6,7 +6,8 @@ permissions, and the build and harness facts behind the writable roots.
 Each module's own rules are in its module docs: `config::sandbox` for the
 vocabulary, `harness::permissions` for native selection and restoration,
 `writable_roots` for derivation and filtering. The harness-specific halves
-are in [codex.md](codex.md), [grok.md](grok.md) and [claude.md](claude.md).
+are in [codex.md](codex.md), [grok.md](grok.md), [claude.md](claude.md),
+[maki.md](maki.md) and [agy.md](agy.md#permissions).
 
 ## From a level to a record and back
 
@@ -14,14 +15,16 @@ A run's permissions pass through three modules, and the record they leave
 is what the next resume launches with:
 
 1. `config::SandboxLevel` parses the profile's `sandbox`. An omitted level
-   becomes `read-only` in `Permissions::profile`, before any runner sees it.
+   becomes `read-only` in `Permissions::profile`, before any runner sees it,
+   except on agy, where it means agy's own settings and records no level.
 2. `harness::Permissions` maps the level to the harness's native selector.
-   `PermissionPlan` derives writable roots (codex and grok
-   `workspace-write` only), adds the codex `.git` grant, and holds the
-   effective paths. Codex renders them as
+   `PermissionPlan` derives writable roots (codex, grok and agy
+   `workspace-write` only), adds the codex and agy `.git` grant, drops an
+   agy root that is not an existing directory, and holds the effective
+   paths. Codex renders them as
    `-c sandbox_workspace_write.writable_roots=[...]` before profile
    `config`. Grok gets them through a generated `hrafnar-ws-*` sandbox
-   profile.
+   profile. Agy gets one `--add-dir` each.
 3. The sidecar row records the effective result: `sandbox` in hrafnar's
    vocabulary, `provider_sandbox` with grok's exact selector, and
    `writable_roots` only when non-empty. A row with the field is a row that
@@ -50,7 +53,10 @@ line up across modules:
   resume runs on. A restored grok `hrafnar-ws-*` profile keeps its recorded
   root set verbatim instead (see [grok.md](grok.md#writable-roots)).
 - A row with no selector restores codex as `read-only`. Grok passes no
-  override, runs on the session's saved profile, and records no level.
+  override, runs on the session's saved profile, and records no level. Agy
+  runs on its own settings again. An agy row with a level agy can't honour
+  restores as refused, never as agy's own settings, which could be wider.
+- Agy roots go back in as profile roots, as codex's do.
 - Inheritance is skipped when the row names a different harness. The
   harness comes from that same row today, but a grok level fed to codex
   would widen a run nobody asked to widen.

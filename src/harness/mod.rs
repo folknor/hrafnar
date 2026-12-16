@@ -157,15 +157,19 @@ const STDERR_CAPTURE_CAP: usize = 8 << 20; // 8 MiB
 /// would leave the *wider* run unannounced while the
 /// operator had seen only the narrower block, which is precisely the invisible
 /// permission this announcement exists to prevent.
-static ROOTS_ANNOUNCED: std::sync::Mutex<Option<std::collections::HashSet<Vec<String>>>> =
-    std::sync::Mutex::new(None);
+/// Keyed by harness too: the lines name it, and the same set granted to a
+/// second harness is a second widening.
+#[allow(clippy::type_complexity)]
+static ROOTS_ANNOUNCED: std::sync::Mutex<
+    Option<std::collections::HashSet<(Harness, Vec<String>)>>,
+> = std::sync::Mutex::new(None);
 
-/// Whether this exact root set still needs announcing.
-fn claim_roots_announcement(paths: &[String]) -> bool {
+/// Whether this exact root set still needs announcing for this harness.
+fn claim_roots_announcement(harness: Harness, paths: &[String]) -> bool {
     match ROOTS_ANNOUNCED.lock() {
         Ok(mut guard) => guard
             .get_or_insert_with(Default::default)
-            .insert(paths.to_vec()),
+            .insert((harness, paths.to_vec())),
         // A poisoned lock means another thread panicked mid-announcement.
         // Announcing twice is noise; staying silent about a widening is not.
         Err(_) => true,
@@ -398,7 +402,7 @@ pub async fn invoke(
     // an override to `[]` printed grants the run did not receive. The whole
     // justification for deriving from ambient environment is that the result is
     // visible rather than inferred, so the line must follow the run.
-    if !root_paths.is_empty() && claim_roots_announcement(root_paths) {
+    if !root_paths.is_empty() && claim_roots_announcement(harness, root_paths) {
         let other = if resumes_profile {
             "recorded with the session"
         } else {

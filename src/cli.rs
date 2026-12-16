@@ -78,14 +78,16 @@ the profile's only installed entry. Otherwise the run fails asking for
 anything launches. A project's .hrafnar.toml may add profiles but never
 redefine a global one: the same name in both files is an error. `sandbox`
 defaults to read-only, so an entry has to
-ask for workspace-write before a codex or grok run may modify files. Claude,
-maki and agy entries must omit `sandbox`: what a claude run can touch is
-decided by Claude Code's own permission settings, a maki run's by maki's
-permissions.toml, which by default lets maki edit the project, and an agy
-run's by agy's own settings. Maki entries must also omit `effort`, which maki
-ignores. Agy entries must too, and take only the models gemini-4-neon-low,
--medium or -high, which carry the effort; without one they run
-gemini-4-neon-low. A codex workspace-write run is by
+ask for workspace-write before a codex or grok run may modify files. An agy
+entry takes workspace-write (agy's shell sandbox plus the writable roots; its
+file tools are not sandboxed) or danger-full-access, and without `sandbox`
+runs on agy's own settings; agy has no read-only. Claude and maki entries
+must omit `sandbox`: what a claude run can touch is decided by Claude Code's
+own permission settings, a maki run's by maki's permissions.toml, which by
+default lets maki edit the project. Maki entries must also omit `effort`,
+which maki ignores. Agy entries must too, and take only the models
+gemini-4-neon-low, -medium or -high, which carry the effort; without one they
+run gemini-4-neon-low. A codex or agy workspace-write run is by
 default granted the project's own .git directory, so it can git commit (a
 codex config override of sandbox_workspace_write.writable_roots replaces it);
 any run that changes git hooks or config is warned about at exit, by path

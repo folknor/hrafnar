@@ -21,9 +21,14 @@ impl Profile {
                 }
             }
             Harness::Agy => {
-                if self.sandbox.is_some() {
+                if let Some(level) = &self.sandbox
+                    && Permissions::profile(harness, Some(level))
+                        .recorded_level()
+                        .is_none_or(|l| l != "workspace-write" && l != "danger-full-access")
+                {
                     bail!(
-                        "agy does not honour 'sandbox'; remove sandbox from this profile and configure permissions in agy's own settings.json instead"
+                        "agy does not honour sandbox = \"{}\": agy has no read-only sandbox and no named profiles; set workspace-write or danger-full-access, or remove sandbox to run on agy's own settings",
+                        level.as_str()
                     );
                 }
             }
@@ -58,10 +63,7 @@ impl Profile {
                 Harness::Maki => bail!(
                     "maki does not honour 'writable_roots'; remove writable_roots from this profile and configure permissions in maki's permissions.toml instead"
                 ),
-                Harness::Agy => bail!(
-                    "agy does not honour 'writable_roots'; remove writable_roots from this profile and configure permissions in agy's own settings.json instead"
-                ),
-                Harness::Codex | Harness::Grok => bail!(
+                Harness::Agy | Harness::Codex | Harness::Grok => bail!(
                     "writable_roots are not honoured at this sandbox level; remove writable_roots or set sandbox = \"workspace-write\""
                 ),
             }
@@ -143,7 +145,12 @@ mod tests {
                 ("maki", "config = ['a=b']"),
                 ("maki", "effort = 'high'"),
                 ("agy", "sandbox = 'read-only'"),
+                ("agy", "sandbox = 'custom'"),
                 ("agy", "writable_roots = ['/srv/cache']"),
+                (
+                    "agy",
+                    "sandbox = 'danger-full-access'\nwritable_roots = ['/srv/cache']",
+                ),
                 ("agy", "config = ['a=b']"),
                 ("agy", "effort = 'high'"),
                 ("agy", "model = 'gemini-4-neon-xhigh'"),
@@ -286,6 +293,7 @@ mod tests {
             ("codex", "workspace-write"),
             ("grok", "workspace-write"),
             ("grok", "workspace"),
+            ("agy", "workspace-write"),
         ] {
             parse_file(
                 &format!(

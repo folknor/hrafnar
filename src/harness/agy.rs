@@ -32,7 +32,13 @@
 //!   subtract, and one that dies before its result still spent its steps.
 //! - Not interruptible (`Harness::interruptible`): no stop arm, so a signalled
 //!   `hrafnar` ends the run through keeper teardown.
-//! - agy runs on its own permission settings; `hrafnar` grants nothing.
+//! - Permissions come from the run's `PermissionPlan` as flags before `-p=`
+//!   (`Permissions::agy_args`): none when the profile omits `sandbox`, so
+//!   agy's own settings and saved mode apply; `--mode auto --sandbox` plus
+//!   one `--add-dir` per effective root for `workspace-write`;
+//!   `--mode auto --dangerously-skip-permissions` for `danger-full-access`.
+//!   hrafnar writes no `--settings` allow rules: `--add-dir` opens a root to
+//!   the shell and the file tools alike.
 
 use super::stream::{Capture, Observer, read_stream};
 use super::*;
@@ -410,8 +416,12 @@ fn interpret(stream: &AgyStream, stderr: &str, clean_exit: bool) -> AgyTurn {
 /// The argv after the harness command's own leading args. `-p=` comes last:
 /// `-p` takes the next argument as its prompt, and the empty prompt sends
 /// agy to stdin for its turns.
-fn launch_args(session: &SessionStart, selection: &ModelSpec) -> Vec<String> {
-    let mut args = Vec::new();
+fn launch_args(
+    session: &SessionStart,
+    selection: &ModelSpec,
+    permissions: Vec<String>,
+) -> Vec<String> {
+    let mut args = permissions;
     if let SessionStart::Resume(id) = session {
         args.push("--conversation".to_owned());
         args.push(id.as_str().to_owned());
@@ -469,6 +479,7 @@ impl Observer for AgyObserver {
 
 pub(super) async fn run_agy(
     launch: &super::LaunchSpec,
+    plan: &permissions::PermissionPlan,
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
 ) -> Result<RunOutput> {
@@ -477,10 +488,12 @@ pub(super) async fn run_agy(
     let selection = &launch.settings.selection;
     selection.validate(harness)?;
     session.validate(harness)?;
+    // The effective paths, the same list the launch announces and records.
+    let permission_args = plan.permissions.agy_args(&plan.paths)?;
     let project_root = launch.root.as_path();
     let spec = ProcessSpec::new(
         runtime.commands.get(harness),
-        launch_args(session, selection),
+        launch_args(session, selection, permission_args),
         project_root,
         &[],
         launch.settings.env.as_ref(),
@@ -871,7 +884,7 @@ mod tests {
     fn argv_and_prompt_line() {
         let model = ModelSpec::new(Harness::Agy, None, None, &[]);
         assert_eq!(
-            launch_args(&SessionStart::Fresh { id: None }, &model),
+            launch_args(&SessionStart::Fresh { id: None }, &model, Vec::new()),
             [
                 "--output-format",
                 "stream-json",
@@ -883,7 +896,10 @@ mod tests {
             ]
         );
         let resume = SessionStart::Resume(SessionId::parse(SID).expect("id"));
-        assert_eq!(launch_args(&resume, &model)[..2], ["--conversation", SID]);
+        assert_eq!(
+            launch_args(&resume, &model, Vec::new())[..2],
+            ["--conversation", SID]
+        );
         let line = prompt_line("a \"quoted\"\nprompt");
         assert_eq!(line.last(), Some(&b'\n'));
         assert_eq!(line.iter().filter(|b| **b == b'\n').count(), 1);

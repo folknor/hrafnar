@@ -239,10 +239,21 @@ turn ran to its end and printed its `result`, then the message ran as the
 next turn. stdin cannot interrupt a turn; steering a running agy means a
 signal, then a resume.
 
+Permission mapping probes (`notes/agy_perm_probe.sh`, results now in
+`reference/agy.md`): `--sandbox` is the shell-sandbox switch under
+accept-edits; plan mode is not read-only; `--add-dir <project>/.git` lets
+the shell commit; `--add-dir` opens a directory to the file tools too; a
+missing `--add-dir` directory is silently not granted.
+
 ## Open
 
 1. Whether a turn cut short by a signal always loses the cache, or only
    when it is cut before the prompt is cached.
-2. What `--sandbox` adds under accept-edits.
-3. How long past 12 minutes an idle conversation keeps its cache.
-4. Which commands `--dangerously-skip-permissions` still blocks.
+2. How long past 12 minutes an idle conversation keeps its cache.
+3. Which commands `--dangerously-skip-permissions` still blocks.
+4. Whether a nested `hrafnar` run from agy's sandboxed shell reaches the
+   broker: the shell must receive `HRAFNAR_BROKER` and be able to connect
+   to the socket under hrafnar's data root. Unprobed.
+5. Whether a `--settings` deny rule can confine agy's file tools to the
+   project and roots in a `workspace-write` run without also denying the
+   project. Unprobed; today they can create new files anywhere.

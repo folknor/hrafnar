@@ -473,19 +473,28 @@ fn settings(harness: Harness, p: &Profile) -> String {
 
 /// The human view says what an unset sandbox *means* for the harness, because
 /// "unset" alone invites the wrong guess: codex and grok runners default to
-/// read-only, while claude has no filesystem sandbox on this axis at all.
+/// read-only, agy runs on its own settings, and claude and maki have no
+/// filesystem sandbox on this axis at all.
 ///
-/// Both answers come from `harness::Permissions::profile`, the function that
+/// The answers come from `harness::Permissions::profile`, the function that
 /// decides what a run records, so the advertised default is the recorded one.
 fn sandbox_text(harness: Harness, sandbox: Option<&str>) -> String {
-    match (
-        crate::harness::Permissions::profile(harness, None).selector(),
-        sandbox,
-    ) {
-        (None, Some(s)) => format!("{s} (ignored by {harness})"),
-        (None, None) => format!("n/a ({harness} ignores sandbox)"),
-        (Some(_), Some(s)) => s.to_string(),
-        (Some(default), None) => format!("unset (runner default: {default})"),
+    use crate::harness::Permissions;
+    let honoured = |level: &str| {
+        Permissions::profile(harness, Some(&crate::config::SandboxLevel::from(level)))
+            .selector()
+            .is_some()
+    };
+    match sandbox {
+        Some(s) if honoured(s) => s.to_string(),
+        Some(s) => format!("{s} (ignored by {harness})"),
+        None => match Permissions::profile(harness, None).recorded_level() {
+            Some(default) => format!("unset (runner default: {default})"),
+            None if honoured("workspace-write") => {
+                format!("unset ({harness}'s own settings)")
+            }
+            None => format!("n/a ({harness} ignores sandbox)"),
+        },
     }
 }
 
