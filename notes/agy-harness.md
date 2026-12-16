@@ -18,7 +18,8 @@ what the code does not use yet, and the open questions. Read against agy
   sandbox works (Linux needs unprivileged user namespaces; AppArmor may
   block them), else Default. A probe saw `init.permission_mode`
   `request-review`, which is the `toolPermission` setting, not the Agent
-  Mode; `agy -p=/config` showed the saved `agentMode` `auto` and
+  Mode; `agy -p=/config` showed `agentMode` `auto` (the default since 1.5.7; no
+  `settings.json` was saved on that host) and
   `enableTerminalSandbox` `false`.
 - Rule syntax also has `mcp(server/tool)`; `unsandboxed(...)` is
   deprecated.
@@ -39,26 +40,32 @@ what the code does not use yet, and the open questions. Read against agy
 1. Whether a turn cut short by a signal always loses the cache, or only
    when it is cut before the prompt is cached.
 3. Which commands `--dangerously-skip-permissions` still blocks.
-4. Whether a nested `hrafnar` run from agy's sandboxed shell reaches the
-   broker: the shell must receive `HRAFNAR_BROKER` and be able to connect
-   to the socket under hrafnar's data root. Unprobed.
-7. `src/cli.rs` help text still names harnesses by hand in several places
-   (the sandbox and denial paragraphs), against the `render` rationale that
-   hand lists drift. Agy was added to them by hand; no test covers them.
-9. An interrupted agy turn prints no finished `agent_response` step, so its
-   process reports no usage of its own and the digest says usage
-   unreported for the whole invocation (`AgyProcess::absorb` makes one
-   unknown process make the total unknown). Its spend is only inside the
-   next `result.usage` running total, which the adapter never differences.
-   Whether a later step or the stream carries the cut turn's usage is
-   unprobed.
 13. Whether a `toolPermission` saved in the operator's agy settings files
-    overrides the `--settings` one `workspace-write` passes. Unprobed: it
-    needs a settings file written under `~/.gemini/`. A mismatch would
-    show as `init.permission_mode`, which the adapter does not read.
-15. Accept-edits under `workspace-write` drops Auto's review of
-    irreversible actions inside the sandbox; which actions Auto would
-    have stopped is unprobed.
-19. `scripts/agy-probe-cache.py` writes captures to the caller's
-    `target/agy-probe/cache-<pid>/`. When run outside the checkout root,
-    its captures do not land alongside the single-run probe's captures.
+    overrides the `--settings` one `workspace-write` passes. No changelog
+    line, doc or binary string states the order. Settling it costs no turn
+    but needs the operator's approval to edit their agy settings (an
+    implementer's write was refused by the permission system, and a
+    substitute `HOME` starts agy's Google sign-in, so is not an option):
+    save `"toolPermission":"request-review"` in
+    `~/.gemini/antigravity-cli/settings.json`, keeping its other keys, then
+    run `agy --mode accept-edits --sandbox -p=/config --output-format json`
+    (must report `request-review`) and the same with `--settings
+    '{"toolPermission":"proceed-in-sandbox"}'`, then restore the file.
+    Record the agy version. If the saved value wins, confirm it on the
+    stream path (`init.permission_mode`, and agy's log line `CLI settings
+    initialized: ... toolPermission=`) before changing anything; a fix
+    would then belong before the prompt is sent, not a warning after.
+21. A nested `hrafnar` call from agy's shell is bound by agy's own limit
+    on one command's runtime (`docs/limits.md`: agy sets its own); the
+    value, and what agy does to the command when it runs out, are
+    unrecorded.
+26. An interrupted agy turn on a resumed conversation (a `hrafnar message`
+    then `interrupt`) still reports usage unreported: the cut response's
+    spend is only in the result's running total, and hrafnar does not
+    know the total the resume started from. A fresh conversation's
+    interrupted result is now exact. Closing it needs a baseline agy
+    states, not one hrafnar stores, since the conversation can be advanced
+    outside hrafnar.
+27. `render_usage` (`src/harness/output.rs`) prints `turns: unreported`
+    whenever usage is unreported, but agy's `turns` (the result count) is
+    known then. `Digest::usage_unreported`'s doc now says so.
