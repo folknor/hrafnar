@@ -37,28 +37,16 @@ what the code does not use yet, and the open questions. Read against agy
 
 ## Open
 
+63. Inside agy's terminal sandbox under the workspace-write flags, a
+    `touch ../out/late.txt` into an existing directory outside the roots
+    failed with "No such file or directory", not "Read-only file system"
+    (capture 1749068). The sandbox may hide paths outside the roots rather
+    than mount them read-only, so `reference/agy.md`'s "the rest of the
+    filesystem is read-only" may be imprecise. Unverified.
+
 1. Whether a turn cut short by a signal always loses the cache, or only
    when it is cut before the prompt is cached.
 3. Which commands `--dangerously-skip-permissions` still blocks.
-13. Probed, agy 1.5.32, with the operator's approval: `--settings` beats a
-    saved `toolPermission`. With `"toolPermission":"request-review"` in
-    `~/.gemini/antigravity-cli/settings.json`, `agy --mode accept-edits
-    --sandbox -p=/config --output-format json` reported `request-review`
-    (the file is read), and the same with `--settings
-    '{"toolPermission":"proceed-in-sandbox"}'` reported
-    `proceed-in-sandbox`. The file was then removed. Remaining: record the
-    fact and its zero-turn recipe in `reference/agy.md` beside the
-    workspace-write mapping, then remove this entry.
-48. `docs/failures.md` (the grok wake section) says claude and grok keep
-    shell commands in the foreground "with a 20 minute ceiling per
-    command", while `docs/limits.md` gives grok no hard limit (a command is
-    backgrounded and keeps running). Grok's conditional kill caps (a
-    command that cannot be backgrounded; pending work after the model's
-    turn) are stated in neither page precisely. One fact, two pages.
-49. agy's long-command behaviour (`reference/agy.md` "Long shell
-    commands") was probed only under the `danger-full-access` flags; under
-    `workspace-write` the shell is sandboxed, and whether a backgrounded
-    sandboxed command is waited for the same way is unprobed.
 26. A resumed agy process's own spend is unknown whenever its finished
     response steps are not the whole of it: hrafnar interrupted or stopped
     it, its result is not a `SUCCESS` with no finish reason, a seen
@@ -74,11 +62,14 @@ what the code does not use yet, and the open questions. Read against agy
     one invocation, is rejected (`AgyStream::own_usage` says why). Closing
     it needs agy to state a turn's own spend or the total it started from;
     neither `agy --help` nor `agy conversations list` does, at 1.5.32.
-54. grok never marks its turn count or usage unknown: a result without
-    `numTurns` or usage records zeros as known (`grok_usage`).
-55. claude sets `usage_unreported` only when it saw no result at all, so
-    with several results where one lacks usage, the digest reports a
-    partial sum as known usage.
-56. The `Harness::digest_usage_is_session_total` doc in
-    `src/harness/kind.rs` is stale for agy: a fresh agy process now takes
-    its result total as its own spend.
+66. codex's digest usage is the latest `turn.completed` in the captured
+    head of stdout (`codex/rollout.rs` `stream`), not in the live stream: a
+    later completion past the capture cap or the drain cutoff, or a later
+    completion line that does not parse (it goes to `log_lines`), leaves an
+    earlier running total standing as the whole. Exact-or-unknown needs the
+    live reader to account usage, or to invalidate the snapshot when an
+    unobserved suffix could hold a later completion.
+67. `Usage::from_parts` and `AddAssign for Usage` (`src/harness/result.rs`)
+    add without overflow checks, so huge but valid counters wrap in release
+    or panic in debug instead of making the usage unknown. Every adapter
+    and the ledgers go through them.
