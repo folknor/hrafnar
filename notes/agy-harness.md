@@ -37,13 +37,6 @@ what the code does not use yet, and the open questions. Read against agy
 
 ## Open
 
-63. Inside agy's terminal sandbox under the workspace-write flags, a
-    `touch ../out/late.txt` into an existing directory outside the roots
-    failed with "No such file or directory", not "Read-only file system"
-    (capture 1749068). The sandbox may hide paths outside the roots rather
-    than mount them read-only, so `reference/agy.md`'s "the rest of the
-    filesystem is read-only" may be imprecise. Unverified.
-
 1. Whether a turn cut short by a signal always loses the cache, or only
    when it is cut before the prompt is cached.
 3. Which commands `--dangerously-skip-permissions` still blocks.
@@ -62,14 +55,46 @@ what the code does not use yet, and the open questions. Read against agy
     one invocation, is rejected (`AgyStream::own_usage` says why). Closing
     it needs agy to state a turn's own spend or the total it started from;
     neither `agy --help` nor `agy conversations list` does, at 1.5.32.
-66. codex's digest usage is the latest `turn.completed` in the captured
-    head of stdout (`codex/rollout.rs` `stream`), not in the live stream: a
-    later completion past the capture cap or the drain cutoff, or a later
-    completion line that does not parse (it goes to `log_lines`), leaves an
-    earlier running total standing as the whole. Exact-or-unknown needs the
-    live reader to account usage, or to invalidate the snapshot when an
-    unobserved suffix could hold a later completion.
-67. `Usage::from_parts` and `AddAssign for Usage` (`src/harness/result.rs`)
-    add without overflow checks, so huge but valid counters wrap in release
-    or panic in debug instead of making the usage unknown. Every adapter
-    and the ledgers go through them.
+84. codex exec 0.178.0 (upstream 3192d64f37, in the rust-v0.178.0 tag)
+    changed `turn.completed` usage from the thread's running total to a
+    per-exec accumulator of positive deltas that starts at zero, so the
+    first completion of an exec still carries the whole running total.
+    `codex/rollout.rs` `ExecUsage` therefore trusts exactly one completion
+    and reports several as unknown. Two residues: (a) the accumulator adds
+    every rise after a compaction reset (100, 20, 30 reports 110, not 30),
+    so "a codex digest's tokens are the session's running total"
+    (`docs/session-log.md`, `docs/usage.md`, `docs/tree.md`, `kind.rs`,
+    `codex/ledger.rs`) is approximate under compaction, as it already was
+    under the old emitter (30, not the session's spend); (b) a goal run
+    with several completions now always reads unreported, where a sum
+    would be exact on 0.178.0 if hrafnar knew the codex version at digest
+    time (it probes it only for incidents).
+85. codex's turn count is still counted from the captured head of stdout
+    (`rollout::stream`), always `Some`: a completion past the 64 MiB capture
+    cap or the drain cutoff makes the count low but reported as known.
+    `ExecUsage` already sees every line live and knows when it saw the
+    whole; the count could move there and go unknown on a partial view,
+    which would revise the ruling that codex's count is always known and
+    the `Digest::turns` doc in `result.rs`.
+86. `Digest::usage`'s doc in `src/harness/result.rs` still names codex's
+    unknown case as "latest `turn.completed` had no readable usage, or none
+    came"; codex usage is now also unknown when the stream was not read
+    whole, codex exited nonzero, or it completed more than one turn
+    (`rollout::ExecUsage`). Doc-only; result.rs was another agent's file.
+69. `reference/agy.md` and `docs/limits.md` are less precise than the
+    long-command captures (1684129, 1692617, 1749068). (a) The step-type
+    list says `system_message` was "seen on resume"; it also appears on a
+    fresh run, waking the model after a background command. (b) In every
+    capture the interim "running in the background" `agent_response`
+    (index after the tool's) is printed after the tool step's DONE line;
+    the stream has no timestamps, so whether agy holds step lines until the
+    tool settles is undecided, while the reference narrative reads as if the
+    interim line came first. (c) Daemon commands (`IsDaemon`) are a separate
+    class in the changelog (headless runs leave them running or end them
+    with the run), and `docs/limits.md` ("the headless run waits for it")
+    does not distinguish them. Unverified; a daemon probe would settle (c).
+81. `Served::scrubbed` in `src/harness/result.rs` can collapse distinct
+    model names to the same redacted key. Collecting the redacted pairs
+    into the ledger map then drops one model's spend while preserving the
+    ledger's completeness flag. Decide how the ledger should account for
+    models whose names collide after credential redaction.

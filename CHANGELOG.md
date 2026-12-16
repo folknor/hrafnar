@@ -5,14 +5,25 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- Per-model token counts that overflow are reported as unreported in
+  session ledgers and usage reports. Reported cost remains available.
+- A claude result with the maximum result index leaves the digest's turns
+  and usage unreported without aborting the ledger read.
+
+- A grok digest's input tokens include grok's cache writes, and a grok
+  result that marks its usage incomplete prints `usage: unreported`.
 - A digest prints `usage: unreported` if summing its token counters overflows.
 - A digest's usage is exact or `usage: unreported`, never a partial sum or
   zeros standing in for a figure nobody reported. Newly unreported: a grok
   result without readable `usage` or `numTurns` (the count becomes
   `turns: unreported`), a grok run whose wake-up turn failed, a claude or
   maki run where any result lacked readable usage or the stream was not read
-  whole, a codex run whose last `turn.completed` had no readable usage, and
+  whole, a codex run whose `turn.completed` had no readable usage, and
   a failed run printed without a digest, which used to show zeros.
+- A codex digest's usage is read from every line of codex's stdout, not the
+  captured head, and is `usage: unreported` unless the stream was read to
+  its end with nothing skipped or unreadable, codex exited 0, and exactly one
+  turn completed with no turn work after it.
 - `--help` and `hrafnar man limits` say hrafnar sets no command deadline in
   codex, grok, maki and agy, rather than that each sets its own, and
   `man limits` states agy's behaviour: no hard limit, a long command is
@@ -43,10 +54,12 @@ output. Each entry says what to do if you relied on the old behaviour.
   running agy turn as they do a codex, claude or maki one. An agy session
   is continued only within 4 minutes of its last model output, its
   measured cache lifetime; pass `--cold` past that. agy's
-  `workspace-write` confines both its shell and its file tools to the
-  project and the writable roots: a command that needs to leave the
-  sandbox, such as a signed `git commit`, is denied unless an agy allow
-  rule of your own matches it. It also opens `hrafnar`'s socket
+  `workspace-write` confines its file tools to the project and the
+  writable roots, and its shell to those plus `/tmp` and the paths agy's
+  sandbox opens on its own; an out-of-root file write or a command asking
+  to leave the sandbox is denied unless an agy allow rule of your own
+  matches it, and a `git commit` signed with an SSH key under `~/.ssh`
+  fails inside it, the key being hidden. It also opens `hrafnar`'s socket
   directory, so a nested `hrafnar` call from agy's shell works.
 - The interrupted and stalled hints say the continuation window counts
   from the session's last model output.

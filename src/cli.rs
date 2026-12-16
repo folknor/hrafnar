@@ -82,11 +82,12 @@ anything launches. A project's .hrafnar.toml may add profiles but never
 redefine a global one: the same name in both files is an error. `sandbox`
 defaults to read-only, so an entry has to
 ask for workspace-write before a {READ_ONLY_DEFAULT} run may modify files. An
-agy entry takes workspace-write (agy's shell writes and file edits confined to
-the project, the writable roots and the nested-call socket's directory; past
-them a shell sandbox bypass or a file write is denied, unless an agy allow
-rule of the operator's approves it) or danger-full-access, and without `sandbox`
-runs on agy's own settings; agy has no read-only. Claude and maki entries
+agy entry takes workspace-write (file edits outside the project, the writable
+roots and the nested-call socket's directory are denied, and so is a shell
+command asking to leave agy's sandbox, unless an agy allow rule of the
+operator's approves it; the sandboxed shell can write those paths plus /tmp
+and others agy's sandbox opens itself) or danger-full-access, and without
+`sandbox` runs on agy's own settings; agy has no read-only. Claude and maki entries
 must omit `sandbox`: what a claude run can touch is decided by Claude Code's
 own permission settings, a maki run's by maki's permissions.toml, which by
 default lets maki edit the project. Maki entries must also omit `effort`,
@@ -313,8 +314,9 @@ loses the session, though what the runs started is still torn down.";
 rendered!(TRANSCRIPT_AFTER_HELP = TRANSCRIPT_AFTER_HELP_TEMPLATE);
 rendered!(
     USAGE_HELP = "Report what recorded {USAGE_LEDGER} invocations spent: tokens per harness \
-                  and model, invocations and turns per profile. A message counts toward the \
-                  profile its session was started under"
+                  and model, invocations and turns per profile. Models whose token counts \
+                  overflow show tokens unreported. A message counts toward the profile its \
+                  session was started under"
 );
 
 const TRANSCRIPT_AFTER_HELP_TEMPLATE: &str = "\
