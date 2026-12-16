@@ -89,6 +89,9 @@ stages:
    what is left, and then lets the command finish and print its result.
 2. A further signal exits without waiting. The sessions it was running stay
    refused until you check them, as under "Which sessions can be messaged".
+   A `hrafnar message` forced to exit before it reports its outcome says
+   nothing about its message: the run in flight may already have taken it,
+   or may still take it. Check `hrafnar sessions ID` before sending it again.
 
 SIGKILL loses the record and leaves the sessions refused, though what the
 runs started is still torn down. Grok turns aren't ended gracefully at any

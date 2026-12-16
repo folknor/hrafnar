@@ -455,7 +455,13 @@ impl Marker {
             .map_err(|_| std::io::Error::other("unsafe run identity"))?;
         let (slot, accepted) = mailbox_paths(data, &sid, &run)
             .ok_or_else(|| std::io::Error::other("no inflight directory"))?;
-        let own = slot.with_extension(format!("mailbox.{}.tmp", crate::ids::generate_uuid()));
+        // Named for this process, so a sweep can tell when no sender is left
+        // to settle it (`reclaim_mailboxes`).
+        let own = slot.with_extension(format!(
+            "mailbox.{}.{}.tmp",
+            sender_tag(),
+            crate::ids::generate_uuid()
+        ));
         // Owned before it is written, so a write that fails partway leaves
         // no copy behind.
         let submission = Submission {
@@ -565,6 +571,111 @@ fn mailbox_paths(
         dir.join(format!("{stem}.mailbox")),
         dir.join(format!("{stem}.accepted")),
     ))
+}
+
+/// This process as a sender names itself in its own link: `PID-START`, or
+/// just `PID` when its start time cannot be read.
+fn sender_tag() -> String {
+    let pid = std::process::id();
+    match crate::process::stat_ppid_start(pid) {
+        Some((_, start)) => format!("{pid}-{start}"),
+        None => pid.to_string(),
+    }
+}
+
+/// The sender a `sender_tag` names. Only the exact forms it writes parse; a
+/// malformed `PID-START` never falls back to the PID alone.
+fn parse_sender_tag(tag: &str) -> Option<crate::process::ProcessIdentity> {
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    match tag.split_once('-') {
+        Some((pid, start)) if digits(pid) && digits(start) => {
+            crate::process::ProcessIdentity::recorded(pid.parse().ok()?, Some(start.parse().ok()?))
+        }
+        Some(_) => None,
+        None if digits(tag) => crate::process::ProcessIdentity::recorded(tag.parse().ok()?, None),
+        None => None,
+    }
+}
+
+/// Remove the mailbox files no one can read again (`scan` with `sweep`). A
+/// sender settles only through its own link, and an owner takes only while
+/// its marker is up, so:
+///
+/// 1. A sender's own link whose sender is gone goes: nobody can settle it.
+///    Its name is unique, so no lock is needed. One whose name carries no
+///    parsable sender (written before senders were named) is never removed;
+///    one whose sender's presence is unknown stays.
+/// 2. Then a `SESSION.RUN.accepted` with one link goes: its sender's own
+///    link is gone, and `settle` holds that link until it has finished. An
+///    acceptance has at most one occupant per run (the owner takes once), so
+///    the name cannot be replaced between the stat and the unlink.
+/// 3. A `SESSION.RUN.mailbox` with one link goes only when that run's marker
+///    file is exactly absent, checked with the stat and the unlink under the
+///    session lock: unlocked, the owner could take the orphan and a live
+///    sender publish into the freed slot before the marker went, and that
+///    sender's message would be removed. While the marker is up the owner
+///    may still take a gone sender's message, and that delivery is left alone.
+///    A contended lock skips the session, which is also what keeps `publish`,
+///    whose own observation scans while holding the lock, from waiting on
+///    itself.
+///
+/// Sound only where every sender and sweeper share one PID namespace, the
+/// assumption the marker sweep already makes.
+fn reclaim_mailboxes(dir: &Path, data: &crate::data::DataDir) {
+    use std::os::unix::fs::MetadataExt;
+    let names = |dir: &Path| -> Vec<String> {
+        std::fs::read_dir(dir)
+            .map(|entries| {
+                entries
+                    .filter_map(|e| e.ok()?.file_name().into_string().ok())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    for name in names(dir) {
+        let Some(rest) = name.strip_suffix(".tmp") else {
+            continue;
+        };
+        let Some((_, rest)) = rest.split_once(".mailbox.") else {
+            continue;
+        };
+        let Some((tag, _uuid)) = rest.split_once('.') else {
+            continue;
+        };
+        if parse_sender_tag(tag).is_some_and(crate::process::ProcessIdentity::is_gone) {
+            let _ = std::fs::remove_file(dir.join(&name));
+        }
+    }
+    let single = |path: &Path| std::fs::symlink_metadata(path).is_ok_and(|m| m.nlink() == 1);
+    for name in names(dir) {
+        if let Some(stem) = name.strip_suffix(".accepted") {
+            if run_stem(stem).is_some() && single(&dir.join(&name)) {
+                let _ = std::fs::remove_file(dir.join(&name));
+            }
+        } else if let Some(stem) = name.strip_suffix(".mailbox") {
+            let Some(session) = run_stem(stem) else {
+                continue;
+            };
+            let Ok(Some(_lock)) = try_lock_session(session, data) else {
+                continue;
+            };
+            let marker_gone = matches!(
+                std::fs::symlink_metadata(dir.join(format!("{stem}.json"))),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            );
+            let slot = dir.join(&name);
+            if marker_gone && single(&slot) {
+                let _ = std::fs::remove_file(slot);
+            }
+        }
+    }
+}
+
+/// The session of a `SESSION.RUN` stem, when it is one `mailbox_paths` writes.
+fn run_stem(stem: &str) -> Option<&str> {
+    let (session, run) = stem.split_once('.')?;
+    (crate::harness::SessionId::is_safe(session) && !run.is_empty() && !run.contains('.'))
+        .then_some(session)
 }
 
 /// Take the message `Marker::publish` left for `run` of `sid`, if any: the
@@ -909,6 +1020,9 @@ pub fn scan(data_root: Option<&Path>, sweep: bool) -> Scan {
     }
     // Absence from a directory scan is not proof of absence: never delete a
     // request here. Exact orphan requests cannot affect another invocation.
+    if sweep {
+        reclaim_mailboxes(&dir, &crate::data::DataDir::from_override(data_root));
+    }
     out
 }
 
@@ -1190,6 +1304,53 @@ mod tests {
             "withdrawn is never taken"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_sweep_reclaims_only_mailbox_files_no_one_can_read_again() {
+        let (root, data, sid, run, marker) = mailbox_fixture();
+        let dir = data.inflight().expect("dir");
+        // A live sender's taken message is untouched until it settles.
+        let live = marker.publish(&data, "live").expect("io").expect("free");
+        assert!(take_message(&data, &sid, &run).is_some());
+        let mut child = std::process::Command::new("true").spawn().expect("spawn");
+        let gone = format!("{}-1", child.id());
+        child.wait().expect("reaped");
+        let link = |stem: &str, tail: &str| {
+            let own = dir.join(format!("{stem}.mailbox.{gone}.u.tmp"));
+            std::fs::write(&own, "x").expect("own");
+            std::fs::hard_link(&own, dir.join(format!("{stem}.{tail}"))).expect("link");
+        };
+        // A gone sender's acceptance, its slot with a marker up, and its
+        // slot with the marker gone.
+        link("s.taken", "accepted");
+        link("s.waiting", "mailbox");
+        std::fs::write(dir.join("s.waiting.json"), "{}").expect("marker");
+        link("s.ended", "mailbox");
+        // An own link naming no sender is kept.
+        std::fs::write(dir.join("s.old.mailbox.u.tmp"), "x").expect("old");
+        let _ = scan(Some(&root), true);
+        let exists = |n: &str| dir.join(n).exists();
+        assert!(!exists("s.taken.accepted"));
+        assert!(exists("s.waiting.mailbox"), "its owner may still take it");
+        assert!(!exists("s.ended.mailbox"));
+        assert!(!exists(&format!("s.taken.mailbox.{gone}.u.tmp")));
+        assert!(exists("s.old.mailbox.u.tmp"));
+        assert_eq!(
+            live.settle(&data),
+            Settled::Accepted,
+            "a live sender's answer stands"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_sender_tag_parses_only_in_the_forms_written() {
+        assert!(parse_sender_tag("12-34").is_some());
+        assert!(parse_sender_tag("12").is_some());
+        assert!(parse_sender_tag("12-").is_none());
+        assert!(parse_sender_tag("12-99999999999999999999999").is_none());
+        assert!(parse_sender_tag("uuid").is_none());
     }
 
     #[test]

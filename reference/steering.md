@@ -143,6 +143,10 @@ them interleave.
   taken rather than continue the session.
 - Not taken: the sender goes on to claim the session and continue it
   itself, or with `--no-continue` stops there. Taken: the sender exits.
+- A sender that dies or is forced to exit before settling leaves its files
+  behind. Its own link names its process, and a marker sweep removes the
+  files nobody can read again (`inflight::reclaim_mailboxes`); a slot whose
+  run is still marked is left for that run to take.
 
 Most reasons an owner declines show only when the turn ends: leftovers, an
 id it could not bind (bound after the turn returns), a cold cache. Two are
