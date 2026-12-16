@@ -59,10 +59,6 @@ what the code does not use yet, and the open questions. Read against agy
 15. Accept-edits under `workspace-write` drops Auto's review of
     irreversible actions inside the sandbox; which actions Auto would
     have stopped is unprobed.
-17. No `scripts/check_docs.py` rule checks that a `scripts/...` path cited
-    from `reference/` or `src/` exists (`src/timings.rs` cites
-    `scripts/agy-probe-cache.py`, `reference/agy.md` cites the other agy
-    probes), so renaming a probe leaves its citations stale silently.
 19. `scripts/agy-probe-cache.py` writes captures to the caller's
     `target/agy-probe/cache-<pid>/`. When run outside the checkout root,
     its captures do not land alongside the single-run probe's captures.

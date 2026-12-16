@@ -7,8 +7,9 @@ default_package = "hrafnar"
 # The documentation rules from AGENTS.md ("Document folders") and the prose
 # guide `docs/` and `reference/` follow: no history outside CHANGELOG.md, no
 # hyphen as punctuation, no internal paths in `docs/`, every relative link
-# and anchor resolving, terminal-safe headings, tagged fences, the banned
-# words, the 78-column wrap, and nothing durable citing `notes/`. The script's
+# and anchor resolving, script citations resolving, terminal-safe headings,
+# tagged fences, the banned words, the 78-column wrap, and nothing durable
+# citing `notes/`. The script's
 # docstring lists each rule and what it exempts. It self-tests every rule on
 # in-memory cases before reading the tree and refuses to report on the tree
 # if one fails, so a rotted regex cannot pass silently. It reads text only and

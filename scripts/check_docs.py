@@ -26,8 +26,9 @@ Rules, each reported with its name:
                  `reference/`, `AGENTS.md` and `README.md` resolves, using
                  GitHub's heading slugs; and every `reference/<file>.md` or
                  `reference/<file>.md#anchor` cited from `src/` or `tests/`
-                 resolves. Doc restructures leave stale citations behind, and
-                 nothing else notices.
+                 resolves. Repository-relative `scripts/` file citations in
+                 reference pages, including fenced recipes, and in Rust line
+                 comments must also resolve.
   notes          nothing durable cites `notes/`: not `docs/`, `reference/`,
                  `src/`, `tests/`, `scripts/` or the root config files. Code
                  is read whole, strings included, since a string outlives a
@@ -91,6 +92,7 @@ FENCE = re.compile(r"^(\s*)(`{3,}|~{3,})(.*)$")
 HEADING = re.compile(r"^(#{1,6})\s+(.*?)\s*#*\s*$")
 LINK = re.compile(r"(?<!!)\[(?:[^\]\\]|\\.)*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
 CODE_REFERENCE_CITATION = re.compile(r"(?<![\w/.-])((?:reference|docs)/[\w.-]+\.md)(#[\w-]+)?")
+SCRIPT_CITATION = re.compile(r"(?<![\w/.-])scripts/[\w./-]+")
 COMMENT = re.compile(r"^\s*//")
 # A path into `notes/`. The bare folder name is not a citation: a durable
 # file may say what `notes/` is for.
@@ -190,9 +192,17 @@ def resolve_link(source: pathlib.Path, target: str) -> str | None:
     return None
 
 
+def check_script_citations(line: str, where: str, violations: list[str]) -> None:
+    for match in SCRIPT_CITATION.finditer(line):
+        citation = match.group(0).rstrip(".")
+        if citation != "scripts/" and not (ROOT / citation).is_file():
+            violations.append("%s: link: cites %s, but it is not a file" % (where, citation))
+
+
 def check_markdown(rel: str, durable: bool, violations: list[str], text: str | None = None) -> None:
     path = ROOT / rel
     in_docs = rel.startswith("docs/")
+    in_reference = rel.startswith("reference/")
     h1 = 0
     text = path.read_text() if text is None else text
     own_anchors = text_anchors(text)
@@ -200,6 +210,8 @@ def check_markdown(rel: str, durable: bool, violations: list[str], text: str | N
         where = "%s:%d" % (rel, number)
         if MARKER in line:
             continue
+        if in_reference:
+            check_script_citations(line, where, violations)
         if in_fence:
             if durable and info is not None and not info:
                 violations.append("%s: fence: a code fence needs a language tag (toml, text, sh)" % where)
@@ -268,6 +280,7 @@ def check_code(rel: str, violations: list[str], text: str | None = None) -> None
         if not COMMENT.match(line) or MARKER in line:
             continue
         where = "%s:%d" % (rel, number)
+        check_script_citations(line, where, violations)
         for file_part, anchor in CODE_REFERENCE_CITATION.findall(line):
             problem = resolve_link(ROOT / "README.md", file_part + anchor)
             if problem:
@@ -292,6 +305,11 @@ SELF_TEST = [
     ("reference/t.md", "# T\n\n## The run's end\n\n[x](#the-runs-end)\n", set()),
     ("reference/t.md", "# T\n\n## A\n\n## A\n\n[x](#a-1)\n", set()),
     ("reference/t.md", "# T\n\n[x](missing.md)\n", {"link"}),
+    ("reference/t.md", "# T\n\nSee `scripts/missing.py`.\n", {"link"}),
+    ("reference/t.md", "# T\n\nSee scripts/check_docs.py.\n", set()),
+    ("reference/t.md", "# T\n\nSee `scripts/`.\n", set()),
+    ("reference/t.md", "# T\n\n```sh\npython3 scripts/missing.py\n```\n", {"link"}),
+    ("reference/t.md", "# T\n\nSee `scripts/missing.py`. <!-- doc-ok -->\n", set()),
     ("reference/t.md", "# T\n\n# Two\n", {"heading"}),
     ("reference/t.md", "# T\n\n#### Deep\n", {"heading"}),
     ("reference/t.md", "# T\n\n## The `key`\n", {"heading"}),
@@ -309,6 +327,8 @@ SELF_TEST = [
     ("reference/t.md", "# T\n\nThe plan in `notes/plan.md`.\n", {"notes"}),
     ("src/t.rs", "/// See `reference/codex.md#nowhere`.\n", {"link"}),
     ("src/t.rs", "/// See `reference/nothing.md`.\n", {"link"}),
+    ("src/t.rs", "/// See `scripts/missing.py`.\n", {"link"}),
+    ("src/t.rs", "/// See `scripts/check_docs.py`.\n", set()),
     ("src/t.rs", "// The plan is in notes/plan.md.\n", {"notes"}),
     ("scripts/t.py", "# from notes/x.md\n", {"notes"}),
     ("scripts/t.py", "# from my_notes/x.md\n", set()),
