@@ -42,8 +42,9 @@ says so; the recipe beside it re-tests it on hrafnar's transport.
   `permission_mode`, and `model` when `--model` was passed, echoing the
   request; the adapter does not read `init.model` as what served the turn.
   `step_update` carries `step_index`, `state` (`ACTIVE`, `DONE`, `ERROR`),
-  `step_type` (`user_input`, `agent_response`, `tool`), text as
-  `text_delta`, and on a tool step `tool_name` and `tool_info.parameters`
+  `step_type` and text as `text_delta`. Observed step types include
+  `user_input`, `agent_response`, `tool`, and `system_message` (seen on
+  resume). A tool step carries `tool_name` and `tool_info.parameters`
   (`CommandLine` for `run_command`, `Path` for file tools). A finished
   `agent_response` step carries `duration_seconds` and `usage`.
 - agy chooses conversation ids; no flag sets one. `--conversation <id>`
