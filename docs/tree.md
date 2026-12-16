@@ -140,7 +140,7 @@ nothing and never blocks a call. `hrafnar` puts it in place itself:
 
 - a claude session `hrafnar` starts gets it on its command line, so a
   command one of its agents relays names that agent, in that session. A
-  codex, grok or maki session gets none
+  codex, grok, maki or agy session gets none
 - a launch from a Claude Code session you started adds it to your user
   settings file, `$CLAUDE_CONFIG_DIR/settings.json` or
   `~/.claude/settings.json`, when its directory exists and the hook is not

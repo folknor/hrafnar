@@ -16,7 +16,7 @@
 //! - **Config**: `config`, `project`, `config_write`
 //! - **Harness**: `harness`, which turns a `LaunchSpec` into a classified
 //!   `HarnessResult`, with one adapter per wire protocol (`claude_compat` for
-//!   claude and maki, `codex`, `grok`)
+//!   claude and maki, `codex`, `grok`, `agy`)
 //! - **Containment**: `contained`, `keeper`, `supervisor`, `process`, `report`
 //! - **State**: `data`, `sessions`, `launches`, `callers`, `claims`, `inflight`, `audit`,
 //!   `incident`, `transcript`, `entries`, `lock`, `fsutil`, `recorded_path`

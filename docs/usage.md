@@ -14,7 +14,7 @@ config layer, so under `--all` a project-local profile of the same name in
 two projects is pooled into one line.
 
 Claude and codex invocations are counted. No per-invocation spend is
-recorded for grok or maki, so their invocations are left out entirely
+recorded for grok, maki or agy, so their invocations are left out entirely
 rather than counted as having no ledger, and the report's header says so.
 
 The report covers invocations that recorded a session row. An attempt that

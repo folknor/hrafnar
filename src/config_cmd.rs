@@ -574,7 +574,7 @@ maki = { model = \"openrouter/qwen\" }
         move |p| match p {
             Harness::Claude => true,
             Harness::Codex => codex,
-            Harness::Grok | Harness::Maki => false,
+            Harness::Grok | Harness::Maki | Harness::Agy => false,
         }
     }
 

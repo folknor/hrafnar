@@ -38,12 +38,15 @@ exists and you can inspect it or message it. Read the digest top down:
   is reported but doesn't fail the run. When the exit status is unknown and
   no signal was seen, a note says the answer was captured but the exit status
   could not be confirmed.
-- **`permission denied: N tool calls: ...`**: claude's or maki's permission
-  gate refused that many tool calls, the first few named with the command or
-  path each was refused for. This doesn't fail the run: an answer beside it
-  is kept, but it was reached without those calls, so check whether it
-  depended on them. A refused call that the run needed means the profile's
-  permissions are too narrow for the task (see `hrafnar man sandbox`).
+- **`permission denied: N tool calls: ...`**: the harness's permission
+  gate refused that many tool calls, the first few named with the command,
+  path or action each was refused for. On claude and maki this doesn't fail
+  the run: an answer beside it is kept, but it was reached without those
+  calls, so check whether it depended on them. Agy ends the turn at the
+  first refusal, so on agy it comes with a `turn failed` naming the denial
+  and there is no answer. A refused call that the run needed means the
+  harness's permissions are too narrow for the task (see
+  `hrafnar man sandbox`).
 
 `hrafnar sessions ID` shows the same digest later (see
 `hrafnar man sessions`).
@@ -97,10 +100,11 @@ codex runs get a second chance, in two steps:
 `hrafnar` doesn't resume a codex death that was interrupted, or one that left
 processes running.
 
-Claude, grok and maki classify their own turns, so `hrafnar` never resumes
-them. A turn of theirs that ends without an answer is reported with the
-reason the harness gave. A claude or maki run killed or crashed after it
-started is a death, and keeps its session ID.
+Claude, grok, maki and agy classify their own turns, so `hrafnar` never
+resumes them. A turn of theirs that ends without an answer is reported with
+the reason the harness gave. A claude, maki or agy run killed or crashed
+after it started is a death, and keeps its session ID. An agy model or API
+failure is a stated failure whose reason quotes agy's `AGY_ERROR` line.
 
 A run that never started has no session. Maki saves a session only once it
 holds a message, so a maki killed while still connecting to its model vendor
@@ -159,6 +163,10 @@ and couldn't get it. The cases are:
 - a claude or maki result object that lacks the fields `hrafnar` uses to tell
   an answer from an error
 - a grok turn that ended with no stop reason
+- an agy result with no status, an unknown status or finish reason, no
+  response text beside a success, or more than one result for the prompt;
+  an agy process that exited cleanly with no result; or agy lines naming a
+  conversation other than the session's
 - grok background work `hrafnar` could not check, a wake turn that could not
   launch, or the wake limit (see "A finished run with no report")
 

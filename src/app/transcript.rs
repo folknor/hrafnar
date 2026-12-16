@@ -164,7 +164,7 @@ fn in_flight(
     let format = match harness {
         harness::Harness::Claude => entries::Format::Claude,
         harness::Harness::Codex => entries::Format::Codex,
-        harness::Harness::Grok | harness::Harness::Maki => {
+        harness::Harness::Grok | harness::Harness::Maki | harness::Harness::Agy => {
             bail!("hrafnar does not read {harness} transcripts: only claude and codex are served")
         }
     };
@@ -309,7 +309,7 @@ fn locate_in(
     let format = match harness {
         harness::Harness::Claude => entries::Format::Claude,
         harness::Harness::Codex => entries::Format::Codex,
-        harness::Harness::Grok | harness::Harness::Maki => {
+        harness::Harness::Grok | harness::Harness::Maki | harness::Harness::Agy => {
             bail!("hrafnar does not read {harness} transcripts: only claude and codex are served")
         }
     };

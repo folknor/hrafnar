@@ -31,6 +31,7 @@ pub enum Harness {
     Codex,
     Grok,
     Maki,
+    Agy,
 }
 
 impl Harness {
@@ -46,10 +47,11 @@ impl Harness {
             Harness::Codex => "codex",
             Harness::Grok => "grok",
             Harness::Maki => "maki",
+            Harness::Agy => "agy",
         }
     }
 
-    /// `claude, codex, grok, maki`, for error messages and help.
+    /// `claude, codex, grok, maki, agy`, for error messages and help.
     pub fn supported() -> String {
         names(Harness::all().iter().copied())
     }
@@ -61,13 +63,16 @@ impl Harness {
             Harness::Codex => "codex",
             Harness::Grok => "grok",
             Harness::Maki => "maki",
+            Harness::Agy => "agy",
         }
     }
 
     /// Whether a turn in flight can be ended with `SIGINT` and leave a session
     /// that resumes. codex, claude and maki all close the turn on `SIGINT` (see
     /// `reference/codex.md`, `reference/claude.md` and `reference/maki.md`);
-    /// grok has no such lever.
+    /// grok has no such lever. agy ends a turn on `SIGINT` with an
+    /// `interrupted` result, but no runner-level test yet shows its adapter
+    /// keeping the promise below, so it answers `false` until one does.
     ///
     /// The one answer read by `hrafnar interrupt`, `hrafnar message` and the
     /// signal supervisor's wait for unrecorded runs (`Unrecorded`), so they
@@ -78,7 +83,7 @@ impl Harness {
     pub fn interruptible(self) -> bool {
         match self {
             Harness::Claude | Harness::Codex | Harness::Maki => true,
-            Harness::Grok => false,
+            Harness::Grok | Harness::Agy => false,
         }
     }
 
@@ -87,34 +92,40 @@ impl Harness {
     /// The lifetime is set by whoever serves the model, not by the harness.
     /// For claude and codex that host is fixed; maki's depends on the
     /// `--model` it runs, so one per-harness value is only a placeholder for
-    /// maki and it takes the general cutoff.
+    /// maki and it takes the general cutoff. agy's cache lifetime is not
+    /// measured, so it takes the general cutoff as a placeholder too.
     pub fn stale_cutoff(self) -> Duration {
         match self {
             Harness::Codex => crate::timings::STALE_SESSION_CODEX,
-            Harness::Claude | Harness::Grok | Harness::Maki => crate::timings::STALE_SESSION,
+            Harness::Claude | Harness::Grok | Harness::Maki | Harness::Agy => {
+                crate::timings::STALE_SESSION
+            }
         }
     }
 
     /// Whether the harness's session rows carry a per-invocation usage ledger
     /// (`UsageLedger`): claude reports one per result, and codex writes a
-    /// usage record per response into its rollout. grok and maki report
-    /// neither, so the usage report leaves them out rather than count every
-    /// one of their invocations as unaccounted.
+    /// usage record per response into its rollout. grok, maki and agy
+    /// report neither (agy's digest usage is per invocation, but names no
+    /// model and no cost), so the usage report leaves them out rather than
+    /// count every one of their invocations as unaccounted.
     pub fn accounts_usage(self) -> bool {
         match self {
             Harness::Claude | Harness::Codex => true,
-            Harness::Grok | Harness::Maki => false,
+            Harness::Grok | Harness::Maki | Harness::Agy => false,
         }
     }
 
     /// Whether a row's digest token counts are the session's running total
     /// rather than the invocation's own: codex reports cumulative usage, so a
     /// resumed codex session's digest includes every earlier turn. Its
-    /// per-invocation spend is the row's `UsageLedger`.
+    /// per-invocation spend is the row's `UsageLedger`. agy's `result` usage
+    /// is cumulative too, but its digest is summed from the invocation's own
+    /// response steps instead (`agy::AgyStream`).
     pub fn digest_usage_is_session_total(self) -> bool {
         match self {
             Harness::Codex => true,
-            Harness::Claude | Harness::Grok | Harness::Maki => false,
+            Harness::Claude | Harness::Grok | Harness::Maki | Harness::Agy => false,
         }
     }
 
@@ -129,12 +140,12 @@ impl Harness {
             Harness::Claude => Some(Duration::from_secs(
                 super::claude_compat::CLAUDE_COMMAND_WAIT_SECS,
             )),
-            Harness::Codex | Harness::Grok | Harness::Maki => None,
+            Harness::Codex | Harness::Grok | Harness::Maki | Harness::Agy => None,
         }
     }
 
-    /// The command limits as help prose: `20 minutes in claude; codex, grok
-    /// and maki set their own`, harnesses grouped by limit, shortest first.
+    /// The command limits as help prose: `20 minutes in claude; codex, grok,
+    /// maki and agy set their own`, harnesses grouped by limit, shortest first.
     pub fn command_limit_prose() -> String {
         let mut by_limit: std::collections::BTreeMap<Duration, Vec<Harness>> =
             std::collections::BTreeMap::new();
@@ -172,7 +183,7 @@ impl Harness {
         or_names(Harness::all().iter().copied().filter(|p| p.interruptible()))
     }
 
-    /// The harnesses whose turns cannot be interrupted, as `grok`.
+    /// The harnesses whose turns cannot be interrupted, as `grok or agy`.
     pub fn uninterruptible_names() -> String {
         or_names(
             Harness::all()
@@ -183,7 +194,7 @@ impl Harness {
     }
 
     /// The stale cutoffs as help prose: `27 minutes ago (codex) or 55 minutes
-    /// ago (claude, grok, maki)`, harnesses grouped by cutoff, shortest first.
+    /// ago (claude, grok, maki, agy)`, harnesses grouped by cutoff, shortest first.
     pub fn stale_cutoff_prose() -> String {
         let mut by_cutoff: std::collections::BTreeMap<Duration, Vec<Harness>> =
             std::collections::BTreeMap::new();
@@ -300,11 +311,11 @@ mod tests {
         assert_eq!(Harness::interruptible_names(), "claude, codex or maki");
         assert_eq!(
             Harness::stale_cutoff_prose(),
-            "27 minutes ago (codex) or 55 minutes ago (claude, grok, maki)"
+            "27 minutes ago (codex) or 55 minutes ago (claude, grok, maki, agy)"
         );
         assert_eq!(
             Harness::command_limit_prose(),
-            "20 minutes in claude; codex, grok and maki set their own"
+            "20 minutes in claude; codex, grok, maki and agy set their own"
         );
     }
 }

@@ -15,6 +15,7 @@ refuses a session idle too long:
 | claude | 55 minutes ago |
 | grok | 55 minutes ago |
 | maki | 55 minutes ago |
+| agy | 55 minutes ago |
 
 These are continuation limits, sized to each harness's default cache
 lifetime, not a promise that the cache is warm before them. A claude session

@@ -12,11 +12,11 @@ to do when a write fails. The profile fields themselves are in
 The levels are `hrafnar`'s own names, and each harness gets its own
 spelling of them. An entry that omits `sandbox` runs `read-only`:
 
-| `sandbox` | codex | grok | claude | maki |
-|---|---|---|---|---|
-| `read-only` | `read-only` | `read-only` | unsupported | unsupported |
-| `workspace-write` | `workspace-write` | `workspace` | unsupported | unsupported |
-| `danger-full-access` | `danger-full-access` | `none` | unsupported | unsupported |
+| `sandbox` | codex | grok | claude | maki | agy |
+|---|---|---|---|---|---|
+| `read-only` | `read-only` | `read-only` | unsupported | unsupported | unsupported |
+| `workspace-write` | `workspace-write` | `workspace` | unsupported | unsupported | unsupported |
+| `danger-full-access` | `danger-full-access` | `none` | unsupported | unsupported | unsupported |
 
 `danger-full-access` turns the harness's sandbox off: the run can write
 anything you can.
@@ -31,10 +31,10 @@ read as `workspace-write` and `danger-full-access`.
 A codex or grok profile entry fails to load when it sets `writable_roots`
 at any level but `workspace-write`.
 
-## Claude and maki runs
+## Claude, maki and agy runs
 
-Claude and maki have no filesystem sandbox that `hrafnar` controls, so
-their entries must omit `sandbox` and `writable_roots`, and their runs
+Claude, maki and agy have no filesystem sandbox that `hrafnar` controls,
+so their entries must omit `sandbox` and `writable_roots`, and their runs
 record no level. A profile that sets either fails to load.
 
 - **Claude**: the run uses Claude Code's own permission settings in
@@ -42,6 +42,9 @@ record no level. A profile that sets either fails to load.
   is denied.
 - **Maki**: the run uses maki's own `permissions.toml`. Anything that would
   ask for approval is denied, since nobody is there to answer.
+- **Agy**: the run uses agy's own permission settings and mode. A tool call
+  that would ask for approval is denied, and agy ends the turn there; the
+  run fails with the denied action named (`hrafnar man failures`).
 
 A maki run isn't read-only by default. Maki's built-in rules allow its
 file-writing tools inside the working directory, so a maki run with no

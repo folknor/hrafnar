@@ -329,11 +329,11 @@ impl InheritedSettings {
             effort: record.effort.clone(),
             codex_home: match harness {
                 Harness::Codex => record.codex_home.clone(),
-                Harness::Claude | Harness::Grok | Harness::Maki => None,
+                Harness::Claude | Harness::Grok | Harness::Maki | Harness::Agy => None,
             },
             prompt_cache_ttl: match harness {
                 Harness::Claude => record.prompt_cache_ttl,
-                Harness::Codex | Harness::Grok | Harness::Maki => None,
+                Harness::Codex | Harness::Grok | Harness::Maki | Harness::Agy => None,
             },
             context_window: record
                 .context_window

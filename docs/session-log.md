@@ -17,7 +17,7 @@ warning while keeping the rows around it.
 - **`profile_origin`**: the config layer and table the profile came from,
   absent for a manual message
 - **`env_keys`**: the names of the profile's env variables, never values
-- **`sandbox`**: the sandbox level, absent for claude and maki
+- **`sandbox`**: the sandbox level, absent for claude, maki and agy
 - **`provider_sandbox`**: grok's own permission selector, grok rows only
 - **`writable_roots`**: roots granted beyond the harness's defaults
 - **`codex_home`**: the codex home the run used, codex rows only
@@ -30,13 +30,14 @@ warning while keeping the rows around it.
 - **`operator_prompt`**, **`assembled_prompt`**: the two prompts
 - **`response`**, **`error`**: the answer, or why there was none
 - **`digest`**: the flat run summary: exit, capture, turns and token usage.
-  Codex, claude and maki record it on every turn; grok only when something
-  went wrong. `usage_unreported` is true when the harness never reported its
-  totals, so the zeros beside it mean unknown. A codex digest's tokens are
-  the session's running total, earlier invocations included; the
-  invocation's own are its `usage_ledger`. Its `permission_denials` counts
-  the tool calls claude's or maki's permission gate refused, and `denied`
-  describes the first few
+  Codex, claude, maki and agy record it on every turn; grok only when
+  something went wrong. `usage_unreported` is true when the harness never
+  reported its totals, so the zeros beside it mean unknown. A codex
+  digest's tokens are the session's running total, earlier invocations
+  included; the invocation's own are its `usage_ledger`. An agy digest's
+  tokens are the invocation's own. Its `permission_denials` counts
+  the tool calls claude's, maki's or agy's permission gate refused, and
+  `denied` describes the first few
 - **`served_model`**, **`cost_usd`**, **`grok_trust`**, **`leftovers`**:
   what the harness reported serving, and what the run left running. For
   claude with a `usage_ledger`, `cost_usd` is its sum; without one, it can

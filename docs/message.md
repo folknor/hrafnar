@@ -30,8 +30,9 @@ What happens depends on the state of the session:
   stopping, something its turn started survived teardown, or it has already
   taken as many messages as one run takes, `hrafnar message` continues the
   session itself once the run has ended, as for an idle session.
-- **Grok turn in flight**: refused, because grok has no way to stop a turn
-  from outside. Send the message once the turn ends.
+- **Grok or agy turn in flight**: refused. Grok has no way to stop a turn
+  from outside, and `hrafnar` doesn't yet stop agy turns. Send the message
+  once the turn ends.
 - **A run already recording its result**: `hrafnar message` waits for it,
   then goes on as for whatever it finds next: the turn that run starts, if it
   starts one, or an idle session.
@@ -94,8 +95,8 @@ stages:
    or may still take it. Check `hrafnar sessions ID` before sending it again.
 
 SIGKILL loses the record and leaves the sessions refused, though what the
-runs started is still torn down. Grok turns aren't ended gracefully at any
-stage. A session without a record can't be continued at all.
+runs started is still torn down. Grok and agy turns aren't ended gracefully
+at any stage. A session without a record can't be continued at all.
 
 ## What a message inherits
 
@@ -118,7 +119,8 @@ for it, and `hrafnar` announces each one as it starts:
 
 A maki session records no effort. Maki resumes at the thinking level its own
 config sets, else the one it last used anywhere on the host, not necessarily
-the one the session ran at.
+the one the session ran at. An agy session records no effort either: agy's
+effort is part of the model, which the session keeps.
 
 The session record has env names but no values, and no codex `config`
 overrides. So a follow-up runs without the profile's `env` and `config`
@@ -197,7 +199,7 @@ waits until the first has launched, then finds the first one's turn in
 flight:
 
 - on codex, claude or maki it interrupts that turn
-- on grok it is refused
+- on grok or agy it is refused
 - if the first turn has already finished, it continues the session once the
   first message is done with it
 

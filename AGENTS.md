@@ -1,7 +1,8 @@
 # hrafnar
 
 A Rust CLI (`hrafnar`) that hands code reviews and work to a fresh, headless AI
-session on one of several harnesses (Claude Code, Codex, Grok, maki), chosen
+session on one of several harnesses (Claude Code, Codex, Grok, maki, Antigravity's agy),
+chosen
 by a named profile. It is a prompt builder: the agents fetch code themselves.
 Each run starts a clean session, optionally primed with an archetype's prompt,
 and is recorded so it can be messaged, interrupted or resumed while its cache

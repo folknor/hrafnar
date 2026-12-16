@@ -20,6 +20,13 @@ impl Profile {
                     );
                 }
             }
+            Harness::Agy => {
+                if self.sandbox.is_some() {
+                    bail!(
+                        "agy does not honour 'sandbox'; remove sandbox from this profile and configure permissions in agy's own settings.json instead"
+                    );
+                }
+            }
             Harness::Codex | Harness::Grok => {}
         }
         if self.prompt_cache_ttl.is_some() {
@@ -50,6 +57,9 @@ impl Profile {
                 ),
                 Harness::Maki => bail!(
                     "maki does not honour 'writable_roots'; remove writable_roots from this profile and configure permissions in maki's permissions.toml instead"
+                ),
+                Harness::Agy => bail!(
+                    "agy does not honour 'writable_roots'; remove writable_roots from this profile and configure permissions in agy's own settings.json instead"
                 ),
                 Harness::Codex | Harness::Grok => bail!(
                     "writable_roots are not honoured at this sandbox level; remove writable_roots or set sandbox = \"workspace-write\""
@@ -132,6 +142,11 @@ mod tests {
                 ("maki", "writable_roots = ['/srv/cache']"),
                 ("maki", "config = ['a=b']"),
                 ("maki", "effort = 'high'"),
+                ("agy", "sandbox = 'read-only'"),
+                ("agy", "writable_roots = ['/srv/cache']"),
+                ("agy", "config = ['a=b']"),
+                ("agy", "effort = 'high'"),
+                ("agy", "model = 'gemini-4-neon-xhigh'"),
                 ("codex", "writable_roots = ['/srv/cache']"),
                 (
                     "grok",
@@ -157,7 +172,7 @@ mod tests {
 
     #[test]
     fn prompt_cache_ttl_is_claudes_and_set_once() {
-        for harness in ["codex", "grok", "maki"] {
+        for harness in ["codex", "grok", "maki", "agy"] {
             let error = parse_file(
                 &format!("[profiles.t.{harness}]\nprompt_cache_ttl = '5m'"),
                 "s.toml",
@@ -198,7 +213,7 @@ mod tests {
     #[test]
     fn context_window_is_claudes_and_codexs_and_set_once() {
         let parse = |text: &str| parse_file(text, "s.toml", Layer::Global);
-        for harness in ["grok", "maki"] {
+        for harness in ["grok", "maki", "agy"] {
             let error = parse(&format!("[profiles.t.{harness}]\ncontext_window = 400000"))
                 .expect_err("claude and codex only")
                 .to_string();
@@ -251,14 +266,16 @@ mod tests {
     #[test]
     fn supported_profiles_and_harmless_empty_lists_still_load() {
         for harness in Harness::all() {
-            // maki honours a model but not an effort (see ModelSpec::validate).
-            let effort = match harness {
-                Harness::Maki => "",
-                Harness::Claude | Harness::Codex | Harness::Grok => "\neffort='high'",
+            // maki honours a model but not an effort, and agy offers only its
+            // own models with the effort in the id (see ModelSpec::validate).
+            let (model, effort) = match harness {
+                Harness::Maki => ("m", ""),
+                Harness::Agy => (crate::harness::AGY_DEFAULT_MODEL, ""),
+                Harness::Claude | Harness::Codex | Harness::Grok => ("m", "\neffort='high'"),
             };
             parse_file(
                 &format!(
-                    "[profiles.test.{harness}]\nmodel='m'{effort}\nconfig=[]\nwritable_roots=[]"
+                    "[profiles.test.{harness}]\nmodel='{model}'{effort}\nconfig=[]\nwritable_roots=[]"
                 ),
                 "source",
                 Layer::Local,

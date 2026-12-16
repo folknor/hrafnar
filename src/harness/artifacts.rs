@@ -40,7 +40,7 @@ pub(crate) fn session_artifacts(
             })))
         }
         // Historical names are still displayed even when their harness was removed.
-        Ok(Harness::Grok | Harness::Maki) | Err(_) => SessionArtifacts::None,
+        Ok(Harness::Grok | Harness::Maki | Harness::Agy) | Err(_) => SessionArtifacts::None,
     }
 }
 

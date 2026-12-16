@@ -45,7 +45,7 @@ fn is_counted(harness: &str) -> bool {
 fn is_codex(harness: &str) -> bool {
     match harness.parse::<Harness>() {
         Ok(Harness::Codex) => true,
-        Ok(Harness::Claude | Harness::Grok | Harness::Maki) | Err(_) => false,
+        Ok(Harness::Claude | Harness::Grok | Harness::Maki | Harness::Agy) | Err(_) => false,
     }
 }
 

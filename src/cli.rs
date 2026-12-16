@@ -78,11 +78,14 @@ the profile's only installed entry. Otherwise the run fails asking for
 anything launches. A project's .hrafnar.toml may add profiles but never
 redefine a global one: the same name in both files is an error. `sandbox`
 defaults to read-only, so an entry has to
-ask for workspace-write before a codex or grok run may modify files. Claude
-and maki entries must omit `sandbox`: what a claude run can touch is decided
-by Claude Code's own permission settings, and a maki run's by maki's
-permissions.toml, which by default lets maki edit the project. Maki entries
-must also omit `effort`, which maki ignores. A codex workspace-write run is by
+ask for workspace-write before a codex or grok run may modify files. Claude,
+maki and agy entries must omit `sandbox`: what a claude run can touch is
+decided by Claude Code's own permission settings, a maki run's by maki's
+permissions.toml, which by default lets maki edit the project, and an agy
+run's by agy's own settings. Maki entries must also omit `effort`, which maki
+ignores. Agy entries must too, and take only the models gemini-4-neon-low,
+-medium or -high, which carry the effort; without one they run
+gemini-4-neon-low. A codex workspace-write run is by
 default granted the project's own .git directory, so it can git commit (a
 codex config override of sandbox_workspace_write.writable_roots replaces it);
 any run that changes git hooks or config is warned about at exit, by path
@@ -91,7 +94,7 @@ may fail to authenticate, since Claude Code does not pass CLAUDE_CODE_OAUTH_TOKE
 on; a global [_defaults].claude_token_command fixes that (`hrafnar man config`).
 
 Output: a `--- <harness> ---` header, then `session: <ID>`, then the
-response. Codex and grok runs, claude and maki runs whose permission gate
+response. Codex, grok and agy runs, claude and maki runs whose permission gate
 refused a tool call, and any run that did not end cleanly, also print a
 digest between the session line and the response:
   exit / signal     the harness process's exit status
@@ -110,9 +113,10 @@ digest between the session line and the response:
                     it was retrying, and how long before the end; codex may
                     have recovered since. Never a turn failure
   recovered         the final answer was restored from codex's transcript
-  permission denied how many tool calls claude's or maki's permission gate
-                    refused, and the first few; an answer beside it stands,
-                    but was reached without those calls
+  permission denied how many tool calls the permission gate refused, and
+                    the first few; on claude or maki an answer beside it
+                    stands, but was reached without those calls; agy ends
+                    the turn there, with no answer
   turns / usage     turn count and token usage (input, cached, output, reasoning)
   transcript        codex's rollout file and its last events
   incident          a forensic bundle for the run (see `hrafnar incidents`)
@@ -272,7 +276,7 @@ instructions are `context`, never `user`. An entry carries the run_id of the
 invocation that appended it when hrafnar recorded and can still verify that
 invocation's part of the file; otherwise its run_id is null.
 
-Claude and codex sessions are served; a grok or maki session is refused as
+Claude and codex sessions are served; a grok, maki or agy session is refused as
 unsupported. A claude session hrafnar did not start is looked up under the
 claude config directory of this environment.
 

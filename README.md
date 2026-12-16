@@ -2,8 +2,8 @@
 
 `hrafnar` is a command-line tool that hands a prompt to a fresh, headless AI
 coding session and prints the answer. You pipe in instructions; it starts a
-new session on Claude Code, Codex, Grok or maki, and the agent reads the code
-itself. Use it for code reviews, second opinions, and with a write profile,
+new session on Claude Code, Codex, Grok, maki or agy, and the agent reads
+the code itself. Use it for code reviews, second opinions, and with a write profile,
 for fixes.
 
 Built with LLMs. See [LLM.md](LLM.md).
@@ -32,8 +32,8 @@ cargo install hrafnar
 
 Or, from a checkout, `cargo install --path .`.
 
-It drives whichever harnesses are on your `PATH`: `claude`, `codex`, `grok`
-or `maki`. `hrafnar list --all` shows which ones this host has.
+It drives whichever harnesses are on your `PATH`: `claude`, `codex`, `grok`,
+`maki` or `agy`. `hrafnar list --all` shows which ones this host has.
 
 ## Quick start
 

@@ -3025,6 +3025,17 @@ mkdir -p "$GROK_HOME/sessions/fixture/$sid"
 printf '{"text":"fixture answer","stopReason":"end_turn","sessionId":"%s","numTurns":1}\n' "$sid"
 "#
         }
+        // agy picks a fresh conversation's id itself and names it in `init`;
+        // the prompt arrives as one stream-json line on stdin.
+        Harness::Agy => {
+            r#"
+[ -n "$sid" ] || sid=01920000-0000-7000-8000-000000000001
+printf '{"event":"init","conversation_id":"%s","init":{}}\n' "$sid"
+[ "$STUB_MODE" != death ] || exit 7
+printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"fixture answer","usage":{"input_tokens":3,"output_tokens":2,"cache_read_tokens":1}}}\n' "$sid"
+printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"fixture answer","num_turns":1}}\n' "$sid"
+"#
+        }
     };
     let script = scratch.write_stub(&format!(
         r#"
@@ -3041,7 +3052,7 @@ for a in "$@"; do
     case "$prev" in
         -o) [ -z "$out" ] || exit 82; out=$a ;;
         --prompt-file) [ -z "$prompt" ] || exit 83; prompt=$a ;;
-        --session-id|--resume) sid=$a ;;
+        --session-id|--resume|--conversation) sid=$a ;;
     esac
     prev=$a
 done
@@ -3109,13 +3120,20 @@ fi
                 )])
             ),
         ],
-        Harness::Codex | Harness::Claude | Harness::Grok | Harness::Maki => Vec::new(),
+        Harness::Codex | Harness::Claude | Harness::Grok | Harness::Maki | Harness::Agy => {
+            Vec::new()
+        }
     };
     // maki refuses an effort it cannot honour, and a launch carrying one never
     // starts; every other adapter renders the profile's.
+    // agy fuses the effort into its model id and offers three models.
     let effort = match harness {
-        Harness::Maki => None,
+        Harness::Maki | Harness::Agy => None,
         Harness::Codex | Harness::Claude | Harness::Grok => Some("high".into()),
+    };
+    let model = match harness {
+        Harness::Agy => "gemini-4-neon-medium",
+        Harness::Codex | Harness::Claude | Harness::Grok | Harness::Maki => "chosen-model",
     };
     let launch = hrafnar::harness::LaunchSpec {
         harness,
@@ -3129,7 +3147,7 @@ fi
         settings: fixture_settings(
             harness,
             hrafnar::config::Profile {
-                model: Some("chosen-model".into()),
+                model: Some(model.into()),
                 effort,
                 sandbox: level,
                 env: Some(env),
@@ -3164,7 +3182,10 @@ fn normalized_args(scratch: &Scratch, result: &HarnessResult) -> Vec<String> {
         if previous == "-o" || previous == "--prompt-file" {
             assert!(!Path::new(arg).exists(), "transport file removed on return");
             *arg = "<file>".into();
-        } else if previous == "--session-id" || previous == "--resume" {
+        } else if previous == "--session-id"
+            || previous == "--resume"
+            || previous == "--conversation"
+        {
             assert_eq!(Some(arg.as_str()), result.session_id.as_deref());
             *arg = "<session>".into();
         }
@@ -3414,6 +3435,60 @@ async fn maki_launch_argv_table_carries_no_permission_or_effort_flags() {
 }
 
 #[tokio::test]
+async fn agy_launch_argv_table_learns_fresh_ids_and_sends_the_prompt_on_stdin() {
+    for requested in
+        std::iter::once(None).chain(hrafnar::config::SandboxLevel::NAMED.into_iter().map(Some))
+    {
+        for resume in [false, true] {
+            let scratch = Scratch::new();
+            let (launch, runtime) =
+                protocol_fixture(&scratch, Harness::Agy, resume, requested.clone(), "answer");
+            let result = invoke(launch, None, &runtime, None).await;
+            assert_eq!(result.session_id.as_deref(), Some(STUB_SESSION));
+            let turn = result.output.as_ref().expect("turn");
+            assert_eq!(turn.text, "fixture answer");
+            assert!(turn.outcome.is_clean());
+            assert!(turn.model_evidence.is_some());
+            assert_eq!(result.model.as_deref(), Some("gemini-4-neon-medium"));
+            assert_eq!(result.effort, None);
+            assert_eq!(result.permissions.as_ref().and_then(|p| p.selector()), None);
+            assert!(result.writable_roots.is_empty());
+            let digest = result.digest.as_ref().expect("digest");
+            assert_eq!(digest.turns, 1);
+            assert_eq!(digest.usage.total_input, 4);
+            assert_eq!(digest.usage.cached_input, 1);
+            let mut expected: Vec<String> = Vec::new();
+            if resume {
+                expected.extend(["--conversation".into(), "<session>".into()]);
+            }
+            expected.extend(
+                [
+                    "--output-format",
+                    "stream-json",
+                    "--input-format",
+                    "stream-json",
+                    "--model",
+                    "gemini-4-neon-medium",
+                    "-p=",
+                ]
+                .into_iter()
+                .map(str::to_owned),
+            );
+            assert_eq!(normalized_args(&scratch, &result), expected);
+            let line: serde_json::Value = serde_json::from_str(
+                &std::fs::read_to_string(scratch.root.join("prompt")).expect("prompt"),
+            )
+            .expect("one json line");
+            assert_eq!(line["event"], "user");
+            assert_eq!(
+                line["message"]["content"],
+                "prompt with spaces\nand a second line"
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn grok_launch_argv_table_checks_generated_policy_and_prompt_transport() {
     use hrafnar::config::SandboxLevel;
     for requested in std::iter::once(None).chain(SandboxLevel::NAMED.into_iter().map(Some)) {
@@ -3616,7 +3691,7 @@ async fn every_adapter_shares_launch_stop_pending_and_death_contracts() {
         );
         let result = invoke(launch, None, &runtime, None).await;
         match harness {
-            Harness::Codex | Harness::Claude | Harness::Maki => {
+            Harness::Codex | Harness::Claude | Harness::Maki | Harness::Agy => {
                 let turn = result
                     .output
                     .as_ref()

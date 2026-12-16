@@ -20,7 +20,8 @@ session:
   directory of the current environment (`CLAUDE_CONFIG_DIR`, else
   `~/.claude`)
 
-A grok or maki session is refused: `hrafnar` does not read their transcripts.
+A grok, maki or agy session is refused: `hrafnar` does not read their
+transcripts.
 A transcript that is missing or unreadable, or a claude transcript found in
 more than one place, or in one while another could not be searched, is an
 error that says which. For a session with no record yet, a transcript not

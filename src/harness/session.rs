@@ -31,7 +31,9 @@ impl SessionId {
     // must decide their own shape here.
     fn validate_for(&self, harness: Harness) -> Result<()> {
         match harness {
-            Harness::Claude | Harness::Codex | Harness::Grok | Harness::Maki => Ok(()),
+            Harness::Claude | Harness::Codex | Harness::Grok | Harness::Maki | Harness::Agy => {
+                Ok(())
+            }
         }
     }
 
@@ -63,7 +65,9 @@ impl SessionStart {
                         *id = Some(SessionId::parse(&crate::ids::generate_uuid())?);
                     }
                 }
-                Harness::Codex => {}
+                // Both choose their own fresh ids and print them on the
+                // stream; agy has no flag to set one.
+                Harness::Codex | Harness::Agy => {}
             }
         }
         self.validate(harness)
@@ -77,8 +81,8 @@ impl SessionStart {
             (Harness::Claude | Harness::Grok | Harness::Maki, Self::Fresh { id: None }) => {
                 bail!("{harness} fresh launch requires a caller-minted session id")
             }
-            (Harness::Codex, Self::Fresh { id: Some(_) }) => {
-                bail!("codex reports fresh session ids from its stream")
+            (Harness::Codex | Harness::Agy, Self::Fresh { id: Some(_) }) => {
+                bail!("{harness} reports fresh session ids from its stream")
             }
             // maki rejects a `--session-id` it cannot parse as a UUID or its
             // own base58, after `hrafnar` has already recorded the launch.
@@ -89,10 +93,11 @@ impl SessionStart {
                 )
             }
             (Harness::Claude | Harness::Grok | Harness::Maki, Self::Fresh { id: Some(_) })
-            | (Harness::Codex, Self::Fresh { id: None })
-            | (Harness::Claude | Harness::Codex | Harness::Grok | Harness::Maki, Self::Resume(_)) => {
-                Ok(())
-            }
+            | (Harness::Codex | Harness::Agy, Self::Fresh { id: None })
+            | (
+                Harness::Claude | Harness::Codex | Harness::Grok | Harness::Maki | Harness::Agy,
+                Self::Resume(_),
+            ) => Ok(()),
         }
     }
 
@@ -130,13 +135,15 @@ mod tests {
             assert_eq!(start, prepared);
             assert!(start.id().is_some());
         }
-        let mut codex = SessionStart::Fresh { id: None };
-        codex.prepare(Harness::Codex).expect("stream assigned");
-        assert!(codex.id().is_none());
-        let mut supplied = SessionStart::Fresh {
-            id: Some(SessionId::parse("opaque").expect("id")),
-        };
-        assert!(supplied.prepare(Harness::Codex).is_err());
+        for harness in [Harness::Codex, Harness::Agy] {
+            let mut learned = SessionStart::Fresh { id: None };
+            learned.prepare(harness).expect("stream assigned");
+            assert!(learned.id().is_none());
+            let mut supplied = SessionStart::Fresh {
+                id: Some(SessionId::parse("opaque").expect("id")),
+            };
+            assert!(supplied.prepare(harness).is_err());
+        }
     }
 
     #[test]

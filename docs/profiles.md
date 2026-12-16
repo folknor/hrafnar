@@ -20,6 +20,7 @@ comment = "Standard reviewer."
 codex  = { model = "gpt-5.6-terra", effort = "low", sandbox = "read-only" }
 claude = { model = "Opus 4.8", effort = "low" }
 maki   = { model = "openrouter/qwen/qwen3-coder" }
+agy    = { model = "gemini-4-neon-medium" }
 
 [profiles.implement]
 comment = "Implementation work that must build and test."
@@ -91,8 +92,8 @@ nothing is merged: every field of a run comes from the one entry
 ## Profile fields
 
 A `[profiles.NAME]` table takes only `comment` and harness names (`claude`,
-`codex`, `grok`, `maki`). Any other key is an error, and so is a profile with
-no harness entry:
+`codex`, `grok`, `maki`, `agy`). Any other key is an error, and so is a
+profile with no harness entry:
 
 - **`comment`**: free text for whoever picks the profile, never sent to a
   harness. `hrafnar list` shows its first line, `hrafnar list --all` all of
@@ -108,19 +109,23 @@ every harness:
 
 - **`model`**: the model to request. For maki, write `provider/model-id`;
   without one, maki picks its last used model, then its configured default.
-- **`effort`**: the reasoning effort to request. Maki entries must omit it,
-  because maki accepts an effort flag and ignores it. Set maki's thinking
-  level in maki's own config instead. A custom OpenAI-compatible model in maki
-  receives a thinking level only if its maki config declares the model's
-  thinking fields.
+  Agy entries take only `gemini-4-neon-low`, `gemini-4-neon-medium` or
+  `gemini-4-neon-high`, and run `gemini-4-neon-low` without one.
+- **`effort`**: the reasoning effort to request. Agy entries must omit it:
+  the effort is the last part of an agy model's name. Maki entries must
+  omit it, because maki accepts an effort flag and ignores it. Set maki's
+  thinking level in maki's own config instead. A custom OpenAI-compatible
+  model in maki receives a thinking level only if its maki config declares
+  the model's thinking fields.
 - **`sandbox`**: what the run may modify, `read-only` when omitted. Codex and
-  grok entries take it; claude and maki entries must omit it, so configure
-  those harnesses' own permissions instead. See `hrafnar man sandbox` for what
-  each level means per harness.
+  grok entries take it; claude, maki and agy entries must omit it, so
+  configure those harnesses' own permissions instead. See
+  `hrafnar man sandbox` for what each level means per harness.
 - **`writable_roots`**: extra paths a `workspace-write` run may write, added
   to the roots `hrafnar` derives for builds. `~`, `$VAR` and `${VAR}` expand.
   A non-empty list needs `sandbox = "workspace-write"` on codex or grok (grok
-  also accepts its native `workspace`). Claude and maki entries must omit it.
+  also accepts its native `workspace`). Claude, maki and agy entries must
+  omit it.
   See `hrafnar man sandbox` for which entries are dropped at launch.
 - **`config`**: codex only. Each string goes to codex verbatim as a `-c`
   override, after `hrafnar`'s own, so an entry can restate one of them on
@@ -179,10 +184,11 @@ Each row below is an error a profile can produce at load or launch:
 | `no harness entry` | The profile has only a `comment`, or nothing | Add an entry, `HARNESS = {}` for defaults |
 | `unknown key 'KEY'` in `[profiles.NAME]` | A key that is neither `comment` nor a harness | Move an entry field under `[profiles.NAME.HARNESS]`; fix a typo |
 | `does not honour 'FIELD'` | The entry's harness ignores that field | Remove the field and configure the harness itself |
+| `agy model 'MODEL' is not offered` | An agy model other than the three `hrafnar` offers | Pick one of them, or remove `model` |
 | `writable_roots are not honoured at this sandbox level` | Roots on a level other than `workspace-write` | Remove the roots or set that level |
 | `'prompt_cache_ttl' is a claude setting` | The TTL on another harness's entry | Remove it from that entry |
 | `set the prompt cache TTL once` | Both `prompt_cache_ttl` and `env.CLAUDE_CODE_PROMPT_CACHE_TTL` | Keep one |
-| `'context_window' is a claude and codex setting` | The window on a grok or maki entry | Remove it from that entry |
+| `'context_window' is a claude and codex setting` | The window on a grok, maki or agy entry | Remove it from that entry |
 | `'context_window' for claude must be at least 100000` | A claude window below claude's minimum | Raise it |
 | `set the context window once` | Both `context_window` and `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW`, or a raw codex `model_context_window` | Keep one |
 | `config override 'KEY' must be a string` | The last raw `model` or `model_reasoning_effort` isn't a string | Quote its value or remove it |

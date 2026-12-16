@@ -8,6 +8,7 @@ pub(super) enum Prepared {
     ClaudeCompat(Dialect),
     Codex,
     Grok(grok::Prepared),
+    Agy,
 }
 
 impl Prepared {
@@ -34,12 +35,13 @@ impl Prepared {
                 .await
             }
             Self::Grok(prepared) => prepared.run(launch, sandbox, launched, runtime).await,
+            Self::Agy => agy::run_agy(launch, launched, runtime).await,
         }
     }
 
     pub fn record(&self, result: &mut HarnessResult) {
         match self {
-            Self::ClaudeCompat(_) | Self::Codex => {}
+            Self::ClaudeCompat(_) | Self::Codex | Self::Agy => {}
             Self::Grok(prepared) => prepared.record(result),
         }
     }

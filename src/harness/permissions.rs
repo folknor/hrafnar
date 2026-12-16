@@ -41,10 +41,11 @@ pub struct Permissions(NativePermissions);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NativePermissions {
-    /// claude and maki run on their own permission configuration; `hrafnar`
-    /// grants nothing and claims no filesystem enforcement for them.
+    /// claude, maki and agy run on their own permission configuration;
+    /// `hrafnar` grants nothing and claims no filesystem enforcement for them.
     Claude,
     Maki,
+    Agy,
     Codex(SandboxLevel),
     Grok(GrokPermissions),
 }
@@ -77,6 +78,7 @@ impl Permissions {
         Self(match harness {
             Harness::Claude => NativePermissions::Claude,
             Harness::Maki => NativePermissions::Maki,
+            Harness::Agy => NativePermissions::Agy,
             Harness::Codex => NativePermissions::Codex(level),
             Harness::Grok => NativePermissions::Grok(match level {
                 SandboxLevel::ReadOnly => GrokPermissions::ReadOnly,
@@ -106,6 +108,7 @@ impl Permissions {
         Self(match harness {
             Harness::Claude => NativePermissions::Claude,
             Harness::Maki => NativePermissions::Maki,
+            Harness::Agy => NativePermissions::Agy,
             Harness::Codex => {
                 NativePermissions::Codex(level.map(SandboxLevel::from).unwrap_or_default())
             }
@@ -129,6 +132,7 @@ impl Permissions {
         match self.0 {
             NativePermissions::Claude => Harness::Claude,
             NativePermissions::Maki => Harness::Maki,
+            NativePermissions::Agy => Harness::Agy,
             NativePermissions::Codex(_) => Harness::Codex,
             NativePermissions::Grok(_) => Harness::Grok,
         }
@@ -136,7 +140,7 @@ impl Permissions {
 
     pub fn selector(&self) -> Option<&str> {
         match &self.0 {
-            NativePermissions::Claude | NativePermissions::Maki => None,
+            NativePermissions::Claude | NativePermissions::Maki | NativePermissions::Agy => None,
             NativePermissions::Codex(level) => Some(level.as_str()),
             NativePermissions::Grok(selection) => match selection {
                 GrokPermissions::ReadOnly => Some("read-only"),
@@ -154,9 +158,10 @@ impl Permissions {
     pub fn native_to_record(&self) -> Option<&str> {
         match self.0 {
             NativePermissions::Grok(_) => self.selector(),
-            NativePermissions::Claude | NativePermissions::Maki | NativePermissions::Codex(_) => {
-                None
-            }
+            NativePermissions::Claude
+            | NativePermissions::Maki
+            | NativePermissions::Agy
+            | NativePermissions::Codex(_) => None,
         }
     }
 
@@ -166,7 +171,9 @@ impl Permissions {
 
     fn roots(&self) -> RootPolicy {
         match &self.0 {
-            NativePermissions::Claude | NativePermissions::Maki => RootPolicy::Ignore,
+            NativePermissions::Claude | NativePermissions::Maki | NativePermissions::Agy => {
+                RootPolicy::Ignore
+            }
             NativePermissions::Codex(SandboxLevel::WorkspaceWrite) => RootPolicy::Derive,
             NativePermissions::Codex(_) => RootPolicy::Ignore,
             NativePermissions::Grok(selection) => match selection {
@@ -183,9 +190,10 @@ impl Permissions {
 
     pub(super) fn write_setup(&self) -> Option<grok::GrokWrite> {
         match &self.0 {
-            NativePermissions::Claude | NativePermissions::Maki | NativePermissions::Codex(_) => {
-                None
-            }
+            NativePermissions::Claude
+            | NativePermissions::Maki
+            | NativePermissions::Agy
+            | NativePermissions::Codex(_) => None,
             NativePermissions::Grok(selection) => match selection {
                 GrokPermissions::FreshWorkspace => Some(grok::GrokWrite::Fresh),
                 GrokPermissions::RecordedProfile { name, .. } => {
@@ -204,7 +212,7 @@ impl Permissions {
     /// launch syntax. An omitted saved Grok selector makes no permission claim.
     pub fn recorded_level(&self) -> Option<&str> {
         match &self.0 {
-            NativePermissions::Claude | NativePermissions::Maki => None,
+            NativePermissions::Claude | NativePermissions::Maki | NativePermissions::Agy => None,
             NativePermissions::Codex(level) => Some(level.as_str()),
             NativePermissions::Grok(selection) => match selection {
                 GrokPermissions::ReadOnly => Some("read-only"),
@@ -344,7 +352,7 @@ impl PermissionPlan {
                     paths = grok::RootSet::new(&paths).paths().to_vec();
                 }
             }
-            NativePermissions::Claude | NativePermissions::Maki => {}
+            NativePermissions::Claude | NativePermissions::Maki | NativePermissions::Agy => {}
         }
         if policy == RootPolicy::Ignore && !profile_roots.is_empty() {
             errln!(

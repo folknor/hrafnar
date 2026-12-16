@@ -2,11 +2,12 @@
 //! the adapter (`prepare::Prepared`: permissions, writable roots, model
 //! arguments, a caller-minted session id where the harness accepts one),
 //! dispatches to that adapter's runner, and returns a `HarnessResult`.
-//! Each runner (`claude_compat` for claude and maki, `codex`, `grok`) drives
+//! Each runner (`claude_compat` for claude and maki, `codex`, `grok`, `agy`) drives
 //! the shared `lifecycle` and classifies what it observed into an `Outcome`.
 //! Everything that depends on the harness is an exhaustive match on
 //! `Harness` in this module tree.
 
+mod agy;
 mod artifacts;
 mod claude_compat;
 mod claude_stream;
@@ -38,7 +39,7 @@ pub use launch::{
 };
 use lifecycle::{Lease, LeaseUse, Run};
 pub use lifecycle::{ProcessSpec, Stdin};
-pub use model::ModelSpec;
+pub use model::{AGY_DEFAULT_MODEL, AGY_MODELS, ModelSpec};
 pub use outcome::{
     Answer, AuthFailure, EndedBy, Outcome, StatusFacts, Stop, StopKind, Termination, Turn,
     WatchdogTermination,
@@ -86,7 +87,7 @@ pub fn refuse_continuation(harness: Harness, project: &std::path::Path) -> Resul
     }
     match harness {
         Harness::Claude => claude_compat::refuse_config_dir_in(None),
-        Harness::Codex | Harness::Grok | Harness::Maki => Ok(()),
+        Harness::Codex | Harness::Grok | Harness::Maki | Harness::Agy => Ok(()),
     }
 }
 
@@ -104,9 +105,10 @@ pub fn refuse_continuation(harness: Harness, project: &std::path::Path) -> Resul
 pub fn recovery(r: &HarnessResult) -> Option<&'static str> {
     match r.harness {
         Harness::Codex => codex::recovery(r),
-        // A claude, maki or grok turn that ends without an answer says why, or
-        // was killed; none has codex's mid-turn wedge for a resume to finish.
-        Harness::Claude | Harness::Grok | Harness::Maki => None,
+        // A claude, maki, grok or agy turn that ends without an answer says
+        // why, or was killed; none has codex's mid-turn wedge for a resume to
+        // finish.
+        Harness::Claude | Harness::Grok | Harness::Maki | Harness::Agy => None,
     }
 }
 
@@ -371,6 +373,7 @@ pub async fn invoke(
             Harness::Grok => grok::prepare(&launch, &mut plan)
                 .await
                 .map(prepare::Prepared::Grok),
+            Harness::Agy => Ok(prepare::Prepared::Agy),
         },
     };
     // This invocation settles the broker registrations its own runs make, and

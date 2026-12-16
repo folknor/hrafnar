@@ -4,6 +4,18 @@
 use super::Harness;
 use anyhow::{Result, bail};
 
+/// The agy models `hrafnar` offers, by the operator's ruling: one model at
+/// three efforts. Anything else agy lists is refused at config load.
+pub const AGY_MODELS: [&str; 3] = [
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+];
+
+/// The model an agy entry without one runs on. Interim: which of the three is
+/// the default is not decided.
+pub const AGY_DEFAULT_MODEL: &str = AGY_MODELS[0];
+
 #[derive(Debug, Clone)]
 pub struct ModelSpec {
     harness: Harness,
@@ -46,6 +58,16 @@ impl ModelSpec {
             // or the last one used anywhere, not from the session, so there is
             // no flag that would honour an effort: `validate` refuses one.
             Harness::Maki => spec.flag("--model", model),
+            // agy fuses the effort into the model id (`gemini-4-neon-low` to
+            // `-high`), so `effort` is refused rather than composed. Without a
+            // model the interim default is passed and recorded, not left to
+            // agy, whose own default is outside the models hrafnar offers, and
+            // a `hrafnar message` then resumes on the model the run used.
+            Harness::Agy => {
+                let model = model.unwrap_or(AGY_DEFAULT_MODEL);
+                spec.model = Some(model.to_owned());
+                spec.flag("--model", Some(model));
+            }
             Harness::Codex => {
                 spec.flag("-m", model);
                 if let Some(effort) = effort {
@@ -94,7 +116,7 @@ impl ModelSpec {
             bail!("model selection belongs to {}, not {harness}", self.harness);
         }
         match self.harness {
-            Harness::Claude | Harness::Grok | Harness::Maki => {
+            Harness::Claude | Harness::Grok | Harness::Maki | Harness::Agy => {
                 if !self.config_args.is_empty() {
                     bail!(
                         "{} does not honour 'config'; remove config from this profile (config is codex-only)",
@@ -113,6 +135,22 @@ impl ModelSpec {
                 if self.effort.is_some() {
                     bail!(
                         "maki does not honour 'effort'; remove effort from this profile and set the thinking level in maki's own config (always_thinking) instead"
+                    );
+                }
+            }
+            Harness::Agy => {
+                if self.effort.is_some() {
+                    bail!(
+                        "agy does not honour 'effort'; remove effort from this profile and pick the effort with the model ({})",
+                        AGY_MODELS.join(", ")
+                    );
+                }
+                if let Some(model) = self.model.as_deref()
+                    && !AGY_MODELS.contains(&model)
+                {
+                    bail!(
+                        "agy model '{model}' is not offered; set model to one of {}, or remove it for the default",
+                        AGY_MODELS.join(", ")
                     );
                 }
             }
@@ -162,7 +200,7 @@ mod tests {
 
     #[test]
     fn unsupported_config_is_rejected_for_direct_callers_too() {
-        for harness in [Harness::Claude, Harness::Grok, Harness::Maki] {
+        for harness in [Harness::Claude, Harness::Grok, Harness::Maki, Harness::Agy] {
             let spec = ModelSpec::new(harness, None, None, &["a=b".into()]);
             let error = spec
                 .validate(harness)
@@ -264,5 +302,30 @@ mod tests {
             override_value(&[spec.args()[1].clone()], "model_reasoning_effort"),
             Some(toml::Value::String(effort.into()))
         );
+    }
+
+    #[test]
+    fn agy_offers_three_models_defaults_to_one_and_refuses_effort() {
+        let default = ModelSpec::new(Harness::Agy, None, None, &[]);
+        assert_eq!(default.args(), ["--model", AGY_DEFAULT_MODEL]);
+        assert_eq!(default.model(), Some(AGY_DEFAULT_MODEL));
+        default
+            .validate(Harness::Agy)
+            .expect("the default is offered");
+        for model in AGY_MODELS {
+            let spec = ModelSpec::new(Harness::Agy, Some(model), None, &[]);
+            assert_eq!(spec.args(), ["--model", model]);
+            spec.validate(Harness::Agy).expect("offered");
+        }
+        let error = ModelSpec::new(Harness::Agy, Some("gemini-4-neon-xhigh"), None, &[])
+            .validate(Harness::Agy)
+            .expect_err("not offered")
+            .to_string();
+        assert!(error.contains("gemini-4-neon-low"), "{error}");
+        let error = ModelSpec::new(Harness::Agy, None, Some("high"), &[])
+            .validate(Harness::Agy)
+            .expect_err("effort is in the model id")
+            .to_string();
+        assert!(error.contains("remove effort"), "{error}");
     }
 }
