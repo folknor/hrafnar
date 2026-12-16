@@ -218,8 +218,13 @@ credential source it was started with.
 
 Continuing only pays off while the model host's prompt cache is warm, so a session
 last touched more than {CUTOFFS}
-is refused. When that happens, start a fresh run and restate the context the
-new session needs.
+is refused, as is one whose cache window cannot be established. When that
+happens, start a fresh run and restate the context the new session needs; or,
+when reprocessing the session's history at the uncached rate is still the
+cheaper option (a long run cut short by a usage limit, an outage or a reboot),
+pass --cold, which lifts this refusal and no other and says how cold the
+session is before sending. The limit is checked when this command starts the
+next turn itself.
 
 The exit status is 1 if the turn produced no answer (or `hrafnar failed` to
 verify it), and 3 if anything it
@@ -440,6 +445,12 @@ pub enum Command {
         /// Print what would be sent instead of sending it (interrupts nothing)
         #[arg(long)]
         dry_run: bool,
+
+        /// Continue the session even past its continuation limit, or when
+        /// its cache window cannot be established; its history is then
+        /// likely reprocessed at the uncached rate
+        #[arg(long)]
+        cold: bool,
     },
 
     /// Migration: the old name of `message`, for an idle session. Still
@@ -786,9 +797,21 @@ mod tests {
     #[test]
     fn message_takes_its_own_dry_run() {
         match parsed(&["message", "abc", "--dry-run"]).command {
-            Some(Command::Message { id, dry_run }) => {
+            Some(Command::Message { id, dry_run, cold }) => {
                 assert_eq!(id, "abc");
                 assert!(dry_run);
+                assert!(!cold);
+            }
+            _ => panic!("expected message"),
+        }
+    }
+
+    #[test]
+    fn message_takes_cold() {
+        match parsed(&["message", "abc", "--cold"]).command {
+            Some(Command::Message { cold, dry_run, .. }) => {
+                assert!(cold);
+                assert!(!dry_run);
             }
             _ => panic!("expected message"),
         }

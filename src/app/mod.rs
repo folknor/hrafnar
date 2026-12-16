@@ -342,12 +342,12 @@ async fn dispatch(
             config_cmd::run(&project::select(selector)?, config_cmd::View::All)?;
             return Ok(CommandExit::Success);
         }
-        Some(cli::Command::Message { id, dry_run }) => {
-            return run_message(id, *dry_run, selector, started, &lifecycle, launch).await;
+        Some(cli::Command::Message { id, dry_run, cold }) => {
+            return run_message(id, *dry_run, *cold, selector, started, &lifecycle, launch).await;
         }
         Some(cli::Command::Resume { id, dry_run }) => {
             errln!("warning: `hrafnar resume <ID>` is now `hrafnar message <ID>`");
-            return run_message(id, *dry_run, selector, started, &lifecycle, launch).await;
+            return run_message(id, *dry_run, false, selector, started, &lifecycle, launch).await;
         }
         Some(cli::Command::Interrupt { id }) => {
             interrupt_cmd::run(id).await?;
@@ -442,6 +442,7 @@ async fn dispatch(
         return run_message(
             session_id,
             cli.dry_run,
+            false,
             selector,
             started,
             &lifecycle,

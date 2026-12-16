@@ -379,6 +379,92 @@ fn launch_pointer(
     })
 }
 
+/// What the continuation limit decided for a message that was not refused.
+struct Gate {
+    /// The line said about the session's age, if it has one to say.
+    line: Option<String>,
+    /// `--cold` lifted a refusal: the line already warned of reprocessing.
+    cold: bool,
+}
+
+/// The continuation limit (see its comment in `run_message`), refusing or
+/// saying what it found. `reprocessed` is what a cold continuation costs,
+/// worded for the session's cache.
+fn continuation_gate(
+    session_id: &str,
+    clock: Option<sessions::query::CacheClock>,
+    age: &sessions::Age,
+    harness_name: harness::Harness,
+    reprocessed: &str,
+    cold: bool,
+) -> Result<Gate> {
+    if clock == Some(sessions::query::CacheClock::Unanchored) {
+        if !cold {
+            bail!(
+                "session {session_id} has no usable record of when it was opened, and no turn \
+                 of it shows the model answering, so there is no window to continue it in.\n  \
+                 Start a fresh run with restated context instead, or pass --cold to continue \
+                 it anyway."
+            );
+        }
+        return Ok(Gate {
+            line: Some(format!(
+                "cold: the session's age and cache warmth are unknown (--cold); {reprocessed}"
+            )),
+            cold: true,
+        });
+    }
+    let warmth_unknown = matches!(clock, Some(sessions::query::CacheClock::Unknown { .. }));
+    let Some(elapsed) = age.elapsed_secs() else {
+        return Ok(Gate {
+            line: None,
+            cold: false,
+        });
+    };
+    if elapsed <= harness_name.stale_cutoff().as_secs() {
+        let line = if warmth_unknown {
+            format!(
+                "session opened {age}; cache warmth: unknown; continuation may reprocess the \
+                 session prefix"
+            )
+        } else {
+            format!("session last touched {age}")
+        };
+        return Ok(Gate {
+            line: Some(line),
+            cold: false,
+        });
+    }
+    let line = match (warmth_unknown, cold) {
+        (true, false) => bail!(
+            "session opened {age}, and no turn of it shows the model answering: its window to \
+             be continued, the continuation limit for {harness_name}, has passed.\n  \
+             Continuing could reprocess the whole session prefix at full cost.\n  \
+             Start a fresh run with restated context instead, or pass --cold to continue it \
+             anyway."
+        ),
+        (false, false) => bail!(
+            "session last touched {age}, past the continuation limit for {harness_name}, sized \
+             to its prompt cache's lifetime.\n  \
+             Resuming would reprocess the whole session prefix at full cost.\n  \
+             Start a fresh run with restated context instead, or pass --cold to continue it \
+             anyway."
+        ),
+        (true, true) => format!(
+            "cold: session opened {age}, cache warmth unknown, past the continuation limit for \
+             {harness_name} (--cold); {reprocessed}"
+        ),
+        (false, true) => format!(
+            "cold: session last touched {age}, past the continuation limit for {harness_name} \
+             (--cold); {reprocessed}"
+        ),
+    };
+    Ok(Gate {
+        line: Some(line),
+        cold: true,
+    })
+}
+
 /// `hrafnar message <id>`: deliver stdin to a session whatever it is doing. A
 /// turn in flight on an interruptible harness is ended first, exactly as
 /// `hrafnar interrupt` ends it, and the message then continues the session as a
@@ -392,6 +478,7 @@ fn launch_pointer(
 pub(super) async fn run_message(
     session_id: &str,
     dry_run: bool,
+    cold: bool,
     selector: Option<&str>,
     started: std::time::Instant,
     lifecycle: &crate::supervisor::Lifecycle,
@@ -594,45 +681,30 @@ pub(super) async fn run_message(
     //
     // A claude session on a 5-minute prompt cache is not refused sooner; the
     // message says when a rewrite is likely instead.
+    //
+    // `cold` (`hrafnar message --cold`) lifts these refusals and no other:
+    // the operator has judged that reprocessing the history is still cheaper
+    // than restating it, as for a long run cut short by a usage limit. It is
+    // a per-message waiver, never a setting, so the warm path stays the
+    // default. What is said instead follows the evidence the clock has, and
+    // never promises a bill. Only this command's own turn is gated: a message
+    // a run in flight takes (`launch::take_message`) is not age-checked.
+    let inherited = harness::InheritedSettings::from_record(Some(&record), harness_name);
+    let five_minute_ttl = inherited.prompt_cache_ttl == Some(harness::PromptCacheTtl::FiveMinutes);
+    let reprocessed = if five_minute_ttl {
+        "its prefix is likely written to the cache again, at the 5-minute rate"
+    } else {
+        "its history is likely reprocessed at the uncached rate"
+    };
     let clock = snapshot
         .find(session_id)
         .map(|session| session.cache_clock());
-    if clock == Some(sessions::query::CacheClock::Unanchored) {
-        bail!(
-            "session {session_id} has no usable record of when it was opened, and no turn of \
-             it shows the model answering, so there is no window to continue it in.\n  \
-             Start a fresh run with restated context instead."
-        );
-    }
-    let warmth_unknown = matches!(clock, Some(sessions::query::CacheClock::Unknown { .. }));
     let age = sessions::Age::since_epoch(clock.and_then(sessions::query::CacheClock::epoch));
-    if let Some(elapsed) = age.elapsed_secs() {
-        if elapsed > harness_name.stale_cutoff().as_secs() {
-            if warmth_unknown {
-                bail!(
-                    "session opened {age}, and no turn of it shows the model answering: its \
-                     window to be continued, the continuation limit for {harness_name}, has \
-                     passed.\n  \
-                     Continuing could reprocess the whole session prefix at full cost.\n  \
-                     Start a fresh run with restated context instead."
-                );
-            }
-            bail!(
-                "session last touched {age}, past the continuation limit for {harness_name}, \
-                 sized to its prompt cache's lifetime.\n  \
-                 Resuming would reprocess the whole session prefix at full cost.\n  \
-                 Start a fresh run with restated context instead."
-            );
-        }
-        if warmth_unknown {
-            errln!(
-                "session opened {age}; cache warmth: unknown; continuation may reprocess the \
-                 session prefix"
-            );
-        } else {
-            errln!("session last touched {age}");
-        }
+    let gate = continuation_gate(session_id, clock, &age, harness_name, reprocessed, cold)?;
+    if let Some(line) = &gate.line {
+        errln!("{line}");
     }
+    let went_cold = gate.cold;
 
     // Global lock: serialize the *launch* against other `hrafnar` invocations,
     // as a fresh run does (it releases the lock after its launch spacing, not
@@ -686,7 +758,6 @@ pub(super) async fn run_message(
     // recorded run rather than defaulted (see `InheritedSettings::from_record`). Each is
     // announced, because the failure this replaced was entirely silent: the
     // resume simply ran on a different model and nothing said so.
-    let inherited = harness::InheritedSettings::from_record(Some(&record), harness_name);
     if let Some(level) = inherited
         .sandbox
         .as_ref()
@@ -705,8 +776,10 @@ pub(super) async fn run_message(
     }
     if let Some(ttl) = inherited.prompt_cache_ttl {
         errln!("prompt cache ttl: {ttl} (inherited from the session record)");
-        // The age gate allows a continuation well past a 5-minute cache.
+        // The age gate allows a continuation well past a 5-minute cache. A
+        // cold continuation has already said so, in its own line.
         if ttl == harness::PromptCacheTtl::FiveMinutes
+            && !went_cold
             && age.elapsed_secs().is_some_and(|secs| secs > 5 * 60)
         {
             errln!(
@@ -1217,6 +1290,64 @@ mod tests {
         )
         .expect("settings");
         assert_eq!(codex.credential_policy(harness::Harness::Codex), None);
+    }
+
+    fn gate(
+        clock: Option<sessions::query::CacheClock>,
+        ago: Option<u64>,
+        cold: bool,
+    ) -> Result<Gate> {
+        let epoch = ago.map(|secs| harness::now_epoch_secs() - secs);
+        continuation_gate(
+            "s",
+            clock,
+            &sessions::Age::since_epoch(epoch),
+            harness::Harness::Codex,
+            "REPROCESSED",
+            cold,
+        )
+    }
+
+    #[test]
+    fn cold_lifts_the_continuation_limit_and_says_so() {
+        use sessions::query::CacheClock;
+        let hours = Some(5 * 3600);
+        let warm = Some(CacheClock::Warm(0));
+        let err = gate(warm, hours, false).err().expect("refused").to_string();
+        assert!(err.contains("--cold"), "{err}");
+        let ok = gate(warm, hours, true).expect("cold continues");
+        assert!(ok.cold);
+        let line = ok.line.expect("says how cold");
+        assert!(
+            line.contains("last touched") && line.contains("REPROCESSED"),
+            "{line}"
+        );
+
+        let unknown = Some(CacheClock::Unknown { opener: Some(0) });
+        assert!(gate(unknown, hours, false).is_err());
+        let line = gate(unknown, hours, true)
+            .expect("cold")
+            .line
+            .expect("line");
+        assert!(
+            line.contains("opened") && line.contains("unknown"),
+            "{line}"
+        );
+
+        let unanchored = Some(CacheClock::Unanchored);
+        assert!(gate(unanchored, None, false).is_err());
+        let ok = gate(unanchored, None, true).expect("cold");
+        assert!(ok.cold && ok.line.expect("line").contains("unknown"));
+    }
+
+    #[test]
+    fn cold_on_a_warm_session_changes_nothing() {
+        let warm = Some(sessions::query::CacheClock::Warm(0));
+        for cold in [false, true] {
+            let ok = gate(warm, Some(60), cold).expect("within the limit");
+            assert!(!ok.cold);
+            assert!(!ok.line.expect("line").contains("REPROCESSED"));
+        }
     }
 
     fn resume_error(record: Option<sessions::SessionRecord>) -> String {

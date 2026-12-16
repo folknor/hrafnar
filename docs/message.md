@@ -196,9 +196,21 @@ one window to be continued, never more. A record from before `hrafnar`
 recorded this evidence counts from when its turn ended, and one with no usable
 timestamp is never refused as cold.
 
+The limit is checked when `hrafnar message` starts the next turn itself; a
+message taken by a run in flight goes to that run's turn without it.
+
 When `hrafnar` refuses a cold session, start a fresh run. Restate in its
 instructions what the new session needs to know: the question, what has been
 established, and what is left.
+
+When reprocessing the session's history is still the cheaper option, as for a
+long run cut short by a usage limit, an outage or a reboot, pass `--cold`. It
+lifts the refusal for a session past its limit, and for one whose window
+cannot be established, and no other refusal. Before sending, the message says
+how long ago the session was last touched (or opened, or that its age is
+unknown) and that its history is likely reprocessed at the uncached rate, or
+on a 5-minute claude cache written to it again. `--cold` on a session within
+its limit changes nothing.
 
 ## Several messages at once
 

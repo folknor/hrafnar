@@ -33,6 +33,11 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **`hrafnar message --cold` continues a session past its continuation
+  limit.** A long run cut short by a usage limit, an outage or a reboot can
+  now be continued hours later instead of being lost; the message says how
+  cold the session is before sending. Without the flag the limit still
+  refuses, as before.
 - **`context_window` on claude and codex profile entries.** A token count,
   such as `context_window = 400000`: how full the conversation may get before
   the harness compacts it. `hrafnar` sets it on the run and on every message
