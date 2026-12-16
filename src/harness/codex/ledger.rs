@@ -1,8 +1,9 @@
 //! What one codex invocation spent, from its own span of the rollout.
 //!
-//! A codex digest's token figures are not this: `turn.completed` reports the
-//! thread's running total, and a resume seeds that total from the rollout, so
-//! on a resumed session the digest holds every earlier invocation's spend too.
+//! A codex digest's token figures are not this: the one `turn.completed` it
+//! trusts carries the thread's running total as exec saw it, and a resume
+//! seeds that total from the rollout, so on a resumed session the digest
+//! holds every earlier invocation's spend too.
 //! Differencing two digests is not a substitute either, since a run that died
 //! before `turn.completed` records none.
 //!

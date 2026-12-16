@@ -9,6 +9,9 @@ output. Each entry says what to do if you relied on the old behaviour.
   session ledgers and usage reports. Reported cost remains available.
 - A claude result with the maximum result index leaves the digest's turns
   and usage unreported without aborting the ledger read.
+- A ledgerless codex attempt's usage line reads `reported session total`:
+  the figure is what codex reported, which can omit spend after a
+  context-window counter reset.
 
 - A grok digest's input tokens include grok's cache writes, and a grok
   result that marks its usage incomplete prints `usage: unreported`.

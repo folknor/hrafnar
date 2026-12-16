@@ -16,8 +16,8 @@
 //! harness within a group, since one invocation can spend on several models
 //! and the ledger does not say which of them served the main loop's turns.
 //!
-//! A codex digest's token figures are the session's running total, not the
-//! invocation's, so token figures here come from the ledger only, never from
+//! A codex digest's token figures are the session total codex reported
+//! (`Harness::digest_usage_is_session_total`), not the invocation's, so token figures here come from the ledger only, never from
 //! a digest. A digest's turn count is per invocation for both harnesses.
 //!
 //! A message carries no profile of its own, so it is charged to the profile
@@ -515,7 +515,7 @@ pub(super) fn attempt_usage(
         .and_then(|h| h.parse::<Harness>().ok())
         .is_some_and(Harness::digest_usage_is_session_total);
     let head = if total {
-        "usage: no ledger; session total"
+        "usage: no ledger; reported session total"
     } else {
         "usage:"
     };
@@ -816,7 +816,7 @@ mod tests {
         let line = attempt_usage(Some("codex"), None, Some(&digest(false))).expect("usage line");
         assert_eq!(
             line,
-            "usage: no ledger; session total input=1000 cached=800 output=50 reasoning=10"
+            "usage: no ledger; reported session total input=1000 cached=800 output=50 reasoning=10"
         );
         let line = attempt_usage(Some("claude"), None, Some(&digest(false))).expect("usage line");
         assert_eq!(line, "usage: input=1000 cached=800 output=50 reasoning=10");

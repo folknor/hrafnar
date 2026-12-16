@@ -352,6 +352,11 @@ pub(crate) fn incomplete_stop(message: &str) -> Option<super::super::Stop> {
 /// completion reads the same under both. Several (exec continuing across
 /// goal turns) would be summed under one scheme and replaced under the
 /// other, and the payload does not say which, so their usage is unknown.
+/// Probing the codex version to pick the scheme was weighed and refused: a
+/// sum is still only the accumulator, which a counter reset before the exec
+/// or a response without usage leaves short of the session's spend, no
+/// recorded invocation has completed more than one turn, and the ledger is
+/// the per-invocation figure for goal runs as for any other.
 #[derive(Default)]
 pub(crate) struct ExecUsage {
     completions: u32,

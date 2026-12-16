@@ -38,12 +38,16 @@ warning while keeping the rows around it.
   whole token usage could not be established, so the zeros beside it mean
   unknown. This includes missing or unreadable counters and token totals
   that exceed the counter range. The turn count can still be known. A
-  codex digest's tokens are the session's running total, earlier
-  invocations included; the invocation's own are its
-  `usage_ledger`. An agy digest's tokens are the invocation's own; a
-  process agy did not finish (interrupted, stopped or ended badly) leaves
-  them unreported unless that process opened the conversation and its
-  result states the running total. Its `permission_denials` counts the
+  codex digest's tokens are what codex reported on the invocation's one
+  completed turn: normally the session's running total, earlier
+  invocations included, though they can omit spend after codex resets
+  its counters on a context-window overflow or when a response carried
+  no usage. A codex invocation that completed more than one turn leaves
+  them unreported. The invocation's own are its `usage_ledger`. An agy
+  digest's tokens are the invocation's own; a process agy did not finish
+  (interrupted, stopped or ended badly) leaves them unreported unless
+  that process opened the conversation and its result states the running
+  total. Its `permission_denials` counts the
   tool calls claude's, maki's or agy's permission gate refused, and
   `denied` describes the first few; `denial_continuations` counts the
   times `hrafnar` continued an agy session past a turn a denial cut short

@@ -101,8 +101,9 @@ counted rather than summed. The cost such a claude row carries is claude's
 session total, so on a message it can include the session's earlier spend,
 and its line says so.
 
-The token figures in a codex session row's digest are the session's running
-total, so on a message they include every earlier invocation's spend. The
+The token figures in a codex session row's digest are the session total codex
+reported (`hrafnar man session-log`), so on a message they normally include
+every earlier invocation's spend. The
 ledger is the per-invocation figure, and the report sums ledgers only.
 
 ## One session

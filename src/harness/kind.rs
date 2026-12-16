@@ -115,8 +115,11 @@ impl Harness {
     }
 
     /// Whether a row's digest token counts are the session's running total
-    /// rather than the invocation's own: codex reports cumulative usage, so a
-    /// resumed codex session's digest includes every earlier turn. Its
+    /// rather than the invocation's own: a codex digest is what `codex exec`
+    /// reported on its one completed turn, which on a resumed session
+    /// normally includes every earlier turn. It can also omit spend: codex
+    /// resets its counters after a context-window overflow, and a response
+    /// that carries no usage adds nothing. Either way it is never summed. Its
     /// per-invocation spend is the row's `UsageLedger`. agy's digest sums
     /// each process's own usage. A fresh process can use its `result` total
     /// because it started at zero. Otherwise agy usage comes from a complete

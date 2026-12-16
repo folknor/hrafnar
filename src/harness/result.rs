@@ -72,12 +72,19 @@ pub struct Digest {
     /// result without a readable `numTurns`, or a wake-up failed. Known
     /// independently of `usage`.
     pub turns: Option<u32>,
-    /// The invocation's token usage, exact or `None`: never a partial sum
-    /// passed off as the whole, and never zeros standing in for a figure
-    /// nobody reported. `None` when it could not be established: claude or
-    /// maki saw a `result` without readable usage, or did not read every
-    /// result; codex's latest `turn.completed` had no readable usage, or
-    /// none came; grok's result had no readable usage, or a wake-up failed;
+    /// The token usage the harness reported, exact or `None`: never a
+    /// partial sum passed off as the whole, and never zeros standing in for
+    /// a figure nobody reported. For most harnesses that is the invocation's
+    /// own; for codex it is the counters `codex exec` emitted on its sole
+    /// `turn.completed`, normally the session's running total with earlier
+    /// invocations included (`Harness::digest_usage_is_session_total`, and
+    /// `codex::rollout::ExecUsage` for why only one completion is trusted).
+    /// `None` when it could not be established: claude or maki saw a
+    /// `result` without readable usage, or did not read every result; codex
+    /// exec's stdout was not read whole (a line skipped or unparseable, or
+    /// exec saying it lost an event), codex did not exit 0, it completed no
+    /// turn or more than one, the completion's counters were missing or
+    /// unreadable, or turn work followed it; grok's result had no readable usage, or a wake-up failed;
     /// agy had a process whose own spend it cannot state, such as a resumed
     /// turn cut short. `Default` is unknown, so a digest built without
     /// counts never claims zero spend. A counter sum that overflows also

@@ -198,7 +198,7 @@ ran.
 
 An attempt's `usage_ledger` is what that attempt alone spent, per model
 (`hrafnar man usage`), and null when none was recorded. A codex digest's
-token counts are the session's running total, so for codex the ledger is
+token counts are the session total codex reported, so for codex the ledger is
 the only per-attempt figure. The text view shows the ledger; without one it
 shows the digest's tokens, marked as the session total for codex, or says
 usage was not reported when the digest marks it so. An attempt with neither
