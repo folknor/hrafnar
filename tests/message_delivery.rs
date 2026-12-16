@@ -171,3 +171,61 @@ fn a_message_to_a_run_in_flight_is_continued_by_that_run_in_its_environment() {
     );
     let _ = std::fs::remove_dir_all(&env.root);
 }
+
+#[test]
+fn a_message_to_a_launch_reaches_its_run_and_is_refused_once_it_has_ended() {
+    let env = Env::new();
+    // Before the launch exists: not yet, since an id about to be admitted
+    // looks the same.
+    let early = env
+        .spawn(&["message", "--launch", "job-a"], "sender", b"too early")
+        .wait_with_output()
+        .expect("message exits");
+    assert_eq!(
+        early.status.code(),
+        Some(6),
+        "stdout: {}",
+        String::from_utf8_lossy(&early.stdout)
+    );
+
+    let owner = env.spawn(
+        &["--harness", "claude", "--launch-id", "job-a"],
+        "owner",
+        b"the task",
+    );
+    env.signalable();
+    let sent = env
+        .spawn(
+            &["message", "--launch", "job-a"],
+            "sender",
+            b"the follow-up",
+        )
+        .wait_with_output()
+        .expect("message exits");
+    let sent_out = String::from_utf8_lossy(&sent.stdout);
+    assert!(
+        sent.status.success() && sent_out.contains("delivered"),
+        "the launch's run took it\nstdout: {sent_out}\nstderr: {}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let ran = owner.wait_with_output().expect("run exits");
+    let ran_out = String::from_utf8_lossy(&ran.stdout);
+    assert!(
+        ran_out.contains("GOT the follow-up FROM owner"),
+        "the run continued with the message in its own environment: {ran_out}"
+    );
+
+    // Sealed: never, and no session is continued by the sender.
+    let late = env
+        .spawn(&["message", "--launch", "job-a"], "sender", b"too late")
+        .wait_with_output()
+        .expect("message exits");
+    let late_out = String::from_utf8_lossy(&late.stdout);
+    assert_eq!(late.status.code(), Some(4), "stdout: {late_out}");
+    assert!(late_out.contains("has ended"), "{late_out}");
+    assert!(
+        !late_out.contains("GOT"),
+        "the sender ran no turn: {late_out}"
+    );
+    let _ = std::fs::remove_dir_all(&env.root);
+}

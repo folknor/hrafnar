@@ -40,22 +40,12 @@ If the message's fate can't be told, because the run in flight may have taken
 it, `hrafnar message` says so and exits 1 rather than send it again. Check
 `hrafnar sessions ID` before you resend.
 
-### Only to the run in flight
+### Only to a run in flight
 
-`--no-continue` hands the message to the run in flight and never continues
-the session from `hrafnar message` itself. Use it when a turn running in your
-own environment would be the wrong place for the message, such as a session
-another job owns. Where the message would otherwise continue the session, it
-prints `not delivered:` with the reason and exits 4, or 5 when the turn it
-acted on was interrupted. A grok turn in flight also exits 4, as does a run
-started by a `hrafnar` build that can't confirm taking a message. The
-message isn't kept anywhere; resend it from your own copy.
-
-Since it starts no turn, `--no-continue` skips the checks for one: the
-harness binary, a claude session's credential and a codex session's home.
-The project checks under "Where a message runs" still apply. It can't be
-combined with `--cold`. Exit 4 or 5 says nothing about whether the session
-can be continued later.
+`--no-continue` never continues the session from `hrafnar message`
+itself, and `--launch LAUNCH` addresses the message to a launch rather than
+a session: only a run of that launch takes it. Both, their `not delivered:`
+and `not yet:` answers and their exit statuses are in `hrafnar man deliver`.
 
 A session ID you message must be 1 to 128 ASCII letters, digits, `-` or `_`.
 Recorded sessions with other IDs stay readable in `hrafnar sessions` but can't
@@ -228,10 +218,13 @@ reported its process waits briefly rather than failing.
   stdout (`hrafnar man run`); also any refusal not listed below, and a
   message whose fate can't be told
 - **3**: something the turn started was left running; this outranks 1
-- **4**: with `--no-continue`, no run took the message, nothing was sent,
-  and no turn was interrupted
-- **5**: with `--no-continue`, the turn in flight was interrupted but its run
-  didn't take the message, so the turn is lost and nothing was sent
+- **4**: with `--no-continue` or `--launch`, no run took the message,
+  nothing was sent, and no turn was interrupted
+- **5**: with `--no-continue` or `--launch`, the turn in flight was
+  interrupted but its run didn't take the message, so the turn is lost and
+  nothing was sent
+- **6**: with `--launch`, the launch has no run to take the message now, or
+  no launch of that id is recorded yet; nothing was sent
 
 `hrafnar` never resumes an interrupted run on its own; `hrafnar man failures`
 covers automatic retries.

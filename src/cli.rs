@@ -208,6 +208,14 @@ hrafnar build that cannot confirm taking a message, exits 4 too. It skips the
 checks for a turn this command would start (harness binary, credential), and
 4 or 5 says nothing about whether the session can be continued.
 
+--launch LAUNCH addresses the message to a launch (the id given to
+--launch-id, or printed as `launch:`) rather than a session: only a run of
+that launch, on whatever session it runs now, takes it, interrupting its turn,
+and this command never continues a session itself. A launch that has ended
+exits 4, as do the --no-continue refusals above; a launch with no run in
+flight now, or an id with no launch recorded yet, prints `not yet:` and exits
+6: retry within your own deadline.
+
 A {UNINTERRUPTIBLE} turn in flight cannot be
 interrupted; the message is refused until it ends. A run already recording
 waits for its handoff. A run started by a hrafnar build that cannot hand off
@@ -237,7 +245,8 @@ next turn itself.
 
 The exit status is 1 if the turn produced no answer (or `hrafnar failed` to
 verify it), and 3 if anything it
-started was left running (which outranks 1); 4 and 5 are --no-continue's. A
+started was left running (which outranks 1); 4 and 5 are --no-continue's and
+--launch's, 6 is --launch's. A
 message whose fate cannot be told (the run may have taken it) exits 1. A session whose earlier `hrafnar` is gone while that run's
 processes are still being torn down is refused until they are.";
 
@@ -449,8 +458,15 @@ pub enum Command {
     #[command(about = MESSAGE_ABOUT.as_str(), after_help = MESSAGE_AFTER_HELP.as_str())]
     Message {
         /// Session ID, as printed above the earlier run's response
-        #[arg(value_name = "ID")]
-        id: String,
+        #[arg(value_name = "ID", required_unless_present = "launch")]
+        id: Option<String>,
+
+        /// Address the message to a launch instead of a session: only a run
+        /// of that launch takes it, and this command never continues a
+        /// session itself. Exit 4 or 5 when it is not delivered, 6 when the
+        /// launch has no run to take it yet
+        #[arg(long, value_name = "LAUNCH", conflicts_with_all = ["id", "cold"])]
+        launch: Option<String>,
 
         /// Print what would be sent instead of sending it (interrupts nothing)
         #[arg(long)]
@@ -815,11 +831,13 @@ mod tests {
         match parsed(&["message", "abc", "--dry-run"]).command {
             Some(Command::Message {
                 id,
+                launch,
                 dry_run,
                 cold,
                 no_continue,
             }) => {
-                assert_eq!(id, "abc");
+                assert_eq!(id.as_deref(), Some("abc"));
+                assert!(launch.is_none());
                 assert!(dry_run);
                 assert!(!cold);
                 assert!(!no_continue);
@@ -840,6 +858,26 @@ mod tests {
             Cli::try_parse_checked(["hrafnar", "message", "abc", "--no-continue", "--cold"])
                 .is_err()
         );
+    }
+
+    #[test]
+    fn message_takes_a_launch_instead_of_a_session() {
+        match parsed(&["message", "--launch", "job-1"]).command {
+            Some(Command::Message { id, launch, .. }) => {
+                assert!(id.is_none());
+                assert_eq!(launch.as_deref(), Some("job-1"));
+            }
+            _ => panic!("expected message"),
+        }
+        // One address, never both, never neither; and never --cold, which
+        // only gates a turn this command starts itself.
+        for args in [
+            &["hrafnar", "message", "abc", "--launch", "job-1"][..],
+            &["hrafnar", "message"][..],
+            &["hrafnar", "message", "--launch", "job-1", "--cold"][..],
+        ] {
+            assert!(Cli::try_parse_checked(args).is_err(), "{args:?}");
+        }
     }
 
     #[test]
@@ -1016,6 +1054,11 @@ mod tests {
                             .map_or_else(|| "s".to_owned(), |v| v.get_name().to_owned())
                     }),
             );
+            // A positional required only without some flag (`message ID`,
+            // or `--launch`) is not `is_required_set`: given a value too.
+            if parse(&args.iter().map(String::as_str).collect::<Vec<_>>()).is_err() {
+                args.push("s".to_owned());
+            }
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             if let ProjectScope::Unscoped(name) = parsed(&args).project_scope() {
                 assert!(AFTER_HELP.contains(&format!("`{name}`")), "{name}");

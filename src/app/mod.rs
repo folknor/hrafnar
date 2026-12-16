@@ -344,10 +344,20 @@ async fn dispatch(
         }
         Some(cli::Command::Message {
             id,
+            launch: target,
             dry_run,
             cold,
             no_continue,
         }) => {
+            if let Some(target) = target {
+                return message::run_launch_message(
+                    target, *dry_run, selector, started, &lifecycle, launch,
+                )
+                .await;
+            }
+            let Some(id) = id else {
+                bail!("hrafnar message takes a session ID or --launch");
+            };
             return run_message(
                 id,
                 *dry_run,

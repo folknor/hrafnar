@@ -148,6 +148,22 @@ A run already recording is only waited for. Waiting signals nothing, so it
 does not use up the one turn a message acts on, and a turn that run's owner
 starts next is handed the message like any other.
 
+## A message addressed to a launch
+
+`hrafnar message --launch L` (`app::message_launch`) uses the same mailbox,
+interrupt and settlement, but its destination is the launch, not a session:
+a session can pass to another launch once L's claim lifts, and L can move to
+another session (a claude token retry starts a fresh one). So every step
+routes afresh from L's receipt, seal and owner and from the markers naming L,
+with the predecessor rule applied per session, and only then takes that
+session's lock. Session evidence never ends the send: another launch holding
+the session, nothing holding it, a contended lock or a handoff waited for all
+route again. Only L sealed or its owner gone answers "never" (exit 4); no run
+of L observed, or no receipt of L yet, answers "not yet" (exit 6). The seal
+and owner are read again under the session lock, last before publishing,
+because that lock does not hold off L's end. Once the message is published
+and the run interrupted, the answer is that run's, as with `--no-continue`.
+
 ## What an interrupt does
 
 `interrupt_cmd::interrupt_observed` acts on one observed run id, never on

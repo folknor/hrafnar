@@ -369,12 +369,13 @@ fn launch_pointer(
     Some(match found {
         Some(what) => format!(
             "{id} is a launch id, not a session id: launch {id} {what}\n  \
-             `hrafnar message` takes the session id (the `session:` line of a run's output)."
+             `hrafnar message` takes the session id (the `session:` line of a run's output), \
+             or the launch as `hrafnar message --launch {id}`."
         ),
         None => format!(
             "{id} is a launch id, not a session id\n  \
              `hrafnar sessions --launch {id}` shows what it ran; `hrafnar message` takes a \
-             session id from there."
+             session id from there, or the launch as `hrafnar message --launch {id}`."
         ),
     })
 }
@@ -975,6 +976,120 @@ pub(super) async fn run_message(
     ))
 }
 
+#[path = "message_launch.rs"]
+mod by_launch;
+
+/// `hrafnar message --launch <ID>`: deliver stdin to a run of that launch
+/// only, never continuing a session from here (`by_launch`).
+pub(super) async fn run_launch_message(
+    target: &str,
+    dry_run: bool,
+    selector: Option<&str>,
+    started: std::time::Instant,
+    lifecycle: &crate::supervisor::Lifecycle,
+    launch: Option<&crate::launches::Launch>,
+) -> Result<crate::exit::CommandExit> {
+    let target = crate::launches::LaunchId::try_from(target.to_owned())?;
+    let instructions = input::read_stdin()?;
+    let data = crate::data::DataDir::process().clone();
+    if dry_run {
+        return Ok(match by_launch::route(&data, &target)? {
+            by_launch::Route::Run { session, marker } => {
+                let checked = message_target(
+                    &session,
+                    sessions::query::Snapshot::read().latest(&session),
+                    Some(marker.project.as_str()),
+                    selector,
+                )?;
+                errln!("launch: {target}");
+                errln!("session: {session} (its run {} in flight)", marker.run_id);
+                errln!(
+                    "project: {}",
+                    checked.config.require_project_root()?.as_path().display()
+                );
+                outln!("{instructions}");
+                crate::exit::CommandExit::Success
+            }
+            by_launch::Route::Never(why) => not_delivered(&target, false, &why, started),
+            by_launch::Route::NotYet(why) => not_yet(&target, &why, started),
+        });
+    }
+    let Some(launch) = launch else {
+        bail!("a message that is sent is a launch");
+    };
+    let mut stop = lifecycle.subscribe();
+    let mut submission = None;
+    let mut routed = None;
+    let steered = tokio::select! {
+        steered = by_launch::steer(
+            &target,
+            launch,
+            selector,
+            &instructions,
+            &mut submission,
+            &mut routed,
+        ) => Some(steered),
+        _ = stop.wait_for(|s| *s) => None,
+    };
+    // As for a session-addressed message: a message still published when
+    // steering stopped or failed is settled before anything is reported.
+    if let Some(sub) = submission.take() {
+        let session = routed.unwrap_or_default();
+        match sub.settle(&data) {
+            inflight::Settled::Accepted => {
+                return Ok(delivered(&session, Some(target.to_string()), started));
+            }
+            inflight::Settled::Withdrawn => {}
+            inflight::Settled::Unknown(why) => bail!("{}", unknown_take(&session, &why)),
+        }
+    }
+    match steered {
+        Some(steered) => Ok(match steered? {
+            by_launch::Steered::Delivered { session } => {
+                delivered(&session, Some(target.to_string()), started)
+            }
+            by_launch::Steered::Refused { interrupted, why } => {
+                not_delivered(&target, interrupted, &why, started)
+            }
+            by_launch::Steered::NotYet(why) => not_yet(&target, &why, started),
+        }),
+        None => bail!("hrafnar was signalled to stop; nothing was sent"),
+    }
+}
+
+/// Report a launch-addressed message no run took.
+fn not_delivered(
+    target: &crate::launches::LaunchId,
+    interrupted: bool,
+    why: &str,
+    started: std::time::Instant,
+) -> crate::exit::CommandExit {
+    outln!("launch: {target}");
+    if interrupted {
+        outln!("not delivered: {why}; its turn was interrupted and nothing was sent");
+    } else {
+        outln!("not delivered: {why}; nothing was sent");
+    }
+    outln!("\nruntime: {}", format_runtime(started.elapsed()));
+    if interrupted {
+        crate::exit::CommandExit::InterruptedNotDelivered
+    } else {
+        crate::exit::CommandExit::NotDelivered
+    }
+}
+
+/// Report a launch with no run to take a message now.
+fn not_yet(
+    target: &crate::launches::LaunchId,
+    why: &str,
+    started: std::time::Instant,
+) -> crate::exit::CommandExit {
+    outln!("launch: {target}");
+    outln!("not yet: {why}; nothing was sent");
+    outln!("\nruntime: {}", format_runtime(started.elapsed()));
+    crate::exit::CommandExit::NotYet
+}
+
 /// Report a message the run in flight took.
 fn delivered(
     session_id: &str,
@@ -997,39 +1112,49 @@ enum Published {
     Slot(inflight::Submission),
     /// Another message waits for that run.
     Busy,
-    /// The run is no longer the one in flight: observe again.
+    /// The run is no longer the one in flight, or the session's lock is
+    /// contended: observe again.
     Moved,
+    /// `still_open` said no under the lock: route again, and let what is
+    /// found then say why.
+    Closed,
 }
 
 /// Publish `message` to the run `marker` names, under the session's launch
 /// lock and only while that exact run is still observed in flight there, so
-/// no settle or take is split by it (`inflight::take_message`).
-async fn publish(
+/// no settle or take is split by it (`inflight::take_message`). `still_open`
+/// is asked under the same lock, last before publishing.
+///
+/// A contended lock is not waited on here but answered `Moved`: the caller
+/// observes again, and a launch-addressed message may by then have to go to
+/// another session altogether, whose lock this one would never yield.
+fn publish(
     session_id: &str,
     marker: &inflight::Live,
     data: &crate::data::DataDir,
     message: &str,
+    still_open: impl Fn() -> bool,
 ) -> std::io::Result<Published> {
-    loop {
-        let Some(_lock) = inflight::try_lock_session(session_id, data)? else {
-            tokio::time::sleep(crate::timings::INTERRUPT_PID_POLL).await;
-            continue;
-        };
-        let observation = sessions::query::Observation::capture(None);
-        let empty = sessions::query::Snapshot::empty();
-        let same = matches!(
-            observation.state(session_id, &empty),
-            sessions::query::State::InFlight(m)
-                if m.run_id == marker.run_id && m.phase == inflight::Phase::Running
-        );
-        if !same {
-            return Ok(Published::Moved);
-        }
-        return Ok(match marker.publish(data, message)? {
-            Some(sub) => Published::Slot(sub),
-            None => Published::Busy,
-        });
+    let Some(_lock) = inflight::try_lock_session(session_id, data)? else {
+        return Ok(Published::Moved);
+    };
+    let observation = sessions::query::Observation::capture(None);
+    let empty = sessions::query::Snapshot::empty();
+    let same = matches!(
+        observation.state(session_id, &empty),
+        sessions::query::State::InFlight(m)
+            if m.run_id == marker.run_id && m.phase == inflight::Phase::Running
+    );
+    if !same {
+        return Ok(Published::Moved);
     }
+    if !still_open() {
+        return Ok(Published::Closed);
+    }
+    Ok(match marker.publish(data, message)? {
+        Some(sub) => Published::Slot(sub),
+        None => Published::Busy,
+    })
 }
 
 /// A published message whose fate could not be established.
@@ -1256,13 +1381,13 @@ async fn steer(
                 // mailbox protocol (`inflight::MAILBOX`) is never handed one:
                 // whether it took it could not be told.
                 if marker.mailbox >= inflight::MAILBOX {
-                    match publish(session_id, &marker, &data, message).await {
+                    match publish(session_id, &marker, &data, message, || true) {
                         Ok(Published::Slot(sub)) => *submission = Some(sub),
                         Ok(Published::Busy) => {
                             tokio::time::sleep(crate::timings::INTERRUPT_POLL).await;
                             continue;
                         }
-                        Ok(Published::Moved) => continue,
+                        Ok(Published::Moved | Published::Closed) => continue,
                         Err(e) if no_continue => bail!(
                             "session {session_id}: could not hand the message to the run in \
                              flight: {e}\n  Nothing was interrupted or sent."

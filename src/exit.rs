@@ -29,6 +29,10 @@ pub enum CommandExit {
     /// for the message, its turn was recorded as interrupted, and it did not
     /// take the message, so the turn is lost and nothing was sent.
     InterruptedNotDelivered,
+    /// `hrafnar message --launch`: no run of that launch could be reached
+    /// now and nothing was sent; it may have one later. Also an id with no
+    /// launch recorded yet, which cannot be told from one about to be.
+    NotYet,
     /// `hrafnar` was stopped by this signal: 128 plus its number.
     Signalled(i32),
 }
@@ -42,6 +46,7 @@ impl CommandExit {
             Self::LeftRunning => 3,
             Self::NotDelivered => 4,
             Self::InterruptedNotDelivered => 5,
+            Self::NotYet => 6,
             Self::Signalled(sig) => 128 + sig,
         }
     }
@@ -56,6 +61,7 @@ impl CommandExit {
             3 => Self::LeftRunning,
             4 => Self::NotDelivered,
             5 => Self::InterruptedNotDelivered,
+            6 => Self::NotYet,
             129..=255 => Self::Signalled(code - 128),
             _ => Self::Failed,
         }
@@ -103,6 +109,7 @@ mod tests {
             CommandExit::LeftRunning,
             CommandExit::NotDelivered,
             CommandExit::InterruptedNotDelivered,
+            CommandExit::NotYet,
             CommandExit::Signalled(libc::SIGTERM),
         ] {
             assert_eq!(CommandExit::from_code(exit.code()), exit);

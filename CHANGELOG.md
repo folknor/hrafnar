@@ -33,6 +33,13 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **`hrafnar message --launch LAUNCH` delivers to a launch's run.** Address a
+  message by the launch id you gave a run with `--launch-id`, rather than by
+  a session that may since have passed to another launch. Only that launch's
+  run takes it; the sender never continues a session. It exits 4 or 5 when
+  the message is not delivered, the launch having ended included, and the new
+  exit 6 when the launch has no run to take it yet. `--no-continue` and
+  `--launch` are described in the new `hrafnar man deliver`.
 - **`hrafnar message --no-continue` delivers only to the run in flight.**
   Where `hrafnar message` would continue the session itself, in your
   environment, it exits 4 instead, or 5 when the turn it interrupted did not

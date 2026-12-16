@@ -59,9 +59,15 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "message",
-        summary: "steering a session: interrupt, resume, --no-continue, queued messages",
+        summary: "steering a session: interrupt, resume, queued messages, exit status",
         path: "docs/message.md",
         content: include_str!("../docs/message.md"),
+    },
+    Topic {
+        name: "deliver",
+        summary: "--no-continue and --launch: a message only a run in flight takes",
+        path: "docs/deliver.md",
+        content: include_str!("../docs/deliver.md"),
     },
     Topic {
         name: "cold",
