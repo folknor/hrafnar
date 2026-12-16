@@ -88,7 +88,7 @@ impl ContextWindow {
         self.0
     }
 
-    /// The harnesses that take it: grok and maki are unexamined.
+    /// Only claude and codex honour the configured context window.
     pub fn honoured_by(harness: Harness) -> bool {
         matches!(harness, Harness::Claude | Harness::Codex)
     }
