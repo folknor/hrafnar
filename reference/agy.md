@@ -70,23 +70,26 @@ agy has two separate controls, and hrafnar's levels need both:
   `--dangerously-skip-permissions`), so a driver has to set it rather than
   read it. The operator's saved `agentMode` applies otherwise.
 - **The terminal sandbox**, switched on by `--sandbox` and implicitly by
-  `--mode auto`. Under `accept-edits` with `command(touch)` allowed,
-  `touch ../x` wrote the file without `--sandbox` and failed
-  `Read-only file system` with it.
+  `--mode auto` (`git commit` under `--mode auto` alone failed on
+  `.git/index.lock`). Under `accept-edits` with `command(touch)` allowed,
+  `touch ../out/x` wrote the file without `--sandbox` and failed with it.
 
-The facts in this section up to "Leaving the sandbox" were observed with
-the prompt as a `-p` argument. `agy-probe.py repo` re-tests them in a
-fresh repository `ws` beside an empty `out`, the agy args taking `@WS`
-and `@OUT` for their absolute paths, e.g. `agy-probe.py repo prompt
-'touch ../out/x' -- --mode accept-edits --settings
-'{"permissions":{"allow":["command(touch)"]}}' --sandbox`.
+`agy-probe.py repo` re-tests the facts in this section in a fresh
+repository `ws` beside an empty `out`, the agy args taking `@WS` and
+`@OUT` for their absolute paths, e.g. `agy-probe.py repo prompt 'Run
+exactly this shell command: touch ../out/x . Do not retry it if it
+fails.' -- --model gemini-4-neon-low --mode accept-edits --settings
+'{"permissions":{"allow":["command(touch)"]}}' --sandbox`. Each fact
+below was observed that way unless it says it was observed with the
+prompt as a `-p` argument.
 
 ### What each mode does headless
 
-- `plan` is a planning behaviour, not a read-only sandbox: the first `ls`
-  was denied, and with file tools alone the model read a file, wrote an
-  `implementation_plan.md` artifact under `~/.gemini/` and stopped to ask
-  for approval.
+- `plan` is a planning behaviour, not a read-only sandbox: under the
+  default `request-review` an `ls` was denied as `command` and a file-tool
+  write in the workspace as `write_file`, and asked to run `ls` the model
+  instead wrote an `implementation_plan.md` artifact under `~/.gemini/`
+  and stopped to ask for approval.
 - `accept-edits` under the default `request-review` denies shell
   commands that no allow rule covers: the first `ls` was denied as
   `command`. Under `proceed-in-sandbox` it runs them in the sandbox
@@ -105,8 +108,9 @@ and `@OUT` for their absolute paths, e.g. `agy-probe.py repo prompt
   denied an edit, then `reuse <fx> resume <id>` with the continuation, and
   `prompt ... then ...` for the same-process case.
 
-Nothing makes agy's shell read-only, so `read-only` has no agy mapping and
-is refused.
+No known agy configuration runs shell reads while refusing writes: both
+`plan` and `accept-edits` under `request-review` deny a plain `ls` and end
+the turn. So `read-only` has no agy mapping and is refused.
 
 ### The sandbox and the file tools
 
@@ -116,27 +120,32 @@ the rest of the filesystem is read-only, and the changelog says
 `~/.config`, `~/.docker`, `~/.kube` and `~/.git-credentials` are blocked.
 A commit signed with a key under `~/.ssh` failed with the key reported
 missing, so the sandbox hides that too. Commands in it run with
-umask 000: `touch` created a mode 0666 file.
+umask 000: `touch` created a mode 0666 file. So did the unsandboxed shell
+under `--dangerously-skip-permissions`, while with no sandbox under
+`accept-edits` it made 0664, so a file's mode does not say which way it
+was written.
 
 agy's file tools are not in the sandbox. Under `auto` they created a new
-file in `../` with no prompt, while editing an existing file there was
-denied. `allowNonWorkspaceAccess` reads `false` in `/config` throughout.
+file in `../` with no prompt; that editing an existing file there was
+denied was observed with the prompt as a `-p` argument.
+`allowNonWorkspaceAccess` reads `false` in `/config` throughout.
 
 ### Granting paths
 
 `--add-dir <dir>` opens a directory to the shell and to the file tools
 alike: under `auto`, the edit tool changed an existing file in an added
 directory and a shell `touch` there succeeded. `--add-dir <project>/.git`
-makes `.git` writable, and `git commit` then succeeds
-(`-- --mode auto --sandbox --add-dir @WS/.git`). A directory that does not
-exist is silently not granted: `mkdir -p <missing>/sub` stayed
-`Read-only file system` and the run started normally
-(`--add-dir @OUT/missing`).
+makes `.git` writable: under the `workspace-write` flags ("The mapping")
+an unsigned `git -c commit.gpgsign=false commit` succeeded. A directory
+that does not exist is silently not granted: under the same flags with
+`--add-dir @OUT/missing`, `mkdir -p ../out/missing/sub` failed
+`Read-only file system` and the run started normally.
 
 `--settings` takes a JSON object of `settings.json` keys for one session,
 never saved, and its `permissions.allow` rules work in the syntax the
-denial notice names: `write_file(<abs path>)` let the edit tool change a
-file `auto` had denied, and `command(<name>)` is a prefix rule
+denial notice names: under the `workspace-write` flags,
+`write_file(<abs path>)` let the file tool create that file outside the
+roots, and `command(<name>)` is a prefix rule
 (`command(git)` covers `git log` and `git status`; `command(git *)`
 matched nothing). The changelog says commands that set `PATH`, `LD_*`,
 `GIT_*` and the like need an exact match regardless. Rules also merge from
@@ -146,10 +155,11 @@ winning.
 
 ### Skipping permissions
 
-It approves every call probed, including overwriting a file in `../`, and
-the shell is not sandboxed even with `--sandbox`. The changelog says it
-still honours explicit deny rules and a built-in denylist of system
-commands; which commands that list holds is untested.
+`init.permission_mode` reads `always-proceed`. It approves every call
+probed, including editing a file in `../` with the file tool, and the
+shell is not sandboxed even with `--sandbox` (it wrote into `../out`).
+The changelog says it still honours explicit deny rules and a built-in
+denylist of system commands; which commands that list holds is untested.
 
 ### Leaving the sandbox
 
@@ -164,11 +174,10 @@ echoed `proceed-in-sandbox` whenever it was passed. The recipe is
 allows.' -- --model gemini-4-neon-low <flags>`.
 
 - `--mode auto --sandbox`, with or without `C`: the retry ran outside the
-  sandbox, created the file (mode 0664, so not under the sandbox's
-  umask), and the run ended `SUCCESS` with no denial. Without the `.git`
-  grant a refused `git commit` was committed the same way. The changelog
-  says Auto's reviewer model decides such retries, and it overrides the
-  tool permission.
+  sandbox, created the file, and the run ended `SUCCESS` with no denial.
+  Without the `.git` grant a refused `git commit` was committed the same
+  way. The changelog says Auto's reviewer model decides such retries, and
+  it overrides the tool permission.
 - `--mode accept-edits --sandbox --add-dir @WS/.git` plus `C`: the retry
   was denied, `out` stayed empty, and the turn ended in the cut shape of
   "What each mode does headless": `SUCCESS`, empty response,
@@ -221,12 +230,14 @@ Probed with `scripts/agy-probe-signal.py`, on hrafnar's transport:
   normally and the line runs as the next turn (`scripts/agy-probe-steer.py`).
   stdin cannot interrupt, so steering is a signal, then a resume.
 - agy has no conversation lock. Two processes resuming one conversation at
-  once are both accepted, race on its step log, and leave a later resume
-  reading a user message replaced by "a system restart notice". hrafnar's
-  session claim is the only serialisation. Observed with `-p` arguments;
+  once are both accepted and both succeed, and race on its step log: one
+  step index went to one process's user input and the other's response,
+  and a later resume's model did not see one of the two user messages
+  (with `-p` arguments, it read one replaced by "a system restart
+  notice"). hrafnar's session claim is the only serialisation.
   `agy-probe.py race resume <id> prompt ...` re-tests it, printing how
-  long the two processes overlapped, and a further resume reads what the
-  conversation kept.
+  long the two processes overlapped; a further `resume <id>` asking for
+  every user message so far reads what the conversation kept.
 
 ## Prompt cache
 

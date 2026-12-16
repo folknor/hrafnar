@@ -66,8 +66,14 @@ what the code does not use yet, and the open questions. Read against agy
 15. Accept-edits under `workspace-write` drops Auto's review of
     irreversible actions inside the sandbox; which actions Auto would
     have stopped is unprobed.
-12. Permission facts in `reference/agy.md` observed with the prompt as a
-    `-p` argument (modes, `.git` grant, `--add-dir`, missing roots,
-    `--settings` rules, skip-permissions, the conversation race) have not
-    been re-run on the stdin transport; `scripts/agy-probe.py repo` and
-    `race` carry the recipes.
+16. Whether agy's settings can switch off the shell sandbox bypass, or make
+    the sandbox read-only. The binary carries `disable_sandbox_bypass` and
+    `read_only_sandbox` on its `RunCommandToolConfig` proto, and a template
+    comment "Suppressed entirely when bypassing is disabled by config". Only
+    proto field names were seen, not a `settings.json` key, so whether
+    `--settings` reaches either is unprobed. A reachable `read_only_sandbox`
+    would reopen the refusal of `read-only` on agy.
+17. No `scripts/check_docs.py` rule checks that a `scripts/...` path cited
+    from `reference/` or `src/` exists (`src/timings.rs` cites
+    `scripts/agy-probe-cache.py`, `reference/agy.md` cites the other agy
+    probes), so renaming a probe leaves its citations stale silently.

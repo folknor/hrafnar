@@ -82,12 +82,13 @@ const AGY_CONTAINED: &str = r#"{"toolPermission":"proceed-in-sandbox"}"#;
 ///   landed outside. An operator allow rule matching the command still
 ///   approves its bypass; that is the operator's rule, and it applies.
 /// - `--sandbox` is the shell-sandbox switch: under `accept-edits` a granted
-///   `touch ../x` wrote without it and was refused `Read-only file system`
-///   with it.
-/// - `--mode plan` is not read-only: it denied the first `ls`, and with file
-///   tools alone it wrote a plan artifact and stopped for approval. Nothing
-///   else makes agy's shell read-only, so `read-only` is refused, never
-///   mapped.
+///   `touch ../x` wrote without it and failed with it.
+/// - No known agy configuration runs shell reads while refusing writes:
+///   `--mode plan` and `accept-edits` under the default `request-review`
+///   both denied a plain `ls`, ending the turn, and `plan` steers the model
+///   into writing a plan artifact and stopping for approval. A reviewer
+///   that cannot run `git diff` is no `read-only`, so `read-only` is
+///   refused, never mapped.
 /// - `--dangerously-skip-permissions` unsandboxes the shell even with
 ///   `--sandbox`, so `danger-full-access` passes the one without the other.
 /// - `reference/agy.md` has the probes, under "Leaving the sandbox".
