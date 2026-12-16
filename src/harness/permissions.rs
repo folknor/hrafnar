@@ -488,8 +488,8 @@ impl PermissionPlan {
             NativePermissions::Claude | NativePermissions::Maki => {}
         }
         // agy silently grants nothing for an `--add-dir` that is not an
-        // existing directory (a missing one stayed `Read-only file system`
-        // with the run started normally, agy 1.5.32), so such a root is
+        // existing directory (the run started normally and nothing was
+        // mounted for it, agy 1.5.32), so such a root is
         // dropped here rather than announced and recorded as a grant the
         // shell never got. The record holds effective roots only, so a resume
         // does not carry it either; a fresh launch or a later derivation

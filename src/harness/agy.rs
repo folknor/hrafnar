@@ -61,8 +61,13 @@
 //!   directory so nested `hrafnar` calls reach it, for `workspace-write`;
 //!   `--mode auto --dangerously-skip-permissions` for `danger-full-access`.
 //!   hrafnar writes no `--settings` allow rules: `--add-dir` opens a root to
-//!   the shell and the file tools alike, and anything past the roots is
-//!   denied and continued like any other denial.
+//!   the shell and the file tools alike. Two gates apply. agy's
+//!   permission gate denies a file-tool write outside the roots, and any
+//!   request to bypass the shell sandbox, unless an operator allow rule
+//!   matches, and hrafnar continues it like any other denial. agy's sandbox mounts only chosen
+//!   host paths for the shell, the host's `/tmp` and some tool caches
+//!   writable among them; a sandboxed shell write outside its writable
+//!   mounts is no denial, just a filesystem error the model sees.
 
 use super::stream::{Capture, Observer, read_stream};
 use super::*;

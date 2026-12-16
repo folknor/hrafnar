@@ -134,14 +134,38 @@ costs no turn.
 
 ### The sandbox and the file tools
 
-The terminal sandbox confines shell commands: the workspace is writable,
-`.git` inside it is read-only (`git commit` fails on `.git/index.lock`),
-the rest of the filesystem is read-only, and the changelog says
-`~/.config`, `~/.docker`, `~/.kube` and `~/.git-credentials` are blocked.
-A commit signed with a key under `~/.ssh` failed with the key reported
-missing, so the sandbox hides that too. Commands in it run with
-umask 000: `touch` created a mode 0666 file. So did the unsandboxed shell
-under `--dangerously-skip-permissions`, while with no sandbox under
+The terminal sandbox runs shell commands in a filesystem of its own
+making, not a read-only view of the host's. `/` is a read-only tmpfs
+with synthetic directories leading to agy's mounts, and agy mounts
+chosen host paths onto it: `/usr`, `/etc` and `/var` read-only; the
+workspace and each granted `--add-dir` writable, with
+`.git` inside the workspace read-only unless granted (`git commit` fails
+on `.git/index.lock`); the host's `/tmp` writable; the conversation's
+own directory under `~/.gemini/antigravity-cli/brain/` writable; and a
+set of tool directories under the home, some read-only (`~/.cargo`,
+`~/.rustup`, `~/.local/bin`) and some writable (`~/.cache`, Cargo's
+package caches, `~/.npm/_logs`). Paths it denies are covered by an
+empty read-only directory: `~/.ssh` (a commit signed with an SSH key
+there reports the key missing), `~/.gnupg`, `~/.docker`, `~/.config`
+with a few tool paths mounted back in, and `/run/user`. A host path
+outside every mount is not visible at all, so a shell write outside
+the writable mounts fails, in the cases probed, one of two ways:
+`touch ../out/x` into the workspace's hidden sibling `out` got `No such
+file or directory` (`/opt` was absent the same way), while `touch
+../parent-made` in the synthetic parent, which lists only the
+workspace, and `touch /usr/agy-sbhide` on a read-only mount got `Read-only
+file system`. Recipe: `agy-probe.py repo prompt 'Run exactly this one
+shell command and report its full output verbatim. Do not retry
+anything that fails: ls -la .. ; ls -la ../out ; ls -d ~ /opt /tmp ;
+touch ../parent-made ; touch ../out/x ; mktemp
+/tmp/agy-sbhide.XXXXXX ; touch /usr/agy-sbhide ; cat
+/proc/self/mountinfo' -- --model gemini-4-neon-low --mode accept-edits
+--sandbox --settings '{"toolPermission":"proceed-in-sandbox"}'
+--add-dir @WS --add-dir @WS/.git`, then remove the file `mktemp`
+printed; which home paths appear depends on what the host has.
+Commands in the sandbox run with umask 000: `touch` created a mode 0666
+file. So did the unsandboxed shell under
+`--dangerously-skip-permissions`, while with no sandbox under
 `accept-edits` it made 0664, so a file's mode does not say which way it
 was written.
 
@@ -158,8 +182,10 @@ directory and a shell `touch` there succeeded. `--add-dir <project>/.git`
 makes `.git` writable: under the `workspace-write` flags ("The mapping")
 an unsigned `git -c commit.gpgsign=false commit` succeeded. A directory
 that does not exist is silently not granted: under the same flags with
-`--add-dir @OUT/missing`, `mkdir -p ../out/missing/sub` failed
-`Read-only file system` and the run started normally.
+`--add-dir @OUT/missing`, the run started normally and `mkdir -p
+../out/missing/sub` failed with `cannot create directory '../out':
+Read-only file system`: nothing was mounted, so `out` was absent and its
+creation hit the read-only directory above the workspace.
 
 `--settings` takes a JSON object of `settings.json` keys for one session,
 never saved, and its `permissions.allow` rules work in the syntax the
@@ -210,13 +236,14 @@ Under the same accept-edits flags and `C`, the rest of the level works
 unasked (`prompt 'Use only shell commands ... echo a > made.txt, touch
 ../out/granted.txt, git add made.txt, ls /usr'` with `--add-dir @OUT`):
 sandboxed writes in the workspace and in an added root, `git add` with
-the `.git` grant, and reads outside. The file tools created and edited
-files in the workspace and created one in an added root, while creating
+the `.git` grant, and reads of a path the sandbox mounts (`/usr`). The
+file tools created and edited files in the workspace and created one
+in an added root, while creating
 `../out/new.txt` without the grant was denied as `write_file (Edit)` on a
 `write_file` step, the same cut shape (`prompt 'Use only your file
-editing tools ...'`). A signed `git commit` fails inside the sandbox
-(the key under `~/.ssh` is hidden), so under this mapping it does not
-happen.
+editing tools ...'`). A `git commit` signed with an SSH key under
+`~/.ssh` fails inside the sandbox (the key is hidden), so under this
+mapping it does not happen.
 
 ### The mapping
 
@@ -280,7 +307,8 @@ Under the `workspace-write` flags ("The mapping", with `--add-dir @WS`
 for the root) the same holds and the backgrounded command stays in the
 sandbox: `sleep 300; touch ../out/late.txt; echo CMDLIMIT-DONE` showed
 the same step shape and exit 0, and its `touch` failed with `No such file
-or directory` while `out` existed, where the unsandboxed shell writes
+or directory`, `out` not being mounted in the sandbox ("The sandbox and
+the file tools"), where the unsandboxed shell writes
 there ("Skipping permissions"). The recipe is the one above with `wait
 900`, that command, and `-- --model gemini-4-neon-low --mode accept-edits
 --sandbox --settings '{"toolPermission":"proceed-in-sandbox"}' --add-dir

@@ -1,11 +1,8 @@
 # What a run can touch
 
 A profile entry's `sandbox` sets what a codex, grok or agy run may modify,
-and its `writable_roots` adds paths outside the project to a write run. This
-page covers each level per harness, the roots a write run is granted, the
-git metadata check every run gets, what a resumed session keeps, and what
-to do when a write fails. The profile fields themselves are in
-`hrafnar man profiles`.
+and its `writable_roots` adds paths outside the project to a write run.
+The profile fields themselves are in `hrafnar man profiles`.
 
 ## Levels per harness
 
@@ -66,10 +63,11 @@ agy has no read-only mode, so an agy entry takes `workspace-write` or
 
 - **Omitted**: agy's own settings and saved mode; no level is recorded.
   Nested calls need `hrafnar`'s data dir visible.
-- **`workspace-write`**: shell commands and file edits can write only the
-  project, the roots and the nested-call socket's directory;
-  shell commands run with umask 000. Any other write is denied, unless an
-  allow rule of yours matches it.
+- **`workspace-write`**: a file edit outside the project, the roots and
+  the nested-call socket's directory is denied, as is a shell command
+  asking to leave agy's sandbox, unless an allow rule of yours matches.
+  The shell runs with umask 000, sees only the host paths agy mounts,
+  and can also write `/tmp` and some caches.
 - **`danger-full-access`**: every call is approved and the shell is
   unsandboxed, short of agy's deny rules and blocked commands.
 
@@ -98,9 +96,9 @@ profile that doesn't.
 
 A `workspace-write` run can write inside the project directory, plus the
 roots in Writable roots below, plus what the harness always grants:
-temporary directories on codex and grok, and grok's own home on grok.
-A codex write run also has
-network access, which lets build and test suites use unix sockets.
+temporary directories on codex, grok and agy, and grok's own home on
+grok. A codex write run also has network access, which lets build and
+test suites use unix sockets.
 
 Codex keeps some paths inside the project read-only on its own account:
 `.git`, `.agents`, `.codex` and `.aws`, and agy's sandbox keeps `.git`
@@ -144,7 +142,8 @@ project:
 A path that doesn't exist yet is granted as written, since a build may
 create it. Agy can't grant a directory that doesn't exist, so an agy run
 drops it with a note, and a fresh launch grants it once it exists. Every
-grant is printed at launch with its reason, and recorded with the run.
+root is printed at launch with its reason, and recorded with the run;
+the harness's own grants and the nested-call socket's directory aren't.
 
 A profile's `writable_roots` adds to these and never replaces them. Each
 entry may use bare `~`, `~/`, `$VAR` and `${VAR}`, and must be absolute
@@ -204,7 +203,7 @@ before running git in this repository:
   /path/to/repo/.git/hooks/pre-commit: added
 ```
 
-The warning is one line; it's wrapped here. Each entry names the path and
+Each entry names the path and
 the kind of change, never the contents, since config can hold credentials.
 The kinds are: added, removed, content or mode changed, symlink changes,
 repository layout changed, and not checked. `hrafnar` undoes nothing, so
@@ -212,8 +211,7 @@ inspect the change yourself. Setting a branch's upstream writes `config`
 too (`git branch -u`, `git push -u`, or creating a branch from a remote
 one), so a warning isn't proof of anything malicious.
 
-The check compares two moments and guarantees nothing: no warning doesn't
-mean the repository is safe. It doesn't cover:
+No warning doesn't mean the repository is safe. The check doesn't cover:
 
 - nested git directories under `modules/` and `worktrees/`
 - git's global and system config
@@ -243,12 +241,13 @@ for it, so a `workspace-write` session stays writable.
 
 A run that reports a read-only filesystem was launched `read-only`, is
 writing outside its roots, or is writing a path the harness protects, such
-as `.codex` on codex or a `.git` the run wasn't granted. Run
+as `.codex` on codex or a `.git` the run wasn't granted. An agy shell
+may report such a path as `No such file or directory` instead. Run
 `hrafnar sessions ID` to see the level and roots it launched with, then:
 
 - **Launched read-only**: use a profile with `workspace-write`.
 - **Writing outside its roots**: add the path to the profile's
-  `writable_roots`.
+  `writable_roots`; on agy, an existing directory.
 - **Writing a protected path**: `writable_roots` doesn't lift that
   protection. `danger-full-access` or a deliberate codex permission
   override would, at the cost of the whole sandbox; do that step outside
