@@ -736,38 +736,140 @@ fn mark_checked(
 /// `data_root` is `None` everywhere but tests: `hrafnar sessions` and `hrafnar
 /// interrupt` are operator-facing and read the real location.
 pub fn read_live(data_root: Option<&Path>) -> Vec<Live> {
-    scan_live(data_root, true)
+    scan(data_root, true).live
 }
 
 /// `read_live` for a reader that must leave the directory as it found it: a
 /// marker it would remove (owner and keeper both gone) is left in place and
 /// left out.
 pub fn observe_live(data_root: Option<&Path>) -> Vec<Live> {
-    scan_live(data_root, false)
+    scan(data_root, false).live
 }
 
-fn scan_live(data_root: Option<&Path>, sweep: bool) -> Vec<Live> {
+/// One pass over the marker directory: the live markers, and every piece of
+/// it that could not be read. Callers that steer a session must consult
+/// `unreadable`, since a lost marker otherwise reads as no run in flight.
+pub struct Scan {
+    pub live: Vec<Live>,
+    pub unreadable: Vec<Unreadable>,
+}
+
+/// A marker that exists but could not be read or parsed, or a directory that
+/// could not be listed. A file vanishing between listing and reading is churn
+/// and never lands here. Markers are published whole (`write_marker`,
+/// `mark_checked`), so a parse failure is persistent damage, not a half-write:
+/// it stays until the operator removes the file, and no sweep removes it,
+/// because its owner cannot be known.
+#[derive(Debug, Clone)]
+pub struct Unreadable {
+    /// The session named by the marker's file name (`SESSION.RUN.json`, or a
+    /// legacy `SESSION.json`); `None` when the directory itself failed, which
+    /// leaves every session unobserved.
+    pub session: Option<String>,
+    /// The run named by a modern file name, so a run whose receipt is already
+    /// published can be told apart from one still in flight.
+    pub run: Option<String>,
+    pub path: PathBuf,
+    pub error: String,
+}
+
+impl Unreadable {
+    /// Whether this failure hides what `session_id` is doing.
+    pub fn affects(&self, session_id: &str) -> bool {
+        self.session.as_deref().is_none_or(|s| s == session_id)
+    }
+}
+
+impl std::fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}: {}", self.path.display(), self.error)
+    }
+}
+
+fn unreadable(path: &Path, error: String) -> Option<Unreadable> {
+    let name = path.file_name()?.to_str()?.strip_suffix(".json")?;
+    let (session, run) = match name.split_once('.') {
+        Some((s, r)) => (s, Some(r)),
+        None => (name, None),
+    };
+    // hrafnar writes no other name; a file it cannot attribute is no lost
+    // marker of any session.
+    if !crate::harness::SessionId::is_safe(session) {
+        return None;
+    }
+    Some(Unreadable {
+        session: Some(session.to_owned()),
+        run: run.filter(|r| !r.is_empty()).map(str::to_owned),
+        path: path.to_owned(),
+        error,
+    })
+}
+
+enum Read {
+    Marker(Box<Marker>),
+    Vanished,
+    Failed(String),
+}
+
+fn read_marker(path: &Path) -> Read {
+    match std::fs::read_to_string(path) {
+        Ok(s) => match serde_json::from_str::<Marker>(&s) {
+            Ok(m) => Read::Marker(Box::new(m)),
+            Err(e) => Read::Failed(format!("not a marker: {e}")),
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Read::Vanished,
+        Err(e) => Read::Failed(e.to_string()),
+    }
+}
+
+pub fn scan(data_root: Option<&Path>, sweep: bool) -> Scan {
+    let mut out = Scan {
+        live: Vec::new(),
+        unreadable: Vec::new(),
+    };
     let Some(dir) = dir(data_root) else {
-        return Vec::new();
+        return out;
     };
-    let Ok(entries) = std::fs::read_dir(&dir) else {
-        return Vec::new();
+    let dir_failed = |out: &mut Scan, e: std::io::Error| {
+        out.unreadable.push(Unreadable {
+            session: None,
+            run: None,
+            path: dir.clone(),
+            error: e.to_string(),
+        });
     };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return out,
+        Err(e) => {
+            dir_failed(&mut out, e);
+            return out;
+        }
+    };
+    for entry in entries {
+        // An error mid-listing names no file, so it proves nothing vanished.
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                dir_failed(&mut out, e);
+                continue;
+            }
+        };
         let path = entry.path();
         match path.extension().and_then(|e| e.to_str()) {
             Some("json") => {}
             _ => continue,
         }
-        let Ok(content) = std::fs::read_to_string(&path) else {
-            continue;
-        };
-        let Ok(marker) = serde_json::from_str::<Marker>(&content) else {
-            continue;
+        let marker = match read_marker(&path) {
+            Read::Marker(m) => *m,
+            Read::Vanished => continue,
+            Read::Failed(e) => {
+                out.unreadable.extend(unreadable(&path, e));
+                continue;
+            }
         };
         if !marker.owner.is_gone() {
-            out.push(Live {
+            out.live.push(Live {
                 marker,
                 state: RunState::Running,
             });
@@ -775,19 +877,29 @@ fn scan_live(data_root: Option<&Path>, sweep: bool) -> Vec<Live> {
         }
         // The keeper may have been published after our first read but before
         // owner death. Reread only now, when that owner can no longer update.
-        let latest = std::fs::read_to_string(&path)
-            .ok()
-            .and_then(|s| serde_json::from_str::<Marker>(&s).ok());
-        let Some(latest) = latest.filter(|m| m.owner == marker.owner && m.run_id == marker.run_id)
-        else {
-            out.push(Live {
+        // Vanishing here is not churn: the run can unlink its marker before
+        // its keeper exits, so the first read still stands as a teardown.
+        let latest = match read_marker(&path) {
+            Read::Marker(m) => *m,
+            Read::Vanished => {
+                out.live.push(Live {
+                    marker,
+                    state: RunState::CleanupPending,
+                });
+                continue;
+            }
+            Read::Failed(e) => {
+                out.unreadable.extend(unreadable(&path, e));
+                continue;
+            }
+        };
+        if latest.owner != marker.owner || latest.run_id != marker.run_id {
+            out.live.push(Live {
                 marker,
                 state: RunState::CleanupPending,
             });
-            continue;
-        };
-        if latest.keeper.is_some_and(|keeper| !keeper.is_gone()) {
-            out.push(Live {
+        } else if latest.keeper.is_some_and(|keeper| !keeper.is_gone()) {
+            out.live.push(Live {
                 marker: latest,
                 state: RunState::CleanupPending,
             });
@@ -993,6 +1105,41 @@ mod tests {
             !take_interrupt_request(sid, Some(&root)),
             "and consumed, so a later run of the session is not marked interrupted"
         );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unreadable_marker_hides_its_session_and_never_reads_as_idle() {
+        let root = scratch_root();
+        let dir = root.join("hrafnar/inflight");
+        std::fs::create_dir_all(&dir).expect("scratch dir");
+        std::fs::write(dir.join("sick.run1.json"), "{not json").expect("write");
+        std::fs::write(dir.join("not a session.json"), "{").expect("write");
+        let scan = scan(Some(&root), true);
+        assert!(scan.live.is_empty());
+        assert_eq!(
+            scan.unreadable.len(),
+            1,
+            "an unattributable name is no marker"
+        );
+        assert_eq!(scan.unreadable[0].session.as_deref(), Some("sick"));
+        assert_eq!(scan.unreadable[0].run.as_deref(), Some("run1"));
+        assert!(dir.join("sick.run1.json").exists(), "never swept");
+        let observation = crate::sessions::query::Observation::capture(Some(&root));
+        let snapshot = crate::sessions::query::Snapshot::empty();
+        assert!(matches!(
+            observation.state("sick", &snapshot),
+            crate::sessions::query::State::Ambiguous
+        ));
+        assert!(
+            observation
+                .ambiguous_reason("sick")
+                .contains("cannot be read")
+        );
+        assert!(matches!(
+            observation.state("healthy", &snapshot),
+            crate::sessions::query::State::Unknown
+        ));
         let _ = std::fs::remove_dir_all(&root);
     }
 

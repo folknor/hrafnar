@@ -137,9 +137,7 @@ pub async fn interrupt(session_id: &str, data_root: Option<&Path>) -> Result<Out
         query::State::InFlight(m) => m,
         query::State::HandoffPending(m) => m,
         query::State::CleanupPending(m) => bail!("{}", cleanup_pending_message(session_id, m)),
-        query::State::Ambiguous => {
-            bail!("session {session_id}: ambiguous live-run observation; retry shortly")
-        }
+        query::State::Ambiguous => bail!("{}", observation.ambiguous_reason(session_id)),
         query::State::Queued(_) => bail!(
             "a message to session {session_id} is waiting to launch, so there is no turn to interrupt yet\n  retry once it has launched, or send your own `hrafnar message`, which waits for it and then interrupts it"
         ),
@@ -198,9 +196,7 @@ pub(crate) async fn interrupt_observed(
         }
         let observed = query::Observation::capture(data_root);
         match observed.state(session_id, &empty) {
-            query::State::Ambiguous => {
-                bail!("session {session_id}: ambiguous live-run observation; retry shortly")
-            }
+            query::State::Ambiguous => bail!("{}", observed.ambiguous_reason(session_id)),
             query::State::CleanupPending(m) => bail!("{}", cleanup_pending_message(session_id, m)),
             query::State::InFlight(m) if m.run_id == marker.run_id => current = m.clone(),
             _ => return wait_handoff(session_id, marker, harness, &data, &run_id).await,
@@ -224,9 +220,7 @@ pub(crate) async fn interrupt_observed(
     // that never redirects an existing interrupter to a different invocation.
     let observed = query::Observation::capture(data_root);
     let current = match observed.state(session_id, &empty) {
-        query::State::Ambiguous => {
-            bail!("session {session_id}: ambiguous live-run observation; retry shortly")
-        }
+        query::State::Ambiguous => bail!("{}", observed.ambiguous_reason(session_id)),
         query::State::CleanupPending(m) => bail!("{}", cleanup_pending_message(session_id, m)),
         query::State::InFlight(m)
             if m.run_id == marker.run_id && m.owner == owner && m.signal_ready =>

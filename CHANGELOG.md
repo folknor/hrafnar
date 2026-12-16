@@ -7,6 +7,12 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Changed
 
+- **An in-flight marker that cannot be read no longer makes its session look
+  idle.** `hrafnar message` and `hrafnar interrupt` to that session now refuse
+  with exit 1 instead of treating it as having no run in flight, and
+  `hrafnar sessions` lists the file under `[unreadable]`. `hrafnar interrupt`
+  names the file and the error; restore access to it, or remove it once the
+  session's last run and its teardown have finished.
 - **Help and the new `hrafnar man limits` state the command time limits.**
   The old advice to launch `hrafnar` with the largest timeout applies to
   your own session only. Inside a claude session `hrafnar` launched, one

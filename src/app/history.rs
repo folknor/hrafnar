@@ -643,6 +643,7 @@ pub(super) fn run_sessions(
         sessions::query::Observation {
             live: Vec::new(),
             queued: Vec::new(),
+            unreadable: Vec::new(),
         }
     } else {
         sessions::query::Observation::capture(None)
@@ -652,8 +653,22 @@ pub(super) fn run_sessions(
         .iter()
         .map(|m| m.session_id.as_str())
         .collect();
+    // From the scan itself, not per listed id: a session whose only marker is
+    // unreadable has no readable marker to be listed by. Its project is
+    // unknown, so the project filter cannot hide it.
+    for u in &observation.unreadable {
+        outln!("[unreadable] {u}");
+        match &u.session {
+            Some(sid) => outln!("       session: {sid} / whether a run is in flight is unknown"),
+            None => outln!("       no session's run can be observed"),
+        }
+        outln!();
+    }
     let mut live = Vec::new();
     for id in ids {
+        if observation.unreadable_for(id).next().is_some() {
+            continue;
+        }
         match observation.state(id, &snapshot) {
             sessions::query::State::InFlight(m)
             | sessions::query::State::CleanupPending(m)

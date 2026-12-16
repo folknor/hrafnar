@@ -128,6 +128,12 @@ fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
                 streams,
             );
         }
+        sessions::query::State::Ambiguous if observation.unreadable_for(id).next().is_some() => {
+            bail!(
+                "session {id} has no record yet: {}",
+                observation.ambiguous_reason(id)
+            )
+        }
         sessions::query::State::Ambiguous => bail!(
             "session {id} has no record yet, and its in-flight markers on this host do not \
              single out one run (a scan can catch one mid-change); try again shortly"

@@ -133,6 +133,10 @@ pub fn assert_project(
 pub struct Observation {
     pub live: Vec<crate::inflight::Live>,
     pub queued: Vec<String>,
+    /// Markers that exist but could not be read, and directory failures.
+    /// `state` answers `Ambiguous` for every session one of them hides, so a
+    /// lost marker refuses rather than reading as idle.
+    pub unreadable: Vec<crate::inflight::Unreadable>,
 }
 pub enum State<'a> {
     InFlight(&'a crate::inflight::Live),
@@ -140,6 +144,9 @@ pub enum State<'a> {
     HandoffPending(&'a crate::inflight::Live),
     /// Directory scanning is not atomic. Multiple observed live markers are
     /// ambiguous evidence, not proof that two harnesses actually overlapped.
+    /// Also a marker of the session that could not be read: what it says is
+    /// unknown, so the session is never taken for idle.
+    /// `Observation::unreadable_for` tells the two apart.
     Ambiguous,
     Queued(Option<&'a SessionRow>),
     Idle(&'a SessionRow),
@@ -151,33 +158,70 @@ impl Observation {
     /// receipt and may fail): it is dropped before anything is classified, so
     /// it can neither be interrupted again nor make the session ambiguous.
     /// What follows such a run is its launch's claim (`crate::claims`).
+    /// The same holds for an unreadable marker whose file name names a run
+    /// with a published receipt: it is residue, and must not block steering
+    /// the run that followed it. A legacy name or an unreadable receipt proves
+    /// nothing, so those stay.
     pub fn capture(data_root: Option<&std::path::Path>) -> Self {
-        Self::capture_with(data_root, crate::inflight::read_live(data_root))
+        Self::capture_with(data_root, crate::inflight::scan(data_root, true))
     }
 
     /// `capture` for a reader: it removes no stale marker.
     pub fn observe(data_root: Option<&std::path::Path>) -> Self {
-        Self::capture_with(data_root, crate::inflight::observe_live(data_root))
+        Self::capture_with(data_root, crate::inflight::scan(data_root, false))
     }
 
-    fn capture_with(
-        data_root: Option<&std::path::Path>,
-        mut live: Vec<crate::inflight::Live>,
-    ) -> Self {
+    fn capture_with(data_root: Option<&std::path::Path>, scan: crate::inflight::Scan) -> Self {
         let data = crate::data::DataDir::from_override(data_root);
-        live.retain(|m| {
-            crate::sessions::handoff::RunId::try_from(m.run_id.clone())
+        let done = |run: &str| {
+            crate::sessions::handoff::RunId::try_from(run.to_owned())
                 .ok()
-                .is_none_or(|run| {
-                    !matches!(crate::sessions::handoff::read(&data, &run), Ok(Some(_)))
+                .is_some_and(|run| {
+                    matches!(crate::sessions::handoff::read(&data, &run), Ok(Some(_)))
                 })
-        });
+        };
+        let crate::inflight::Scan {
+            mut live,
+            mut unreadable,
+        } = scan;
+        live.retain(|m| !done(&m.run_id));
+        unreadable.retain(|u| !u.run.as_deref().is_some_and(done));
         Self {
             live,
             queued: crate::claims::held_sessions(&data),
+            unreadable,
         }
     }
+
+    /// The read failures that hide what `id` is doing.
+    pub fn unreadable_for<'a>(
+        &'a self,
+        id: &'a str,
+    ) -> impl Iterator<Item = &'a crate::inflight::Unreadable> {
+        self.unreadable.iter().filter(move |u| u.affects(id))
+    }
+
+    /// Why `id` classified `Ambiguous`, for a refusal: the unreadable marker
+    /// when there is one, which retrying will not fix, else the scan race.
+    pub fn ambiguous_reason(&self, id: &str) -> String {
+        match self.unreadable_for(id).next() {
+            Some(u) if u.session.is_none() => format!(
+                "session {id}: the in-flight marker directory cannot be listed, so whether a \
+                 run is in flight is unknown: {u}\n  Restore access to it, then retry."
+            ),
+            Some(u) => format!(
+                "session {id}: an in-flight marker cannot be read, so whether a run is in \
+                 flight is unknown: {u}\n  Restore access to it, or remove it if it is damaged \
+                 and the session's last run and its teardown have both finished, then retry."
+            ),
+            None => format!("session {id}: ambiguous live-run observation; retry shortly"),
+        }
+    }
+
     pub fn state<'a>(&'a self, id: &str, snapshot: &'a Snapshot) -> State<'a> {
+        if self.unreadable_for(id).next().is_some() {
+            return State::Ambiguous;
+        }
         let matches: Vec<_> = self.live.iter().filter(|m| m.session_id == id).collect();
         let selected = match matches.as_slice() {
             [] => None,
@@ -334,6 +378,7 @@ mod tests {
                 let observation = Observation {
                     live,
                     queued: Vec::new(),
+                    unreadable: Vec::new(),
                 };
                 match observation.state("s", &snapshot) {
                     State::InFlight(m) | State::HandoffPending(m) => assert_eq!(m.run_id, "second"),
@@ -345,7 +390,8 @@ mod tests {
             assert!(matches!(
                 Observation {
                     live: vec![a, b],
-                    queued: Vec::new()
+                    queued: Vec::new(),
+                    unreadable: Vec::new()
                 }
                 .state("s", &snapshot),
                 State::Ambiguous
@@ -378,7 +424,8 @@ mod tests {
         assert!(matches!(
             Observation {
                 live: vec![first.clone(), second, first],
-                queued: Vec::new()
+                queued: Vec::new(),
+                unreadable: Vec::new()
             }
             .state("s", &snapshot),
             State::Ambiguous
@@ -420,6 +467,7 @@ mod tests {
         let mut observation = Observation {
             live: vec![],
             queued: vec![],
+            unreadable: vec![],
         };
         assert!(matches!(observation.state("s", &snapshot), State::Idle(_)));
         assert!(matches!(
