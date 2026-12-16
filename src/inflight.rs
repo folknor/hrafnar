@@ -99,7 +99,19 @@ pub struct Marker {
     /// so `hrafnar transcript` can read a first turn in flight.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<crate::recorded_path::RecordedPath>,
+    /// The message mailbox protocol the owner takes messages by
+    /// (`MAILBOX`); 0 on markers written before it existed. A sender
+    /// publishes only to an owner that takes under the session lock: an older
+    /// owner reads and then removes the slot unlocked, and can remove a later
+    /// sender's message while running a withdrawn one.
+    #[serde(default)]
+    pub mailbox: u32,
 }
+
+/// The mailbox protocol this build's owners take messages by
+/// (`take_message`): read and accept under the session lock, acceptance a
+/// rename to `SESSION.RUN.accepted`.
+pub const MAILBOX: u32 = 1;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RetryNoticeMark {
@@ -137,6 +149,8 @@ struct MarkerWire {
     retry_notice: Option<RetryNoticeMark>,
     #[serde(default)]
     home: Option<crate::recorded_path::RecordedPath>,
+    #[serde(default)]
+    mailbox: u32,
     #[serde(default)]
     pid: Option<u32>,
     #[serde(default)]
@@ -190,6 +204,7 @@ impl TryFrom<MarkerWire> for Marker {
             credential: w.credential,
             retry_notice: w.retry_notice,
             home: w.home,
+            mailbox: w.mailbox,
         })
     }
 }
@@ -419,11 +434,18 @@ impl Marker {
     }
 
     /// Leave `text` for this exact run to continue its session with
-    /// (`take_message`). Written whole under a temporary name and linked into
-    /// place, so the owner never reads half a message, and the link fails
-    /// rather than replace one already waiting: `Ok(false)` then, since
-    /// another message is being delivered to this run.
-    pub(crate) fn deliver(&self, data: &crate::data::DataDir, text: &str) -> std::io::Result<bool> {
+    /// (`take_message`). The caller holds the session's launch lock and has
+    /// observed this marker `Running` under it. Written whole under a name of
+    /// the sender's own and hard-linked into the run's slot, so the owner
+    /// never reads half a message; the sender keeps its own link, which is
+    /// how it later tells its message from another sender's (`settle`). The
+    /// slot link fails rather than replace a message already waiting: `None`
+    /// then, since another message is being delivered to this run.
+    pub(crate) fn publish(
+        &self,
+        data: &crate::data::DataDir,
+        text: &str,
+    ) -> std::io::Result<Option<Submission>> {
         let sid = crate::harness::SessionId::parse(&self.session_id)
             .map_err(|_| std::io::Error::other("unsafe session identity"))?;
         let run: crate::sessions::handoff::RunId = self
@@ -431,56 +453,140 @@ impl Marker {
             .clone()
             .try_into()
             .map_err(|_| std::io::Error::other("unsafe run identity"))?;
-        let path = message_path(data, &sid, &run)
+        let (slot, accepted) = mailbox_paths(data, &sid, &run)
             .ok_or_else(|| std::io::Error::other("no inflight directory"))?;
-        let tmp = path.with_extension(format!("message.{}.tmp", crate::ids::generate_uuid()));
-        std::fs::write(&tmp, text)?;
-        let linked = std::fs::hard_link(&tmp, &path);
-        let _ = std::fs::remove_file(&tmp);
-        match linked {
-            Ok(()) => Ok(true),
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        let own = slot.with_extension(format!("mailbox.{}.tmp", crate::ids::generate_uuid()));
+        // Owned before it is written, so a write that fails partway leaves
+        // no copy behind.
+        let submission = Submission {
+            session_id: sid,
+            own,
+            slot,
+            accepted,
+        };
+        std::fs::write(&submission.own, text)?;
+        match std::fs::hard_link(&submission.own, &submission.slot) {
+            Ok(()) => Ok(Some(submission)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
             Err(e) => Err(e),
         }
     }
+}
 
-    /// Take back a message `deliver` left for this run: true when it was
-    /// still there, so the owner never took it. False means the owner did.
-    pub(crate) fn withdraw(&self, data: &crate::data::DataDir) -> bool {
-        let Ok(sid) = crate::harness::SessionId::parse(&self.session_id) else {
-            return false;
-        };
-        let Ok(run) = crate::sessions::handoff::RunId::try_from(self.run_id.clone()) else {
-            return false;
-        };
-        message_path(data, &sid, &run).is_some_and(|p| std::fs::remove_file(p).is_ok())
+/// A message `Marker::publish` left in a run's slot, until it is settled.
+/// Dropping it removes only the sender's own link: whether the message was
+/// taken is decided by `settle`, never guessed.
+pub(crate) struct Submission {
+    session_id: crate::harness::SessionId,
+    own: PathBuf,
+    slot: PathBuf,
+    accepted: PathBuf,
+}
+
+/// What became of a published message.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Settled {
+    /// The owner took it, and continues the session with it.
+    Accepted,
+    /// It was still in the slot and is now withdrawn: the owner never takes it.
+    Withdrawn,
+    /// Neither: the slot and the acceptance hold no link of this message,
+    /// or reading them failed. Only an owner outside the mailbox protocol,
+    /// or an I/O failure, gets here; the owner may have taken it.
+    Unknown(String),
+}
+
+impl Drop for Submission {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.own);
     }
 }
 
-/// Where a message for one exact run waits, beside its interrupt request.
-fn message_path(
+impl Submission {
+    /// Decide, under the session's launch lock, whether the owner took this
+    /// message, withdrawing it if not. By inode, not by name: a later sender
+    /// may have linked its own message into the slot after the owner took
+    /// this one, and removing that by name would both misreport this one as
+    /// withdrawn and destroy the other. The lock serializes this against the
+    /// owner's `take_message` and other senders' `publish`, so the check and
+    /// the removal cannot be split by either.
+    pub(crate) fn settle(self, data: &crate::data::DataDir) -> Settled {
+        let _lock = match lock_session(self.session_id.as_str(), data) {
+            Ok(lock) => lock,
+            Err(e) => return Settled::Unknown(format!("could not lock the session: {e}")),
+        };
+        let own = match std::fs::symlink_metadata(&self.own) {
+            Ok(meta) => meta,
+            Err(e) => return Settled::Unknown(format!("its own copy is unreadable: {e}")),
+        };
+        let mine = |path: &Path| -> std::io::Result<bool> {
+            use std::os::unix::fs::MetadataExt;
+            match std::fs::symlink_metadata(path) {
+                Ok(meta) => Ok(meta.dev() == own.dev() && meta.ino() == own.ino()),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            }
+        };
+        match mine(&self.slot) {
+            Ok(true) => {
+                return match std::fs::remove_file(&self.slot) {
+                    Ok(()) => Settled::Withdrawn,
+                    Err(e) => Settled::Unknown(format!("could not withdraw it: {e}")),
+                };
+            }
+            Ok(false) => {}
+            Err(e) => return Settled::Unknown(format!("its slot is unreadable: {e}")),
+        }
+        match mine(&self.accepted) {
+            Ok(true) => {
+                // The acknowledgement is read only by this sender.
+                let _ = std::fs::remove_file(&self.accepted);
+                Settled::Accepted
+            }
+            Ok(false) => Settled::Unknown("the run neither left it nor acknowledged it".into()),
+            Err(e) => Settled::Unknown(format!("its acknowledgement is unreadable: {e}")),
+        }
+    }
+}
+
+/// Where a message for one exact run waits, beside its interrupt request,
+/// and where the owner moves it once taken. The slot is `.mailbox`, a name
+/// no sender outside this protocol writes (those use `.message`, linked and
+/// removed by name without the lock), so such a sender can never touch a
+/// submission of this protocol or put its own under an acceptance.
+fn mailbox_paths(
     data: &crate::data::DataDir,
     sid: &crate::harness::SessionId,
     run: &crate::sessions::handoff::RunId,
-) -> Option<PathBuf> {
-    Some(
-        data.inflight()?
-            .join(format!("{}.{}.message", sid.as_str(), run.as_str())),
-    )
+) -> Option<(PathBuf, PathBuf)> {
+    let dir = data.inflight()?;
+    let stem = format!("{}.{}", sid.as_str(), run.as_str());
+    Some((
+        dir.join(format!("{stem}.mailbox")),
+        dir.join(format!("{stem}.accepted")),
+    ))
 }
 
-/// Take the message `Marker::deliver` left for `run` of `sid`, if any: the
-/// owning run continues its session with it. Read, then removed; only a
-/// removal that succeeds takes it, so a message the sender withdrew at the
-/// same moment is never also taken.
+/// Take the message `Marker::publish` left for `run` of `sid`, if any: the
+/// owning run continues its session with it. Under the session's launch
+/// lock, so no sender publishes or settles in between: read whole first,
+/// then accepted by renaming it to `SESSION.RUN.accepted`, which its sender
+/// recognises by inode. A read or rename that fails takes nothing and
+/// acknowledges nothing, so the sender withdraws it. Called at most once
+/// per run, so a message linked after this is never taken and its sender
+/// withdraws it.
 pub(crate) fn take_message(
     data: &crate::data::DataDir,
     sid: &crate::harness::SessionId,
     run: &crate::sessions::handoff::RunId,
 ) -> Option<String> {
-    let path = message_path(data, sid, run)?;
-    let text = std::fs::read_to_string(&path).ok()?;
-    std::fs::remove_file(&path).ok()?;
+    let (slot, accepted) = mailbox_paths(data, sid, run)?;
+    if !slot.exists() {
+        return None;
+    }
+    let _lock = lock_session(sid.as_str(), data).ok()?;
+    let text = std::fs::read_to_string(&slot).ok()?;
+    std::fs::rename(&slot, &accepted).ok()?;
     Some(text)
 }
 
@@ -595,6 +701,7 @@ fn mark_checked(
         credential: credential.map(str::to_owned),
         retry_notice: None,
         home: home.map(Into::into),
+        mailbox: MAILBOX,
     };
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
@@ -889,6 +996,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
     }
 
+    /// A marker of run `run` of session `sid`, for the mailbox tests.
+    fn mailbox_marker(sid: &str, run: &crate::sessions::handoff::RunId) -> Marker {
+        serde_json::from_value(serde_json::json!({
+            "session_id": sid, "provider": "codex", "project": "/p",
+            "started_epoch": 1, "pid": std::process::id(), "run_id": run.as_str(),
+            "mailbox": MAILBOX,
+        }))
+        .expect("marker")
+    }
+
+    fn mailbox_fixture() -> (
+        PathBuf,
+        crate::data::DataDir,
+        crate::harness::SessionId,
+        crate::sessions::handoff::RunId,
+        Marker,
+    ) {
+        let root = scratch_root();
+        let data = crate::data::DataDir::at(root.clone());
+        std::fs::create_dir_all(data.inflight().expect("dir")).expect("scratch dir");
+        let sid = crate::harness::SessionId::parse("mailbox-session").expect("id");
+        let run = crate::sessions::handoff::RunId::default();
+        let marker = mailbox_marker(sid.as_str(), &run);
+        (root, data, sid, run, marker)
+    }
+
+    #[test]
+    fn a_taken_message_settles_as_accepted_and_an_untaken_one_as_withdrawn() {
+        let (root, data, sid, run, marker) = mailbox_fixture();
+        let sub = marker
+            .publish(&data, "first")
+            .expect("io")
+            .expect("slot free");
+        assert_eq!(take_message(&data, &sid, &run).as_deref(), Some("first"));
+        assert_eq!(sub.settle(&data), Settled::Accepted);
+
+        let sub = marker
+            .publish(&data, "second")
+            .expect("io")
+            .expect("slot free");
+        assert_eq!(sub.settle(&data), Settled::Withdrawn);
+        assert_eq!(
+            take_message(&data, &sid, &run),
+            None,
+            "withdrawn is never taken"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_later_link_into_the_slot_does_not_change_either_senders_answer() {
+        // A is taken; B links into the emptied slot of the same run, which
+        // its owner never takes from again. Settling by name would remove
+        // B's message and call A withdrawn.
+        let (root, data, sid, run, marker) = mailbox_fixture();
+        let a = marker.publish(&data, "a").expect("io").expect("slot free");
+        assert!(
+            marker.publish(&data, "b").expect("io").is_none(),
+            "a waiting message keeps the slot"
+        );
+        assert_eq!(take_message(&data, &sid, &run).as_deref(), Some("a"));
+        let b = marker.publish(&data, "b").expect("io").expect("slot free");
+        assert_eq!(a.settle(&data), Settled::Accepted);
+        assert_eq!(b.settle(&data), Settled::Withdrawn);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_message_removed_outside_the_protocol_is_unknown_never_withdrawn() {
+        // An owner older than the mailbox protocol removes the slot without
+        // acknowledging: the sender cannot tell whether it ran.
+        let (root, data, sid, run, marker) = mailbox_fixture();
+        let sub = marker.publish(&data, "m").expect("io").expect("slot free");
+        let (slot, _) = mailbox_paths(&data, &sid, &run).expect("paths");
+        std::fs::remove_file(slot).expect("old owner takes");
+        assert!(matches!(sub.settle(&data), Settled::Unknown(_)));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn per_run_markers_are_exclusive_and_independent() {
         let root = scratch_root();
@@ -1014,6 +1200,7 @@ mod tests {
                 credential: None,
                 retry_notice: None,
                 home: None,
+                mailbox: MAILBOX,
             };
             let path = dir(Some(&root)).expect("dir").join(format!("{sid}.json"));
             std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");

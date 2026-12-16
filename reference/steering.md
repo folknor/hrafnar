@@ -92,7 +92,8 @@ interrupted run is never one that would be refused.
    - another live launch holding the claim with no run: release the lock and
      wait, bounded by `timings::CLAIM_WAIT`.
    - a claim that will never lift: refuse with its reason and file.
-   - no claim: write its own and go on.
+   - no claim: write its own and go on; with `--no-continue`, refuse
+     instead, so the sender never continues the session.
    Before any wait, a run or claim of a command this message runs inside of
    refuses (`broker::RelayContext`), and every wait ends when the command is
    told to stop.
@@ -113,21 +114,39 @@ The run a message interrupts continues the session itself, so the turn runs
 in that run's environment under the claim it already holds, its caller gets
 the answer, and the sender does not wait for the turn.
 
-- The sender links the message into place as `SESSION.RUN.message` beside
-  the run's interrupt request, before the request and the signal. The link
-  fails when a message for that run is already waiting; the sender then
-  waits for it to be taken and hands its own to the turn that one starts.
+Every mailbox step below runs under the session's launch lock, so no two of
+them interleave.
+
+- The sender publishes only to a run whose marker declares the mailbox
+  protocol (`inflight::MAILBOX`), and only while it still observes that exact
+  run `Running` under the lock. It writes the message under a name of its
+  own and hard-links it into place as `SESSION.RUN.mailbox` beside the run's
+  interrupt request, keeping its own link, before the request and the
+  signal. A sender outside the protocol links `SESSION.RUN.message` instead,
+  by name and unlocked, which no owner of the protocol takes, so it cannot
+  disturb this slot. The link fails when a message for that run is already
+  waiting; the sender then waits for it to be taken and hands its own to the
+  turn that one starts.
 - The owner, after each turn ends and before it publishes that turn's
-  receipt, takes the message by reading it and removing the file
-  (`launch::take_message`), unless a resume could not follow safely. It
-  then records the ended turn and resumes the session with the message,
+  receipt, takes the message at most once per run: it reads it whole, then
+  renames it to `SESSION.RUN.accepted` (`inflight::take_message`), unless a
+  resume could not follow safely. A read or rename that fails takes nothing.
+  It then records the ended turn and resumes the session with the message,
   naming the ended run as the new marker's `predecessor`.
-- Once the receipt is out, the sender removes the file. A removal that
-  succeeds means the owner never took it and never will, and the sender
-  goes on to claim the session and continue it itself; one that fails means
-  it was taken, and the sender exits. Only one of the two removals can
-  succeed, so a message is either taken or withdrawn, never both or
-  neither.
+- Once the receipt is out, or when the sender is stopped or fails after
+  publishing, it settles the message by inode (`inflight::Submission`): its
+  own link still in the slot means not taken, and it removes it; its own
+  link as the acceptance means taken. A message another sender linked into
+  the slot after the owner took this one is that sender's, not this one's,
+  and each finds its own answer. Neither answer means the owner is outside
+  the protocol or a read failed, and the sender reports it may have been
+  taken rather than continue the session.
+- Not taken: the sender goes on to claim the session and continue it
+  itself, or with `--no-continue` stops there. Taken: the sender exits.
+
+A run already recording is only waited for. Waiting signals nothing, so it
+does not use up the one turn a message acts on, and a turn that run's owner
+starts next is handed the message like any other.
 
 ## What an interrupt does
 

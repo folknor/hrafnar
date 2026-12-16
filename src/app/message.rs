@@ -475,10 +475,12 @@ fn continuation_gate(
 /// orchestrating Claude reached for its own task-stop tool instead, killing
 /// `hrafnar` rather than the turn, which left a fresh session with no record to
 /// resume. "Message the agent" has no such rival.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn run_message(
     session_id: &str,
     dry_run: bool,
     cold: bool,
+    no_continue: bool,
     selector: Option<&str>,
     started: std::time::Instant,
     lifecycle: &crate::supervisor::Lifecycle,
@@ -556,23 +558,31 @@ pub(super) async fn run_message(
         let Some(launch) = launch else {
             bail!("a message that is sent is a launch");
         };
-        let ready = prepare(
-            session_id,
-            marker.as_ref().map(|live| &live.marker),
-            &snapshot,
-            record.as_ref(),
-            expected.root.as_path(),
-            &target.config,
-        )
-        .await?;
-        let credential = ready.credential();
-        let refuse_undeclared = ready.refuse_undeclared;
-        prepared = Some(ready);
+        // Under `no_continue` this command never starts a turn, so nothing
+        // it would launch with is checked: the run that takes the message
+        // continues in its own environment.
+        let (credential, refuse_undeclared) = if no_continue {
+            (None, false)
+        } else {
+            let ready = prepare(
+                session_id,
+                marker.as_ref().map(|live| &live.marker),
+                &snapshot,
+                record.as_ref(),
+                expected.root.as_path(),
+                &target.config,
+            )
+            .await?;
+            let checks = (ready.credential(), ready.refuse_undeclared);
+            prepared = Some(ready);
+            checks
+        };
         // Until this launch holds the session's claim, interrupting at most
         // one turn on the way. Stop-aware: a relayed message whose caller
         // ended unwinds here and seals, rather than waiting on anything.
         let mut stop = lifecycle.subscribe();
-        tokio::select! {
+        let mut submission = None;
+        let steered = tokio::select! {
             steered = steer(
                 session_id,
                 &validated_id,
@@ -581,22 +591,47 @@ pub(super) async fn run_message(
                 credential,
                 refuse_undeclared,
                 &instructions,
-            ) => {
-                match steered? {
-                    Steered::Claimed { ended } => ended_turn = ended,
-                    Steered::Delivered { launch: owner } => {
-                        let by = owner.map_or_else(String::new, |l| format!(" (launch {l})"));
-                        outln!("session: {session_id}");
-                        outln!(
-                            "delivered: the run in flight{by} took this message and continues \
-                             the session with it; its answer goes to that run's caller"
-                        );
-                        outln!("\nruntime: {}", format_runtime(started.elapsed()));
-                        return Ok(crate::exit::CommandExit::Success);
-                    }
+                no_continue,
+                &mut submission,
+            ) => Some(steered),
+            _ = stop.wait_for(|s| *s) => None,
+        };
+        // A message still published when steering stopped or failed is
+        // settled before anything is reported: a run that took it has it,
+        // whatever went wrong on this side.
+        if let Some(sub) = submission.take() {
+            match sub.settle(crate::data::DataDir::process()) {
+                inflight::Settled::Accepted => {
+                    return Ok(delivered(session_id, None, started));
                 }
+                inflight::Settled::Withdrawn => {}
+                inflight::Settled::Unknown(why) => bail!("{}", unknown_take(session_id, &why)),
             }
-            _ = stop.wait_for(|s| *s) => {
+        }
+        match steered {
+            Some(steered) => match steered? {
+                Steered::Claimed { ended } => ended_turn = ended,
+                Steered::Delivered { launch: owner } => {
+                    return Ok(delivered(session_id, owner, started));
+                }
+                Steered::Refused { interrupted, why } => {
+                    outln!("session: {session_id}");
+                    if interrupted {
+                        outln!(
+                            "not delivered: {why}; its turn was interrupted and nothing was sent"
+                        );
+                    } else {
+                        outln!("not delivered: {why}; nothing was sent");
+                    }
+                    outln!("\nruntime: {}", format_runtime(started.elapsed()));
+                    return Ok(if interrupted {
+                        crate::exit::CommandExit::InterruptedNotDelivered
+                    } else {
+                        crate::exit::CommandExit::NotDelivered
+                    });
+                }
+            },
+            None => {
                 // A relayed message is stopped when the turn it was sent from
                 // ends. If that turn was interrupted by the very session this
                 // message steers, the two sessions steered each other at once
@@ -940,6 +975,72 @@ pub(super) async fn run_message(
     ))
 }
 
+/// Report a message the run in flight took.
+fn delivered(
+    session_id: &str,
+    owner: Option<String>,
+    started: std::time::Instant,
+) -> crate::exit::CommandExit {
+    let by = owner.map_or_else(String::new, |l| format!(" (launch {l})"));
+    outln!("session: {session_id}");
+    outln!(
+        "delivered: the run in flight{by} took this message and continues the session with it; \
+         its answer goes to that run's caller"
+    );
+    outln!("\nruntime: {}", format_runtime(started.elapsed()));
+    crate::exit::CommandExit::Success
+}
+
+/// What publishing a message to a run found.
+enum Published {
+    /// In the run's slot, until settled.
+    Slot(inflight::Submission),
+    /// Another message waits for that run.
+    Busy,
+    /// The run is no longer the one in flight: observe again.
+    Moved,
+}
+
+/// Publish `message` to the run `marker` names, under the session's launch
+/// lock and only while that exact run is still observed in flight there, so
+/// no settle or take is split by it (`inflight::take_message`).
+async fn publish(
+    session_id: &str,
+    marker: &inflight::Live,
+    data: &crate::data::DataDir,
+    message: &str,
+) -> std::io::Result<Published> {
+    loop {
+        let Some(_lock) = inflight::try_lock_session(session_id, data)? else {
+            tokio::time::sleep(crate::timings::INTERRUPT_PID_POLL).await;
+            continue;
+        };
+        let observation = sessions::query::Observation::capture(None);
+        let empty = sessions::query::Snapshot::empty();
+        let same = matches!(
+            observation.state(session_id, &empty),
+            sessions::query::State::InFlight(m)
+                if m.run_id == marker.run_id && m.phase == inflight::Phase::Running
+        );
+        if !same {
+            return Ok(Published::Moved);
+        }
+        return Ok(match marker.publish(data, message)? {
+            Some(sub) => Published::Slot(sub),
+            None => Published::Busy,
+        });
+    }
+}
+
+/// A published message whose fate could not be established.
+fn unknown_take(session_id: &str, why: &str) -> String {
+    format!(
+        "session {session_id}: could not tell whether the run in flight took this message \
+         ({why}); it may be continuing the session with it\n  \
+         Check `hrafnar sessions {session_id}` before sending it again."
+    )
+}
+
 /// How steering a session ended.
 enum Steered {
     /// This launch holds the session's claim and continues it; `ended` says
@@ -947,12 +1048,18 @@ enum Steered {
     Claimed { ended: bool },
     /// The run in flight took the message and continues the session itself.
     Delivered { launch: Option<String> },
+    /// `--no-continue`: no run took the message, and this command does not
+    /// continue the session itself. `interrupted` says the turn it acted on
+    /// was recorded as interrupted.
+    Refused { interrupted: bool, why: String },
 }
 
 /// What one admission transaction found.
 enum Step {
     /// The claim is ours: the session may be continued.
     Claimed,
+    /// `--no-continue`: nothing holds the session, and no run is in flight.
+    Free,
     /// A run of the session is in flight or being recorded.
     Run(Box<inflight::Live>),
     /// Another live launch holds the session without a run in flight: one
@@ -984,7 +1091,13 @@ enum Step {
 ///
 /// A run in flight is first handed `message` to continue its session with
 /// itself (`launch::take_message`); only when it does not take it does this
-/// launch go on to claim the session.
+/// launch go on to claim the session. With `no_continue` it never claims:
+/// where it would, it returns `Steered::Refused` instead.
+///
+/// A message published to a run lives in `submission` until it is settled,
+/// outside this future, so a caller whose wait is cancelled or fails still
+/// learns whether the run took it (`inflight::Submission::settle`).
+#[allow(clippy::too_many_arguments)]
 async fn steer(
     session_id: &str,
     sid: &harness::SessionId,
@@ -993,6 +1106,8 @@ async fn steer(
     credential: Option<&'static str>,
     refuse_undeclared: bool,
     message: &str,
+    no_continue: bool,
+    submission: &mut Option<inflight::Submission>,
 ) -> Result<Steered> {
     let data = crate::data::DataDir::process().clone();
     let lineage = crate::broker::relay_context();
@@ -1019,6 +1134,9 @@ async fn steer(
                     Step::Run(Box::new(m.clone()))
                 }
                 _ => match crate::claims::observe(&data, sid, Some(launch.id().as_str())) {
+                    // The one place this command would take the session to
+                    // continue it itself.
+                    crate::claims::Seen::Free if no_continue => Step::Free,
                     crate::claims::Seen::Free => {
                         launch.claim_locked(sid).map_err(|e| {
                             anyhow::anyhow!("session {session_id}: could not claim it: {e}")
@@ -1032,6 +1150,12 @@ async fn steer(
         };
         match step {
             Step::Claimed => return Ok(Steered::Claimed { ended }),
+            Step::Free => {
+                return Ok(Steered::Refused {
+                    interrupted: false,
+                    why: "no run in flight could take it".into(),
+                });
+            }
             Step::Run(marker) => {
                 // Validated before anything is signalled: the run seen now
                 // need not be the one whose project was checked at the start.
@@ -1043,7 +1167,10 @@ async fn steer(
                         project.display()
                     );
                 }
-                if let Some(declared) = marker.credential.as_deref()
+                // The credential checks guard a turn this command would
+                // start itself; under `no_continue` it starts none.
+                if !no_continue
+                    && let Some(declared) = marker.credential.as_deref()
                     && Some(declared) != credential
                 {
                     bail!(
@@ -1052,7 +1179,8 @@ async fn steer(
                          Nothing was interrupted or sent."
                     );
                 }
-                if refuse_undeclared
+                if !no_continue
+                    && refuse_undeclared
                     && marker.credential.is_none()
                     && marker.harness == harness::Harness::Claude.as_str()
                     && marker.phase == inflight::Phase::Running
@@ -1075,6 +1203,20 @@ async fn steer(
                     bail!("{}", interrupt_cmd::cycle_message(session_id));
                 }
                 held_since = None;
+                let running = marker.phase == inflight::Phase::Running;
+                if !running {
+                    // Only a wait: nothing is signalled, so the run counts as
+                    // acted on by no one and a turn its owner starts next (a
+                    // message it took, a codex recovery) is handed this
+                    // message like any turn in flight.
+                    errln!("session {session_id} is being recorded; waiting for its handoff");
+                    let outcome =
+                        interrupt_cmd::interrupt_observed(session_id, &marker, None).await?;
+                    if !outcome.recorded {
+                        bail!("{}", interrupt_cmd::unrecorded_message(session_id));
+                    }
+                    continue;
+                }
                 if let Some(done) = &acted {
                     if marker
                         .predecessor
@@ -1090,9 +1232,16 @@ async fn steer(
                          waited; nothing was sent. Retry to interrupt that one."
                     );
                 }
-                if marker.phase == inflight::Phase::Running
-                    && !interrupt_cmd::interruptible(&marker.harness)
-                {
+                if !interrupt_cmd::interruptible(&marker.harness) {
+                    if no_continue {
+                        return Ok(Steered::Refused {
+                            interrupted: false,
+                            why: format!(
+                                "the turn in flight runs on {}, which cannot be interrupted",
+                                marker.harness
+                            ),
+                        });
+                    }
                     bail!(
                         "session {session_id} has a {} turn in flight, which cannot be interrupted\n  \
                          send the message once it has finished",
@@ -1103,45 +1252,68 @@ async fn steer(
                 // the session continues it (`launch::take_message`). One
                 // already holding a message for this run is waited out: the
                 // run takes that one first, and the turn it starts is then
-                // the one to hand this message to.
-                let delivered = marker.phase == inflight::Phase::Running
-                    && match marker.deliver(&data, message) {
-                        Ok(true) => true,
-                        Ok(false) => {
+                // the one to hand this message to. An owner older than the
+                // mailbox protocol (`inflight::MAILBOX`) is never handed one:
+                // whether it took it could not be told.
+                if marker.mailbox >= inflight::MAILBOX {
+                    match publish(session_id, &marker, &data, message).await {
+                        Ok(Published::Slot(sub)) => *submission = Some(sub),
+                        Ok(Published::Busy) => {
                             tokio::time::sleep(crate::timings::INTERRUPT_POLL).await;
                             continue;
                         }
-                        Err(e) => {
-                            errln!(
-                                "warning: could not hand the message to the run in flight ({e}); \
-                                 this command will continue the session itself"
-                            );
-                            false
-                        }
-                    };
-                if marker.phase == inflight::Phase::HandoffPending {
-                    errln!("session {session_id} is being recorded; waiting for its handoff");
-                } else {
-                    errln!("session {session_id} has a turn in flight; interrupting it first");
+                        Ok(Published::Moved) => continue,
+                        Err(e) if no_continue => bail!(
+                            "session {session_id}: could not hand the message to the run in \
+                             flight: {e}\n  Nothing was interrupted or sent."
+                        ),
+                        Err(e) => errln!(
+                            "warning: could not hand the message to the run in flight ({e}); \
+                             this command will continue the session itself"
+                        ),
+                    }
+                } else if no_continue {
+                    return Ok(Steered::Refused {
+                        interrupted: false,
+                        why: "the run in flight was started by a hrafnar build that cannot \
+                              confirm taking a message"
+                            .into(),
+                    });
                 }
+                errln!("session {session_id} has a turn in flight; interrupting it first");
+                // After publishing: a failure here leaves the message for
+                // `run_message` to settle.
                 launch.interrupting(session_id, &marker.run_id)?;
                 let outcome = interrupt_cmd::interrupt_observed(session_id, &marker, None).await;
                 // A message the run did not take by its receipt it never will.
-                let withdrawn = delivered && marker.withdraw(&data);
-                if delivered && !withdrawn {
-                    // Taken: whatever the wait reported, the run has it.
-                    if let Ok(outcome) = &outcome {
-                        launch.interrupted(session_id, outcome.interrupted);
+                if let Some(sub) = submission.take() {
+                    match sub.settle(&data) {
+                        inflight::Settled::Accepted => {
+                            // Taken: whatever the wait reported, the run has it.
+                            if let Ok(outcome) = &outcome {
+                                launch.interrupted(session_id, outcome.interrupted);
+                            }
+                            return Ok(Steered::Delivered {
+                                launch: marker.launch.clone(),
+                            });
+                        }
+                        inflight::Settled::Withdrawn => {}
+                        inflight::Settled::Unknown(why) => {
+                            bail!("{}", unknown_take(session_id, &why))
+                        }
                     }
-                    return Ok(Steered::Delivered {
-                        launch: marker.launch.clone(),
-                    });
                 }
                 let outcome = outcome?;
                 launch.interrupted(session_id, outcome.interrupted);
                 ended |= outcome.interrupted;
                 if !outcome.recorded {
                     bail!("{}", interrupt_cmd::unrecorded_message(session_id));
+                }
+                if no_continue {
+                    return Ok(Steered::Refused {
+                        interrupted: outcome.interrupted,
+                        why: "the run in flight ended its turn without taking it".into(),
+                    });
                 }
                 if !outcome.interrupted {
                     errln!(

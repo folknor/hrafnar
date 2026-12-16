@@ -21,6 +21,14 @@ pub enum CommandExit {
     /// confirmed. Outranks `Failed`: processes that may still be changing the
     /// tree are checked before anything is retried.
     LeftRunning,
+    /// `hrafnar message --no-continue`: no run took the message and nothing
+    /// was sent, and no turn it targeted was recorded as interrupted. Says
+    /// nothing about whether the session may be advanced.
+    NotDelivered,
+    /// `hrafnar message --no-continue`: the run in flight was interrupted
+    /// for the message, its turn was recorded as interrupted, and it did not
+    /// take the message, so the turn is lost and nothing was sent.
+    InterruptedNotDelivered,
     /// `hrafnar` was stopped by this signal: 128 plus its number.
     Signalled(i32),
 }
@@ -32,6 +40,8 @@ impl CommandExit {
             Self::Failed => 1,
             Self::Usage => 2,
             Self::LeftRunning => 3,
+            Self::NotDelivered => 4,
+            Self::InterruptedNotDelivered => 5,
             Self::Signalled(sig) => 128 + sig,
         }
     }
@@ -44,6 +54,8 @@ impl CommandExit {
             0 => Self::Success,
             2 => Self::Usage,
             3 => Self::LeftRunning,
+            4 => Self::NotDelivered,
+            5 => Self::InterruptedNotDelivered,
             129..=255 => Self::Signalled(code - 128),
             _ => Self::Failed,
         }
@@ -89,6 +101,8 @@ mod tests {
             CommandExit::Failed,
             CommandExit::Usage,
             CommandExit::LeftRunning,
+            CommandExit::NotDelivered,
+            CommandExit::InterruptedNotDelivered,
             CommandExit::Signalled(libc::SIGTERM),
         ] {
             assert_eq!(CommandExit::from_code(exit.code()), exit);

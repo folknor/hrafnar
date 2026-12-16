@@ -59,9 +59,15 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "message",
-        summary: "steering a session: interrupt, resume, stale cutoffs, queued messages",
+        summary: "steering a session: interrupt, resume, --no-continue, queued messages",
         path: "docs/message.md",
         content: include_str!("../docs/message.md"),
+    },
+    Topic {
+        name: "cold",
+        summary: "the continuation limit on a cold session, and --cold",
+        path: "docs/cold.md",
+        content: include_str!("../docs/cold.md"),
     },
     Topic {
         name: "failures",
@@ -304,7 +310,7 @@ mod tests {
     #[test]
     fn the_stale_cutoff_table_states_every_harnesses_cutoff() {
         let rows = table(
-            topic("message"),
+            topic("cold"),
             "| Harness | Refused when last touched more than |",
         );
         let documented: BTreeSet<(String, String)> = rows

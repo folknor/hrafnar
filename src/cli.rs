@@ -199,7 +199,16 @@ message, in that run's environment; its caller gets the answer, and this
 command exits 0 once the run has taken the message. The turn is cut off and
 whatever it had not finished is lost. A run that cannot take it, because it is
 stopping or something it started survived, leaves the message to this command,
-which then continues the session itself. A {UNINTERRUPTIBLE} turn in flight cannot be
+which then continues the session itself, as it does an idle session.
+
+--no-continue never continues the session from this command: where it would,
+it prints `not delivered:` and exits 4, or 5 when the turn it acted on was
+recorded as interrupted. A {UNINTERRUPTIBLE} turn in flight, or a run started by a
+hrafnar build that cannot confirm taking a message, exits 4 too. It skips the
+checks for a turn this command would start (harness binary, credential), and
+4 or 5 says nothing about whether the session can be continued.
+
+A {UNINTERRUPTIBLE} turn in flight cannot be
 interrupted; the message is refused until it ends. A run already recording
 waits for its handoff. A run started by a hrafnar build that cannot hand off
 its result must finish first. The project, the harness binary, a claude
@@ -228,7 +237,8 @@ next turn itself.
 
 The exit status is 1 if the turn produced no answer (or `hrafnar failed` to
 verify it), and 3 if anything it
-started was left running (which outranks 1). A session whose earlier `hrafnar` is gone while that run's
+started was left running (which outranks 1); 4 and 5 are --no-continue's. A
+message whose fate cannot be told (the run may have taken it) exits 1. A session whose earlier `hrafnar` is gone while that run's
 processes are still being torn down is refused until they are.";
 
 const INTERRUPT_AFTER_HELP_TEMPLATE: &str = "\
@@ -451,6 +461,12 @@ pub enum Command {
         /// likely reprocessed at the uncached rate
         #[arg(long)]
         cold: bool,
+
+        /// Only hand the message to the run in flight: where no run takes
+        /// it, exit 4 (or 5 when its turn was interrupted) instead of
+        /// continuing the session from this command
+        #[arg(long, conflicts_with = "cold")]
+        no_continue: bool,
     },
 
     /// Migration: the old name of `message`, for an idle session. Still
@@ -797,13 +813,33 @@ mod tests {
     #[test]
     fn message_takes_its_own_dry_run() {
         match parsed(&["message", "abc", "--dry-run"]).command {
-            Some(Command::Message { id, dry_run, cold }) => {
+            Some(Command::Message {
+                id,
+                dry_run,
+                cold,
+                no_continue,
+            }) => {
                 assert_eq!(id, "abc");
                 assert!(dry_run);
                 assert!(!cold);
+                assert!(!no_continue);
             }
             _ => panic!("expected message"),
         }
+    }
+
+    #[test]
+    fn message_takes_no_continue_but_not_beside_cold() {
+        match parsed(&["message", "abc", "--no-continue"]).command {
+            Some(Command::Message { no_continue, .. }) => assert!(no_continue),
+            _ => panic!("expected message"),
+        }
+        // --cold only gates a turn this command starts itself, which
+        // --no-continue never does.
+        assert!(
+            Cli::try_parse_checked(["hrafnar", "message", "abc", "--no-continue", "--cold"])
+                .is_err()
+        );
     }
 
     #[test]

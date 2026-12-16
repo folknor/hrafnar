@@ -32,6 +32,30 @@ What happens depends on the state of the session:
   session itself once the run has ended, as for an idle session.
 - **Grok turn in flight**: refused, because grok has no way to stop a turn
   from outside. Send the message once the turn ends.
+- **A run already recording its result**: `hrafnar message` waits for it,
+  then goes on as for whatever it finds next: the turn that run starts, if it
+  starts one, or an idle session.
+
+If the message's fate can't be told, because the run in flight may have taken
+it, `hrafnar message` says so and exits 1 rather than send it again. Check
+`hrafnar sessions ID` before you resend.
+
+### Only to the run in flight
+
+`--no-continue` hands the message to the run in flight and never continues
+the session from `hrafnar message` itself. Use it when a turn running in your
+own environment would be the wrong place for the message, such as a session
+another job owns. Where the message would otherwise continue the session, it
+prints `not delivered:` with the reason and exits 4, or 5 when the turn it
+acted on was interrupted. A grok turn in flight also exits 4, as does a run
+started by a `hrafnar` build that can't confirm taking a message. The
+message isn't kept anywhere; resend it from your own copy.
+
+Since it starts no turn, `--no-continue` skips the checks for one: the
+harness binary, a claude session's credential and a codex session's home.
+The project checks under "Where a message runs" still apply. It can't be
+combined with `--cold`. Exit 4 or 5 says nothing about whether the session
+can be continued later.
 
 A session ID you message must be 1 to 128 ASCII letters, digits, `-` or `_`.
 Recorded sessions with other IDs stay readable in `hrafnar sessions` but can't
@@ -166,51 +190,9 @@ message again.
 
 ## Cold sessions
 
-A message pays off only while the harness's prompt cache is warm, so `hrafnar`
-refuses a session idle too long:
-
-| Harness | Refused when last touched more than |
-|---|---|
-| codex | 27 minutes ago |
-| claude | 55 minutes ago |
-| grok | 55 minutes ago |
-| maki | 55 minutes ago |
-
-These are continuation limits, sized to each harness's default cache
-lifetime, not a promise that the cache is warm before them. A claude session
-on a 5-minute `prompt_cache_ttl` is held to the same limit: past five
-minutes its prefix may be written to the cache again, at the 5-minute rate,
-and the message says so.
-
-"Last touched" is the last time a turn showed the model answering: a
-response, or a tool call the model made. That moment wrote the cache,
-whether or not the turn went on to produce an answer. A turn that ended
-before the model answered anything, a resume that died at startup say,
-leaves the clock where it was, so it cannot make a cold session look warm.
-`hrafnar sessions ID` shows the clock as `last model evidence`.
-
-A session in which no turn ever showed the model answering is aged from when
-it was opened, and the message warns that the cache warmth is unknown and the
-session prefix may be reprocessed. That gives a first turn that died early
-one window to be continued, never more. A record from before `hrafnar`
-recorded this evidence counts from when its turn ended, and one with no usable
-timestamp is never refused as cold.
-
-The limit is checked when `hrafnar message` starts the next turn itself; a
-message taken by a run in flight goes to that run's turn without it.
-
-When `hrafnar` refuses a cold session, start a fresh run. Restate in its
-instructions what the new session needs to know: the question, what has been
-established, and what is left.
-
-When reprocessing the session's history is still the cheaper option, as for a
-long run cut short by a usage limit, an outage or a reboot, pass `--cold`. It
-lifts the refusal for a session past its limit, and for one whose window
-cannot be established, and no other refusal. Before sending, the message says
-how long ago the session was last touched (or opened, or that its age is
-unknown) and that its history is likely reprocessed at the uncached rate, or
-on a 5-minute claude cache written to it again. `--cold` on a session within
-its limit changes nothing.
+When `hrafnar message` starts the next turn itself, it refuses a session idle
+past its harness's continuation limit, unless you pass `--cold`. The limits,
+what "idle" counts from and what `--cold` costs are in `hrafnar man cold`.
 
 ## Several messages at once
 
@@ -243,8 +225,13 @@ reported its process waits briefly rather than failing.
   the command was a `--dry-run`
 - **1**: the turn produced no answer, including an interrupted turn, or
   `hrafnar` failed to verify it, or its answer could not be written to
-  stdout (`hrafnar man run`)
+  stdout (`hrafnar man run`); also any refusal not listed below, and a
+  message whose fate can't be told
 - **3**: something the turn started was left running; this outranks 1
+- **4**: with `--no-continue`, no run took the message, nothing was sent,
+  and no turn was interrupted
+- **5**: with `--no-continue`, the turn in flight was interrupted but its run
+  didn't take the message, so the turn is lost and nothing was sent
 
 `hrafnar` never resumes an interrupted run on its own; `hrafnar man failures`
 covers automatic retries.

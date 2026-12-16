@@ -33,6 +33,13 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **`hrafnar message --no-continue` delivers only to the run in flight.**
+  Where `hrafnar message` would continue the session itself, in your
+  environment, it exits 4 instead, or 5 when the turn it interrupted did not
+  take the message. Use it when the session belongs to another job.
+  `hrafnar message` now exits 1 when it cannot tell whether the run in flight
+  took a message, rather than possibly running it twice. The cold-session
+  rules moved from `hrafnar man message` to `hrafnar man cold`.
 - **`hrafnar message --cold` continues a session past its continuation
   limit.** A long run cut short by a usage limit, an outage or a reboot can
   now be continued hours later instead of being lost; the message says how
