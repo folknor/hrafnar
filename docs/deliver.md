@@ -12,9 +12,18 @@ the session from `hrafnar message` itself. Use it when a turn running in your
 own environment would be the wrong place for the message, such as a session
 another job owns. Where the message would otherwise continue the session, it
 prints `not delivered:` with the reason and exits 4, or 5 when the turn it
-acted on was interrupted. A grok turn in flight also exits 4, as does a run
-started by a `hrafnar` build that can't confirm taking a message. The
-message isn't kept anywhere; resend it from your own copy.
+acted on was interrupted. These exit 4 before anything is interrupted:
+
+- a grok turn in flight
+- a run started by a `hrafnar` build that can't confirm taking a message
+- a run whose `hrafnar` is stopping
+- a run whose `hrafnar` has already taken as many messages as one takes
+
+A stop that lands after the message was handed to the run may still cost
+its turn, exiting 5, as can anything only the end of the turn shows, such as
+something the turn started surviving teardown, or the session's prompt cache
+having gone cold. The message isn't kept anywhere; resend it from your
+own copy.
 
 Since it starts no turn, `--no-continue` skips the checks for one: the
 harness binary, a claude session's credential and a codex session's home.
@@ -42,7 +51,8 @@ its launch starts next gets the message. It ends one of three ways:
 - **0**, `delivered:`: the launch's run took the message.
 - **4** or **5**, `not delivered:`: the launch has ended, or its run can't
   take the message, for the same reasons as under `--no-continue`. Give up
-  on this message. A launch that ended can't take any later one either.
+  on this message. A launch that ended, is stopping or has taken as many
+  messages as one takes can't take any later one either.
 - **6**, `not yet:`: no run of the launch is in flight now: it hasn't
   started its first turn, a fresh codex run hasn't reported its session yet,
   it is between turns, or it is finishing. An id with no launch recorded yet

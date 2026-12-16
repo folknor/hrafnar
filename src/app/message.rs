@@ -388,20 +388,88 @@ struct Gate {
     cold: bool,
 }
 
-/// `why`, saying the turn in flight was interrupted when `ended` says
-/// steering ended one to claim the session.
-fn interrupted_note(why: anyhow::Error, ended: bool) -> anyhow::Error {
-    if ended {
-        let text = format!("{why:#}");
-        let sent = if text.contains("Nothing was sent") {
-            ""
-        } else {
-            " Nothing was sent."
-        };
-        anyhow::anyhow!("{text}\n  The turn that was in flight was interrupted.{sent}")
-    } else {
-        why
+/// What steering did to the turn in flight, kept outside the steering future
+/// so a refusal, a failure or a stop after it can still say so.
+#[derive(Clone, Copy, Default)]
+struct Acted {
+    /// An interrupt of the turn was about to be requested: from here on it
+    /// may have been interrupted.
+    requested: bool,
+    /// The interrupt's outcome, once known: whether the turn ended
+    /// interrupted (`false`: it finished on its own first).
+    outcome: Option<bool>,
+}
+
+impl Acted {
+    fn interrupted(self) -> bool {
+        self.outcome == Some(true)
     }
+}
+
+/// A published message whose fate could not be established: it may have
+/// been taken, so no refusal note may add that nothing was sent.
+#[derive(Debug)]
+struct UnknownTake(String);
+
+impl std::fmt::Display for UnknownTake {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for UnknownTake {}
+
+/// `why`, saying what became of the turn in flight when steering acted on
+/// it: interrupted, or possibly interrupted when the outcome never came. A
+/// turn that finished on its own before the interrupt took effect needs no
+/// note. Every refusal after an interrupt goes through this, once, at the
+/// caller of the steering.
+fn interrupted_note(why: anyhow::Error, acted: Acted) -> anyhow::Error {
+    let turn = match acted.outcome {
+        Some(true) => "The turn that was in flight was interrupted.",
+        Some(false) => return why,
+        None if acted.requested => {
+            "This message set out to interrupt the turn that was in flight; it may have been \
+             interrupted."
+        }
+        None => return why,
+    };
+    // A refusal about a turn seen after the one acted on says nothing of
+    // that one was interrupted; the accounting here is the whole message's.
+    let text = format!("{why:#}").replace("Nothing was interrupted or sent.", "Nothing was sent.");
+    let sent = if why.downcast_ref::<UnknownTake>().is_some()
+        || text.to_lowercase().contains("nothing was sent")
+    {
+        ""
+    } else {
+        " Nothing was sent."
+    };
+    anyhow::anyhow!("{text}\n  {turn}{sent}")
+}
+
+/// Why the launch whose run `marker` names takes no new message, when it has
+/// published that (`launches::Closure`). Unreadable is an error: whether the
+/// run would take it cannot then be told before acting on it.
+fn launch_closure(
+    data: &crate::data::DataDir,
+    marker: &inflight::Marker,
+) -> std::result::Result<Option<String>, String> {
+    let Some(id) = marker
+        .launch
+        .as_deref()
+        .and_then(|l| crate::launches::LaunchId::try_from(l.to_owned()).ok())
+    else {
+        return Ok(None);
+    };
+    crate::launches::read_closure(data, &id)
+        .map(|closure| closure.map(|c| c.describe(&id)))
+        .map_err(|e| {
+            format!(
+                "launch {id}, which runs session {}: whether it still takes messages cannot be \
+                 read: {e}\n  Nothing was interrupted or sent.",
+                marker.session_id
+            )
+        })
 }
 
 /// The continuation limit (see its comment in `run_message`), refusing or
@@ -531,7 +599,7 @@ pub(super) async fn run_message(
         | sessions::query::State::CleanupPending(m)
         | sessions::query::State::HandoffPending(m) => Some(m.clone()),
         sessions::query::State::Ambiguous => {
-            bail!("session {session_id}: ambiguous live-run observation; retry shortly")
+            bail!("{}", observation.ambiguous_reason(session_id))
         }
         sessions::query::State::Queued(row) => {
             let _ = row;
@@ -580,7 +648,7 @@ pub(super) async fn run_message(
         )?;
     }
     let mut prepared = None;
-    let mut ended_turn = false;
+    let mut acted = Acted::default();
     if !dry_run {
         let Some(launch) = launch else {
             bail!("a message that is sent is a launch");
@@ -620,9 +688,12 @@ pub(super) async fn run_message(
                 &instructions,
                 no_continue,
                 &mut submission,
+                &mut acted,
             ) => Some(steered),
             _ = stop.wait_for(|s| *s) => None,
         };
+        // Every failure from here on says what steering did to the turn.
+        let note = |e: anyhow::Error| interrupted_note(e, acted);
         // A message still published when steering stopped or failed is
         // settled before anything is reported: a run that took it has it,
         // whatever went wrong on this side.
@@ -632,12 +703,14 @@ pub(super) async fn run_message(
                     return Ok(delivered(session_id, None, started));
                 }
                 inflight::Settled::Withdrawn => {}
-                inflight::Settled::Unknown(why) => bail!("{}", unknown_take(session_id, &why)),
+                inflight::Settled::Unknown(why) => {
+                    return Err(note(unknown_take(session_id, &why)));
+                }
             }
         }
         match steered {
-            Some(steered) => match steered? {
-                Steered::Claimed { ended } => ended_turn = ended,
+            Some(steered) => match steered.map_err(note)? {
+                Steered::Claimed => {}
                 Steered::Delivered { launch: owner } => {
                     return Ok(delivered(session_id, owner, started));
                 }
@@ -665,14 +738,16 @@ pub(super) async fn run_message(
                 // and neither message lands. Resolving that would need a
                 // cross-process wait-for graph; saying so loudly is enough.
                 if crate::broker::relay_context().parent_run.is_some() {
-                    bail!(
+                    return Err(note(anyhow::anyhow!(
                         "NOT SENT: the turn this message was sent from ended before it \
                          reached session {session_id}. If {session_id} was steering this \
                          session at the same moment, the two interrupted each other and \
                          neither message was delivered; send it again from one side only."
-                    );
+                    )));
                 }
-                bail!("hrafnar was signalled to stop; nothing was sent")
+                return Err(note(anyhow::anyhow!(
+                    "hrafnar was signalled to stop.\n  Nothing was sent."
+                )));
             }
         }
         // Read only now: whatever ran before was recorded before its claim
@@ -683,7 +758,7 @@ pub(super) async fn run_message(
     // interrupted a turn to get it, the refusal says so, since that turn is
     // lost whatever this command does next. The exit stays 1: exit 5 belongs
     // to `--no-continue` and `--launch`, which never reach this far.
-    let refuse = |e: anyhow::Error| interrupted_note(e, ended_turn);
+    let refuse = |e: anyhow::Error| interrupted_note(e, acted);
     // Looked up once and reused by the cache-age gate and inheritance below.
     let (record, harness_name) =
         resume_record(session_id, snapshot.latest(session_id).cloned()).map_err(refuse)?;
@@ -885,6 +960,8 @@ pub(super) async fn run_message(
         root: project_root.clone(),
     };
     let continuation = spec.clone();
+    // As in `launch::run_launch`: a stop closes this launch to messages.
+    let _stopping = super::launch::StopWatch::start(&harness_runtime.lifecycle, launch);
     let (launched_tx, launched_rx) = tokio::sync::oneshot::channel();
     // On a task of its own, so a panic in it is caught here and reconciled
     // (`crate::launches`) rather than unwinding past what it still owes.
@@ -947,6 +1024,7 @@ pub(super) async fn run_message(
                     break result;
                 };
                 taken += 1;
+                super::launch::took_message(&ctx, taken);
                 let spec = harness::LaunchSpec {
                     start: harness::SessionStart::Resume(sid.clone()),
                     prompt: message.clone(),
@@ -995,7 +1073,7 @@ pub(super) async fn run_message(
         .as_ref()
         .is_ok_and(|turn| turn.outcome.auth.is_some())
     {
-        let ended = if ended_turn {
+        let ended = if acted.interrupted() {
             "The turn that was in flight ended interrupted. "
         } else {
             ""
@@ -1067,6 +1145,7 @@ pub(super) async fn run_launch_message(
     let mut stop = lifecycle.subscribe();
     let mut submission = None;
     let mut routed = None;
+    let mut acted = Acted::default();
     let steered = tokio::select! {
         steered = by_launch::steer(
             &target,
@@ -1075,9 +1154,11 @@ pub(super) async fn run_launch_message(
             &instructions,
             &mut submission,
             &mut routed,
+            &mut acted,
         ) => Some(steered),
         _ = stop.wait_for(|s| *s) => None,
     };
+    let note = |e: anyhow::Error| interrupted_note(e, acted);
     // As for a session-addressed message: a message still published when
     // steering stopped or failed is settled before anything is reported.
     if let Some(sub) = submission.take() {
@@ -1087,11 +1168,11 @@ pub(super) async fn run_launch_message(
                 return Ok(delivered(&session, Some(target.to_string()), started));
             }
             inflight::Settled::Withdrawn => {}
-            inflight::Settled::Unknown(why) => bail!("{}", unknown_take(&session, &why)),
+            inflight::Settled::Unknown(why) => return Err(note(unknown_take(&session, &why))),
         }
     }
     match steered {
-        Some(steered) => Ok(match steered? {
+        Some(steered) => Ok(match steered.map_err(note)? {
             by_launch::Steered::Delivered { session } => {
                 delivered(&session, Some(target.to_string()), started)
             }
@@ -1100,7 +1181,9 @@ pub(super) async fn run_launch_message(
             }
             by_launch::Steered::NotYet(why) => not_yet(&target, &why, started),
         }),
-        None => bail!("hrafnar was signalled to stop; nothing was sent"),
+        None => Err(note(anyhow::anyhow!(
+            "hrafnar was signalled to stop.\n  Nothing was sent."
+        ))),
     }
 }
 
@@ -1165,6 +1248,8 @@ enum Published {
     /// `still_open` said no under the lock: route again, and let what is
     /// found then say why.
     Closed,
+    /// `still_open` could not tell: a refusal, with nothing published.
+    Unknown(String),
 }
 
 /// Publish `message` to the run `marker` names, under the session's launch
@@ -1180,7 +1265,7 @@ fn publish(
     marker: &inflight::Live,
     data: &crate::data::DataDir,
     message: &str,
-    still_open: impl Fn() -> bool,
+    still_open: impl Fn() -> std::result::Result<bool, String>,
 ) -> std::io::Result<Published> {
     let Some(_lock) = inflight::try_lock_session(session_id, data)? else {
         return Ok(Published::Moved);
@@ -1195,8 +1280,10 @@ fn publish(
     if !same {
         return Ok(Published::Moved);
     }
-    if !still_open() {
-        return Ok(Published::Closed);
+    match still_open() {
+        Ok(true) => {}
+        Ok(false) => return Ok(Published::Closed),
+        Err(why) => return Ok(Published::Unknown(why)),
     }
     Ok(match marker.publish(data, message)? {
         Some(sub) => Published::Slot(sub),
@@ -1205,19 +1292,54 @@ fn publish(
 }
 
 /// A published message whose fate could not be established.
-fn unknown_take(session_id: &str, why: &str) -> String {
-    format!(
+fn unknown_take(session_id: &str, why: &str) -> anyhow::Error {
+    UnknownTake(format!(
         "session {session_id}: could not tell whether the run in flight took this message \
          ({why}); it may be continuing the session with it\n  \
          Check `hrafnar sessions {session_id}` before sending it again."
-    )
+    ))
+    .into()
+}
+
+/// The last look before a published message's run is interrupted: if its
+/// launch has closed to messages since it was published, the message is
+/// settled instead, so a run that will not take it is not interrupted for
+/// it. `Some(true)`: taken anyway (a take already under way wins);
+/// `Some(false)`: withdrawn, with why the launch takes none. A closure that
+/// cannot be read withdraws it too, and refuses with nothing interrupted.
+fn closed_since_publish(
+    data: &crate::data::DataDir,
+    submission: &mut Option<inflight::Submission>,
+    closure: std::result::Result<Option<String>, String>,
+    session_id: &str,
+) -> Result<Option<(bool, String)>> {
+    let (why, unreadable) = match closure {
+        Ok(None) => return Ok(None),
+        Ok(Some(why)) => (why, false),
+        Err(why) => (why, true),
+    };
+    let Some(sub) = submission.take() else {
+        // Nothing published (a publish that failed): unreadable still
+        // refuses, so nothing is interrupted on a guess.
+        return if unreadable {
+            Err(anyhow::anyhow!("{why}"))
+        } else {
+            Ok(None)
+        };
+    };
+    match sub.settle(data) {
+        inflight::Settled::Accepted => Ok(Some((true, why))),
+        inflight::Settled::Withdrawn if unreadable => Err(anyhow::anyhow!("{why}")),
+        inflight::Settled::Withdrawn => Ok(Some((false, why))),
+        inflight::Settled::Unknown(e) => Err(unknown_take(session_id, &e)),
+    }
 }
 
 /// How steering a session ended.
 enum Steered {
-    /// This launch holds the session's claim and continues it; `ended` says
-    /// whether the turn it acted on ended interrupted.
-    Claimed { ended: bool },
+    /// This launch holds the session's claim and continues it; what it did
+    /// to the turn on the way is in the caller's `Acted`.
+    Claimed,
     /// The run in flight took the message and continues the session itself.
     Delivered { launch: Option<String> },
     /// `--no-continue`: no run took the message, and this command does not
@@ -1266,9 +1388,16 @@ enum Step {
 /// launch go on to claim the session. With `no_continue` it never claims:
 /// where it would, it returns `Steered::Refused` instead.
 ///
+/// A run whose launch has published that it takes no new message
+/// (`launches::Closure`) is not handed one: with `no_continue` that refuses
+/// before anything is signalled, otherwise this launch interrupts it and
+/// continues the session itself, as it would after the run declined.
+///
 /// A message published to a run lives in `submission` until it is settled,
 /// outside this future, so a caller whose wait is cancelled or fails still
-/// learns whether the run took it (`inflight::Submission::settle`).
+/// learns whether the run took it (`inflight::Submission::settle`). What it
+/// did to the turn lives in `turn` for the same reason: the caller notes it
+/// on every refusal (`interrupted_note`).
 #[allow(clippy::too_many_arguments)]
 async fn steer(
     session_id: &str,
@@ -1280,11 +1409,11 @@ async fn steer(
     message: &str,
     no_continue: bool,
     submission: &mut Option<inflight::Submission>,
+    turn: &mut Acted,
 ) -> Result<Steered> {
     let data = crate::data::DataDir::process().clone();
     let lineage = crate::broker::relay_context();
     let mut acted: Option<String> = None;
-    let mut ended = false;
     let mut held_since: Option<std::time::Instant> = None;
     loop {
         let step = {
@@ -1297,7 +1426,7 @@ async fn steer(
             let empty = sessions::query::Snapshot::empty();
             match observation.state(session_id, &empty) {
                 sessions::query::State::Ambiguous => {
-                    bail!("session {session_id}: ambiguous live-run observation; retry shortly")
+                    bail!("{}", observation.ambiguous_reason(session_id))
                 }
                 sessions::query::State::CleanupPending(m) => {
                     bail!("{}", interrupt_cmd::cleanup_pending_message(session_id, m))
@@ -1321,7 +1450,7 @@ async fn steer(
             }
         };
         match step {
-            Step::Claimed => return Ok(Steered::Claimed { ended }),
+            Step::Claimed => return Ok(Steered::Claimed),
             Step::Free => {
                 return Ok(Steered::Refused {
                     interrupted: false,
@@ -1427,14 +1556,25 @@ async fn steer(
                 // the one to hand this message to. An owner older than the
                 // mailbox protocol (`inflight::MAILBOX`) is never handed one:
                 // whether it took it could not be told.
-                if marker.mailbox >= inflight::MAILBOX {
-                    match publish(session_id, &marker, &data, message, || true) {
+                let closed = launch_closure(&data, &marker).map_err(|why| anyhow::anyhow!(why))?;
+                if let Some(why) = &closed
+                    && no_continue
+                {
+                    return Ok(Steered::Refused {
+                        interrupted: false,
+                        why: why.clone(),
+                    });
+                }
+                if marker.mailbox >= inflight::MAILBOX && closed.is_none() {
+                    let open = || launch_closure(&data, &marker).map(|c| c.is_none());
+                    match publish(session_id, &marker, &data, message, open) {
                         Ok(Published::Slot(sub)) => *submission = Some(sub),
                         Ok(Published::Busy) => {
                             tokio::time::sleep(crate::timings::INTERRUPT_POLL).await;
                             continue;
                         }
                         Ok(Published::Moved | Published::Closed) => continue,
+                        Ok(Published::Unknown(why)) => bail!("{why}"),
                         Err(e) if no_continue => bail!(
                             "session {session_id}: could not hand the message to the run in \
                              flight: {e}\n  Nothing was interrupted or sent."
@@ -1443,6 +1583,28 @@ async fn steer(
                             "warning: could not hand the message to the run in flight ({e}); \
                              this command will continue the session itself"
                         ),
+                    }
+                    // Closed since it was published: settled instead of
+                    // interrupting a run that will not take it.
+                    match closed_since_publish(
+                        &data,
+                        submission,
+                        launch_closure(&data, &marker),
+                        session_id,
+                    )? {
+                        None => {}
+                        Some((true, _)) => {
+                            return Ok(Steered::Delivered {
+                                launch: marker.launch.clone(),
+                            });
+                        }
+                        Some((false, why)) if no_continue => {
+                            return Ok(Steered::Refused {
+                                interrupted: false,
+                                why,
+                            });
+                        }
+                        Some((false, _)) => {}
                     }
                 } else if no_continue {
                     return Ok(Steered::Refused {
@@ -1456,7 +1618,12 @@ async fn steer(
                 // After publishing: a failure here leaves the message for
                 // `run_message` to settle.
                 launch.interrupting(session_id, &marker.run_id)?;
+                turn.requested = true;
                 let outcome = interrupt_cmd::interrupt_observed(session_id, &marker, None).await;
+                // Before settling, so a failure to settle still says it.
+                if let Ok(outcome) = &outcome {
+                    turn.outcome = Some(outcome.interrupted);
+                }
                 // A message the run did not take by its receipt it never will.
                 if let Some(sub) = submission.take() {
                     match sub.settle(&data) {
@@ -1471,18 +1638,14 @@ async fn steer(
                         }
                         inflight::Settled::Withdrawn => {}
                         inflight::Settled::Unknown(why) => {
-                            bail!("{}", unknown_take(session_id, &why))
+                            return Err(unknown_take(session_id, &why));
                         }
                     }
                 }
                 let outcome = outcome?;
                 launch.interrupted(session_id, outcome.interrupted);
-                ended |= outcome.interrupted;
                 if !outcome.recorded {
-                    return Err(interrupted_note(
-                        anyhow::anyhow!("{}", interrupt_cmd::unrecorded_message(session_id)),
-                        outcome.interrupted,
-                    ));
+                    bail!("{}", interrupt_cmd::unrecorded_message(session_id));
                 }
                 if no_continue {
                     return Ok(Steered::Refused {
@@ -1509,8 +1672,8 @@ async fn steer(
                 if since.elapsed() > crate::timings::CLAIM_WAIT {
                     bail!(
                         "session {session_id} is held by launch {other} (hrafnar pid {owner}), \
-                         which has not finished with it in {}s; nothing was sent. Retry once it \
-                         has.",
+                         which has not finished with it in {}s; retry once it has.\n  \
+                         Nothing was sent.",
                         crate::timings::CLAIM_WAIT.as_secs()
                     );
                 }
@@ -1637,6 +1800,51 @@ mod tests {
         )
         .expect("settings");
         assert_eq!(codex.credential_policy(harness::Harness::Codex), None);
+    }
+
+    #[test]
+    fn a_refusal_after_steering_says_what_became_of_the_turn_and_never_contradicts_itself() {
+        let refusal = || anyhow::anyhow!("held too long");
+        let untouched = interrupted_note(refusal(), Acted::default()).to_string();
+        assert_eq!(untouched, "held too long");
+        let finished = Acted {
+            requested: true,
+            outcome: Some(false),
+        };
+        assert_eq!(
+            interrupted_note(refusal(), finished).to_string(),
+            "held too long"
+        );
+        let ended = Acted {
+            requested: true,
+            outcome: Some(true),
+        };
+        let text = interrupted_note(refusal(), ended).to_string();
+        assert!(
+            text.contains("was interrupted") && text.ends_with("Nothing was sent."),
+            "{text}"
+        );
+        let unconfirmed = Acted {
+            requested: true,
+            outcome: None,
+        };
+        let text = interrupted_note(refusal(), unconfirmed).to_string();
+        assert!(text.contains("may have been interrupted"), "{text}");
+        let later = interrupted_note(
+            anyhow::anyhow!("other turn\n  Nothing was interrupted or sent."),
+            ended,
+        )
+        .to_string();
+        assert!(!later.contains("Nothing was interrupted"), "{later}");
+        // Already said: not said twice.
+        let said = interrupted_note(anyhow::anyhow!("x\n  Nothing was sent."), ended).to_string();
+        assert_eq!(said.matches("Nothing was sent").count(), 1, "{said}");
+        // A message that may have been taken is never called unsent.
+        let unknown = interrupted_note(unknown_take("s", "io"), ended).to_string();
+        assert!(
+            unknown.contains("was interrupted") && !unknown.contains("Nothing was sent"),
+            "{unknown}"
+        );
     }
 
     const NOW: u64 = 2_000_000_000;

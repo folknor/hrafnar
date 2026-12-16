@@ -203,8 +203,10 @@ which then continues the session itself, as it does an idle session.
 
 --no-continue never continues the session from this command: where it would,
 it prints `not delivered:` and exits 4, or 5 when the turn it acted on was
-recorded as interrupted. A {UNINTERRUPTIBLE} turn in flight, or a run started by a
-hrafnar build that cannot confirm taking a message, exits 4 too. It skips the
+recorded as interrupted. A {UNINTERRUPTIBLE} turn in flight, a run started by a
+hrafnar build that cannot confirm taking a message, and a run whose hrafnar is
+stopping or has taken as many messages as one takes exit 4 too, before
+anything is interrupted. It skips the
 checks for a turn this command would start (harness binary, credential), and
 4 or 5 says nothing about whether the session can be continued.
 

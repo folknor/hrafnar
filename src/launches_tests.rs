@@ -588,6 +588,21 @@ fn a_fresh_id_that_is_already_recorded_is_never_bound() {
 }
 
 #[test]
+fn a_launch_closes_to_messages_once_and_keeps_its_first_reason() {
+    let (root, data) = scratch();
+    let launch = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    assert!(read_closure(&data, launch.id()).expect("read").is_none());
+    launch.close_mailbox(Declines::Cap);
+    launch.close_mailbox(Declines::Stopping);
+    let closure = read_closure(&data, launch.id())
+        .expect("read")
+        .expect("closed");
+    assert_eq!(closure.declines, Declines::Cap);
+    assert!(closure.describe(launch.id()).contains("as many messages"));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_child_launch_settles_its_parent_only_when_certified_or_empty() {
     let (root, data) = scratch();
     let parent = RunId::default();

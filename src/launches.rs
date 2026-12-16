@@ -15,6 +15,8 @@
 //!   no project, so it can be written before the project is known.
 //! - `launches/ids/ID.end`: the seal, published the same way when the command
 //!   ends, with its exit status and whether its subtree settled.
+//! - `launches/ids/ID.closed`: the launch takes no new message (`Closure`),
+//!   published the same way, at most once, while it still runs.
 //! - `launches/children/RUN/ID`: a candidate edge from the invocation `RUN`
 //!   that relayed this launch. Created before the receipt; only an edge whose
 //!   receipt exists and names `RUN` as its parent counts. A candidate whose
@@ -343,6 +345,52 @@ pub fn read_seal(data: &DataDir, id: &LaunchId) -> std::io::Result<Option<Seal>>
     read_json(&dir.join(format!("{}.end", id.as_str())))
 }
 
+/// Why a launch's runs take no new message (`Closure`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Declines {
+    /// It has taken as many messages as one launch takes.
+    Cap,
+    /// Its `hrafnar` was told to stop.
+    Stopping,
+}
+
+/// `launches/ids/ID.closed`: the launch's promise that no run of it takes a
+/// message submitted from now on, published by its owner the moment that is
+/// certain, so a sender can refuse before interrupting a turn for nothing.
+/// Both reasons are monotonic for the launch: one launch is one process, its
+/// one owner loop counts the messages it took, and a stop is never lifted.
+///
+/// It refuses new submissions only. A take already past its checks when the
+/// closure is published still accepts the message it found, which its sender
+/// learns by settling, as always. The owner's own checks
+/// (`app::launch::take_message`) stay the authority; the closure is written
+/// only once they would already decline, and a failed write leaves the
+/// sender to learn the decline after the turn, as from an older owner.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Closure {
+    pub declines: Declines,
+    pub epoch: u64,
+}
+
+impl Closure {
+    pub fn describe(&self, id: &LaunchId) -> String {
+        match self.declines {
+            Declines::Cap => format!(
+                "launch {id} has taken as many messages as one launch takes, and takes no more"
+            ),
+            Declines::Stopping => format!("launch {id} is stopping, and takes no more messages"),
+        }
+    }
+}
+
+pub fn read_closure(data: &DataDir, id: &LaunchId) -> std::io::Result<Option<Closure>> {
+    let Some(dir) = ids_dir(data) else {
+        return Err(std::io::Error::other("no data directory"));
+    };
+    read_json(&dir.join(format!("{}.closed", id.as_str())))
+}
+
 /// One attempt as this process saw it, kept above the panic boundary: its
 /// reservation (so unwinding the launch task cannot drop the last one and
 /// take the markers with it), the session it asked for, and what it still
@@ -593,6 +641,31 @@ impl Launch {
             lock(&self.0.unbindable).insert(session.to_owned());
         }
         bound
+    }
+
+    /// Publish that this launch takes no new message (`Closure`). The first
+    /// reason stands; a failure is only warned about.
+    pub fn close_mailbox(&self, declines: Declines) {
+        let Some(dir) = ids_dir(&self.0.data) else {
+            return;
+        };
+        let closure = Closure {
+            declines,
+            epoch: crate::harness::now_epoch_secs(),
+        };
+        let written = serde_json::to_vec(&closure)
+            .map_err(std::io::Error::other)
+            .and_then(|bytes| {
+                publish_new(&dir.join(format!("{}.closed", self.0.id.as_str())), &bytes)
+            });
+        match written {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(e) => errln!(
+                "warning: could not record that launch {} takes no more messages: {e}",
+                self.0.id
+            ),
+        }
     }
 
     /// Whether `session` is an id this launch could not bind: never to be

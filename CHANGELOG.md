@@ -7,6 +7,17 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Changed
 
+- **`hrafnar message --no-continue` and `--launch` refuse a stopping or
+  message-capped run before interrupting it.** A run whose `hrafnar` is
+  stopping, or has taken as many messages as one takes, now answers exit 4
+  with nothing interrupted, where it used to cost the turn and exit 5.
+  `--launch` answers the same for every later message to that launch. A stop
+  that lands after the message was handed over may still exit 5. A refusal
+  after `hrafnar message` interrupted a turn now says so on every path,
+  including the wait for another launch's claim, and says the turn may have
+  been interrupted when the interrupt's outcome never came. A session hidden
+  by an unreadable in-flight marker is refused naming the marker instead of
+  asking for a retry. Nothing to change on your side.
 - **A run in flight no longer continues a session past its continuation limit
   with a message.** A run, including one `hrafnar message` started, takes a
   message sent to it only while the session is within the limit, judged with

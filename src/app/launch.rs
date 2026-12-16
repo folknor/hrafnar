@@ -827,6 +827,8 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
     // Held until the rows below are written, so a signalled `hrafnar` does not
     // exit with this session unrecorded (see `supervisor::install_signal_supervisor`).
     let _unrecorded = launch.runtime.lifecycle.unrecorded_for(launch.spec.harness);
+    // From the first turn on: a stop then is what a sender most needs to see.
+    let _stopping = StopWatch::start(&launch.runtime.lifecycle, ctx.launch.as_ref());
     let prov = launch.spec.harness;
     let first = launch
         .invoke(
@@ -913,6 +915,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             break;
         };
         taken += 1;
+        took_message(&ctx, taken);
         let spec = harness::LaunchSpec {
             start: harness::SessionStart::Resume(sid.clone()),
             prompt: message.clone(),
@@ -973,6 +976,53 @@ async fn continuation_settings(launch: &Launch, on_token: bool) -> harness::RunS
 /// inside their turns cannot keep one launch alive forever.
 const MESSAGES_PER_LAUNCH: usize = 16;
 
+/// The owner loop has taken its `taken`th message and is about to start the
+/// turn that carries it. Once that is the last one `take_message` allows,
+/// the launch publishes that it takes no more (`launches::Closure`), before
+/// that turn's marker goes up, so a sender never interrupts that turn for a
+/// message it would decline. Both owner loops call this, so the cap and its
+/// publication cannot drift apart.
+pub(super) fn took_message(ctx: &RecordCtx, taken: usize) {
+    if taken >= MESSAGES_PER_LAUNCH
+        && let Some(launch) = &ctx.launch
+    {
+        launch.close_mailbox(crate::launches::Declines::Cap);
+    }
+}
+
+/// Publishes that the launch takes no new message once `lifecycle` is told
+/// to stop (`launches::Closure`), for as long as it is held. `lifecycle` must
+/// be the one `take_message` reads (`HarnessRuntime::lifecycle` of the owner
+/// loop): a stop of another scope proves nothing about this owner. The write
+/// follows the stop asynchronously; a sender that checks in between finds the
+/// launch open and learns of the decline after the turn, as before.
+pub(super) struct StopWatch(Option<tokio::task::JoinHandle<()>>);
+
+impl StopWatch {
+    pub(super) fn start(
+        lifecycle: &crate::supervisor::Lifecycle,
+        launch: Option<&crate::launches::Launch>,
+    ) -> Self {
+        let Some(launch) = launch.cloned() else {
+            return Self(None);
+        };
+        let mut stop = lifecycle.subscribe();
+        Self(Some(tokio::spawn(async move {
+            if stop.wait_for(|stopped| *stopped).await.is_ok() {
+                launch.close_mailbox(crate::launches::Declines::Stopping);
+            }
+        })))
+    }
+}
+
+impl Drop for StopWatch {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
+}
+
 /// The message `hrafnar message` left for the run that just ended
 /// (`inflight::Marker::deliver`), taken so this launch continues the session
 /// with it, in its own process and environment, rather than the sender: the
@@ -985,7 +1035,11 @@ const MESSAGES_PER_LAUNCH: usize = 16;
 /// Not taken when a resume could not follow safely, the same vetoes an
 /// auto-resume has: processes the run started survived teardown, the
 /// session's id could not be bound to this launch, or `hrafnar` is stopping.
-/// Nor past `MESSAGES_PER_LAUNCH`.
+/// Nor past `MESSAGES_PER_LAUNCH`. Only the cap and a stop are certain
+/// before the turn ends, so only they are published for senders to refuse on
+/// up front (`took_message`, `StopWatch`); an unbindable id is not one of
+/// them, since `harness::invoke` binds a fresh id only after the turn
+/// returns, and the rest read the turn's own outcome and rows.
 ///
 /// Nor when the session's cache is past the continuation limit
 /// (`cache_is_warm`): a turn interrupted deep in a long tool call may hold no

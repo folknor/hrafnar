@@ -144,6 +144,25 @@ them interleave.
 - Not taken: the sender goes on to claim the session and continue it
   itself, or with `--no-continue` stops there. Taken: the sender exits.
 
+Most reasons an owner declines show only when the turn ends: leftovers, an
+id it could not bind (bound after the turn returns), a cold cache. Two are
+certain earlier and monotonic for the launch, since one process is one
+launch with one owner loop: it has taken its last allowed message, or its
+lifecycle was told to stop. The owner then publishes
+`launches/ids/LAUNCH.closed` (`launches::Closure`): for the cap before the
+turn that carries the last message starts, for a stop from a task watching
+the exact lifecycle `take_message` reads. The sender reads the closure of
+the run's launch when it observes the run, again under the session lock
+before publishing, and once more after publishing and before the interrupt;
+on that last look it settles its message instead of interrupting, and an
+acceptance still wins. A closed launch with `--no-continue` or `--launch`
+refuses with nothing interrupted; otherwise the sender interrupts without
+publishing and continues the session itself, as after a decline. A closure
+that cannot be read refuses. A stop whose closure lands after that last look
+is learned after the turn, as an ordinary decline: the interrupt it sent is
+real, so the answer is the run's, as below. An owner older than the closure
+never writes one, and is only learned about after the turn.
+
 A run already recording is only waited for. Waiting signals nothing, so it
 does not use up the one turn a message acts on, and a turn that run's owner
 starts next is handed the message like any other.
@@ -158,11 +177,12 @@ routes afresh from L's receipt, seal and owner and from the markers naming L,
 with the predecessor rule applied per session, and only then takes that
 session's lock. Session evidence never ends the send: another launch holding
 the session, nothing holding it, a contended lock or a handoff waited for all
-route again. Only L sealed or its owner gone answers "never" (exit 4); no run
-of L observed, or no receipt of L yet, answers "not yet" (exit 6). The seal
-and owner are read again under the session lock, last before publishing,
-because that lock does not hold off L's end. Once the message is published
-and the run interrupted, the answer is that run's, as with `--no-continue`.
+route again. Only L sealed, its owner gone or L closed to messages answers
+"never" (exit 4); no run of L observed, or no receipt of L yet, answers "not
+yet" (exit 6). The seal, owner and closure are read again under the session
+lock, last before publishing, because that lock does not hold off L's end.
+Once the message is published and the run interrupted, the answer is that
+run's, as with `--no-continue`.
 
 ## What an interrupt does
 

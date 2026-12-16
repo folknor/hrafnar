@@ -8,12 +8,13 @@
 //! destination and a session is only how one observation reaches it. Every
 //! step routes afresh from the launch's own records, and the answer that the
 //! launch will never take the message comes only from launch-wide evidence:
-//! its seal, or its owner gone. What one session shows (another launch holds
+//! its seal, its owner gone, or its closure. What one session shows (another launch holds
 //! it, nothing holds it) only sends the sender back to routing.
 //!
 //! The three refusals:
 //!
-//! - `Never` (exit 4): the launch is sealed or its owner is gone. Its
+//! - `Never` (exit 4): the launch is sealed, its owner is gone, or it has
+//!   published that it takes no new message (`launches::Closure`). Its
 //!   run in flight refusing the message (a grok turn, a build without the mailbox, a turn
 //!   that ended without taking it) also exits 4 or 5, as `--no-continue`
 //!   does for a session: give up on this message.
@@ -69,8 +70,8 @@ pub(super) fn route(data: &crate::data::DataDir, launch: &LaunchId) -> Result<Ro
                 found.push((session.to_owned(), m.clone()));
             }
             sessions::query::State::Ambiguous => bail!(
-                "launch {launch}: session {session}: ambiguous live-run observation; retry \
-                 shortly\n  Nothing was interrupted or sent."
+                "launch {launch}: {}\n  Nothing was interrupted or sent.",
+                observation.ambiguous_reason(session)
             ),
             sessions::query::State::CleanupPending(m) => {
                 bail!("{}", interrupt_cmd::cleanup_pending_message(session, m))
@@ -104,9 +105,9 @@ pub(super) fn route(data: &crate::data::DataDir, launch: &LaunchId) -> Result<Ro
     }
 }
 
-/// Whether `launch` is past taking any message, from its receipt, seal and
-/// owner: `Some(Never)` or `Some(NotYet)` when that alone answers, `None`
-/// when it is open and its owner alive.
+/// Whether `launch` is past taking any message, from its receipt, seal,
+/// owner and closure (`launches::Closure`): `Some(Never)` or `Some(NotYet)`
+/// when that alone answers, `None` when it is open and its owner alive.
 fn closed(data: &crate::data::DataDir, launch: &LaunchId) -> Result<Option<Route>> {
     let receipt = crate::launches::read_receipt(data, launch)
         .map_err(|e| anyhow::anyhow!("launch {launch}: its record cannot be read: {e}"))?;
@@ -127,6 +128,17 @@ fn closed(data: &crate::data::DataDir, launch: &LaunchId) -> Result<Option<Route
         .map_err(|e| anyhow::anyhow!("launch {launch}: its end record cannot be read: {e}"))?;
     if seal.is_some() {
         return Ok(Some(Route::Never(format!("launch {launch} has ended"))));
+    }
+    // Before the owner's liveness: a launch that closed and then ended
+    // answers the same either way.
+    let closure = crate::launches::read_closure(data, launch).map_err(|e| {
+        anyhow::anyhow!(
+            "launch {launch}: whether it still takes messages cannot be read: {e}\n  \
+             Nothing was interrupted or sent."
+        )
+    })?;
+    if let Some(closure) = closure {
+        return Ok(Some(Route::Never(closure.describe(launch))));
     }
     match receipt.owner.presence() {
         crate::process::Presence::Alive => Ok(None),
@@ -171,6 +183,7 @@ pub(super) async fn steer(
     message: &str,
     submission: &mut Option<inflight::Submission>,
     routed: &mut Option<String>,
+    turn: &mut super::Acted,
 ) -> Result<Steered> {
     let data = crate::data::DataDir::process().clone();
     let lineage = crate::broker::relay_context();
@@ -242,7 +255,11 @@ pub(super) async fn steer(
         }
         // The launch is checked again under the session's lock, last before
         // publishing: that lock does not hold off the launch's end.
-        let open = || matches!(closed(&data, target), Ok(None));
+        let open = || match closed(&data, target) {
+            Ok(None) => Ok(true),
+            Ok(Some(_)) => Ok(false),
+            Err(e) => Err(format!("{e:#}")),
+        };
         match super::publish(&session, &marker, &data, message, open) {
             Ok(super::Published::Slot(sub)) => {
                 *submission = Some(sub);
@@ -259,14 +276,40 @@ pub(super) async fn steer(
             // Routed again, so the answer comes from the launch's records
             // as they are then, not from this one look.
             Ok(super::Published::Closed) => continue,
+            Ok(super::Published::Unknown(why)) => bail!("{why}"),
             Err(e) => bail!(
                 "launch {target}: could not hand the message to its run in flight on session \
                  {session}: {e}\n  Nothing was interrupted or sent."
             ),
         }
+        // Last look before the signal: a launch that closed to messages
+        // since the publish gets its message settled, not its turn
+        // interrupted. Its end (seal, owner gone) is left to the run's
+        // handoff, which answers the same.
+        let closure = match crate::launches::read_closure(&data, target) {
+            Ok(c) => Ok(c.map(|c| c.describe(target))),
+            Err(e) => Err(format!(
+                "launch {target}: whether it still takes messages cannot be read: {e}\n  \
+                 Nothing was interrupted or sent."
+            )),
+        };
+        match super::closed_since_publish(&data, submission, closure, &session)? {
+            None => {}
+            Some((true, _)) => return Ok(Steered::Delivered { session }),
+            Some((false, why)) => {
+                return Ok(Steered::Refused {
+                    interrupted: false,
+                    why,
+                });
+            }
+        }
         errln!("launch {target}: interrupting its turn in flight on session {session}");
         launch.interrupting(&session, &marker.run_id)?;
+        turn.requested = true;
         let outcome = interrupt_cmd::interrupt_observed(&session, &marker, None).await;
+        if let Ok(outcome) = &outcome {
+            turn.outcome = Some(outcome.interrupted);
+        }
         if let Some(sub) = submission.take() {
             match sub.settle(&data) {
                 inflight::Settled::Accepted => {
@@ -277,7 +320,7 @@ pub(super) async fn steer(
                 }
                 inflight::Settled::Withdrawn => {}
                 inflight::Settled::Unknown(why) => {
-                    bail!("{}", super::unknown_take(&session, &why))
+                    return Err(super::unknown_take(&session, &why));
                 }
             }
         }
