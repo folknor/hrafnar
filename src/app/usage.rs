@@ -4,9 +4,10 @@
 //! The source is each row's `usage_ledger` (`harness::UsageLedger`), so the
 //! report covers recorded session invocations only: an attempt that left no
 //! session row (a refused login before any work, a failed automatic resume)
-//! is in the audit log, not here. Only claude and codex keep a ledger, so
-//! only their rows are counted; grok and maki rows are left out rather than
-//! counted as invocations with no ledger, which they would all be.
+//! is in the audit log, not here. Only the harnesses `Harness::accounts_usage`
+//! names keep a ledger, so only their rows are counted; the others' rows are
+//! left out rather than counted as invocations with no ledger, which they
+//! would all be. The report's header names both sets from that predicate.
 //!
 //! Each group is split by harness, then model, so a model name both harnesses
 //! use never pools: the figures mean different things (claude states cost and
@@ -33,7 +34,7 @@ use crate::harness::{Harness, ModelUsage, UsageLedger};
 use crate::{config, project, sessions};
 
 /// A row is counted when its harness keeps a usage ledger; a harness name
-/// that does not parse is left out like grok and maki.
+/// that does not parse is left out like a harness that keeps none.
 fn is_counted(harness: &str) -> bool {
     harness
         .parse::<Harness>()
@@ -345,10 +346,11 @@ fn render(report: &Report, root: Option<&std::path::Path>, since: Option<&str>) 
         None => "across all projects".to_owned(),
     };
     let window = since.map(|s| format!(", last {s}")).unwrap_or_default();
+    let (kept, left) = crate::harness::Harness::usage_ledger_names();
     let _ = writeln!(
         out,
-        "claude and codex usage of recorded session invocations {scope}{window} \
-         (grok and maki record no per-invocation spend and are left out)"
+        "{kept} usage of recorded session invocations {scope}{window} \
+         ({left} keep no per-invocation usage ledger and are left out)"
     );
     let _ = writeln!(
         out,
@@ -868,7 +870,12 @@ mod tests {
         );
         assert!(!codex_line.contains('$'));
         assert!(!codex_line.contains("5m"));
-        assert!(text.contains("grok and maki"));
+        assert!(text.contains("claude and codex usage of recorded session invocations"));
+        assert!(
+            text.contains(
+                "(grok, maki and agy keep no per-invocation usage ledger and are left out)"
+            )
+        );
 
         let mut ledgerless = with_harness(
             row("x", sessions::SessionKind::Resume, Some(3), None, None),

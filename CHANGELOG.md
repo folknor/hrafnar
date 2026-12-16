@@ -5,6 +5,10 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `--help` and `hrafnar man run` now say when a digest is printed (always,
+  except a grok run's clean answer), and that a nested `hrafnar` call from
+  an agy session without `sandbox` can fail to reach its launcher. The
+  `sessions --usage` header names agy among the harnesses left out.
 - New harness `agy`, Google's Antigravity CLI. An `agy` profile entry takes
   `model` (`gemini-4-neon-low`, `-medium` or `-high`; `gemini-4-neon-low`
   when omitted), `env`, `sandbox` (`workspace-write` or

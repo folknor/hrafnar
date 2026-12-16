@@ -29,10 +29,12 @@ pub(crate) mod span;
 mod stream;
 
 pub(crate) use artifacts::{
-    SessionArtifacts, TranscriptView, claude_session_streams, session_artifacts,
+    SessionArtifacts, TranscriptView, claude_session_streams, session_artifacts, transcript_format,
+    transcript_served_names,
 };
 use claude_compat::{Dialect, run_claude_compat};
 pub use kind::{Harness, UnknownHarness};
+pub(crate) use kind::{and_names, or_names};
 pub use launch::{
     ContextWindow, InheritedSettings, LaunchSpec, ProfileOrigin, PromptCacheTtl, RunSettings,
     codex_home_selector,

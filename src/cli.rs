@@ -40,9 +40,12 @@ one command, a `hrafnar` call included, is
 the foreground there, and the agent cannot ask for longer (`hrafnar man
 limits`).
 
-Inside a session hrafnar launched, any `hrafnar` command works as typed: the
-hrafnar that launched the session runs it outside the session's sandbox and
-prints the result (`hrafnar man run`).
+Inside a session hrafnar launched, a `hrafnar` command that reaches the
+launching hrafnar's socket is run by it outside the session's sandbox, as if
+typed, and its result relayed (`hrafnar man run`). An agy entry without
+`sandbox` runs on agy's own settings, which can hide that socket from agy's
+shell; a nested call then fails `cannot reach the hrafnar that launched this
+session` (`hrafnar man sandbox`).
 
 Settings resolve from the command line, then the project's .hrafnar.toml, then
 the global config ($XDG_CONFIG_HOME/hrafnar/config.toml, else
@@ -78,10 +81,11 @@ the profile's only installed entry. Otherwise the run fails asking for
 anything launches. A project's .hrafnar.toml may add profiles but never
 redefine a global one: the same name in both files is an error. `sandbox`
 defaults to read-only, so an entry has to
-ask for workspace-write before a codex or grok run may modify files. An agy
-entry takes workspace-write (agy's shell and file tools confined to the
-project plus the writable roots; anything past them is denied) or
-danger-full-access, and without `sandbox`
+ask for workspace-write before a {READ_ONLY_DEFAULT} run may modify files. An
+agy entry takes workspace-write (agy's shell writes and file edits confined to
+the project, the writable roots and the nested-call socket's directory; past
+them a shell sandbox bypass or a file write is denied, unless an agy allow
+rule of the operator's approves it) or danger-full-access, and without `sandbox`
 runs on agy's own settings; agy has no read-only. Claude and maki entries
 must omit `sandbox`: what a claude run can touch is decided by Claude Code's
 own permission settings, a maki run's by maki's permissions.toml, which by
@@ -89,7 +93,8 @@ default lets maki edit the project. Maki entries must also omit `effort`,
 which maki ignores. Agy entries must too, and take only the models
 gemini-4-neon-low, -medium or -high, which carry the effort; without one they
 run gemini-4-neon-low. A codex or agy workspace-write run is by
-default granted the project's own .git directory, so it can git commit (a
+default granted the project's own .git, when that is a real directory at the
+project root, so it can git commit (a
 codex config override of sandbox_workspace_write.writable_roots replaces it);
 any run that changes git hooks or config is warned about at exit, by path
 (`hrafnar man sandbox`). A claude run started from inside a Claude Code session
@@ -97,9 +102,9 @@ may fail to authenticate, since Claude Code does not pass CLAUDE_CODE_OAUTH_TOKE
 on; a global [_defaults].claude_token_command fixes that (`hrafnar man config`).
 
 Output: a `--- <harness> ---` header, then `session: <ID>`, then the
-response. Codex, grok and agy runs, claude and maki runs whose permission gate
-refused a tool call, and any run that did not end cleanly, also print a
-digest between the session line and the response:
+response. When hrafnar prints a turn's response, it prints a digest between
+the session line and the response, always for codex, claude, maki and agy; a
+grok run omits it when it captured a clean answer and exited 0:
   exit / signal     the harness process's exit status
   captured          true if a final answer was captured; false means the text
                     below is an interim note, not a conclusion
@@ -119,8 +124,9 @@ digest between the session line and the response:
   permission denied how many tool calls the permission gate refused, and
                     the first few; on claude or maki an answer beside it
                     stands, but was reached without those calls; agy ends
-                    the turn there, so hrafnar continues the session past
-                    it (at most 5 times) and says how many times
+                    the turn there, so where it can resume the session
+                    hrafnar continues it past a denial it recognises (at
+                    most 5 times) and says how many times
   turns / usage     turn count and token usage (input, cached, output, reasoning)
   transcript        codex's rollout file and its last events
   incident          a forensic bundle for the run (see `hrafnar incidents`)
@@ -164,10 +170,18 @@ More depth on any of this: `hrafnar man` lists the bundled topics.";
 /// Help templates name harnesses through markers, filled from
 /// `harness::Harness` by `render`: `{INTERRUPTIBLE}` (the harnesses whose
 /// turns can be interrupted), `{UNINTERRUPTIBLE}` (the rest), `{HARNESSES}`
-/// (every supported harness), `{CUTOFFS}` (each harness's stale cutoff) and `{COMMAND_LIMITS}` (each
-/// harness's shell command limit). Hand-written lists here drifted
-/// from the code that decides them, and a new harness would have been missing
-/// from every one.
+/// (every supported harness), `{CUTOFFS}` (each harness's stale cutoff),
+/// `{COMMAND_LIMITS}` (each harness's shell command limit),
+/// `{READ_ONLY_DEFAULT}` (the harnesses an omitted `sandbox` runs read-only),
+/// `{USAGE_LEDGER}` (the harnesses the usage report counts) and
+/// `{TRANSCRIPT_SERVED}` / `{TRANSCRIPT_REFUSED}`. Hand-written lists here
+/// drifted from the code that decides them, and a new harness would have been
+/// missing from every one. A sentence that explains per-harness behaviour
+/// rather than listing a set some function decides (the digest, the
+/// permission-denied field, the `.git` grant, whose set is private to
+/// `harness::permissions`) stays prose; a name-presence test over it was
+/// weighed and refused, since a paragraph can name every harness and still
+/// classify one wrongly.
 fn render(template: &str) -> String {
     use crate::harness::Harness;
     template
@@ -177,6 +191,29 @@ fn render(template: &str) -> String {
         .replace("{CUTOFFS}", &Harness::stale_cutoff_prose())
         .replace("{COMMAND_LIMITS}", &Harness::command_limit_prose())
         .replace("{PROJECT_REFUSALS}", &project_refusals())
+        .replace("{READ_ONLY_DEFAULT}", &read_only_default_names())
+        .replace("{USAGE_LEDGER}", &Harness::usage_ledger_names().0)
+        .replace(
+            "{TRANSCRIPT_SERVED}",
+            &crate::harness::transcript_served_names().0,
+        )
+        .replace(
+            "{TRANSCRIPT_REFUSED}",
+            &crate::harness::transcript_served_names().1,
+        )
+}
+
+/// The harnesses an entry without `sandbox` runs read-only on, as `codex or
+/// grok`: read from `Permissions::profile`, which resolves an omitted level,
+/// so the help states the level a run records.
+fn read_only_default_names() -> String {
+    use crate::harness::{Harness, Permissions};
+    crate::harness::or_names(
+        Harness::all()
+            .iter()
+            .copied()
+            .filter(|h| Permissions::profile(*h, None).recorded_level() == Some("read-only")),
+    )
 }
 
 /// A rendered template, for clap attributes, which take a `&'static str`.
@@ -272,7 +309,14 @@ second signal skips that and tears the runs down at once, which can lose their
 records, and a third exits without waiting for the teardown to report. SIGKILL
 loses the session, though what the runs started is still torn down.";
 
-const TRANSCRIPT_AFTER_HELP: &str = "\
+rendered!(TRANSCRIPT_AFTER_HELP = TRANSCRIPT_AFTER_HELP_TEMPLATE);
+rendered!(
+    USAGE_HELP = "Report what recorded {USAGE_LEDGER} invocations spent: tokens per harness \
+                  and model, invocations and turns per profile. A message counts toward the \
+                  profile its session was started under"
+);
+
+const TRANSCRIPT_AFTER_HELP_TEMPLATE: &str = "\
 Entries come in the order the harness wrote them, numbered from 0: user and
 assistant text, reasoning, each tool call with its full arguments and each
 tool result with its content, as the harness recorded them. Injected
@@ -280,8 +324,8 @@ instructions are `context`, never `user`. An entry carries the run_id of the
 invocation that appended it when hrafnar recorded and can still verify that
 invocation's part of the file; otherwise its run_id is null.
 
-Claude and codex sessions are served; a grok, maki or agy session is refused as
-unsupported. A claude session hrafnar did not start is looked up under the
+Sessions of {TRANSCRIPT_SERVED} are served; a {TRANSCRIPT_REFUSED} session is
+refused as unsupported. A claude session hrafnar did not start is looked up under the
 claude config directory of this environment.
 
 Claude subagents: each writes a stream of its own. --agents lists them, with
@@ -353,8 +397,8 @@ pub struct RunArgs {
     pub archetype: Option<String>,
 
     /// Profile to run: [profiles.<name>], one entry per harness with its
-    /// model/effort/sandbox/env. Overrides [_defaults].profile; sandbox
-    /// defaults to read-only
+    /// model/effort/sandbox/env. Overrides [_defaults].profile; an omitted
+    /// sandbox's meaning depends on the harness (see --help)
     #[arg(short = 'p', long, value_name = "NAME")]
     pub profile: Option<String>,
 
@@ -516,10 +560,9 @@ pub enum Command {
         #[arg(long)]
         json: bool,
 
-        /// Report what recorded claude and codex invocations spent: tokens
-        /// per harness and model, invocations and turns per profile. A message
-        /// counts toward the profile its session was started under
-        #[arg(long, conflicts_with_all = ["id", "run", "launch"])]
+        // Help in USAGE_HELP, rendered so the harness list comes from
+        // `Harness::accounts_usage`.
+        #[arg(long, conflicts_with_all = ["id", "run", "launch"], help = USAGE_HELP.as_str())]
         usage: bool,
 
         /// With --usage, only invocations that completed within this window:
@@ -550,10 +593,10 @@ pub enum Command {
 
     /// Print a session's transcript as decoded entries: what each side said,
     /// each tool call and result, and the run each entry belongs to
-    #[command(after_help = TRANSCRIPT_AFTER_HELP)]
+    #[command(after_help = TRANSCRIPT_AFTER_HELP.as_str())]
     Transcript {
-        /// Session ID: one hrafnar recorded (claude or codex), or a claude
-        /// session hrafnar did not start
+        /// Session ID: one hrafnar recorded on a harness whose transcripts are
+        /// served (see below), or a claude session hrafnar did not start
         #[arg(value_name = "ID")]
         id: String,
 
@@ -753,9 +796,24 @@ mod tests {
             &*INTERRUPT_AFTER_HELP,
             &*MESSAGE_ABOUT,
             &*INTERRUPT_ABOUT,
+            &*TRANSCRIPT_AFTER_HELP,
+            &*USAGE_HELP,
         ] {
             assert!(!help.contains("{"), "unfilled marker in {help:?}");
         }
+        let top = AFTER_HELP.replace('\n', " ");
+        assert!(
+            top.contains("before a codex or grok run may modify"),
+            "{top}"
+        );
+        assert!(USAGE_HELP.contains("recorded claude and codex invocations"));
+        let transcript = TRANSCRIPT_AFTER_HELP.replace('\n', " ");
+        assert!(
+            transcript.contains(
+                "Sessions of claude and codex are served; a grok, maki or agy session is refused"
+            ),
+            "{transcript}"
+        );
         let message = MESSAGE_AFTER_HELP.replace('\n', " ");
         for p in crate::harness::Harness::all() {
             let mins = p.stale_cutoff().as_secs() / 60;

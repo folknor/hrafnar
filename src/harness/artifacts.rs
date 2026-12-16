@@ -9,6 +9,30 @@ pub(crate) enum SessionArtifacts {
     None,
 }
 
+/// Which transcript format hrafnar reads for a harness's sessions; `None`
+/// for a harness whose transcript it does not locate. The one answer read by
+/// `session_artifacts`, `hrafnar transcript` and its help text, so they
+/// cannot disagree.
+pub(crate) fn transcript_format(harness: Harness) -> Option<crate::entries::Format> {
+    match harness {
+        Harness::Claude => Some(crate::entries::Format::Claude),
+        Harness::Codex => Some(crate::entries::Format::Codex),
+        Harness::Grok | Harness::Maki | Harness::Agy => None,
+    }
+}
+
+/// The harnesses whose transcripts are served, as `claude and codex`, and
+/// the rest, as `grok, maki or agy`.
+pub(crate) fn transcript_served_names() -> (String, String) {
+    let (served, refused): (Vec<Harness>, Vec<Harness>) = Harness::all()
+        .iter()
+        .partition(|h| transcript_format(**h).is_some());
+    (
+        super::and_names(served.into_iter()),
+        super::or_names(refused.into_iter()),
+    )
+}
+
 /// The transcript of the session `rows` belong to, `latest` last. Claude's
 /// config directory can differ between a session's invocations (a resume
 /// does not restore it), so each recorded directory is tried, newest first;
@@ -17,8 +41,9 @@ pub(crate) fn session_artifacts(
     latest: &SessionRecord,
     rows: &[&SessionRecord],
 ) -> SessionArtifacts {
-    match latest.harness.parse::<Harness>() {
-        Ok(Harness::Codex) => {
+    use crate::entries::Format;
+    match latest.harness.parse::<Harness>().map(transcript_format) {
+        Ok(Some(Format::Codex)) => {
             // A saved home is where the run resolved it; only a row without
             // one goes through resolution, against today's environment.
             let home = match &latest.codex_home {
@@ -34,13 +59,13 @@ pub(crate) fn session_artifacts(
                 None => transcript::Lookup::UnknownHome,
             })
         }
-        Ok(Harness::Claude) => {
+        Ok(Some(Format::Claude)) => {
             SessionArtifacts::Claude(combine(claude_config_dirs(rows).into_iter().map(|dir| {
                 transcript::find_claude_transcript(dir.as_deref(), &latest.session_id)
             })))
         }
         // Historical names are still displayed even when their harness was removed.
-        Ok(Harness::Grok | Harness::Maki | Harness::Agy) | Err(_) => SessionArtifacts::None,
+        Ok(None) | Err(_) => SessionArtifacts::None,
     }
 }
 

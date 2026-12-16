@@ -79,8 +79,15 @@ What the harness passes on to the commands its tools run is up to the
 harness. Claude and codex pass on their whole environment and add a few
 variables of their own, such as the session ID. Codex leaves out only
 its own credentials, unless a profile `config` entry sets a
-`shell_environment_policy`. Neither sandbox clears the environment. So a
-variable set where you start `hrafnar` reaches the session's tool calls.
+`shell_environment_policy`. Neither sandbox clears the environment. So on
+claude and codex a variable set where you start `hrafnar` reaches the
+session's tool calls, those exceptions aside.
+
+agy's shell, under `workspace-write`'s sandbox too, receives what a nested
+`hrafnar` needs: `HRAFNAR_BROKER`, the launching `hrafnar`'s socket, when
+that `hrafnar` has one; `HRAFNAR_WORKER_RUN`; and `HRAFNAR_CONFIG_FILE`
+when the config is pinned. Nothing more is promised of what agy, grok or
+maki pass on.
 
 ## Running several sessions at once
 
@@ -113,9 +120,9 @@ A run prints these, in order:
 
 1. A `--- HARNESS ---` header.
 2. `session: ID`, when the harness created a session.
-3. A digest, for codex, grok and agy runs, for claude and maki runs whose
-   permission gate refused a tool call, and for any run that didn't end
-   cleanly. `hrafnar --help` lists its fields.
+3. A digest, always for codex, claude, maki and agy; a grok run omits it
+   when it captured a clean answer and exited 0. `hrafnar --help` lists
+   its fields.
 4. The response.
 5. For an interrupted run, the `hrafnar message` command that continues it,
    or, when the session can't be continued (`hrafnar man message`), why not.
@@ -171,20 +178,25 @@ you can inspect it with `hrafnar sessions ID` or continue it with
 
 A session `hrafnar` launched can run `hrafnar` itself: start a run,
 message or interrupt a session, anything you can type. A sandboxed
-session can't start a harness on its own, so the `hrafnar` that launched
-the session runs the command for it, outside the session's sandbox, with
-the same arguments and directory, on the call's own stdin, stdout and
-stderr: it reads the instructions itself, with the same limits and errors,
-its output arrives as it is written, and a failure to write it is the
-command's own, so its launch records it. The session's `hrafnar` exits
-with the command's status. The command behaves exactly as if you had typed
+session can't start a harness on its own, so when the nested call reaches
+the launching `hrafnar`'s socket, that `hrafnar` runs the command for
+it, outside the session's sandbox, with the same arguments and
+directory, on the call's own stdin, stdout and stderr: it reads the
+instructions itself, with the same limits and errors, its output arrives
+as it is written, and a failure to write it is the command's own, so
+its launch records it. The session's `hrafnar` exits with the command's
+status. The command behaves exactly as if you had typed
 it: the same profiles, sandboxes and writable roots, and `-C` works. A run
-started this way is recorded like any other.
+started this way is recorded like any other. An agy entry without
+`sandbox` runs on agy's own settings, which can hide that socket from
+agy's shell; the nested call then fails `cannot reach the hrafnar that
+launched this session` (`hrafnar man sandbox`).
 
 Its environment is the environment of the `hrafnar` that launched the
 session, not the environment of the tool call that ran the nested
 `hrafnar`. A variable set where the outermost `hrafnar` started therefore
-reaches every run in the tree, and through them every tool call. A variable
+reaches every run in the tree; which of their tool calls see it is up to
+each harness ("The harness's environment" above). A variable
 that only a tool call set, or that only a profile's `env` gave a session,
 does not reach the nested command. Pass it in the instructions or set it
 in the nested run's own profile instead.

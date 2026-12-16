@@ -145,6 +145,17 @@ fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
     locate_in(&sessions::query::Snapshot::read(), id, selector, streams)
 }
 
+/// The format of a harness's transcript, or the refusal naming what is served.
+fn served_format(harness: harness::Harness) -> Result<entries::Format> {
+    match harness::transcript_format(harness) {
+        Some(format) => Ok(format),
+        None => {
+            let (served, _) = harness::transcript_served_names();
+            bail!("hrafnar does not read {harness} transcripts: only {served} are served")
+        }
+    }
+}
+
 /// Where the transcript of a session with no row yet is, from its in-flight
 /// marker: the harness home the run resolved, searched as a row's would be.
 /// Nothing is attributed: spans are sealed only when an attempt returns.
@@ -161,13 +172,7 @@ fn in_flight(
     }
     let harness: harness::Harness = marker.harness.parse()?;
     let what = format!("session {id} has a {harness} {state} and no record yet");
-    let format = match harness {
-        harness::Harness::Claude => entries::Format::Claude,
-        harness::Harness::Codex => entries::Format::Codex,
-        harness::Harness::Grok | harness::Harness::Maki | harness::Harness::Agy => {
-            bail!("hrafnar does not read {harness} transcripts: only claude and codex are served")
-        }
-    };
+    let format = served_format(harness)?;
     if streams && harness != harness::Harness::Claude {
         bail!("--agent and --agents apply to a claude session; this is a {harness} session");
     }
@@ -306,13 +311,7 @@ fn locate_in(
         sessions::query::assert_project(id, &latest.project, selected.as_path(), sel)?;
     }
     let harness: harness::Harness = latest.harness.parse()?;
-    let format = match harness {
-        harness::Harness::Claude => entries::Format::Claude,
-        harness::Harness::Codex => entries::Format::Codex,
-        harness::Harness::Grok | harness::Harness::Maki | harness::Harness::Agy => {
-            bail!("hrafnar does not read {harness} transcripts: only claude and codex are served")
-        }
-    };
+    let format = served_format(harness)?;
     if streams && harness == harness::Harness::Claude {
         use crate::transcript::ClaudeTranscript as T;
         let path = match harness::claude_session_streams(id, &session.rows) {

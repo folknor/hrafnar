@@ -175,6 +175,14 @@ impl Harness {
         parts.join("; ")
     }
 
+    /// The harnesses the usage report counts, as `claude and codex`, and
+    /// the ones it leaves out, as `grok, maki and agy` (`accounts_usage`).
+    pub fn usage_ledger_names() -> (String, String) {
+        let (kept, left): (Vec<Harness>, Vec<Harness>) =
+            Harness::all().iter().partition(|p| p.accounts_usage());
+        (and_names(kept.into_iter()), and_names(left.into_iter()))
+    }
+
     /// The interruptible harnesses, as `claude, codex, maki or agy`, for help
     /// and refusal text.
     pub fn interruptible_names() -> String {
@@ -217,11 +225,13 @@ fn names(ps: impl Iterator<Item = Harness>) -> String {
     ps.map(Harness::as_str).collect::<Vec<_>>().join(", ")
 }
 
-fn or_names(ps: impl Iterator<Item = Harness>) -> String {
+/// `claude, codex or maki`, for help prose built outside this module.
+pub(crate) fn or_names(ps: impl Iterator<Item = Harness>) -> String {
     joined(ps, "or")
 }
 
-fn and_names(ps: impl Iterator<Item = Harness>) -> String {
+/// `claude and codex`, for help prose built outside this module.
+pub(crate) fn and_names(ps: impl Iterator<Item = Harness>) -> String {
     joined(ps, "and")
 }
 
