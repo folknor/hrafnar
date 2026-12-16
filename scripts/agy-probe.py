@@ -29,11 +29,12 @@ In agy args, `@WS` and `@OUT` become the fixture's absolute paths, so a
 grant reads `--add-dir @WS/.git`. A path that does not exist is passed as
 is: a missing `--add-dir` is itself a case.
 
-Every run writes target/agy-probe/<pid>[-<n>]/: argv.json (the expanded
-argv), cwd, stdin, version, exit, stdout, stderr, started and ended
-(monotonic seconds, for `race`). Then it prints the init, step, result and
-denial events with text deltas and the tool list cut, stderr, and for a
-fixture run `git status`, `git log` and the files of `ws` and `out`.
+Every run writes target/agy-probe/<pid>[-<n>]/ under this script's checkout.
+It keeps argv.json (the expanded argv), cwd, stdin, version, exit, stdout,
+stderr, started and ended (monotonic seconds, for `race`). Then it prints
+the init, step, result and denial events with text deltas and the tool list
+cut, stderr, and for a fixture run `git status`, `git log` and the files of
+`ws` and `out`.
 
 `-p` takes the next argument as its prompt, so it must be written `-p=` or
 come last; the control for that needs no turn:
@@ -49,9 +50,11 @@ import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 TURN_WAIT_SECS = 600
 FILLER = "lorem ipsum dolor sit amet "
+CAPTURE_ROOT = Path(__file__).resolve().parent.parent / "target" / "agy-probe"
 
 
 def user(text):
@@ -196,7 +199,7 @@ def main():
     if len(sys.argv) > 1 and sys.argv[1] in ("-h", "--help"):
         sys.exit(__doc__)
     opts = parse(sys.argv[1:])
-    base = os.path.join("target", "agy-probe", str(os.getpid()))
+    base = str(CAPTURE_ROOT / str(os.getpid()))
     fx = None
     if opts["fixture"]:
         kind, path = opts["fixture"]

@@ -63,9 +63,6 @@ what the code does not use yet, and the open questions. Read against agy
     from `reference/` or `src/` exists (`src/timings.rs` cites
     `scripts/agy-probe-cache.py`, `reference/agy.md` cites the other agy
     probes), so renaming a probe leaves its citations stale silently.
-18. `scripts/agy-probe.py` writes its captures under the relative path
-    `target/agy-probe/<pid>` (the `repo` fixture path is absolute), so run
-    from any directory but the repository root the captures land under that
-    directory instead, and a later look for them under the repository's
-    `target/` finds nothing. Anchor the capture root to the repository, or
-    refuse to run elsewhere.
+19. `scripts/agy-probe-cache.py` writes captures to the caller's
+    `target/agy-probe/cache-<pid>/`. When run outside the checkout root,
+    its captures do not land alongside the single-run probe's captures.

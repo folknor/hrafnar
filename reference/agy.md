@@ -9,7 +9,8 @@ probe that re-tests it. Re-run the probes after an agy upgrade:
 - `scripts/agy-probe.py`: one invocation on hrafnar's transport, with
   further lines, raw lines, a padded prompt, a resume, two racing resumes,
   or a throwaway git repository as the workspace. Each run keeps its argv,
-  cwd, stdin, version, exit and output under `target/agy-probe/`.
+  cwd, stdin, version, exit and output under the checkout's
+  `target/agy-probe/`.
 - `scripts/agy-probe-signal.py`: a signal mid-turn or before `init`.
 - `scripts/agy-probe-steer.py`: a line sent while a turn streams.
 - `scripts/agy-probe-cache.py`: cache reads after idle gaps.
