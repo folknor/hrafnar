@@ -13,7 +13,10 @@ Input lines, sent in command-line order (`say hi` when none is given):
   then TEXT     another user line on the same process (a second turn)
   raw LINE      a line sent verbatim, to test what agy refuses
   pad BYTES     pad the first prompt's text with filler to BYTES (UTF-8)
-  wait SECS     kill agy if the turn runs longer (default 600)
+
+Timeout:
+  wait SECS     kill agy's process group when the invocation exceeds SECS
+                (default 600)
 
 Session and workspace:
   resume ID     add `--conversation ID`; agy picks ids, take one from a
@@ -47,6 +50,7 @@ Costs real model turns on the signed-in account.
 
 import json
 import os
+import signal
 import subprocess
 import sys
 import threading
@@ -145,14 +149,20 @@ def run(capture, cwd, argv, stdin, version, wait):
     with open(os.path.join(capture, "stdin"), "w") as f:
         f.write(stdin)
     started = time.monotonic()
-    try:
-        done = subprocess.run(argv, cwd=cwd, input=stdin, capture_output=True, text=True,
-                              timeout=wait, restore_signals=True)
-        code, stdout, stderr = done.returncode, done.stdout, done.stderr
-    except subprocess.TimeoutExpired as e:
-        code, stdout, stderr = "killed after timeout", e.stdout or "", e.stderr or ""
-        stdout = stdout.decode() if isinstance(stdout, bytes) else stdout
-        stderr = stderr.decode() if isinstance(stderr, bytes) else stderr
+    with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                          stderr=subprocess.PIPE, text=True, start_new_session=True) as proc:
+        try:
+            stdout, stderr = proc.communicate(stdin, timeout=wait)
+            code = proc.returncode
+        except subprocess.TimeoutExpired as e:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            # Keep the output read so far. An escaped descendant can hold a pipe open.
+            code = "killed after timeout"
+            stdout = (e.stdout or b"").decode(errors="replace")
+            stderr = (e.stderr or b"").decode(errors="replace")
     ended = time.monotonic()
     for name, value in (("exit", code), ("stdout", stdout), ("stderr", stderr),
                         ("started", f"{started:.3f}"), ("ended", f"{ended:.3f}")):
