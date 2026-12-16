@@ -2,8 +2,12 @@
 
 The session log has one JSON object per line, so `jq` answers what
 `hrafnar sessions` doesn't. A line left incomplete by a failed write is
-closed off before the next row, and readers skip any malformed line with a
-warning while keeping the rows around it.
+closed off before the next row. A line that does not read as a row is
+skipped, and the rows around it are kept. A command whose output or
+decision rests on the log warns once per log file: how many rows it skipped,
+the line numbers of the first and last, and why the first did not read. It
+warns again only if what it reads changes. The one read that never warns is
+a run's check, at the end of its turn, for a message waiting to continue it.
 
 ## The fields of a row
 
@@ -68,8 +72,9 @@ warning while keeping the rows around it.
   `input` (uncached only), `cache_read`, `cache_write`, `cache_write_5m`,
   `cache_write_1h`, `output`, `reasoning_output` (part of `output`) and
   `cost_usd`. If a model's token sum overflows, its token fields are zero
-  with `usage_unreported: true`. `complete` describes coverage and is false
-  when the run was interrupted or its ledger is partial (`hrafnar man usage`).
+  with `usage_unreported: true`. `complete` describes coverage, and when it
+  is false `partial_reasons` lists the checks that failed, absent on rows
+  recorded before it was (`hrafnar man usage`).
   For claude, the digest's token usage is the main agent's; the ledger also
   counts subagents
 - **`transcript_span`**: claude and codex. The part of the session's

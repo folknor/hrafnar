@@ -1089,7 +1089,11 @@ pub(super) fn take_message(
 /// `stale_cutoff`; allowed when the age is unknown. A session with no rows
 /// here is not one this run can judge, so it is declined too.
 fn cache_is_warm(data: &crate::data::DataDir, session: &str, harness: harness::Harness) -> bool {
-    let snapshot = sessions::query::Snapshot::read_in(data);
+    // Quiet: every launch asks this at the end of its turn, before it knows
+    // whether a message is waiting, and then the answer informs nothing. The
+    // cost is when one is waiting: a message left untaken because rows could
+    // not be read goes back to its sender with no warning saying so.
+    let snapshot = sessions::query::Snapshot::read_quiet_in(data);
     let Some(clock) = snapshot.find(session).map(|s| s.cache_clock()) else {
         return false;
     };

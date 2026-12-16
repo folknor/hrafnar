@@ -212,24 +212,66 @@ fn one_line(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// Claude's per-result usage deltas, and how much of the run they cover
-/// (`UsageLedger::complete`).
+/// Claude's per-result usage deltas, and the evidence of how much of the run
+/// they cover (`UsageLedger::partial_reasons`).
+///
+/// The coverage evidence is the ledger's own, read from the same lines but
+/// never from another reader's verdict: `AuthEvidence::skipped` fires on any
+/// line whose fields do not fit the auth reader's shape, such as claude's
+/// `system`/`permission_denied` event with its string `message`, and such a
+/// line cannot hide a delta. The question here is only whether a line could
+/// have been a `result` this reader did not count.
 #[derive(Default, Clone)]
 struct LedgerEvidence {
     models: std::collections::BTreeMap<String, crate::harness::ModelUsage>,
-    /// Result events seen, and how many carried a delta.
+    /// Result events seen, readable or not, and how many carried a delta.
     results: u32,
     deltas: u32,
     /// The `result_index` the next result must carry.
     next_index: u64,
-    /// A result's index was missing, out of sequence or repeated, or a result
-    /// could not be read as one.
-    gap: bool,
     /// Indexes already counted, so a repeated result is counted once.
     seen: std::collections::BTreeSet<u64>,
+    /// Failed checks so far, except the tail, which a later result clears.
+    reasons: std::collections::BTreeSet<crate::harness::PartialReason>,
     /// An event other than a result came after the last result: work whose
     /// usage no result has stated.
     after_result: bool,
+    /// The stream reached end of file.
+    ended: bool,
+}
+
+impl LedgerEvidence {
+    fn fail(&mut self, reason: crate::harness::PartialReason) {
+        self.reasons.insert(reason);
+    }
+
+    /// A line that is not a result: work, or a notice, either way after the
+    /// last result if one came before it.
+    fn non_result(&mut self) {
+        if self.results > 0 {
+            self.after_result = true;
+        }
+    }
+
+    /// A line `LedgerEvent` could not decode, classified by its envelope: a
+    /// `result` whose index or delta is unreadable, an ordinary event whose
+    /// other fields do not fit (harmless to coverage, but still a tail after
+    /// the last result), or a line with no usable `type`, which may have
+    /// been a damaged result.
+    fn undecoded(&mut self, line: &[u8]) {
+        let kind = serde_json::from_slice::<serde_json::Value>(line)
+            .ok()
+            .and_then(|v| v.get("type").and_then(|t| t.as_str()).map(str::to_owned));
+        match kind.as_deref() {
+            Some("result") => {
+                self.results += 1;
+                self.after_result = false;
+                self.fail(crate::harness::PartialReason::UnreadableResult);
+            }
+            Some(_) => self.non_result(),
+            None => self.fail(crate::harness::PartialReason::UnreadableLine),
+        }
+    }
 }
 
 /// One model's entry in `model_usage_since_last_result`. The core counters
@@ -399,8 +441,9 @@ struct ResultEnvelope {
 /// silently, and a delta it cannot read marks the ledger partial.
 #[derive(serde::Deserialize)]
 struct LedgerEvent {
+    /// `None` when absent: a line with no type could be a damaged result.
     #[serde(rename = "type", default)]
-    kind: String,
+    kind: Option<String>,
     #[serde(default)]
     result_index: Option<u64>,
     /// This process's usage since its previous result, per model.
@@ -438,11 +481,14 @@ impl ClaudeMetrics {
     pub(super) fn skipped(&mut self) {
         self.auth.skipped = true;
         self.results_read.unread = true;
+        self.ledger
+            .fail(crate::harness::PartialReason::UnreadableLine);
     }
 
     pub(super) fn eof(&mut self) {
         self.auth.eof = true;
         self.results_read.eof = true;
+        self.ledger.ended = true;
     }
 
     /// The credential failure this stream showed, if any. Replay is offered
@@ -617,43 +663,47 @@ impl ClaudeMetrics {
     }
 
     fn record_ledger(&mut self, line: &[u8]) {
+        use crate::harness::PartialReason;
         let ledger = &mut self.ledger;
-        let event = match serde_json::from_slice::<LedgerEvent>(line) {
-            Ok(event) => event,
-            Err(_) => {
-                // A result it cannot read hides a delta; anything else that
-                // is unreadable is the stream's to report (`skipped`).
-                if serde_json::from_slice::<serde_json::Value>(line)
-                    .is_ok_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("result"))
-                {
-                    ledger.results += 1;
-                    ledger.gap = true;
-                    ledger.after_result = false;
-                }
+        if line.iter().all(u8::is_ascii_whitespace) {
+            return;
+        }
+        let Ok(event) = serde_json::from_slice::<LedgerEvent>(line) else {
+            ledger.undecoded(line);
+            return;
+        };
+        match event.kind.as_deref() {
+            Some("result") => {}
+            Some(_) => {
+                ledger.non_result();
                 return;
             }
-        };
-        if event.kind != "result" {
-            if ledger.results > 0 {
-                ledger.after_result = true;
+            None => {
+                ledger.fail(PartialReason::UnreadableLine);
+                return;
             }
-            return;
         }
         ledger.results += 1;
         ledger.after_result = false;
-        if event.result_index != Some(ledger.next_index) {
-            ledger.gap = true;
+        if event.model_usage_since_last_result.is_none() {
+            ledger.fail(PartialReason::ResultWithoutDelta);
         }
-        // A repeated result is counted once: summing it twice would inflate a
-        // figure the report gives as a lower bound.
-        if let Some(index) = event.result_index
-            && !ledger.seen.insert(index)
-        {
-            ledger.gap = true;
-            return;
+        // A repeated result is counted at most once: summing it twice would
+        // inflate the figure. An index is marked seen only once its result
+        // decoded, so a later readable copy of an unreadable one still counts.
+        match event.result_index {
+            Some(index) if ledger.seen.contains(&index) => {
+                ledger.fail(PartialReason::IndexRepeated);
+                return;
+            }
+            Some(index) if index == ledger.next_index => {}
+            _ => ledger.fail(PartialReason::IndexOutOfSequence),
         }
-        if let Some(next) = event.result_index.and_then(|i| i.checked_add(1)) {
-            ledger.next_index = next;
+        if let Some(index) = event.result_index {
+            ledger.seen.insert(index);
+            if let Some(next) = index.checked_add(1) {
+                ledger.next_index = next;
+            }
         }
         let Some(delta) = &event.model_usage_since_last_result else {
             return;
@@ -669,16 +719,19 @@ impl ClaudeMetrics {
     }
 
     /// The invocation's ledger: `None` when no result carried a delta.
-    /// Interruption is the adapter's to add (`UsageLedger::complete`).
+    /// How the run ended is the adapter's to add (`RunNotConfirmedClean`).
     fn ledger(&self) -> Option<crate::harness::UsageLedger> {
+        use crate::harness::PartialReason;
         let l = &self.ledger;
-        (l.deltas > 0).then(|| crate::harness::UsageLedger {
-            complete: l.deltas == l.results
-                && !l.gap
-                && !l.after_result
-                && self.auth.eof
-                && !self.auth.skipped,
-            models: l.models.clone(),
+        (l.deltas > 0).then(|| {
+            let mut reasons = l.reasons.clone();
+            if l.after_result {
+                reasons.insert(PartialReason::EventAfterResult);
+            }
+            if !l.ended {
+                reasons.insert(PartialReason::StreamNotEnded);
+            }
+            crate::harness::UsageLedger::new(l.models.clone(), reasons)
         })
     }
 

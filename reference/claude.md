@@ -40,15 +40,23 @@ raised to 20 minutes, a 150-second command ran to completion.
 
 ## Refused calls
 
-Unverified: no captured stream in this repo shows a refusal. `denials_in`
-assumes the `result` object carries a `permission_denials` array of
-`{tool_name, tool_use_id, tool_input}`, the Agent SDK's
-`SDKPermissionDenial`; maki's SDK mode writes the same key in imitation
-(`research/maki/src/sdk_mode.rs`), which corroborates the key, not the
-entry shape. What the refused call's own `tool_result` text says isn't
-known either, so it isn't read. A probe of a `dontAsk` run that is refused
-a command would settle both; until one has, a claude run whose result lacks
-the array reports no denials rather than failing.
+Probed on Claude Code 2.1.350 (`scripts/claude_refusal_probe.py`), a
+`dontAsk` run refused one Bash call prints three records of it:
+
+- a `{"type":"system","subtype":"permission_denied",...}` event with
+  `tool_name`, `tool_use_id`, `decision_reason_type` (`mode` for a command
+  no rule allows, `subcommandResults` for one a rule's subcommand check
+  refused) and a `message` that is a string, not an object
+- the call's `tool_result`, whose text is that same message, and so
+  differs with the reason
+- in the `result` object, a `permission_denials` array of
+  `{tool_name, tool_use_id, tool_input}`, the Agent SDK's
+  `SDKPermissionDenial`; maki's SDK mode writes the same key in imitation
+  (`research/maki/src/sdk_mode.rs`)
+
+`denials_in` reads the array alone: it is the one record whose shape does
+not vary with the reason. A claude run whose result lacks the array reports
+no denials rather than failing.
 
 ## Stopping a run
 
@@ -155,15 +163,29 @@ defines it in its embedded schema, marked internal.
 takes claude's `cost_usd` from it; the digest keeps `usage`, labelled as the
 main loop's. The ledger is complete only when every result carried a
 readable delta, the indexes ran from 0 without a gap or repeat (a repeat is
-counted once), the stream was read whole with nothing after the last result,
-and the process was neither interrupted, stopped, signalled nor exited
-non-zero, judged from the termination evidence rather than the outcome (an
-earlier answer wins the outcome over a later kill): a killed turn's
-completed calls are never stated. The ledger is decoded apart from every
-other field, and a model entry without its token counters is unreadable,
-not zero. `costBasis: "unknown"` marks a model's cost unknown. Cache writes
-come as a total and a 5m/1h split, which can fall short of the total when
-claude did not classify a write. maki has no delta field; its cost is
+counted once), the stream was read to its end with no line that could have
+been a result left unread and nothing after the last result, and the
+termination evidence hrafnar observed shows a clean end: no interrupt
+requested, no signal from hrafnar, and an exit confirmed a success. That is
+judged from the termination evidence rather than the outcome (an earlier
+answer wins the outcome over a later kill): a run cut short can leave
+spend after its last result unstated. A stop claude declares itself, such
+as a turn limit, is not termination evidence: it ends with a result, whose
+delta the stream checks judge. Each failed check is recorded as a
+`PartialReason`.
+
+The ledger keeps its own coverage evidence and never reads the auth
+reader's: a line whose fields do not fit `ActivityEvent` can still be an
+identifiable non-result that hides no delta. The `permission_denied`
+event ("Refused calls") is one: its string `message` does not decode as
+`ActivityEvent`, yet in fresh runs with denials that exited 0 with an
+answer, sampled on one host, the ledger matched claude's own `cost-state`
+totals in the transcript exactly. The ledger is decoded apart from every
+other field,
+and a model entry without its token counters is unreadable, not zero.
+`costBasis: "unknown"` marks a model's cost unknown. Cache writes come as a
+total and a 5m/1h split, which can fall short of the total when claude did
+not classify a write. maki has no delta field; its cost is
 `total_cost_usd`, per process.
 
 ### Prompt cache TTL

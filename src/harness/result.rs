@@ -492,12 +492,92 @@ pub struct Served {
 /// of the rollout (`codex::ledger`).
 #[derive(Default, Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UsageLedger {
-    /// Every result carried its delta, their `result_index`es ran from 0
-    /// without a gap, the whole stream was read and readable, nothing ran
-    /// after the last result, and the run was not interrupted. Otherwise the
-    /// models below are what was observed, and later usage went unstated.
+    /// Every coverage check passed: `partial_reasons` is empty. Otherwise
+    /// the models below are the spend hrafnar could account for from the
+    /// records it had, not a verified total. Stored rather than derived on
+    /// read, because rows written before reasons were recorded carry a
+    /// `false` with no reasons, and must keep reading as written.
     pub complete: bool,
+    /// The coverage checks that failed, each once, in a fixed order. Built
+    /// only through `UsageLedger::new` and `mark_partial`, which keep
+    /// `complete` equal to its emptiness.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub partial_reasons: std::collections::BTreeSet<PartialReason>,
     pub models: std::collections::BTreeMap<String, ModelUsage>,
+}
+
+/// One coverage check a ledger failed, named for what was observed rather
+/// than for what it may imply: each says which evidence was missing or
+/// contradictory, never that spend was lost. Variants are ordered, so a set
+/// of them prints the same way every time.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum PartialReason {
+    /// Claude: a readable `result` carried no `model_usage_since_last_result`.
+    ResultWithoutDelta,
+    /// Claude: a `result` line whose index or delta could not be decoded.
+    UnreadableResult,
+    /// Claude: a `result_index` absent, or not the next one expected.
+    IndexOutOfSequence,
+    /// Claude: a `result_index` seen before; its delta was counted once.
+    IndexRepeated,
+    /// Claude: an event of any kind came after the last `result`.
+    EventAfterResult,
+    /// Claude: a line too long to read, not JSON, or with no string `type`;
+    /// it could have been a result.
+    UnreadableLine,
+    /// Claude: the stream was not read to its end.
+    StreamNotEnded,
+    /// Claude: an interrupt was requested, hrafnar signalled the run, the
+    /// outcome was an interruption, or the exit was not confirmed a success
+    /// (an unknown exit included).
+    RunNotConfirmedClean,
+    /// Codex: the attempt was interrupted or killed.
+    NotEndedCleanly,
+    /// Codex: a line of the invocation's span was not JSON, or a usage
+    /// record had no readable response id or usage.
+    UnreadableRecord,
+    /// Codex: one response id carried two different usages.
+    ConflictingRecord,
+    /// Codex: the last turn in the span did not settle without an error.
+    UnsettledTurn,
+    /// Codex: no running total before the span to reconcile from.
+    NoBaseline,
+    /// Codex: no running total inside the span to reconcile to.
+    NoEndCounter,
+    /// Codex: a running-total counter went backwards across the span.
+    CounterWentBackwards,
+    /// Codex: a token sum, or a model's published usage, overflowed.
+    Overflow,
+    /// Codex: the records' sum and the running totals' movement differ.
+    Unreconciled,
+}
+
+impl PartialReason {
+    /// The reason in words, for the spend line of `hrafnar sessions ID`.
+    pub fn describe(self) -> &'static str {
+        match self {
+            Self::ResultWithoutDelta => "a result without usage",
+            Self::UnreadableResult => "an unreadable result",
+            Self::IndexOutOfSequence => "results out of sequence",
+            Self::IndexRepeated => "a repeated result",
+            Self::EventAfterResult => "events after the last result",
+            Self::UnreadableLine => "an unreadable line",
+            Self::StreamNotEnded => "stream not read to its end",
+            Self::RunNotConfirmedClean => "run not confirmed to end cleanly",
+            Self::NotEndedCleanly => "run interrupted or killed",
+            Self::UnreadableRecord => "an unreadable record",
+            Self::ConflictingRecord => "conflicting records",
+            Self::UnsettledTurn => "turn not settled",
+            Self::NoBaseline => "no starting total",
+            Self::NoEndCounter => "no ending total",
+            Self::CounterWentBackwards => "a total went backwards",
+            Self::Overflow => "token counts overflowed",
+            Self::Unreconciled => "records and totals disagree",
+        }
+    }
 }
 
 /// One model's part of a `UsageLedger`, in claude's units: `input` is the
@@ -575,6 +655,34 @@ impl ModelUsage {
 }
 
 impl UsageLedger {
+    /// A ledger complete exactly when no check failed.
+    pub fn new(
+        models: std::collections::BTreeMap<String, ModelUsage>,
+        partial_reasons: impl IntoIterator<Item = PartialReason>,
+    ) -> Self {
+        let partial_reasons: std::collections::BTreeSet<_> = partial_reasons.into_iter().collect();
+        Self {
+            complete: partial_reasons.is_empty(),
+            partial_reasons,
+            models,
+        }
+    }
+
+    pub fn mark_partial(&mut self, reason: PartialReason) {
+        self.partial_reasons.insert(reason);
+        self.complete = false;
+    }
+
+    /// The reasons in words, comma-joined; empty for a ledger with none,
+    /// which a partial row written before reasons were recorded is.
+    pub fn describe_reasons(&self) -> String {
+        self.partial_reasons
+            .iter()
+            .map(|r| r.describe())
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+
     /// The reported cost of the whole invocation.
     pub fn cost_usd(&self) -> f64 {
         self.models.values().map(|m| m.cost_usd).sum()
@@ -611,6 +719,7 @@ impl Served {
             cost_usd: self.cost_usd,
             ledger: self.ledger.map(|ledger| UsageLedger {
                 complete: ledger.complete,
+                partial_reasons: ledger.partial_reasons,
                 models: ledger
                     .models
                     .into_iter()
@@ -640,8 +749,12 @@ impl Served {
             (a, b) => a.or(b),
         };
         self.ledger = match (self.ledger.take(), other.ledger) {
+            // Only fresh ledgers of one run meet here, never a stored row, so
+            // a partial without reasons (an old row) cannot hide behind the
+            // other side's: the union is the whole explanation.
             (Some(mut a), Some(b)) => {
                 a.complete &= b.complete;
+                a.partial_reasons.extend(b.partial_reasons);
                 for (model, usage) in b.models {
                     a.models.entry(model).or_default().add(&usage);
                 }

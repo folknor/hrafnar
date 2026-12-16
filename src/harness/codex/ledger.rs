@@ -26,7 +26,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::harness::{ModelUsage, UsageLedger};
+use crate::harness::{ModelUsage, PartialReason, UsageLedger};
 
 /// Codex's token counters, in its own units: `input` includes the cached
 /// part, and `cache_write` is inside the non-cached part
@@ -137,7 +137,7 @@ pub(crate) fn ledger(before: &[u8], own: &[u8], fresh: bool, ended_cleanly: bool
     };
     let mut seen: BTreeMap<String, Counters> = BTreeMap::new();
     let mut by_model: BTreeMap<String, Option<Counters>> = BTreeMap::new();
-    let mut conflict = false;
+    let mut reasons = std::collections::BTreeSet::new();
     // Settlement belongs to the last real turn: a turn started after a
     // completed one must complete too. A turn that opens and aborts with no
     // content is codex's shutdown phantom (see `rollout::fold`), which
@@ -148,7 +148,7 @@ pub(crate) fn ledger(before: &[u8], own: &[u8], fresh: bool, ended_cleanly: bool
     let mut last_total = None;
     for rec in records(own) {
         let Some(rec) = rec else {
-            conflict = true;
+            reasons.insert(PartialReason::UnreadableRecord);
             continue;
         };
         if let Some(total) = running_total(&rec) {
@@ -201,20 +201,20 @@ pub(crate) fn ledger(before: &[u8], own: &[u8], fresh: bool, ended_cleanly: bool
         }
         turn_has_content = true;
         let Some(payload) = payload else {
-            conflict = true;
+            reasons.insert(PartialReason::UnreadableRecord);
             continue;
         };
         let id = payload.get("response_id").and_then(|v| v.as_str());
         let usage = payload.get("usage").and_then(Counters::read);
         let (Some(id), Some(usage)) = (id, usage) else {
             // A record this reader cannot read is spend it cannot count.
-            conflict = true;
+            reasons.insert(PartialReason::UnreadableRecord);
             continue;
         };
         match seen.get(id) {
             Some(prior) if *prior == usage => continue,
             Some(_) => {
-                conflict = true;
+                reasons.insert(PartialReason::ConflictingRecord);
                 continue;
             }
             None => {}
@@ -233,23 +233,45 @@ pub(crate) fn ledger(before: &[u8], own: &[u8], fresh: bool, ended_cleanly: bool
         .try_fold(Counters::default(), |sum, c| sum.checked_add(c.as_ref()?));
     // The end counter must be observed in the span: substituting the
     // baseline would certify a span with no counters as a complete zero.
-    let reconciled = baseline
-        .zip(last_total)
-        .and_then(|(start, end)| end.since(&start))
-        .zip(recorded)
-        .is_some_and(|(movement, recorded)| movement == recorded);
+    // Each prerequisite the comparison lacks is its own reason, so
+    // `Unreconciled` means only that both sides existed and differed.
+    if baseline.is_none() {
+        reasons.insert(PartialReason::NoBaseline);
+    }
+    if last_total.is_none() {
+        reasons.insert(PartialReason::NoEndCounter);
+    }
+    let movement = baseline.zip(last_total).and_then(|(start, end)| {
+        let movement = end.since(&start);
+        if movement.is_none() {
+            reasons.insert(PartialReason::CounterWentBackwards);
+        }
+        movement
+    });
+    if recorded.is_none() {
+        reasons.insert(PartialReason::Overflow);
+    }
+    if let (Some(movement), Some(recorded)) = (movement, recorded)
+        && movement != recorded
+    {
+        reasons.insert(PartialReason::Unreconciled);
+    }
+    if !settled {
+        reasons.insert(PartialReason::UnsettledTurn);
+    }
+    if !ended_cleanly {
+        reasons.insert(PartialReason::NotEndedCleanly);
+    }
     let models: BTreeMap<_, _> = by_model
         .into_iter()
         .map(|(model, c)| (model, c.map_or_else(unreported_model, |c| c.model_usage())))
         .collect();
-    UsageLedger {
-        complete: reconciled
-            && settled
-            && ended_cleanly
-            && !conflict
-            && models.values().all(|m| !m.usage_unreported),
-        models,
+    // Raw counters that summed and reconciled can still fail to convert into
+    // a model's published usage (`model_usage` reconstructs total input).
+    if models.values().any(|m| m.usage_unreported) {
+        reasons.insert(PartialReason::Overflow);
     }
+    UsageLedger::new(models, reasons)
 }
 
 #[cfg(test)]
@@ -315,27 +337,75 @@ mod tests {
         assert!(m.cost_unknown);
     }
 
+    /// The failed checks, after asserting `complete` agrees with them.
+    fn reasons(ledger: UsageLedger) -> Vec<PartialReason> {
+        assert_eq!(ledger.complete, ledger.partial_reasons.is_empty());
+        ledger.partial_reasons.into_iter().collect()
+    }
+
     #[test]
     fn unrecorded_spend_or_an_unsettled_turn_is_partial() {
+        use PartialReason::*;
         let before = lines(&[&total(100, 0, 5)]);
         // The counters moved by more than the records account for.
         let own = lines(&[&record("b", 10, 0, 1), &total(130, 0, 6), DONE]);
-        assert!(!ledger(&before, &own, false, true).complete);
+        assert_eq!(reasons(ledger(&before, &own, false, true)), [Unreconciled]);
         // Reconciled but never settled.
         let own = lines(&[&record("b", 10, 0, 1), &total(110, 0, 6)]);
-        assert!(!ledger(&before, &own, false, true).complete);
+        assert_eq!(reasons(ledger(&before, &own, false, true)), [UnsettledTurn]);
         // Reconciled and settled, but interrupted.
         let own = lines(&[&record("b", 10, 0, 1), &total(110, 0, 6), DONE]);
-        assert!(!ledger(&before, &own, false, false).complete);
+        assert_eq!(
+            reasons(ledger(&before, &own, false, false)),
+            [NotEndedCleanly]
+        );
         assert!(ledger(&before, &own, false, true).complete);
-        // No baseline on a resume.
-        assert!(!ledger(b"", &own, false, true).complete);
+        // No baseline on a resume: a missing prerequisite, not a mismatch.
+        assert_eq!(reasons(ledger(b"", &own, false, true)), [NoBaseline]);
+        // Both totals missing: each prerequisite is reported.
+        let own = lines(&[&record("b", 10, 0, 1), DONE]);
+        assert_eq!(
+            reasons(ledger(b"", &own, false, true)),
+            [NoBaseline, NoEndCounter]
+        );
+        // A total that went backwards across the span.
+        let own = lines(&[&record("b", 10, 0, 1), &total(90, 0, 6), DONE]);
+        assert_eq!(
+            reasons(ledger(&before, &own, false, true)),
+            [CounterWentBackwards]
+        );
     }
 
     #[test]
     fn one_counter_short_and_another_over_does_not_cancel() {
         let own = lines(&[&record("a", 10, 0, 5), &total(11, 0, 4), DONE]);
-        assert!(!ledger(b"", &own, true, true).complete);
+        assert_eq!(
+            reasons(ledger(b"", &own, true, true)),
+            [PartialReason::Unreconciled]
+        );
+    }
+
+    #[test]
+    fn a_reconciled_sum_that_cannot_be_published_is_an_overflow() {
+        // The raw counters sum and reconcile, but converting them to a
+        // model's usage cannot represent total input.
+        let usage = serde_json::json!({
+            "input_tokens": 0, "cached_input_tokens": u64::MAX,
+            "cache_write_input_tokens": 1, "output_tokens": 0,
+        });
+        let record = serde_json::json!({
+            "type": "token_usage_record",
+            "payload": {"response_id": "a", "model": "m", "usage": usage},
+        })
+        .to_string();
+        let end = serde_json::json!({
+            "type": "event_msg",
+            "payload": {"type": "token_count", "info": {"total_token_usage": usage}},
+        })
+        .to_string();
+        let ledger = ledger(b"", &lines(&[&record, &end, DONE]), true, true);
+        assert!(ledger.models["m"].usage_unreported);
+        assert_eq!(reasons(ledger), [PartialReason::Overflow]);
     }
 
     #[test]
@@ -368,7 +438,10 @@ mod tests {
             &total(10, 0, 5),
             DONE,
         ]);
-        assert!(!ledger(b"", &own, true, true).complete);
+        assert_eq!(
+            reasons(ledger(b"", &own, true, true)),
+            [PartialReason::ConflictingRecord]
+        );
     }
 
     #[test]
@@ -376,8 +449,9 @@ mod tests {
         let observed = ledger(b"", &lines(&[&total(0, 0, 0), DONE]), true, true);
         assert!(observed.complete);
         assert!(observed.models.is_empty());
-        assert!(
-            !ledger(b"", &lines(&[DONE]), true, true).complete,
+        assert_eq!(
+            reasons(ledger(b"", &lines(&[DONE]), true, true)),
+            [PartialReason::NoEndCounter],
             "no counter in the span proves nothing"
         );
     }
@@ -425,6 +499,9 @@ mod tests {
     #[test]
     fn a_malformed_line_in_the_span_is_partial() {
         let own = lines(&[&record("a", 10, 0, 1), "{not json", &total(10, 0, 1), DONE]);
-        assert!(!ledger(b"", &own, true, true).complete);
+        assert_eq!(
+            reasons(ledger(b"", &own, true, true)),
+            [PartialReason::UnreadableRecord]
+        );
     }
 }

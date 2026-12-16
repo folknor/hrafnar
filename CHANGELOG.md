@@ -5,6 +5,14 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A refused tool call no longer makes a claude run's spend partial:
+  claude's `permission_denied` event hides no usage.
+- A partial usage ledger says why: `partial_reasons` in the session row and
+  JSON, and `(partial: ...)` on the spend line of `hrafnar sessions ID`.
+- Unreadable session-log rows produce one warning per log file, with the
+  count, the first and last line and why the first did not read, instead
+  of one line per row; it repeats only if the file changes between reads.
+  The end-of-turn check for a waiting message does not warn.
 - Per-model token counts that overflow are reported as unreported in
   session ledgers and usage reports. Reported cost remains available.
 - A claude result with the maximum result index leaves the digest's turns

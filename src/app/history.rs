@@ -968,6 +968,7 @@ mod tests {
         row.run_id = run_id.map(str::to_owned);
         row.usage_ledger = Some(harness::UsageLedger {
             complete: true,
+            partial_reasons: Default::default(),
             models: std::collections::BTreeMap::from([(
                 "gpt".to_owned(),
                 harness::ModelUsage {

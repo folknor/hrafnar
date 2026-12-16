@@ -12,7 +12,9 @@ pub mod labels;
 pub mod query;
 pub mod tree;
 use serde::{Deserialize, Serialize, Serializer};
+use std::collections::BTreeMap;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 /// How this session-log row was produced. Known legacy spellings remain
 /// readable, and unrecognized strings round-trip without losing their value.
@@ -365,8 +367,170 @@ pub fn may_have_row(data: &crate::data::DataDir, session_id: &str) -> std::io::R
     Ok(false)
 }
 
+/// The rows of both session logs, and what kept any from being read. Pure:
+/// it prints nothing, so a caller decides whether what it read informs a
+/// decision worth reporting (`report_problems`).
+pub struct LogRead {
+    pub rows: Vec<SessionRecord>,
+    pub problems: Vec<LogProblem>,
+}
+
+/// One log file that was not read whole.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LogProblem {
+    /// The file exists but could not be read at all.
+    Unreadable { path: PathBuf, error: String },
+    /// Rows that did not decode were left out; the rest were read. Line
+    /// numbers are physical, blank lines counted, so an editor finds them.
+    SkippedRows {
+        path: PathBuf,
+        count: usize,
+        first_line: usize,
+        last_line: usize,
+        first_fault: RowFault,
+    },
+}
+
+/// Why a row did not decode, as a fixed category: serde's own message can
+/// quote the row's values (a prompt among them), so it is never printed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RowFault {
+    /// Not JSON, or JSON serde could not represent.
+    NotJson,
+    /// A field every row must carry was absent, named from `REQUIRED_FIELDS`.
+    MissingField(&'static str),
+    /// JSON, but not shaped like a row.
+    WrongShape,
+}
+
+/// The fields of `SessionRow` without a default, under their on-disk names:
+/// the only names `RowFault::MissingField` may carry. serde names a missing
+/// field from the struct's own static names, never from input, and the
+/// match against this list keeps the output independent of the error text.
+const REQUIRED_FIELDS: [&str; 10] = [
+    "timestamp",
+    "project",
+    "hostname",
+    "audit_id",
+    "provider",
+    "archetype",
+    "session_id",
+    "operator_prompt",
+    "assembled_prompt",
+    "hrafnar_version",
+];
+
+impl RowFault {
+    fn of(error: &serde_json::Error) -> Self {
+        use serde_json::error::Category;
+        match error.classify() {
+            Category::Syntax | Category::Eof | Category::Io => Self::NotJson,
+            Category::Data => {
+                let text = error.to_string();
+                REQUIRED_FIELDS
+                    .into_iter()
+                    .find(|name| text.starts_with(&format!("missing field `{name}`")))
+                    .map_or(Self::WrongShape, Self::MissingField)
+            }
+        }
+    }
+}
+
+impl fmt::Display for RowFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotJson => f.write_str("could not parse as JSON"),
+            Self::MissingField(name) => write!(f, "missing field `{name}`"),
+            Self::WrongShape => f.write_str("does not match the row format"),
+        }
+    }
+}
+
+impl fmt::Display for LogProblem {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreadable { path, error } => {
+                write!(f, "could not read {}: {error}", one_line_path(path))
+            }
+            Self::SkippedRows {
+                path,
+                count,
+                first_line,
+                last_line,
+                first_fault,
+            } => {
+                let path = one_line_path(path);
+                if *count == 1 {
+                    write!(
+                        f,
+                        "skipped 1 unreadable row of {path} (line {first_line}: {first_fault})"
+                    )
+                } else {
+                    write!(
+                        f,
+                        "skipped {count} unreadable rows of {path} (lines {first_line} to {last_line}; the first: {first_fault})"
+                    )
+                }
+            }
+        }
+    }
+}
+
+/// A path on one line, absolute so the operator can open it from anywhere:
+/// control characters and backslashes escaped, so a data directory named
+/// with a line break can neither split the warning nor read the same as one
+/// named with a literal backslash.
+fn one_line_path(path: &Path) -> String {
+    let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    path.display()
+        .to_string()
+        .chars()
+        .flat_map(|c| -> Box<dyn Iterator<Item = char>> {
+            if c.is_control() || c == '\\' {
+                Box::new(c.escape_default())
+            } else {
+                Box::new(std::iter::once(c))
+            }
+        })
+        .collect()
+}
+
+/// Print each problem that differs from the last one printed for the same
+/// file in this process, one line per file. A command can read the log more
+/// than once (`hrafnar message` rereads under its own claim), and each read
+/// that informs a decision reports: the same summary is printed once, and a
+/// changed one, such as a row damaged between the reads, is printed again.
+/// Counts from two reads are never added.
+pub fn report_problems(problems: &[LogProblem]) {
+    static PRINTED: std::sync::Mutex<BTreeMap<PathBuf, String>> =
+        std::sync::Mutex::new(BTreeMap::new());
+    let Ok(mut printed) = PRINTED.lock() else {
+        return;
+    };
+    for problem in problems {
+        let (LogProblem::Unreadable { path, .. } | LogProblem::SkippedRows { path, .. }) = problem;
+        let line = problem.to_string();
+        if printed.get(path) == Some(&line) {
+            continue;
+        }
+        errln!("warning: {line}");
+        printed.insert(path.clone(), line);
+    }
+}
+
+/// Both logs, with their problems reported (`report_problems`): the read
+/// for any caller whose output or decision rests on the rows.
 pub fn read_all_in(data: &crate::data::DataDir) -> Vec<SessionRecord> {
-    let mut out = Vec::new();
+    let read = read_log_in(data);
+    report_problems(&read.problems);
+    read.rows
+}
+
+/// Both logs, reporting nothing: for a read whose result may not matter,
+/// such as the launch's check for a waiting message.
+pub fn read_log_in(data: &crate::data::DataDir) -> LogRead {
+    let mut rows = Vec::new();
+    let mut problems = Vec::new();
     for family in [
         crate::data::LogFamily::Public,
         crate::data::LogFamily::Private,
@@ -379,21 +543,43 @@ pub fn read_all_in(data: &crate::data::DataDir) -> Vec<SessionRecord> {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                errln!("warning: failed to read {}: {e}", path.display());
+                problems.push(LogProblem::Unreadable {
+                    path,
+                    error: e.to_string(),
+                });
                 continue;
             }
         };
-        for line in content.split(|byte| *byte == b'\n') {
+        let mut skipped: Option<(usize, usize, usize, RowFault)> = None;
+        for (index, line) in content.split(|byte| *byte == b'\n').enumerate() {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
             match serde_json::from_slice::<SessionRow>(line) {
-                Ok(r) => out.push(r),
-                Err(e) => errln!("warning: skipping malformed sessions log line: {e}"),
+                Ok(r) => rows.push(r),
+                Err(e) => {
+                    let number = index + 1;
+                    match &mut skipped {
+                        Some((count, _, last, _)) => {
+                            *count += 1;
+                            *last = number;
+                        }
+                        None => skipped = Some((1, number, number, RowFault::of(&e))),
+                    }
+                }
             }
         }
+        if let Some((count, first_line, last_line, first_fault)) = skipped {
+            problems.push(LogProblem::SkippedRows {
+                path,
+                count,
+                first_line,
+                last_line,
+                first_fault,
+            });
+        }
     }
-    out
+    LogRead { rows, problems }
 }
 
 /// Most recent record matching the given session ID, if any.
@@ -462,13 +648,120 @@ pub(crate) fn append(
 
 #[cfg(test)]
 mod tests {
-    use super::format_age;
+    use super::*;
 
     #[test]
     fn subminute_age_shows_elapsed_seconds() {
         assert_eq!(format_age(0), "0s");
         assert_eq!(format_age(12), "12s");
         assert_eq!(format_age(59), "59s");
+    }
+
+    fn minimal_row() -> serde_json::Map<String, serde_json::Value> {
+        let row = serde_json::json!({
+            "timestamp": "t", "project": "/p", "hostname": "h", "audit_id": "a",
+            "provider": "codex", "archetype": "bare", "session_id": "s",
+            "operator_prompt": "p", "assembled_prompt": "p", "hrafnar_version": "0",
+        });
+        let serde_json::Value::Object(row) = row else {
+            unreachable!("an object literal")
+        };
+        row
+    }
+
+    #[test]
+    fn every_required_field_is_named_when_missing_and_nothing_else_is() {
+        let full = minimal_row();
+        assert!(serde_json::from_value::<SessionRow>(full.clone().into()).is_ok());
+        assert_eq!(full.len(), REQUIRED_FIELDS.len(), "the list is every key");
+        let fault = |result: serde_json::Result<SessionRow>| match result {
+            Ok(_) => panic!("the row decoded"),
+            Err(error) => RowFault::of(&error),
+        };
+        for name in REQUIRED_FIELDS {
+            let mut row = full.clone();
+            row.remove(name);
+            assert_eq!(
+                fault(serde_json::from_value(row.into())),
+                RowFault::MissingField(name)
+            );
+        }
+        // A wrong type quotes the value in serde's message; the category
+        // does not.
+        let mut row = full;
+        row.insert("epoch_secs".into(), "secret prompt text".into());
+        assert_eq!(
+            fault(serde_json::from_value(row.into())),
+            RowFault::WrongShape
+        );
+        assert_eq!(
+            fault(serde_json::from_slice(b"{not json")),
+            RowFault::NotJson
+        );
+    }
+
+    #[test]
+    fn unreadable_rows_are_summarised_per_file_by_physical_line() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        let data = crate::data::DataDir::at(root.clone());
+        let path = data
+            .sessions(crate::data::LogFamily::Public)
+            .expect("log path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("data dir");
+        let good = serde_json::Value::Object(minimal_row()).to_string();
+        let mut old = minimal_row();
+        old.remove("hrafnar_version");
+        old.insert("review_version".into(), "0.0.9".into());
+        let old = serde_json::Value::Object(old).to_string();
+        // Line 2 is blank and still counted, so the editor line numbers hold.
+        let content = format!("{old}\n\n{good}\n{old}\n{{not json\n{good}\n");
+        std::fs::write(&path, content).expect("write log");
+        let read = read_log_in(&data);
+        assert_eq!(read.rows.len(), 2);
+        assert_eq!(
+            read.problems,
+            [LogProblem::SkippedRows {
+                path: path.clone(),
+                count: 3,
+                first_line: 1,
+                last_line: 5,
+                first_fault: RowFault::MissingField("hrafnar_version"),
+            }]
+        );
+        assert_eq!(
+            read.problems[0].to_string(),
+            format!(
+                "skipped 3 unreadable rows of {} (lines 1 to 5; the first: missing field `hrafnar_version`)",
+                path.display()
+            )
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_path_with_a_line_break_stays_on_one_line() {
+        let shown = |path: &str| {
+            LogProblem::Unreadable {
+                path: PathBuf::from(path),
+                error: "denied".into(),
+            }
+            .to_string()
+        };
+        assert_eq!(
+            shown("/data\ndir/sessions.jsonl"),
+            r"could not read /data\ndir/sessions.jsonl: denied"
+        );
+        assert_eq!(
+            shown(r"/data\ndir/sessions.jsonl"),
+            r"could not read /data\\ndir/sessions.jsonl: denied",
+            "a literal backslash reads differently from a line break"
+        );
+        assert!(
+            shown("relative/sessions.jsonl").starts_with("could not read /"),
+            "a relative data directory is shown resolved"
+        );
     }
 }
 

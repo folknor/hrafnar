@@ -304,27 +304,95 @@ fn claude_served_models_and_cost_sum_every_result() {
     assert_eq!(ledger.models["claude-sonnet-4"].cache_write_1h, 7);
 }
 
+/// The ledger's failed checks, after asserting `complete` agrees with them.
+fn partial_reasons(served: super::Served) -> Vec<crate::harness::PartialReason> {
+    let ledger = served.ledger.expect("ledger");
+    assert_eq!(ledger.complete, ledger.partial_reasons.is_empty());
+    ledger.partial_reasons.into_iter().collect()
+}
+
 #[test]
 fn a_claude_ledger_with_a_gap_or_unstated_work_is_partial() {
+    use crate::harness::PartialReason::*;
     let first = delta_result(0, "m", 0.1, 1);
     let skipped = delta_result(2, "m", 0.1, 1);
     let gap = super::claude_served(&claude_stream(&[&first, &skipped]));
-    assert!(!gap.ledger.expect("ledger").complete, "index 1 is missing");
+    assert_eq!(
+        partial_reasons(gap),
+        [IndexOutOfSequence],
+        "index 1 is missing"
+    );
     let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#;
     let after = super::claude_served(&claude_stream(&[&first, tool]));
-    assert!(
-        !after.ledger.expect("ledger").complete,
+    assert_eq!(
+        partial_reasons(after),
+        [EventAfterResult],
         "work after the last result went unstated"
     );
     let without = super::claude_served(&claude_stream(&[&first, CLAUDE_OK]));
-    assert!(
-        !without.ledger.expect("ledger").complete,
-        "a result without its delta"
+    assert_eq!(
+        partial_reasons(without),
+        [ResultWithoutDelta, IndexOutOfSequence],
+        "a result without its delta, or its index"
+    );
+    let mut cut = super::ClaudeMetrics::new(Dialect::Claude);
+    cut.record_line(first.as_bytes());
+    assert_eq!(
+        partial_reasons(cut.served()),
+        [StreamNotEnded],
+        "the reader stopped before the end of the stream"
     );
     assert!(
         super::claude_served(CLAUDE_OK).ledger.is_none(),
         "no delta at all: no ledger"
     );
+}
+
+/// Claude 2.1.350 reports each refused tool call as a `system` event whose
+/// `message` is a string (captured in a live stream). It does not fit the
+/// auth reader's shape, and it must not cost the ledger its coverage: it is
+/// an identifiable non-result, before the result, and hides no delta.
+const CLAUDE_PERMISSION_DENIED: &str = r#"{"type":"system","subtype":"permission_denied","tool_name":"Bash","tool_use_id":"toolu_018wDtEhix2YBSFKYdYm2dnA","decision_reason_type":"subcommandResults","message":"Permission to use Bash with command sleep 70 has been denied.","uuid":"0a4e0aa0-1ebd-4810-be67-74e5eb1d17d0","session_id":"20cab4c2-065a-40a6-aab7-aa31248a01d5","written_at":"2026-12-16T21:19:31.381Z"}"#;
+
+#[test]
+fn a_permission_denial_leaves_the_ledger_complete_and_replay_closed() {
+    use crate::harness::PartialReason::*;
+    let result = delta_result(0, "m", 0.1, 1);
+    let stdout = claude_stream(&[CLAUDE_INIT, CLAUDE_PERMISSION_DENIED, "", &result]);
+    let metrics = super::summarize_claude_output(&stdout);
+    assert!(
+        metrics.served().ledger.expect("ledger").complete,
+        "a denial and a blank line hide no result"
+    );
+    // The auth reader keeps its own verdict on the same line: a denial
+    // before an auth failure still bars a replay of the prompt.
+    assert_eq!(
+        auth_of(
+            &[AUTH_INIT, CLAUDE_PERMISSION_DENIED, AUTH_ERROR, AUTH_RESULT],
+            true
+        ),
+        Some(AuthFailure::Unknown)
+    );
+    assert_eq!(
+        auth_of(&[AUTH_INIT, AUTH_ERROR, AUTH_RESULT], true),
+        Some(AuthFailure::BeforeWork),
+        "the same stream without the denial is replayable"
+    );
+    // Malformed fields on an identifiable non-result after the result still
+    // trip the tail rule; a line with no usable type may have been a result.
+    let odd_tail = r#"{"type":"system","model_usage_since_last_result":[]}"#;
+    let tail = super::claude_served(&claude_stream(&[&result, odd_tail]));
+    assert_eq!(partial_reasons(tail), [EventAfterResult]);
+    // No usable type, null or absent alike.
+    for typeless in [
+        r#"{"type":null,"model_usage_since_last_result":{}}"#,
+        r#"{"model_usage_since_last_result":{}}"#,
+    ] {
+        let damaged = super::claude_served(&claude_stream(&[typeless, &result]));
+        assert_eq!(partial_reasons(damaged), [UnreadableLine], "{typeless}");
+    }
+    let garbage = super::claude_served(&claude_stream(&["not json", &result]));
+    assert_eq!(partial_reasons(garbage), [UnreadableLine]);
 }
 
 #[test]
@@ -350,19 +418,38 @@ fn claude_ledger_token_overflow_survives_later_deltas_and_served_merges() {
 
 #[test]
 fn a_repeated_or_unreadable_claude_delta_is_never_counted_twice_or_as_zero() {
+    use crate::harness::PartialReason::*;
     let first = delta_result(0, "m", 0.1, 1);
     let repeated = super::claude_served(&claude_stream(&[&first, &first]));
     let ledger = repeated.ledger.expect("ledger");
-    assert!(!ledger.complete);
+    assert_eq!(
+        ledger.partial_reasons.iter().copied().collect::<Vec<_>>(),
+        [IndexRepeated]
+    );
     assert!(
         (ledger.cost_usd() - 0.1).abs() < 1e-12,
         "the repeat is counted once: {}",
         ledger.cost_usd()
     );
+    // A repeat that also lacks its delta fails both checks.
+    let bare_repeat = r#"{"type":"result","result_index":0}"#;
+    let both = super::claude_served(&claude_stream(&[&first, bare_repeat]));
+    assert_eq!(partial_reasons(both), [ResultWithoutDelta, IndexRepeated]);
     // A model entry without its token counters is unreadable, not zero.
     let broken = r#"{"type":"result","result_index":1,"model_usage_since_last_result":{"m":{}}}"#;
     let unread = super::claude_served(&claude_stream(&[&first, broken]));
-    assert!(!unread.ledger.expect("ledger").complete);
+    assert_eq!(partial_reasons(unread), [UnreadableResult]);
+    // An unreadable occurrence of an index does not use it up: a later
+    // readable copy still supplies its delta.
+    let second = delta_result(1, "m", 0.2, 1);
+    let recovered = super::claude_served(&claude_stream(&[&first, broken, &second]));
+    let ledger = recovered.ledger.expect("ledger");
+    assert!(
+        (ledger.cost_usd() - 0.3).abs() < 1e-12,
+        "{}",
+        ledger.cost_usd()
+    );
+    assert!(!ledger.complete);
     let unpriced = first.replace(r#""costUSD":0.1"#, r#""costUSD":0,"costBasis":"unknown""#);
     let unpriced = super::claude_served(&claude_stream(&[&unpriced]));
     assert!(unpriced.ledger.expect("ledger").models["m"].cost_unknown);

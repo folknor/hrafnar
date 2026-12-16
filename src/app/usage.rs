@@ -526,7 +526,12 @@ pub(super) fn attempt_usage(
 }
 
 fn ledger_line(harness: &str, head: &str, ledger: &UsageLedger) -> String {
-    let partial = if ledger.complete { "" } else { " (partial)" };
+    // A row written before reasons were recorded is partial with none.
+    let partial = match (ledger.complete, ledger.describe_reasons()) {
+        (true, _) => String::new(),
+        (false, reasons) if reasons.is_empty() => " (partial)".to_owned(),
+        (false, reasons) => format!(" (partial: {reasons})"),
+    };
     let models: Vec<String> = ledger
         .models
         .iter()
@@ -571,6 +576,7 @@ mod tests {
     fn ledger(model: &str, cost: f64, complete: bool) -> UsageLedger {
         UsageLedger {
             complete,
+            partial_reasons: Default::default(),
             models: BTreeMap::from([(
                 model.to_owned(),
                 ModelUsage {
@@ -776,6 +782,7 @@ mod tests {
     fn codex_ledger(model: &str, complete: bool) -> UsageLedger {
         UsageLedger {
             complete,
+            partial_reasons: Default::default(),
             models: BTreeMap::from([(
                 model.to_owned(),
                 ModelUsage {

@@ -238,6 +238,7 @@ fn an_attempt_carries_its_own_usage_ledger_from_the_outcome() {
     let mut with_ledger = row(&run, "s1");
     let ledger = crate::harness::UsageLedger {
         complete: true,
+        partial_reasons: Default::default(),
         models: std::collections::BTreeMap::from([(
             "gpt".to_owned(),
             crate::harness::ModelUsage {

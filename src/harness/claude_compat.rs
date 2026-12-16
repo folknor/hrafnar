@@ -566,13 +566,16 @@ pub(super) async fn run_claude_compat(
         None
     };
     let outcome = settle(outcome).auth(auth);
-    // A run that was stopped, signalled or ended badly may have spent more
-    // than its last result stated. Read from the termination evidence, not
-    // the outcome: an earlier answer wins the outcome over a later kill.
+    // A run whose end hrafnar did not see as clean may have spent more than
+    // its last result stated. Read from the termination evidence hrafnar
+    // observed, not the outcome: an earlier answer wins the outcome over a
+    // later kill. A stop claude declares itself (a turn limit) is not on this
+    // list: it ends with a result, whose delta the stream checks judge.
+    // `!status.success()` is also true of an exit hrafnar could not confirm.
     if (interrupt_requested || stopped_by_signal || !status.success() || outcome.interrupted())
         && let Some(ledger) = served.ledger.as_mut()
     {
-        ledger.complete = false;
+        ledger.mark_partial(crate::harness::PartialReason::RunNotConfirmedClean);
     }
     let text = if outcome.interrupted() && text.trim().is_empty() {
         outcome.placeholder(harness)

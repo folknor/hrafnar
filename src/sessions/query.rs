@@ -20,6 +20,13 @@ impl Snapshot {
             rows: super::read_all_in(data),
         }
     }
+    /// As `read_in`, reporting nothing about rows it could not read: for a
+    /// gate whose answer matters only when something is waiting on it.
+    pub fn read_quiet_in(data: &crate::data::DataDir) -> Self {
+        Self {
+            rows: super::read_log_in(data).rows,
+        }
+    }
     pub fn empty() -> Self {
         Self { rows: Vec::new() }
     }

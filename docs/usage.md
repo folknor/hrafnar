@@ -84,12 +84,28 @@ Code session that orchestrates them, or say when an item was done.
 
 ## Partial and unreported figures
 
-A `(partial)` model or a partial ledger is a lower bound. For claude, the
-run was interrupted, stopped or ended badly, or some of its usage was never
-reported or could not be read. For codex, the run was interrupted or
-killed, its turn never settled, or the per-response figures codex recorded
-did not add up to its own running total. `or more` after a claude cost means
-claude left a model's cost unstated or unpriced.
+A `(partial)` model or a partial ledger is the spend `hrafnar` could account
+for from the records it had, not a verified total. Usually some spend is
+missing from it; for codex, whose per-response records can disagree with its
+own running total either way, it can also be more. A partial ledger says
+which checks failed, as `partial_reasons` in JSON and after `partial:` on
+the spend line of `hrafnar sessions ID`:
+
+- **claude**: `result_without_delta` (a result stated no usage),
+  `unreadable_result`, `index_out_of_sequence`, `index_repeated` (counted
+  at most once), `event_after_result` (anything after the last result,
+  whose usage no result stated), `unreadable_line` (a line that could have
+  been a result), `stream_not_ended`, and `run_not_confirmed_clean`
+  (interrupted, signalled by `hrafnar`, or an exit not confirmed a success)
+- **codex**: `not_ended_cleanly` (interrupted or killed), `unreadable_record`,
+  `conflicting_record` (one response, two usages), `unsettled_turn`,
+  `no_baseline` and `no_end_counter` (a running total missing at either end
+  of the invocation), `counter_went_backwards`, `overflow`, and
+  `unreconciled` (the records and the running totals disagree)
+
+A partial row recorded before reasons were has none, and shows plain
+`(partial)`. `or more` after a claude cost means claude left a model's cost
+unstated or unpriced.
 
 If a model's token sum overflows, its line says `tokens unreported`. Its
 reported cost and other models' token counts still appear. The JSON uses

@@ -50,7 +50,7 @@ pub use output::{Rendered, blocked_hint, print_result, render_result, resume_hin
 pub use permissions::Permissions;
 pub use result::{
     CodexForensics, Denials, Digest, DigestSummary, HarnessForensics, HarnessResult, ModelEvidence,
-    ModelUsage, Served, Usage, UsageLedger, now_epoch_secs,
+    ModelUsage, PartialReason, Served, Usage, UsageLedger, now_epoch_secs,
 };
 pub use runtime::{HarnessCommand, HarnessCommands, HarnessRuntime};
 pub use session::{SessionId, SessionStart};
