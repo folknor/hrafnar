@@ -247,6 +247,23 @@ is `workspace-write` (and, for the second half, lists the broker
 directory in `writable_roots`), prompted to run `printenv HRAFNAR_BROKER`,
 `ls` of the broker directory and the built binary's `list`.
 
+### Long shell commands
+
+agy kills no shell command for its runtime. On 1.5.32 under the
+`danger-full-access` flags, `sleep 300; echo X` and `sleep 1500; echo X`
+both ran to completion: the model said the command was running in the
+background, the `run_command` step stayed `ACTIVE` until the command ended
+and then went `DONE` with the output and exit code, a `system_message`
+step woke the model, and the result's `response` held both the interim
+line and the reported output, exit 0. The binary's `run_command` schema
+has the model pick `WaitMsBeforeAsync`, 500 to 10000 ms, before the command
+is backgrounded; hrafnar passes no `--print-timeout`, so the headless run
+waits for background tasks. Not run under the `workspace-write` flags. The
+recipe is `agy-probe.py repo wait 2400 prompt "Run exactly this shell
+command and wait for it to finish, then report its full output verbatim:
+sleep 1500; echo CMDLIMIT-DONE." -- --model gemini-4-neon-low --mode auto
+--dangerously-skip-permissions`.
+
 ## Stopping and steering
 
 Probed with `scripts/agy-probe-signal.py`, on hrafnar's transport:

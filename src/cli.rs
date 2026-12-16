@@ -34,8 +34,8 @@ or `hrafnar interrupt <ID>` to stop without a message.
 Runs can take hours, and a `hrafnar` call is a shell command like any other:
 when the harness running it stops it at a time limit, `hrafnar` interrupts the
 turn exactly as above. In your own session, launch `hrafnar` with the largest
-timeout your harness allows. Inside a session hrafnar launched, the limit on
-one command, a `hrafnar` call included, is
+timeout your harness allows. Inside a session hrafnar launched, the hard
+deadline hrafnar sets on every shell command, a `hrafnar` call included, is
 {COMMAND_LIMITS}. Claude runs every command in
 the foreground there, and the agent cannot ask for longer (`hrafnar man
 limits`).

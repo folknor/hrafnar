@@ -240,8 +240,8 @@ call past either limit fails at once with the reason.
 
 A run can take hours. A `hrafnar` call is a shell command like any other, so
 the harness you call it from may stop it at a time limit, and inside a
-session `hrafnar` launched that limit is short: `hrafnar man limits` gives
-each harness's. A stopped call signals `hrafnar`, which ends the turn and
-records the session so you can continue it. `hrafnar man message` covers
-what a signal does and how to steer a running agent without stopping
-`hrafnar`.
+session `hrafnar` launched that limit can be short:
+`hrafnar man limits` gives each harness's. A stopped call signals
+`hrafnar`, which ends the turn and records the session so you can continue
+it. `hrafnar man message` covers what a signal does and how to steer a
+running agent without stopping `hrafnar`.

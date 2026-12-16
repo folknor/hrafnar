@@ -13,6 +13,7 @@ Input lines, sent in command-line order (`say hi` when none is given):
   then TEXT     another user line on the same process (a second turn)
   raw LINE      a line sent verbatim, to test what agy refuses
   pad BYTES     pad the first prompt's text with filler to BYTES (UTF-8)
+  wait SECS     kill agy if the turn runs longer (default 600)
 
 Session and workspace:
   resume ID     add `--conversation ID`; agy picks ids, take one from a
@@ -62,7 +63,7 @@ def user(text):
 
 
 def parse(argv):
-    opts = {"lines": [], "pad": None, "resume": None, "fixture": None, "race": False}
+    opts = {"lines": [], "wait": TURN_WAIT_SECS, "pad": None, "resume": None, "fixture": None, "race": False}
     i = 0
     while i < len(argv):
         word = argv[i]
@@ -74,6 +75,9 @@ def parse(argv):
             i += 2
         elif word == "raw":
             opts["lines"].append(("raw", argv[i + 1]))
+            i += 2
+        elif word == "wait":
+            opts["wait"] = int(argv[i + 1])
             i += 2
         elif word == "pad":
             opts["pad"] = int(argv[i + 1])
@@ -130,7 +134,7 @@ def input_lines(opts, marker):
     return "".join(line + "\n" for line in out)
 
 
-def run(capture, cwd, argv, stdin, version):
+def run(capture, cwd, argv, stdin, version, wait):
     os.makedirs(capture, exist_ok=True)
     with open(os.path.join(capture, "version"), "w") as f:
         f.write(version)
@@ -143,7 +147,7 @@ def run(capture, cwd, argv, stdin, version):
     started = time.monotonic()
     try:
         done = subprocess.run(argv, cwd=cwd, input=stdin, capture_output=True, text=True,
-                              timeout=TURN_WAIT_SECS, restore_signals=True)
+                              timeout=wait, restore_signals=True)
         code, stdout, stderr = done.returncode, done.stdout, done.stderr
     except subprocess.TimeoutExpired as e:
         code, stdout, stderr = "killed after timeout", e.stdout or "", e.stderr or ""
@@ -221,7 +225,7 @@ def main():
         stdin = input_lines(opts, None)
         sizes = ", ".join(str(len(line.encode()) + 1) for line in stdin.splitlines())
         print(f"input line bytes: {sizes}")
-        result = run(base, cwd, argv, stdin, version.stdout)
+        result = run(base, cwd, argv, stdin, version.stdout, opts["wait"])
         report("run", base, result)
     else:
         if not opts["resume"]:
@@ -231,7 +235,7 @@ def main():
         def one(n):
             capture = f"{base}-{n}"
             results[n] = (capture, run(capture, cwd, argv, input_lines(opts, f"R{n}"),
-                                        version.stdout))
+                                        version.stdout, opts["wait"]))
 
         threads = [threading.Thread(target=one, args=(n,)) for n in (1, 2)]
         for t in threads:

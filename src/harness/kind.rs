@@ -127,12 +127,17 @@ impl Harness {
         }
     }
 
-    /// The hard limit `hrafnar` puts on one shell command inside a session
-    /// it launched, after which the harness kills the command
+    /// The default hard deadline `hrafnar` puts on every shell command inside
+    /// a session it launched, after which the harness kills the command
     /// (`claude_compat::CLAUDE_COMMAND_WAIT_SECS`). A nested `hrafnar` call is
     /// such a command, so this is also the longest one can run. `None`: no
-    /// hard limit from `hrafnar`. Grok's `GROK_COMMAND_WAIT_SECS` is not one:
-    /// a command past it is moved to the background and keeps running.
+    /// deadline from `hrafnar` that applies to every command. That says
+    /// nothing of the harness's own: grok's `GROK_COMMAND_WAIT_SECS` moves a
+    /// command to the background, where it keeps running under grok's
+    /// conditional kill caps; agy backgrounds a command after at most 10
+    /// seconds and its headless run waits for it (a 25-minute `sleep` ran to
+    /// completion on 1.5.32, `reference/agy.md`); codex's and maki's are
+    /// their own.
     pub fn command_limit(self) -> Option<Duration> {
         match self {
             Harness::Claude => Some(Duration::from_secs(
@@ -142,8 +147,8 @@ impl Harness {
         }
     }
 
-    /// The command limits as help prose: `20 minutes in claude; codex, grok,
-    /// maki and agy set their own`, harnesses grouped by limit, shortest first.
+    /// The command limits as help prose: `20 minutes in claude; none in
+    /// codex, grok, maki and agy`, harnesses grouped by limit, shortest first.
     pub fn command_limit_prose() -> String {
         let mut by_limit: std::collections::BTreeMap<Duration, Vec<Harness>> =
             std::collections::BTreeMap::new();
@@ -165,12 +170,7 @@ impl Harness {
             })
             .collect();
         if !own.is_empty() {
-            let verb = if own.len() == 1 {
-                "sets its"
-            } else {
-                "set their"
-            };
-            parts.push(format!("{} {verb} own", and_names(own.into_iter())));
+            parts.push(format!("none in {}", and_names(own.into_iter())));
         }
         parts.join("; ")
     }
@@ -324,7 +324,7 @@ mod tests {
         );
         assert_eq!(
             Harness::command_limit_prose(),
-            "20 minutes in claude; codex, grok, maki and agy set their own"
+            "20 minutes in claude; none in codex, grok, maki and agy"
         );
     }
 }

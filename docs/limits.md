@@ -26,7 +26,12 @@ The limits on one command, a nested `hrafnar` call included, are:
   then moves to the background and keeps running. After the model's turn
   ends, grok waits up to 20 minutes more for it, then kills it, and
   `hrafnar` wakes the model to read whatever output it missed.
-- **Codex, maki and agy: their own limits.** `hrafnar` sets none.
+- **Agy: no hard limit.** `hrafnar` sets none, and agy kills none. A
+  command still running after the wait the model gave it, at most 10
+  seconds, moves to the background and keeps running. The headless run
+  waits for it, even past the model's answer, and wakes the model with its
+  output when it ends.
+- **Codex and maki: their own limits.** `hrafnar` sets none.
 
 ## Raising claude's limit
 
