@@ -7,6 +7,13 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Changed
 
+- **Help and the new `hrafnar man limits` state the command time limits.**
+  The old advice to launch `hrafnar` with the largest timeout applies to
+  your own session only. Inside a claude session `hrafnar` launched, one
+  command, a nested `hrafnar` call included, is killed after 20 minutes, in
+  the foreground, with no way for the agent to ask for longer.
+  `hrafnar man limits` gives each harness's limit and how a profile raises
+  claude's.
 - **A codex run stuck retrying is stopped by the stall timeout.** Codex
   retrying a model at capacity, a rate limit or a dropped connection no longer
   counts as progress, so such a run ends after `stall_timeout_secs` (15 minutes

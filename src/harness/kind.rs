@@ -118,6 +118,54 @@ impl Harness {
         }
     }
 
+    /// The hard limit `hrafnar` puts on one shell command inside a session
+    /// it launched, after which the harness kills the command
+    /// (`claude_compat::CLAUDE_COMMAND_WAIT_SECS`). A nested `hrafnar` call is
+    /// such a command, so this is also the longest one can run. `None`: no
+    /// hard limit from `hrafnar`. Grok's `GROK_COMMAND_WAIT_SECS` is not one:
+    /// a command past it is moved to the background and keeps running.
+    pub fn command_limit(self) -> Option<Duration> {
+        match self {
+            Harness::Claude => Some(Duration::from_secs(
+                super::claude_compat::CLAUDE_COMMAND_WAIT_SECS,
+            )),
+            Harness::Codex | Harness::Grok | Harness::Maki => None,
+        }
+    }
+
+    /// The command limits as help prose: `20 minutes in claude; codex, grok
+    /// and maki set their own`, harnesses grouped by limit, shortest first.
+    pub fn command_limit_prose() -> String {
+        let mut by_limit: std::collections::BTreeMap<Duration, Vec<Harness>> =
+            std::collections::BTreeMap::new();
+        let mut own = Vec::new();
+        for p in Harness::all() {
+            match p.command_limit() {
+                Some(limit) => by_limit.entry(limit).or_default().push(*p),
+                None => own.push(*p),
+            }
+        }
+        let mut parts: Vec<String> = by_limit
+            .into_iter()
+            .map(|(limit, ps)| {
+                format!(
+                    "{} minutes in {}",
+                    limit.as_secs() / 60,
+                    and_names(ps.into_iter())
+                )
+            })
+            .collect();
+        if !own.is_empty() {
+            let verb = if own.len() == 1 {
+                "sets its"
+            } else {
+                "set their"
+            };
+            parts.push(format!("{} {verb} own", and_names(own.into_iter())));
+        }
+        parts.join("; ")
+    }
+
     /// The interruptible harnesses, as `claude, codex or maki`, for help and
     /// refusal text.
     pub fn interruptible_names() -> String {
@@ -161,11 +209,19 @@ fn names(ps: impl Iterator<Item = Harness>) -> String {
 }
 
 fn or_names(ps: impl Iterator<Item = Harness>) -> String {
+    joined(ps, "or")
+}
+
+fn and_names(ps: impl Iterator<Item = Harness>) -> String {
+    joined(ps, "and")
+}
+
+fn joined(ps: impl Iterator<Item = Harness>, word: &str) -> String {
     let v: Vec<&str> = ps.map(Harness::as_str).collect();
     match v.split_last() {
         None => String::new(),
         Some((last, [])) => (*last).to_string(),
-        Some((last, rest)) => format!("{} or {last}", rest.join(", ")),
+        Some((last, rest)) => format!("{} {word} {last}", rest.join(", ")),
     }
 }
 
@@ -245,6 +301,10 @@ mod tests {
         assert_eq!(
             Harness::stale_cutoff_prose(),
             "27 minutes ago (codex) or 55 minutes ago (claude, grok, maki)"
+        );
+        assert_eq!(
+            Harness::command_limit_prose(),
+            "20 minutes in claude; codex, grok and maki set their own"
         );
     }
 }

@@ -79,7 +79,7 @@ impl Observer for ClaudeObserver {
 /// cannot hold a run for hours. Set as both `BASH_DEFAULT_TIMEOUT_MS` and
 /// `BASH_MAX_TIMEOUT_MS`; see `forced_env` for why the default is the one that
 /// matters.
-const CLAUDE_COMMAND_WAIT_SECS: u64 = 20 * 60;
+pub(crate) const CLAUDE_COMMAND_WAIT_SECS: u64 = 20 * 60;
 
 /// The flags maki accepts for Claude Code compatibility and then ignores with
 /// a warning (`Cli::warn_ignored_flags` in maki's `src/cli.rs`). Passing one

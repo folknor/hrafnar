@@ -72,7 +72,7 @@ The harness process gets `hrafnar`'s own environment, nothing stripped,
 with these on top, each over the one before:
 
 - a few variables `hrafnar` sets to steer the harness, such as claude's
-  shell command timeout
+  shell command limit (`hrafnar man limits`)
 - the profile entry's `env`
 - for claude, the profile's `prompt_cache_ttl` and `context_window`, and a
   `claude_token_command` token
@@ -230,8 +230,10 @@ call past either limit fails at once with the reason.
 
 ## Long runs
 
-A run can take hours. Start `hrafnar` with the largest timeout your harness
-allows for background commands. When a harness stops a command at its
-timeout, it signals `hrafnar`, which ends the turn and records the session
-so you can continue it. `hrafnar man message` covers what a signal does and
-how to steer a running agent without stopping `hrafnar`.
+A run can take hours. A `hrafnar` call is a shell command like any other, so
+the harness you call it from may stop it at a time limit, and inside a
+session `hrafnar` launched that limit is short: `hrafnar man limits` gives
+each harness's. A stopped call signals `hrafnar`, which ends the turn and
+records the session so you can continue it. `hrafnar man message` covers
+what a signal does and how to steer a running agent without stopping
+`hrafnar`.

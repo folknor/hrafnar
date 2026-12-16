@@ -87,7 +87,7 @@ impl GrokResult {
 ///
 /// Long enough for a full gate; short enough that a wedged command cannot hold a
 /// run for hours.
-const GROK_COMMAND_WAIT_SECS: u64 = 20 * 60;
+pub(crate) const GROK_COMMAND_WAIT_SECS: u64 = 20 * 60;
 
 /// The one `stopReason` that means `text` is an answer. Anything else
 /// (`cancelled`, `max_tokens`, ...) means `text` is whatever the model happened

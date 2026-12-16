@@ -36,10 +36,14 @@ with your message and reports that answer to its own caller. Do not
 stop or kill the `hrafnar` process to interrupt an agent; use `hrafnar message`,
 or `hrafnar interrupt <ID>` to stop without a message.
 
-Runs can take hours. A harness that stops background commands after a timeout
-(Claude Code: 30 minutes unless the command passes a larger `timeout`) signals
-`hrafnar`, which interrupts the turn exactly as above, so launch `hrafnar` with
-the largest timeout the harness allows.
+Runs can take hours, and a `hrafnar` call is a shell command like any other:
+when the harness running it stops it at a time limit, `hrafnar` interrupts the
+turn exactly as above. In your own session, launch `hrafnar` with the largest
+timeout your harness allows. Inside a session hrafnar launched, the limit on
+one command, a `hrafnar` call included, is
+{COMMAND_LIMITS}. Claude runs every command in
+the foreground there, and the agent cannot ask for longer (`hrafnar man
+limits`).
 
 Inside a session hrafnar launched, any `hrafnar` command works as typed: the
 hrafnar that launched the session runs it outside the session's sandbox and
@@ -154,7 +158,8 @@ More depth on any of this: `hrafnar man` lists the bundled topics.";
 /// Help templates name harnesses through markers, filled from
 /// `harness::Harness` by `render`: `{INTERRUPTIBLE}` (`claude, codex or maki`),
 /// `{UNINTERRUPTIBLE}` (`grok`), `{HARNESSES}` (`claude, codex, grok, maki`) and
-/// `{CUTOFFS}` (each harness's stale cutoff). Hand-written lists here drifted
+/// `{CUTOFFS}` (each harness's stale cutoff) and `{COMMAND_LIMITS}` (each
+/// harness's shell command limit). Hand-written lists here drifted
 /// from the code that decides them, and a new harness would have been missing
 /// from every one.
 fn render(template: &str) -> String {
@@ -164,6 +169,7 @@ fn render(template: &str) -> String {
         .replace("{UNINTERRUPTIBLE}", &Harness::uninterruptible_names())
         .replace("{HARNESSES}", &Harness::supported())
         .replace("{CUTOFFS}", &Harness::stale_cutoff_prose())
+        .replace("{COMMAND_LIMITS}", &Harness::command_limit_prose())
         .replace("{PROJECT_REFUSALS}", &project_refusals())
 }
 
@@ -749,6 +755,13 @@ mod tests {
         assert!(
             message.contains(&crate::harness::Harness::stale_cutoff_prose()),
             "{message}"
+        );
+        // The command limit a nested call runs under is in the top-level
+        // help, from the constant that sets it.
+        let top = AFTER_HELP.replace('\n', " ");
+        assert!(
+            top.contains(&crate::harness::Harness::command_limit_prose()),
+            "{top}"
         );
     }
 

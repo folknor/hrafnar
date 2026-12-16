@@ -34,6 +34,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/run.md"),
     },
     Topic {
+        name: "limits",
+        summary: "how long one command, a nested hrafnar call included, may run, per harness",
+        path: "docs/limits.md",
+        content: include_str!("../docs/limits.md"),
+    },
+    Topic {
         name: "config",
         summary: "the config files, how they layer, every section, reserved words",
         path: "docs/config.md",
