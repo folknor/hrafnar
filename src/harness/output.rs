@@ -170,7 +170,7 @@ fn render_digest(out: &mut String, outcome: &Outcome, d: &Digest) {
 
 /// Print a persisted `DigestSummary` (from the sidecar) in the same shape as the
 /// inline post-mortem, so `hrafnar sessions <id>` reads like a live run.
-pub(crate) fn print_digest_summary(d: &super::DigestSummary) {
+pub(crate) fn print_digest_summary(d: &super::DigestSummary, harness: Option<super::Harness>) {
     let mut out = String::new();
     render_status(
         &mut out,
@@ -188,7 +188,7 @@ pub(crate) fn print_digest_summary(d: &super::DigestSummary) {
     }
     render_usage(
         &mut out,
-        d.turns,
+        d.turns_known(harness),
         &Usage {
             total_input: d.input_tokens,
             cached_input: d.cached_input_tokens,
@@ -230,13 +230,17 @@ fn render_denials(out: &mut String, denials: &Denials) {
     }
 }
 
-fn render_usage(out: &mut String, turns: u32, usage: &Usage, unreported: bool) {
+/// The turn count and the token usage are each printed or marked unreported
+/// on their own: agy knows its count when a resumed turn's spend is unknown.
+fn render_usage(out: &mut String, turns: Option<u32>, usage: &Usage, unreported: bool) {
+    let _ = match turns {
+        Some(turns) => writeln!(out, "turns: {turns}"),
+        None => writeln!(out, "turns: unreported"),
+    };
     if unreported {
-        let _ = writeln!(out, "turns: unreported");
         let _ = writeln!(out, "usage: unreported");
         return;
     }
-    let _ = writeln!(out, "turns: {turns}");
     let _ = writeln!(
         out,
         "usage: input={} cached={} output={} reasoning={}",

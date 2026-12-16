@@ -19,6 +19,33 @@ fn post_answer_status_is_recorded_without_inventing_a_turn_failure() {
 }
 
 #[test]
+fn a_turn_count_is_known_apart_from_usage() {
+    use crate::harness::Harness;
+    let row = |turns: serde_json::Value| -> super::DigestSummary {
+        serde_json::from_value(serde_json::json!({
+            "captured": false, "turns": turns, "input_tokens": 0,
+            "cached_input_tokens": 0, "output_tokens": 0,
+            "reasoning_output_tokens": 0, "usage_unreported": true,
+        }))
+        .expect("row")
+    };
+    // agy knows its count beside unknown usage; codex's zero is a count.
+    assert_eq!(row(2.into()).turns_known(Some(Harness::Agy)), Some(2));
+    assert_eq!(row(0.into()).turns_known(Some(Harness::Codex)), Some(0));
+    // An unknown count is written as null.
+    let unknown = row(serde_json::Value::Null);
+    assert_eq!(unknown.turns_known(Some(Harness::Agy)), None);
+    assert_eq!(
+        serde_json::to_value(&unknown).expect("row")["turns"],
+        serde_json::Value::Null
+    );
+    // A claude or maki row that wrote unknown as zero.
+    assert_eq!(row(0.into()).turns_known(Some(Harness::Claude)), None);
+    assert_eq!(row(0.into()).turns_known(Some(Harness::Maki)), None);
+    assert_eq!(row(3.into()).turns_known(Some(Harness::Claude)), Some(3));
+}
+
+#[test]
 fn harness_extension_projects_the_unchanged_flat_digest_schema() {
     use super::super::{Answer, CodexForensics, Digest, HarnessForensics, Outcome};
     let legacy = serde_json::json!({
@@ -34,7 +61,7 @@ fn harness_extension_projects_the_unchanged_flat_digest_schema() {
     assert_eq!(serde_json::to_value(&parsed).expect("round trip"), legacy);
     let digest = Digest {
         exit: Exit::Signal(libc::SIGKILL),
-        turns: 2,
+        turns: Some(2),
         incident_path: Some("/bundle".into()),
         harness: Some(HarnessForensics::Codex(CodexForensics {
             transcript: Some(

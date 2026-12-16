@@ -69,10 +69,17 @@ impl Dialect {
 #[derive(Default, Clone)]
 pub(super) struct ClaudeMetrics {
     dialect: Dialect,
+    /// The `num_turns` of every `result` seen, summed; `turn_count` says
+    /// whether the sum is the whole count.
     pub(super) turns: u32,
+    /// A `result` arrived without a readable `num_turns`, so `turns` is a
+    /// subtotal for the rest of the invocation.
+    turns_missing: bool,
+    /// How many `result` events were seen at all, usage or not.
+    turn_results: u32,
     pub(super) usage: Usage,
-    /// How many `result` events reported usage. Turns and usage come only
-    /// from them, so with none the totals are unknown, not zero.
+    /// How many `result` events reported usage. Usage comes only from them,
+    /// so with none the totals are unknown, not zero.
     pub(super) results: u32,
     models: std::collections::BTreeSet<String>,
     cost_usd: Option<f64>,
@@ -318,14 +325,23 @@ impl ActivityEvent {
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 struct ClaudeMetricEvent {
-    #[serde(rename = "type")]
-    kind: String,
-    num_turns: u32,
     /// `None` when the result carried no usage: its totals are unknown.
     usage: Option<ClaudeMetricUsage>,
     #[serde(rename = "modelUsage")]
     model_usage: Option<serde_json::Map<String, serde_json::Value>>,
     total_cost_usd: Option<f64>,
+}
+
+/// An event's type and a `result`'s turn count, decoded apart from the
+/// metric fields (`ClaudeMetricEvent`, read only for a `result`).
+#[derive(serde::Deserialize)]
+struct ResultEnvelope {
+    #[serde(rename = "type", default)]
+    kind: Option<String>,
+    /// Untyped, so a count claude omits or mistypes marks the turn count
+    /// unknown without dropping the event's usage with it.
+    #[serde(default)]
+    num_turns: Option<serde_json::Value>,
 }
 
 /// The ledger's own reading of a claude `result`, decoded apart from every
@@ -467,13 +483,29 @@ impl ClaudeMetrics {
         if self.dialect == Dialect::Claude {
             self.record_ledger(line);
         }
+        // The count is read apart from the metric fields, so a `result`
+        // whose usage does not decode still states its turns, and one whose
+        // count does not keeps its usage.
+        let Ok(envelope) = serde_json::from_slice::<ResultEnvelope>(line) else {
+            return;
+        };
+        if envelope.kind.as_deref() != Some("result") {
+            return;
+        }
+        self.turn_results += 1;
+        match envelope
+            .num_turns
+            .as_ref()
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|n| u32::try_from(n).ok())
+            .and_then(|n| self.turns.checked_add(n))
+        {
+            Some(sum) => self.turns = sum,
+            None => self.turns_missing = true,
+        }
         let Ok(event) = serde_json::from_slice::<ClaudeMetricEvent>(line) else {
             return;
         };
-        if event.kind != "result" {
-            return;
-        }
-        self.turns += event.num_turns;
         if let Some(usage) = event.usage {
             self.results += 1;
             self.usage += &Usage::from_parts(
@@ -577,6 +609,12 @@ impl ClaudeMetrics {
             }
             self.denials.push(&denial.description);
         }
+    }
+
+    /// The invocation's `num_turns`, when every `result` it printed stated
+    /// one. `None` with no `result` at all: the turns ran unreported.
+    pub(super) fn turn_count(&self) -> Option<u32> {
+        (self.turn_results > 0 && !self.turns_missing).then_some(self.turns)
     }
 
     pub(super) fn served(&self) -> Served {

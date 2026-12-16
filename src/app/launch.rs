@@ -1157,7 +1157,7 @@ mod tests {
             transcript_span: None,
             digest: Some(harness::Digest {
                 exit: crate::process::Exit::Code(i32::from(!answered)),
-                turns: 1,
+                turns: Some(1),
                 ..harness::Digest::default()
             }),
             completed_epoch: 0,

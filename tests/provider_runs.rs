@@ -2365,7 +2365,7 @@ async fn claude_answer_with_nonzero_exit_keeps_answer_and_all_turn_usage() {
     assert!(summary.turn_error.is_none());
     assert!(summary.hrafnar_error.is_none());
     assert!(!run.outcome.failed());
-    assert_eq!(digest.turns, 2);
+    assert_eq!(digest.turns, Some(2));
     assert_eq!(digest.usage.total_input, 28);
     assert_eq!(digest.usage.output, 32);
 }
@@ -3482,7 +3482,7 @@ async fn agy_continues_a_turn_cut_short_on_a_denial_and_reports_it() {
         );
         assert!(turn.text.ends_with("fixture answer"), "{}", turn.text);
         let digest = result.digest.as_ref().expect("digest");
-        assert_eq!(digest.turns, 2);
+        assert_eq!(digest.turns, Some(2));
         assert_eq!(digest.denials.count, 1);
         assert_eq!(digest.denials.continued, 1);
         let prompts = std::fs::read_to_string(scratch.root.join("prompts")).expect("prompts");
@@ -3512,7 +3512,7 @@ async fn agy_continues_a_turn_cut_short_on_a_denial_and_reports_it() {
     let digest = result.digest.as_ref().expect("digest");
     assert_eq!(digest.denials.count, 6);
     assert_eq!(digest.denials.continued, 5);
-    assert_eq!(digest.turns, 6);
+    assert_eq!(digest.turns, Some(6));
 }
 
 /// Run the agy stub in `mode` as the owner and `hrafnar interrupt` against
@@ -3657,7 +3657,7 @@ async fn agy_launch_argv_table_learns_fresh_ids_and_sends_the_prompt_on_stdin() 
             assert_eq!(result.model.as_deref(), Some("gemini-4-neon-medium"));
             assert_eq!(result.effort, None);
             let digest = result.digest.as_ref().expect("digest");
-            assert_eq!(digest.turns, 1);
+            assert_eq!(digest.turns, Some(1));
             assert_eq!(digest.usage.total_input, 4);
             assert_eq!(digest.usage.cached_input, 1);
             let mut expected: Vec<String> = Vec::new();

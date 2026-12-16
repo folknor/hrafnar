@@ -454,7 +454,7 @@ pub(super) async fn run_claude_compat(
         .unwrap_or_default();
     let mut served = metrics.served();
     let auth_failure = metrics.auth_failure();
-    let turns = metrics.turns;
+    let turns = metrics.turn_count();
     let usage = metrics.usage;
     let usage_unreported = metrics.results == 0;
     let denials = match &launch.settings.claude_token {
@@ -668,9 +668,9 @@ fn summarize_output(dialect: Dialect, stdout: &str) -> ClaudeMetrics {
 }
 
 #[cfg(test)]
-fn claude_usage(stdout: &str) -> (u32, Usage) {
+fn claude_usage(stdout: &str) -> (Option<u32>, Usage) {
     let metrics = summarize_claude_output(stdout);
-    (metrics.turns, metrics.usage)
+    (metrics.turn_count(), metrics.usage)
 }
 
 #[cfg(test)]

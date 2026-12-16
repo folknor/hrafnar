@@ -272,9 +272,13 @@ fn add_row(group: &mut ProfileUsage, row: &sessions::SessionRow) {
     usage.invocations += 1;
     // Only the digest's turn count is used: on codex its token figures are
     // the session's running total, not this invocation's.
-    match &row.digest {
-        Some(d) if !d.usage_unreported => usage.turns += u64::from(d.turns),
-        _ => usage.turns_unreported += 1,
+    match row
+        .digest
+        .as_ref()
+        .and_then(|d| d.turns_known(row.harness.parse().ok()))
+    {
+        Some(turns) => usage.turns += u64::from(turns),
+        None => usage.turns_unreported += 1,
     }
     let Some(ledger) = &row.usage_ledger else {
         usage.without_ledger += 1;

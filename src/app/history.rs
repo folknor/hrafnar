@@ -217,7 +217,7 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
     }
 
     if let Some(ref d) = latest.digest {
-        harness::print_digest_summary(d);
+        harness::print_digest_summary(d, latest.harness.parse().ok());
     }
     if latest
         .harness
@@ -310,7 +310,7 @@ pub(super) fn run_run_show(run_id: &str, json: bool, selector: Option<&str>) -> 
         outln!("nested: {}", child.line());
     }
     if let Some(d) = &node.digest {
-        harness::print_digest_summary(d);
+        harness::print_digest_summary(d, node.harness.parse().ok());
     }
     outln!("--- response ---");
     match (&node.response, &node.error) {

@@ -249,7 +249,7 @@ fn claude_last_result_in_the_stream_is_the_answer() {
 #[test]
 fn claude_usage_and_served_are_read_from_the_result() {
     let (turns, usage) = super::claude_usage(CLAUDE_OK);
-    assert_eq!(turns, 2);
+    assert_eq!(turns, Some(2));
     // Uncached input, cache writes and cache reads together, as codex counts
     // input; the reads are the cached share.
     assert_eq!(usage.total_input, 4 + 25470 + 22520);
@@ -260,7 +260,7 @@ fn claude_usage_and_served_are_read_from_the_result() {
         super::Served::new(["claude-opus-5-5".to_string()], None),
         "total_cost_usd is the session's, not this invocation's"
     );
-    assert_eq!(super::claude_usage("not json").0, 0);
+    assert_eq!(super::claude_usage("not json").0, None);
 }
 
 /// A result carrying claude's per-result usage delta, as claude 2.1.337
@@ -352,13 +352,26 @@ fn claude_usage_counts_every_result_and_ignores_other_events() {
         r#"{"type":"assistant","num_turns":99,"usage":{"input_tokens":999,"output_tokens":999}}"#;
     let stdout = claude_stream(&[CLAUDE_INIT, CLAUDE_OK, assistant, "not json", last]);
     let (turns, usage) = super::claude_usage(&stdout);
-    assert_eq!(turns, 3);
+    assert_eq!(turns, Some(3));
     assert_eq!(usage.total_input, 4 + 25470 + 22520 + 2 + 3 + 5);
     assert_eq!(usage.cached_input, 22520 + 5);
     assert_eq!(usage.output, 149 + 7);
     assert_eq!(usage.reasoning_output, 4);
     let (turns, usage) = super::claude_usage(r#"{"type":"result"}"#);
-    assert_eq!((turns, usage.total_input), (0, 0));
+    assert_eq!((turns, usage.total_input), (None, 0));
+    // A count without usage is still a count; none at all is unknown.
+    let (turns, _) = super::claude_usage(r#"{"type":"result","num_turns":2}"#);
+    assert_eq!(turns, Some(2));
+    assert_eq!(super::claude_usage(CLAUDE_INIT).0, None);
+    // One result with an unreadable count makes the sum a subtotal:
+    // unknown, not partial. Its usage still counts.
+    let mistyped = r#"{"type":"result","num_turns":"2","usage":{"input_tokens":6}}"#;
+    let (turns, usage) = super::claude_usage(&claude_stream(&[CLAUDE_INIT, last, mistyped]));
+    assert_eq!((turns, usage.total_input), (None, 2 + 3 + 5 + 6));
+    // A count stays readable beside usage that does not decode.
+    let undecodable = r#"{"type":"result","num_turns":1,"usage":"none"}"#;
+    let (turns, usage) = super::claude_usage(&claude_stream(&[CLAUDE_INIT, last, undecodable]));
+    assert_eq!((turns, usage.total_input), (Some(2), 2 + 3 + 5));
 }
 
 #[tokio::test]

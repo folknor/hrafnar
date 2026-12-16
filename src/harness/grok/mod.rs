@@ -365,7 +365,7 @@ impl GrokTurn {
     /// failure created, describes the whole run, not its last grok process.
     fn finish(mut self) -> RunOutput {
         if let Some(d) = self.out.digest.as_mut() {
-            d.turns = self.turns;
+            d.turns = Some(self.turns);
             d.usage = self.usage;
         }
         self.out
@@ -571,7 +571,7 @@ async fn run_grok_turn(
     let served = result_served(&stdout);
     let (turns, usage) = grok_usage(&stdout);
     let with_usage = |digest: Digest| Digest {
-        turns,
+        turns: Some(turns),
         usage: usage.clone(),
         ..digest
     };

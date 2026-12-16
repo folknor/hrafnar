@@ -311,7 +311,7 @@ fn wake_turns_fold_into_one_run_and_a_final_wake_failure_carries_the_totals() {
     );
     assert!(out.outcome.failed(), "the wake failure fails the run");
     let digest = out.digest.expect("the wake failure made a digest");
-    assert_eq!(digest.turns, 5);
+    assert_eq!(digest.turns, Some(5));
     assert_eq!(digest.usage.total_input, 10 + 1 + 5 + 1);
     assert_eq!(digest.usage.cached_input, 2);
 }
@@ -345,7 +345,7 @@ fn review_verification_failure_preserves_a_real_answer_and_observed_status() {
 #[test]
 fn review_verification_failure_preserves_harness_failure_and_usage() {
     let mut last = super::status_digest(Exit::Code(7));
-    last.turns = 3;
+    last.turns = Some(3);
     last.usage.output = 42;
     let mut run = grok_run(
         super::Outcome::no_answer().stated("cancelled".to_string()),
@@ -359,7 +359,7 @@ fn review_verification_failure_preserves_harness_failure_and_usage() {
         run.outcome.unverified.as_deref(),
         Some("cannot read update log")
     );
-    assert_eq!(digest.turns, 3);
+    assert_eq!(digest.turns, Some(3));
     assert_eq!(digest.usage.output, 42);
     assert!(run.outcome.failed());
 }

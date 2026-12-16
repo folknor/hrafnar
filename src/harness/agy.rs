@@ -332,6 +332,14 @@ impl AgyStream {
     ///   it. An interrupted, timed-out or failed turn may have a response
     ///   cut short, whose spend is only in the running total.
     ///
+    /// A resumed process's total is never differenced against a baseline,
+    /// not one hrafnar stores and not the previous process's result within
+    /// the same invocation (a denial continuation): agy can resume the
+    /// conversation outside hrafnar between the two, so the difference
+    /// could hold another process's spend. Closing the resumed case needs
+    /// agy to state a turn's own spend or the total it started from; no agy
+    /// surface does.
+    ///
     /// `ended_by_hrafnar` is the runner's: an interrupt or stop signal.
     fn own_usage(&self, ended_by_hrafnar: bool) -> Option<Usage> {
         let whole = self.started() && self.protocol.is_empty() && self.skipped == 0 && self.eof;
@@ -1009,7 +1017,9 @@ impl AgyProcess {
             self.text
         };
         let digest = Digest {
-            turns: self.results,
+            // Known even when `usage` is not: a process that returned
+            // `Err` printed no `init`, so no result went uncounted.
+            turns: Some(self.results),
             usage_unreported: self.usage.is_none(),
             usage: self.usage.unwrap_or_default(),
             denials: self.denials,
@@ -1384,7 +1394,7 @@ mod tests {
         );
         assert!(out.text.ends_with("report"));
         let digest = out.digest.expect("digest");
-        assert_eq!(digest.turns, 2);
+        assert_eq!(digest.turns, Some(2));
         assert_eq!(digest.usage, Usage::from_parts(30, 0, 7, 10, 0));
         assert_eq!(digest.denials.count, 1);
         let line = digest.denials.line().expect("denials line");
@@ -1400,12 +1410,10 @@ mod tests {
         // One process with no step usage makes the total unknown, not partial.
         let mut run = process(1, Some(Usage::default()), false);
         run.absorb(process(0, None, true));
-        assert!(
-            run.finish(Harness::Agy)
-                .digest
-                .expect("digest")
-                .usage_unreported
-        );
+        let digest = run.finish(Harness::Agy).digest.expect("digest");
+        assert!(digest.usage_unreported);
+        // The result count stays known beside it.
+        assert_eq!(digest.turns, Some(2));
     }
 
     #[test]

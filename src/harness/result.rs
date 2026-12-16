@@ -58,15 +58,20 @@ impl std::ops::AddAssign<&Usage> for Usage {
 pub struct Digest {
     /// How the harness process ended.
     pub exit: crate::process::Exit,
-    /// The harness's own count, in its own unit: codex counts
-    /// `turn.completed` events, claude and grok report `num_turns` (API round
-    /// trips). Not comparable across harnesses, and not normalised: no
-    /// harness reports the other's unit.
-    pub turns: u32,
+    /// The harness's own count, in its own unit: codex counts the
+    /// `turn.completed` events seen in its captured stdout, claude, maki and
+    /// grok report `num_turns` (API round trips), agy counts the `result`
+    /// events credited to the invocation (one per process that finished
+    /// one). Not comparable across harnesses, and not normalised: no
+    /// harness reports the other's unit. `None` when the count is unknown:
+    /// claude or maki printed no `result`, or one without a readable
+    /// `num_turns`. Known independently of `usage_unreported`.
+    pub turns: Option<u32>,
     pub usage: Usage,
     /// The invocation's whole token usage could not be established (claude:
-    /// no `result` event, so `turns` is unknown too; agy: a turn cut short
-    /// on a resumed conversation), so `usage` is unknown rather than zero.
+    /// no `result` carried usage; codex: no `turn.completed`; agy: a process
+    /// whose own spend it cannot state, such as a resumed turn cut short),
+    /// so `usage` is unknown rather than zero.
     pub usage_unreported: bool,
     /// Directory of the forensic bundle written for a suspicious run (stderr,
     /// raw stream, transcript tail, argv, codex version). `None` on clean runs.
@@ -175,7 +180,9 @@ pub struct DigestSummary {
     pub captured: bool,
     #[serde(default)]
     pub recovered_from_transcript: bool,
-    pub turns: u32,
+    /// `null` when the count is unknown (`Digest::turns`). Read it through
+    /// `turns_known`, which also reads the rows that wrote unknown as `0`.
+    pub turns: Option<u32>,
     /// From the rollout transcript (codex): the turn reached `task_complete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_complete: Option<bool>,
@@ -187,8 +194,8 @@ pub struct DigestSummary {
     pub output_tokens: u64,
     pub reasoning_output_tokens: u64,
     /// The token counts above could not be established, so their zeros mean
-    /// unknown (`Digest::usage_unreported` says when `turns` is unknown
-    /// too): `jq 'select(.digest.usage_unreported)'`.
+    /// unknown; `turns` says for itself whether it is known:
+    /// `jq 'select(.digest.usage_unreported)'`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_unreported: bool,
     /// Forensic-bundle directory for a suspicious run (see `incident.rs`).
@@ -315,6 +322,18 @@ impl Digest {
 }
 
 impl DigestSummary {
+    /// The turn count, `None` when unknown. Rows from before `turns` could
+    /// be `null` wrote an unknown claude or maki count as `0` beside
+    /// `usage_unreported`, so that pair on those harnesses reads as unknown.
+    /// A current row writes it only for results that all said `num_turns: 0`
+    /// without usage, which claude does not print.
+    pub fn turns_known(&self, harness: Option<super::Harness>) -> Option<u32> {
+        let legacy_unknown = self.usage_unreported
+            && self.turns == Some(0)
+            && matches!(harness, Some(super::Harness::Claude | super::Harness::Maki));
+        self.turns.filter(|_| !legacy_unknown)
+    }
+
     pub fn denials(&self) -> Denials {
         Denials {
             count: self.permission_denials,

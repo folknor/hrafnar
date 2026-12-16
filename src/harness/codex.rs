@@ -1018,7 +1018,8 @@ async fn run_codex_json(
 
     let digest = Digest {
         exit: status,
-        turns,
+        // The `turn.completed` events seen, so zero is a count, not unknown.
+        turns: Some(turns),
         usage,
         // Codex's counts come only from `turn.completed`: a run that saw
         // none never reported them.
