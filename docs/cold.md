@@ -15,13 +15,14 @@ refuses a session idle too long:
 | claude | 55 minutes ago |
 | grok | 55 minutes ago |
 | maki | 55 minutes ago |
-| agy | 55 minutes ago |
+| agy | 4 minutes ago |
 
 These are continuation limits, sized to each harness's default cache
-lifetime, not a promise that the cache is warm before them. A claude session
-on a 5-minute `prompt_cache_ttl` is held to the same limit: past five
-minutes its prefix may be written to the cache again, at the 5-minute rate,
-and the message says so.
+lifetime, not a promise that the cache is warm before them. agy's cache is
+best effort: a session continued within its limit can still miss it. A
+claude session on a 5-minute `prompt_cache_ttl` is held to the same limit:
+past five minutes its prefix may be written to the cache again, at the
+5-minute rate, and the message says so.
 
 "Last touched" is the last time a turn showed the model answering: a
 response, or a tool call the model made. That moment wrote the cache,

@@ -1,5 +1,5 @@
-//! `hrafnar interrupt <ID>`: stop a codex, claude or maki run mid-turn and hand back
-//! its session.
+//! `hrafnar interrupt <ID>`: stop a run of an interruptible harness
+//! (`Harness::interruptible`) mid-turn and hand back its session.
 //!
 //! # Why a verb
 //!
@@ -156,7 +156,6 @@ pub(crate) async fn interrupt_observed(
     data_root: Option<&Path>,
 ) -> Result<Outcome> {
     let data = crate::data::DataDir::from_override(data_root);
-    let empty = query::Snapshot::empty();
     let pending = marker.phase == crate::inflight::Phase::HandoffPending;
     // Before any signal or wait, for `message` and `interrupt` alike.
     if crate::broker::relay_context().cycle(
@@ -187,54 +186,25 @@ pub(crate) async fn interrupt_observed(
     if pending {
         return wait_handoff(session_id, marker, harness, &data, &run_id).await;
     }
-    let owner = marker.owner;
-    let mut current = marker.clone();
-    let deadline = std::time::Instant::now() + crate::timings::INTERRUPT_PID_WAIT;
-    while !current.signal_ready {
-        if let Some(done) = handoff::read(&data, &run_id)? {
-            return Ok(handoff_outcome(session_id, marker, harness, &done));
-        }
-        let observed = query::Observation::capture(data_root);
-        match observed.state(session_id, &empty) {
-            query::State::Ambiguous => bail!("{}", observed.ambiguous_reason(session_id)),
-            query::State::CleanupPending(m) => bail!("{}", cleanup_pending_message(session_id, m)),
-            query::State::InFlight(m) if m.run_id == marker.run_id => current = m.clone(),
-            _ => return wait_handoff(session_id, marker, harness, &data, &run_id).await,
-        }
-        if current.signal_ready {
-            break;
-        }
-        if owner.is_gone() {
-            return wait_handoff(session_id, marker, harness, &data, &run_id).await;
-        }
-        anyhow::ensure!(
-            std::time::Instant::now() < deadline,
-            "session {session_id} cannot be interrupted: {harness} has produced no output in {}s (hrafnar pid {})",
-            crate::timings::INTERRUPT_PID_WAIT.as_secs(),
-            owner.pid()
-        );
-        tokio::time::sleep(crate::timings::INTERRUPT_PID_POLL).await;
-    }
-    // Reclassify immediately before signalling, even if the first snapshot was
-    // already ready. A newer recovery may supersede the captured target, but
-    // that never redirects an existing interrupter to a different invocation.
-    let observed = query::Observation::capture(data_root);
-    let current = match observed.state(session_id, &empty) {
-        query::State::Ambiguous => bail!("{}", observed.ambiguous_reason(session_id)),
-        query::State::CleanupPending(m) => bail!("{}", cleanup_pending_message(session_id, m)),
-        query::State::InFlight(m)
-            if m.run_id == marker.run_id && m.owner == owner && m.signal_ready =>
-        {
-            m
-        }
-        _ => return wait_handoff(session_id, marker, harness, &data, &run_id).await,
+    // One invocation can run several harness processes, each under its own
+    // keeper (agy continues a session past a permission denial in a new
+    // process), and the marker offers each keeper only from that process's
+    // readiness to its reaping. So while the same invocation is in flight, a
+    // keeper not offered yet, or one confirmed gone, means wait for the next
+    // one rather than give up on the interrupt. The readiness deadline is
+    // counted afresh for each keeper, and waived while the keeper the marker
+    // names is gone: that is the gap between processes, not a harness slow
+    // to speak, and it lasts as long as the invocation's settlement does.
+    let target = Target {
+        session_id,
+        marker,
+        harness,
+        data: &data,
+        data_root,
+        run_id: &run_id,
     };
-    let keeper = current
-        .keeper
-        .ok_or_else(|| anyhow::anyhow!("session {session_id}: keeper is not recorded"))?;
-    let pinned = match keeper.pin() {
-        Ok(p) if p.is_keeper_of(owner) => p,
-        _ => return wait_handoff(session_id, marker, harness, &data, &run_id).await,
+    let Some((pinned, keeper)) = target.next_signalable(None).await? else {
+        return wait_handoff(session_id, marker, harness, &data, &run_id).await;
     };
     // Exact request paths make even a late request harmless to later runs.
     marker.request(&data)?;
@@ -246,7 +216,128 @@ pub(crate) async fn interrupt_observed(
             keeper.pid()
         );
     }
-    wait_handoff(session_id, marker, harness, &data, &run_id).await
+    // The request stands until the invocation consumes it, at its process's
+    // settlement or before it starts another. If the signalled process ended
+    // without it, a further process of the same invocation (agy's next
+    // continuation) is signalled too once it is ready, so the request does
+    // not sit unread under a running turn while this waits. A next process
+    // that never becomes ready is held to the readiness deadline.
+    let mut signalled = keeper;
+    loop {
+        if handoff::read(&data, &run_id)?.is_some() || !target.request_pending() {
+            return wait_handoff(session_id, marker, harness, &data, &run_id).await;
+        }
+        match target.next_signalable(Some(signalled)).await? {
+            None => return wait_handoff(session_id, marker, harness, &data, &run_id).await,
+            Some((pinned, keeper)) => {
+                if target.request_pending() && pinned.signal(libc::SIGINT).is_ok() {
+                    errln!(
+                        "interrupt sent to {harness}'s next process through its keeper (pid {})",
+                        keeper.pid()
+                    );
+                }
+                signalled = keeper;
+            }
+        }
+    }
+}
+
+/// The one invocation an interrupter acts on.
+struct Target<'a> {
+    session_id: &'a str,
+    marker: &'a crate::inflight::Live,
+    harness: crate::harness::Harness,
+    data: &'a crate::data::DataDir,
+    data_root: Option<&'a Path>,
+    run_id: &'a handoff::RunId,
+}
+
+impl Target<'_> {
+    /// Whether this invocation's interrupt request is still unconsumed.
+    fn request_pending(&self) -> bool {
+        self.marker
+            .request_path(self.data)
+            .is_some_and(|p| p.exists())
+    }
+
+    /// Wait for a keeper of this invocation, other than `not`, offered for
+    /// signalling, and pin it. `None`: the invocation is past signalling (its
+    /// handoff is out, it was superseded, its owner is gone, or its keeper
+    /// cannot be pinned while alive), so the caller waits for the handoff.
+    async fn next_signalable(
+        &self,
+        not: Option<crate::process::ProcessIdentity>,
+    ) -> Result<
+        Option<(
+            crate::process::PinnedProcess,
+            crate::process::ProcessIdentity,
+        )>,
+    > {
+        let empty = query::Snapshot::empty();
+        let owner = self.marker.owner;
+        let session_id = self.session_id;
+        let harness = self.harness;
+        let mut current: crate::inflight::Live = self.marker.clone();
+        let mut first = not.is_none();
+        let mut waiting_on = current.keeper;
+        let mut deadline = std::time::Instant::now() + crate::timings::INTERRUPT_PID_WAIT;
+        loop {
+            let offered = current.signal_ready && current.keeper != not;
+            if !(first && offered) {
+                if handoff::read(self.data, self.run_id)?.is_some() || owner.is_gone() {
+                    return Ok(None);
+                }
+                let keeper_gone = current
+                    .keeper
+                    .is_some_and(crate::process::ProcessIdentity::is_gone);
+                anyhow::ensure!(
+                    keeper_gone
+                        || (not.is_some() && current.keeper == not)
+                        || std::time::Instant::now() < deadline,
+                    "session {session_id} cannot be interrupted: {harness} has produced no output in {}s (hrafnar pid {})",
+                    crate::timings::INTERRUPT_PID_WAIT.as_secs(),
+                    owner.pid()
+                );
+                if !first || !current.signal_ready {
+                    tokio::time::sleep(crate::timings::INTERRUPT_PID_POLL).await;
+                }
+            }
+            first = false;
+            // Reclassify immediately before signalling, even if the first
+            // snapshot was already ready. A newer recovery may supersede the
+            // captured target, but that never redirects an existing
+            // interrupter to a different invocation.
+            let observed = query::Observation::capture(self.data_root);
+            current = match observed.state(session_id, &empty) {
+                query::State::Ambiguous => bail!("{}", observed.ambiguous_reason(session_id)),
+                query::State::CleanupPending(m) => {
+                    bail!("{}", cleanup_pending_message(session_id, m))
+                }
+                query::State::InFlight(m) if m.run_id == self.marker.run_id && m.owner == owner => {
+                    m.clone()
+                }
+                _ => return Ok(None),
+            };
+            if current.keeper != waiting_on {
+                waiting_on = current.keeper;
+                deadline = std::time::Instant::now() + crate::timings::INTERRUPT_PID_WAIT;
+            }
+            if !current.signal_ready || current.keeper == not {
+                continue;
+            }
+            let keeper = current
+                .keeper
+                .ok_or_else(|| anyhow::anyhow!("session {session_id}: keeper is not recorded"))?;
+            match keeper.pin() {
+                Ok(p) if p.is_keeper_of(owner) => return Ok(Some((p, keeper))),
+                // Reaped since it was offered: its process is over, and the
+                // marker offers the next one or the handoff follows.
+                _ if keeper.is_gone() => continue,
+                // Alive but not pinnable: nothing safe to signal.
+                _ => return Ok(None),
+            }
+        }
+    }
 }
 fn handoff_outcome(
     session_id: &str,

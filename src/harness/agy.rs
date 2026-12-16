@@ -34,8 +34,20 @@
 //!   usage, so an invocation's spend is the sum of its own steps, never a
 //!   difference of results: a resumed process has no earlier result to
 //!   subtract, and one that dies before its result still spent its steps.
-//! - Not interruptible (`Harness::interruptible`): no stop arm, so a signalled
-//!   `hrafnar` ends the run through keeper teardown.
+//! - Interruptible (`Harness::interruptible`): agy ends a turn on `SIGINT`
+//!   (or `SIGTERM`) within half a second with a `result` carrying
+//!   `finished_reason: interrupted`, and the conversation resumes. A line
+//!   on stdin cannot steer a turn (agy queues it behind the running one), so
+//!   steering is a signal and then a resume, as for codex. Readiness is
+//!   `init`, per process: a `SIGINT` in agy's first moments kills it
+//!   silently, and each continuation process is a new agy. An interrupter
+//!   caught between processes waits for the next one's `init`; a request
+//!   it wrote for a process that ended without it stops the run before the
+//!   next one starts.
+//!   agy has no conversation lock of its own (two resumes at once corrupt
+//!   its history); the session's claim (`crate::claims`), held for the whole
+//!   run and taken by every continuation's spawn, is what keeps one run per
+//!   conversation.
 //! - Permissions come from the run's `PermissionPlan` as flags before `-p=`
 //!   (`Permissions::agy_args`): none when the profile omits `sandbox`, so
 //!   agy's own settings and saved mode apply; `--mode auto --sandbox` plus
@@ -799,6 +811,23 @@ pub(super) async fn run_agy(
         // left unconfirmed.
         if let Err(why) = super::settled_so_far(runtime).await {
             run.fail(format!("agy continuation not launched: {why}"));
+            break;
+        }
+        // An interrupt that landed after the cut process settled was meant
+        // for this run: it ends here, interrupted, rather than starting a
+        // continuation the request would then mark interrupted unsignalled.
+        // Checked last, as close to the spawn as it can be; a request later
+        // still is caught by its interrupter, which signals the continuation
+        // once it is ready (`interrupt_cmd`).
+        if lease.take_interrupt_request() {
+            errln!("agy: session {sid} was interrupted; not continuing it past the denial");
+            let outcome = std::mem::replace(&mut run.outcome, Outcome::no_answer());
+            run.outcome = Outcome {
+                stated: None,
+                unverified: None,
+                ..outcome.ended(true, false, None)
+            };
+            run.cut = None;
             break;
         }
         errln!(

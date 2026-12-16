@@ -68,22 +68,21 @@ impl Harness {
     }
 
     /// Whether a turn in flight can be ended with `SIGINT` and leave a session
-    /// that resumes. codex, claude and maki all close the turn on `SIGINT` (see
-    /// `reference/codex.md`, `reference/claude.md` and `reference/maki.md`);
-    /// grok has no such lever. agy ends a turn on `SIGINT` with an
-    /// `interrupted` result, but no runner-level test yet shows its adapter
-    /// keeping the promise below, so it answers `false` until one does.
+    /// that resumes. codex, claude, maki and agy all close the turn on
+    /// `SIGINT` (see `reference/codex.md`, `reference/claude.md`,
+    /// `reference/maki.md` and `reference/agy.md`); grok has no such lever.
     ///
-    /// The one answer read by `hrafnar interrupt`, `hrafnar message` and the
-    /// signal supervisor's wait for unrecorded runs (`Unrecorded`), so they
-    /// cannot disagree. Answering `true` here is a promise the
+    /// The one answer read by `hrafnar interrupt`, `hrafnar message` (its
+    /// refusals and the run in flight taking a message), the marker's offer
+    /// of the keeper, the runner's stop arm and the signal supervisor's wait
+    /// for unrecorded runs (`Unrecorded`), so they cannot disagree. Answering `true` here is a promise the
     /// runner must keep (offer its keeper's pid, observe the stop channel,
     /// classify the interruption), and a runner-level test is what shows it
     /// does; this only keeps the callers agreeing.
     pub fn interruptible(self) -> bool {
         match self {
-            Harness::Claude | Harness::Codex | Harness::Maki => true,
-            Harness::Grok | Harness::Agy => false,
+            Harness::Claude | Harness::Codex | Harness::Maki | Harness::Agy => true,
+            Harness::Grok => false,
         }
     }
 
@@ -92,14 +91,13 @@ impl Harness {
     /// The lifetime is set by whoever serves the model, not by the harness.
     /// For claude and codex that host is fixed; maki's depends on the
     /// `--model` it runs, so one per-harness value is only a placeholder for
-    /// maki and it takes the general cutoff. agy's cache lifetime is not
-    /// measured, so it takes the general cutoff as a placeholder too.
+    /// maki and it takes the general cutoff. Every model hrafnar offers on
+    /// agy is a gemini one, so agy's measured cutoff holds for all of them.
     pub fn stale_cutoff(self) -> Duration {
         match self {
             Harness::Codex => crate::timings::STALE_SESSION_CODEX,
-            Harness::Claude | Harness::Grok | Harness::Maki | Harness::Agy => {
-                crate::timings::STALE_SESSION
-            }
+            Harness::Agy => crate::timings::STALE_SESSION_AGY,
+            Harness::Claude | Harness::Grok | Harness::Maki => crate::timings::STALE_SESSION,
         }
     }
 
@@ -177,13 +175,13 @@ impl Harness {
         parts.join("; ")
     }
 
-    /// The interruptible harnesses, as `claude, codex or maki`, for help and
-    /// refusal text.
+    /// The interruptible harnesses, as `claude, codex, maki or agy`, for help
+    /// and refusal text.
     pub fn interruptible_names() -> String {
         or_names(Harness::all().iter().copied().filter(|p| p.interruptible()))
     }
 
-    /// The harnesses whose turns cannot be interrupted, as `grok or agy`.
+    /// The harnesses whose turns cannot be interrupted, as `grok`.
     pub fn uninterruptible_names() -> String {
         or_names(
             Harness::all()
@@ -193,8 +191,8 @@ impl Harness {
         )
     }
 
-    /// The stale cutoffs as help prose: `27 minutes ago (codex) or 55 minutes
-    /// ago (claude, grok, maki, agy)`, harnesses grouped by cutoff, shortest first.
+    /// The stale cutoffs as help prose: `4 minutes ago (agy) or 27 minutes ago
+    /// (codex) or ...`, harnesses grouped by cutoff, shortest first.
     pub fn stale_cutoff_prose() -> String {
         let mut by_cutoff: std::collections::BTreeMap<Duration, Vec<Harness>> =
             std::collections::BTreeMap::new();
@@ -308,10 +306,11 @@ mod tests {
 
     #[test]
     fn help_prose_follows_the_table() {
-        assert_eq!(Harness::interruptible_names(), "claude, codex or maki");
+        assert_eq!(Harness::interruptible_names(), "claude, codex, maki or agy");
+        assert_eq!(Harness::uninterruptible_names(), "grok");
         assert_eq!(
             Harness::stale_cutoff_prose(),
-            "27 minutes ago (codex) or 55 minutes ago (claude, grok, maki, agy)"
+            "4 minutes ago (agy) or 27 minutes ago (codex) or 55 minutes ago (claude, grok, maki)"
         );
         assert_eq!(
             Harness::command_limit_prose(),

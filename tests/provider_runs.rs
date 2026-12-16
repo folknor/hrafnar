@@ -3030,15 +3030,30 @@ printf '{"text":"fixture answer","stopReason":"end_turn","sessionId":"%s","numTu
         Harness::Agy => {
             r#"
 [ -n "$sid" ] || sid=01920000-0000-7000-8000-000000000001
+# A continuation starts slowly: a SIGINT before its init, with the default
+# disposition, kills it silently, as one in agy's first moments does.
+if [ "$STUB_MODE" = denied-then-await ] && [ -f "$STUB_DIR/denied-once" ]; then sleep 0.3; fi
+# agy's answer to SIGINT mid-turn: the interrupted result, exit 1. Its
+# handler is in place by `init`.
+interrupted() {
+    printf '{"event":"result","result":{"conversation_id":"%s","status":"ERROR","error":"interrupted","finished_reason":"interrupted","response":"partial"}}\n' "$sid"
+    printf 'error: interrupted\n' >&2
+    exit 1
+}
+case "$STUB_MODE" in await-interrupt|denied-then-await) trap interrupted INT ;; esac
 printf '{"event":"init","conversation_id":"%s","init":{}}\n' "$sid"
 [ "$STUB_MODE" != death ] || exit 7
 cat "$STUB_DIR/prompt" >> "$STUB_DIR/prompts"
-if [ "$STUB_MODE" = denied ] && [ ! -f "$STUB_DIR/denied-once" ]; then
+if { [ "$STUB_MODE" = denied ] || [ "$STUB_MODE" = denied-then-await ]; } && [ ! -f "$STUB_DIR/denied-once" ]; then
     : > "$STUB_DIR/denied-once"
     printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":1,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"/outside/file.txt"}}}}\n' "$sid"
     printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"","num_turns":1,"denied_actions":[{"action":"write_file","display_name":"Edit"}]}}\n' "$sid"
+    : > "$STUB_DIR/cut-done"
     exit 0
 fi
+case "$STUB_MODE" in
+    await-interrupt|denied-then-await) while :; do sleep 0.05; done ;;
+esac
 [ "$STUB_MODE" != always-denied ] || {
     printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"","num_turns":1,"denied_actions":[{"action":"command","display_name":"Bash"}]}}\n' "$sid"
     exit 0
@@ -3498,6 +3513,106 @@ async fn agy_continues_a_turn_cut_short_on_a_denial_and_reports_it() {
     assert_eq!(digest.denials.count, 6);
     assert_eq!(digest.denials.continued, 5);
     assert_eq!(digest.turns, 6);
+}
+
+/// Run the agy stub in `mode` as the owner and `hrafnar interrupt` against
+/// it once `ready_file` exists under the scratch root (or, with `None`, once
+/// agy's keeper is offered), publishing the owner's handoff as the fan-out
+/// does.
+async fn agy_interrupt_stub(
+    scratch: &Scratch,
+    mode: &str,
+    ready_file: Option<&str>,
+) -> (FixtureRun, Result<hrafnar::interrupt_cmd::Outcome>) {
+    let (launch, mut runtime) = protocol_fixture(scratch, Harness::Agy, false, None, mode);
+    runtime.timings.stall_grace = None;
+    let data_root = scratch.data_root();
+    let owner = async {
+        let run = fixture_run(invoke(launch, None, &runtime, None).await).expect("run completes");
+        publish_stub_handoff(&runtime, &run);
+        run
+    };
+    let interrupter = async {
+        match ready_file {
+            None => {
+                compat_signalable(Harness::Agy, scratch).await;
+            }
+            Some(file) => {
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+                while !scratch.root.join(file).exists() {
+                    assert!(std::time::Instant::now() < deadline, "{file} never written");
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            }
+        }
+        hrafnar::interrupt_cmd::interrupt(STUB_SESSION, Some(&data_root)).await
+    };
+    tokio::join!(owner, interrupter)
+}
+
+/// agy answers SIGINT with an `interrupted` result and exit 1: the run is an
+/// operator interrupt, not agy's stated failure, and keeps its session.
+#[tokio::test]
+async fn review_interrupt_ends_an_agy_turn_and_keeps_its_session() {
+    let scratch = Scratch::new();
+    let (run, outcome) = agy_interrupt_stub(&scratch, "await-interrupt", None).await;
+    assert!(outcome.expect("the verb succeeds").interrupted);
+    let summary = summary_of(&run);
+    assert!(summary.interrupted);
+    assert!(summary.turn_error.is_none(), "{:?}", summary.turn_error);
+    assert!(
+        summary
+            .terminated_by_hrafnar
+            .as_deref()
+            .is_some_and(|why| why.contains("operator interrupt")),
+        "{:?}",
+        summary.terminated_by_hrafnar
+    );
+    assert_eq!(run.digest.as_ref().expect("digest").exit.code(), Some(1));
+    assert_eq!(run.session_id.as_deref(), Some(STUB_SESSION));
+    assert!(!hrafnar::inflight::take_interrupt_request(
+        STUB_SESSION,
+        Some(&scratch.data_root())
+    ));
+}
+
+/// An interrupt sent as a denial-cut process ends, in the gap before its
+/// continuation or in that continuation's first moments, ends the run
+/// interrupted: never a continuation killed before its `init` and reported
+/// as unverified, and never a wait through the rest of the recovery loop.
+#[tokio::test]
+async fn an_interrupt_during_agy_denial_recovery_ends_the_run_interrupted() {
+    let scratch = Scratch::new();
+    let (run, outcome) = agy_interrupt_stub(&scratch, "denied-then-await", Some("cut-done")).await;
+    assert!(outcome.expect("the verb succeeds").interrupted);
+    assert!(run.outcome.interrupted(), "{:?}", run.outcome);
+    assert!(run.outcome.unverified.is_none(), "{:?}", run.outcome);
+    assert_eq!(run.session_id.as_deref(), Some(STUB_SESSION));
+    assert_eq!(run.digest.as_ref().expect("digest").denials.count, 1);
+}
+
+/// A signalled `hrafnar` ends a started agy turn with SIGINT, as an
+/// interrupt, rather than tearing agy down.
+#[tokio::test]
+async fn a_stop_signal_ends_a_started_agy_turn_as_an_interrupt() {
+    let scratch = Scratch::new();
+    let (launch, mut runtime) =
+        protocol_fixture(&scratch, Harness::Agy, false, None, "await-interrupt");
+    runtime.timings.stall_grace = None;
+    let stopper = async {
+        compat_signalable(Harness::Agy, &scratch).await;
+        runtime.lifecycle.request_stop();
+    };
+    let (result, ()) = tokio::join!(invoke(launch, None, &runtime, None), stopper);
+    let run = fixture_run(result).expect("run completes");
+    let summary = summary_of(&run);
+    assert!(summary.interrupted);
+    assert_eq!(
+        run.digest.as_ref().expect("digest").exit.code(),
+        Some(1),
+        "agy answered SIGINT, not a group kill"
+    );
+    assert_eq!(run.session_id.as_deref(), Some(STUB_SESSION));
 }
 
 #[tokio::test]

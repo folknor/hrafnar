@@ -92,7 +92,7 @@ pub const KEEPER_STARTUP: Duration = Duration::from_secs(30);
 /// How long a keeper's final report may take to drain to `hrafnar`.
 pub const KEEPER_FLUSH: Duration = Duration::from_secs(2);
 
-/// How long a signalled `hrafnar` waits for its codex runs to end their turns and
+/// How long a signalled `hrafnar` waits for its interruptible runs to end their turns and
 /// be recorded before falling back to killing them.
 ///
 /// A signal is usually an orchestrating agent stopping its background task,
@@ -115,6 +115,14 @@ pub const STALE_SESSION: Duration = Duration::from_secs(55 * 60);
 /// Codex's cutoff: its prompt cache lasts ~30 min, so resumes are refused a few
 /// minutes short of that, for the same reason `STALE_SESSION` stops short of 1h.
 pub const STALE_SESSION_CODEX: Duration = Duration::from_secs(27 * 60);
+
+/// agy's cutoff, measured on the gemini models hrafnar offers it
+/// (`scripts/agy-probe-cache.py`, reading each resume's own response step,
+/// never the conversation's cumulative `result.usage`): resumes read the
+/// cached prefix after 1 and 4 idle minutes, and none did after 8 or more.
+/// Four minutes is the longest gap a hit was seen at. It is an upper bound,
+/// not a promise: the cache is best effort, and one resume missed at 2.
+pub const STALE_SESSION_AGY: Duration = Duration::from_secs(4 * 60);
 
 // Which harness gets which cutoff is `harness::Harness::stale_cutoff`.
 
@@ -182,5 +190,7 @@ mod tests {
         assert_eq!(Harness::Codex.stale_cutoff(), Duration::from_secs(27 * 60));
         assert_eq!(Harness::Claude.stale_cutoff(), STALE_SESSION);
         assert_eq!(Harness::Grok.stale_cutoff(), STALE_SESSION);
+        assert_eq!(Harness::Maki.stale_cutoff(), STALE_SESSION);
+        assert_eq!(Harness::Agy.stale_cutoff(), Duration::from_secs(4 * 60));
     }
 }

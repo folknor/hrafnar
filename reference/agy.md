@@ -3,7 +3,8 @@
 agy is Google's Antigravity CLI, a closed Go binary: every fact here comes
 from `agy --help`, `agy changelog`, the strings in the binary, or a probe of
 agy 1.5.32. The adapter's own rules are in the module doc of
-`harness::agy`; this page holds what the permission mapping rests on.
+`harness::agy`; this page holds the facts its permission mapping, its
+stopping and its cache cutoff rest on.
 
 ## Permissions
 
@@ -93,3 +94,51 @@ commands; which commands that list holds is untested.
 
 No flag combination probed gives both no denials and a contained shell,
 and none confines the file tools.
+
+## Stopping and steering
+
+Probed with `scripts/agy-probe-signal.py`, on hrafnar's transport (the
+prompt as one stream-json line on stdin, `-p=` last), `gemini-4-neon-low`:
+
+- `SIGINT` mid-turn (3s after `init`): agy exits 1 within half a second,
+  prints a `result` with `status: ERROR`, `error: "interrupted"`,
+  `finished_reason: interrupted` and the partial text as `response`, and
+  writes `error: interrupted` to stderr. The conversation resumes and
+  answers. `SIGTERM` behaves the same.
+- The interrupted turn printed no finished `agent_response` step, so it
+  reports no usage of its own: only the conversation's running total on
+  the `result`, which the adapter never differences.
+- `SIGINT` before `init` (0.3s and 0.5s after spawn, fresh and with
+  `--conversation`): exit 1 after under a second, one `result` with an
+  empty `conversation_id`, `error: "context canceled"` and
+  `finished_reason: interrupted`, and no `init`. 10ms after spawn, before
+  agy's handler is installed, the signal kills it silently. So `init` is
+  readiness, and it is per process.
+- A stream-json line sent mid-turn is queued: the running turn ends
+  normally and the line runs as the next turn (`scripts/agy-probe-steer.py`).
+  stdin cannot interrupt, so steering is a signal, then a resume.
+- agy has no conversation lock. Two processes resuming one conversation at
+  once are both accepted, race on its step log, and leave a later resume
+  reading a user message replaced by "a system restart notice". hrafnar's
+  session claim is the only serialisation.
+
+## Prompt cache
+
+`result.usage` is the conversation's running total, so a turn's own cache
+reads are on its finished `agent_response` steps. Probed with
+`scripts/agy-probe-cache.py` on `gemini-4-neon-low`, resuming two
+conversations after idle gaps, each counted from the previous turn's end
+(captures under `target/agy-probe/cache-*`, not committed), the first
+response step of each resume read:
+
+| Idle minutes | Cached / uncached input |
+|---|---|
+| 1 | 10250 / 2457 |
+| 2 | 0 / 12701 |
+| 4 | 10658 / 2291 |
+| 8, 10, 15, 25, 30, 45, 60 | 0 / about 13k |
+
+Resumes seconds apart read from cache, and a resume right after an
+interrupted turn read none. No hit was seen past 4 minutes, and one miss
+came at 2: the cache is best effort and short. agy's continuation limit
+(`timings::STALE_SESSION_AGY`) is 4 minutes on this evidence.

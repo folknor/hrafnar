@@ -1,13 +1,11 @@
 #!/usr/bin/env python3
-"""Probe how `agy -p --output-format stream-json` answers a signal mid-turn.
+"""Probe how agy answers a signal, mid-turn or before its `init` event.
 
-Starts a long turn, waits for its `init` event plus a delay, sends the signal,
-prints what agy printed and its exit status, then resumes the conversation
-once to show whether it survived. Re-run after an agy upgrade.
-
-agy picks its own conversation ids, so the id to resume is read from the
-stream: the first string field named like a conversation or session id in
-any event. If none is found, the resume step is skipped and says so.
+Starts a long turn the way hrafnar does (one stream-json `user` line on
+stdin, `-p=` last), sends the signal either a delay after the `init` event or
+a delay after the spawn, prints what agy printed and its exit status, then
+resumes the conversation once (if one was opened) to show whether it
+survived and whether the resume read from cache. Re-run after an agy upgrade.
 
 Python rather than sh on purpose: a non-interactive shell starts a background
 job with SIGINT ignored, and a child may keep an inherited ignored signal
@@ -17,7 +15,9 @@ does.
 Every wait is bounded, so an agy that never prints `init` or ignores the
 signal is reported (and killed) rather than hanging the probe.
 
-usage: scripts/agy-probe-signal.py INT|TERM [delay-secs] [agy args...]
+usage: scripts/agy-probe-signal.py INT|TERM [init|spawn] [delay-secs] [agy args...]
+e.g.   scripts/agy-probe-signal.py INT init 3 --model gemini-4-neon-low
+       scripts/agy-probe-signal.py INT spawn 0.3 --model gemini-4-neon-low
 Costs real model turns on the signed-in account.
 """
 
@@ -32,18 +32,25 @@ import time
 INIT_WAIT_SECS = 60
 EXIT_WAIT_SECS = 45
 RESUME_WAIT_SECS = 120
-ID_KEYS = ("conversation_id", "conversationId", "session_id", "sessionId")
+
+
+def user(text):
+    message = {"event": "user", "message": {"role": "user", "content": text}}
+    return json.dumps(message) + "\n"
 
 
 def start_agy(prompt, args):
     child = subprocess.Popen(
-        ["agy", "-p", prompt, *args, "--output-format", "stream-json"],
-        stdin=subprocess.DEVNULL,
+        ["agy", *args, "--output-format", "stream-json", "--input-format", "stream-json",
+         "-p="],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
         restore_signals=True,
     )
+    child.stdin.write(user(prompt))
+    child.stdin.close()
     lines = queue.Queue()
 
     def pump():
@@ -83,36 +90,20 @@ def finish(child, lines, wait_secs):
     return out, child.stderr.read(), timed_out
 
 
-def find_id(value):
-    """The first conversation-like id anywhere in a decoded event."""
-    if isinstance(value, dict):
-        for key in ID_KEYS:
-            if isinstance(value.get(key), str) and value[key]:
-                return value[key]
-        value = list(value.values())
-    if isinstance(value, list):
-        for item in value:
-            found = find_id(item)
-            if found:
-                return found
-    return None
-
-
-def is_init(line):
+def event_of(line):
     try:
         event = json.loads(line)
     except ValueError:
-        return False
-    return isinstance(event, dict) and event.get("event") == "init"
+        return None
+    return event if isinstance(event, dict) else None
 
 
 def summarize(line):
     """An event as printed, long strings cut short; None for text deltas."""
-    try:
-        event = json.loads(line)
-    except ValueError:
+    event = event_of(line)
+    if event is None:
         return line
-    step = event.get("step_update") if isinstance(event, dict) else None
+    step = event.get("step_update")
     if isinstance(step, dict) and step.get("state") == "ACTIVE" and "text_delta" in step:
         return None
     if isinstance(event.get("init"), dict):
@@ -121,12 +112,26 @@ def summarize(line):
     return text if len(text) <= 600 else text[:600] + "..."
 
 
+def own_steps(lines):
+    """Each finished `agent_response` step's own usage, by step index."""
+    steps = {}
+    for line in lines:
+        step = (event_of(line) or {}).get("step_update") or {}
+        if (step.get("step_type") == "agent_response" and step.get("state") == "DONE"
+                and isinstance(step.get("usage"), dict)):
+            steps[step.get("step_index")] = step["usage"]
+    return steps
+
+
 def main():
     if len(sys.argv) < 2 or sys.argv[1] not in ("INT", "TERM"):
         sys.exit(__doc__)
     sig = getattr(signal, "SIG" + sys.argv[1])
-    delay = float(sys.argv[2]) if len(sys.argv) > 2 else 3.0
-    extra = sys.argv[3:]
+    anchor = sys.argv[2] if len(sys.argv) > 2 else "init"
+    if anchor not in ("init", "spawn"):
+        sys.exit(__doc__)
+    delay = float(sys.argv[3]) if len(sys.argv) > 3 else 3.0
+    extra = sys.argv[4:]
     version = subprocess.run(["agy", "--version"], capture_output=True, text=True)
     print(f"agy: {version.stdout.strip()}")
     child, lines = start_agy(
@@ -134,26 +139,27 @@ def main():
     )
 
     seen = []
-    deadline = time.monotonic() + INIT_WAIT_SECS
     init = False
-    while not init:
-        try:
-            line = lines.get(timeout=max(0.0, deadline - time.monotonic()))
-        except queue.Empty:
-            break
-        if line is None:
-            break
-        seen.append(line)
-        init = is_init(line)
-    if not init:
-        out, stderr, _ = finish(child, lines, 0)
-        print(f"no init within {INIT_WAIT_SECS}s; exit {child.returncode}")
-        for line in seen + out:
-            shown = summarize(line)
-            if shown is not None:
-                print(shown)
-        print(stderr, end="")
-        sys.exit(1)
+    if anchor == "init":
+        deadline = time.monotonic() + INIT_WAIT_SECS
+        while not init:
+            try:
+                line = lines.get(timeout=max(0.0, deadline - time.monotonic()))
+            except queue.Empty:
+                break
+            if line is None:
+                break
+            seen.append(line)
+            init = (event_of(line) or {}).get("event") == "init"
+        if not init:
+            out, stderr, _ = finish(child, lines, 0)
+            print(f"no init within {INIT_WAIT_SECS}s; exit {child.returncode}")
+            for line in seen + out:
+                shown = summarize(line)
+                if shown is not None:
+                    print(shown)
+            print(stderr, end="")
+            sys.exit(1)
 
     time.sleep(delay)
     sent = time.monotonic()
@@ -161,10 +167,10 @@ def main():
     out, stderr, timed_out = finish(child, lines, EXIT_WAIT_SECS)
     elapsed = time.monotonic() - sent
     if timed_out:
-        print(f"signal: SIG{sys.argv[1]} after init + {delay}s; still running "
+        print(f"signal: SIG{sys.argv[1]} {delay}s after {anchor}; still running "
               f"{EXIT_WAIT_SECS}s later, killed")
     else:
-        print(f"signal: SIG{sys.argv[1]} after init + {delay}s; exited {elapsed:.1f}s later")
+        print(f"signal: SIG{sys.argv[1]} {delay}s after {anchor}; exited {elapsed:.1f}s later")
     print(f"exit: {child.returncode}")
     print("--- stdout (text deltas and tool list elided)")
     for line in seen + out:
@@ -176,15 +182,13 @@ def main():
 
     conversation = None
     for line in seen + out:
-        try:
-            conversation = find_id(json.loads(line))
-        except ValueError:
-            continue
-        if conversation:
+        event = event_of(line) or {}
+        if event.get("event") == "init":
+            conversation = event.get("conversation_id")
             break
     print("--- resume")
     if not conversation:
-        print("no conversation id in the stream; resume skipped")
+        print("no init in the stream; resume skipped")
         return
     print(f"conversation: {conversation}")
     resume, resume_lines = start_agy(
@@ -192,8 +196,9 @@ def main():
     )
     out, stderr, timed_out = finish(resume, resume_lines, RESUME_WAIT_SECS)
     print(f"resume exit: {resume.returncode}" + (" (killed, timed out)" if timed_out else ""))
+    print(f"resume's own steps: {own_steps(out)}")
     for line in out:
-        if '"event":"result"' in line.replace(" ", ""):
+        if (event_of(line) or {}).get("event") == "result":
             print(summarize(line))
     print(stderr, end="")
 

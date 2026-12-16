@@ -63,7 +63,8 @@ Context:
 - Reads workspace `AGENTS.md`, `GEMINI.md` and `.agents/rules/*.md`, and
   global rules under `~/.gemini/` and `~/.gemini/config/`. Rule files are cut
   at 24 KB. Custom agents live in `.agents/agents/`.
-- Prompt caching exists (`cache_read_tokens`); its lifetime is unknown.
+- Prompt caching exists (`cache_read_tokens`); the changelog gives no
+  lifetime. Measured in `reference/agy.md` "Prompt cache".
 
 ## Probed
 
@@ -115,12 +116,9 @@ Steering input (`--input-format stream-json --output-format stream-json`):
   second turn remembered the first and read from cache. Lines sent while a
   turn runs are untested.
 
-Signals mid-turn (`scripts/agy-probe-signal.py`, 3s after `init`): SIGINT
-and SIGTERM behave the same. agy exits 1 within half a second, prints a
-`result` with `status: ERROR`, `error: "interrupted"`,
-`finished_reason: interrupted` and the partial text so far as `response`,
-and writes `error: interrupted` to stderr. Both conversations resumed and
-answered. Neither resume read from cache (one probe each).
+Signals (`scripts/agy-probe-signal.py`): mid-turn and before `init`, now
+in `reference/agy.md` "Stopping and steering". Every resume after an
+interrupted turn read nothing from cache (three probes).
 
 Modes: `init.permission_mode` is the `toolPermission` setting
 (`request-review` here), not the Agent Mode; `agy -p=/config` shows both
@@ -211,8 +209,10 @@ run's user message replaced by "a system restart notice" while its reply
 survived. The driver must serialize runs on a conversation itself.
 
 `init` carries `model` when `--model` is passed (absent on the default).
-Both racing resumes, about 12 minutes after the conversation's last turn,
-read 10.2k tokens from cache, so the cache outlives a 12-minute idle gap.
+The racing resumes' own response steps read nothing from cache; the 10.2k
+in their `result.usage` is the conversation's running total. The cache's
+lifetime, measured per step, is in `reference/agy.md` "Prompt cache": no
+hit past 4 idle minutes.
 
 `--add-dir <dir>` opens that directory to the sandboxed shell: under Auto,
 `touch ../x` succeeded with `--add-dir` naming the parent, where it was
@@ -251,7 +251,6 @@ missing `--add-dir` directory is silently not granted.
 
 1. Whether a turn cut short by a signal always loses the cache, or only
    when it is cut before the prompt is cached.
-2. How long past 12 minutes an idle conversation keeps its cache.
 3. Which commands `--dangerously-skip-permissions` still blocks.
 4. Whether a nested `hrafnar` run from agy's sandboxed shell reaches the
    broker: the shell must receive `HRAFNAR_BROKER` and be able to connect
@@ -259,15 +258,16 @@ missing `--add-dir` directory is silently not granted.
 5. Whether a `--settings` deny rule can confine agy's file tools to the
    project and roots in a `workspace-write` run without also denying the
    project. Unprobed; today they can create new files anywhere.
-6. The 12-minute cache claim in "Probed" rests on cumulative figures. In the
-   captures of the two racing resumes, each run's own DONE `agent_response`
-   step has `cache_read_tokens: 0`; the 10.2k appears only in `result.usage`,
-   which is the conversation's total. So the cache outliving a 12-minute idle
-   gap is unestablished, and item 2 above builds on it. Re-probe from the
-   steps' own usage, then correct the note.
 7. `src/cli.rs` help text still names harnesses by hand in several places
    (the sandbox and denial paragraphs), against the `render` rationale that
    hand lists drift. Agy was added to them by hand; no test covers them.
+9. An interrupted agy turn prints no finished `agent_response` step, so its
+   process reports no usage of its own and the digest says usage
+   unreported for the whole invocation (`AgyProcess::absorb` makes one
+   unknown process make the total unknown). Its spend is only inside the
+   next `result.usage` running total, which the adapter never differences.
+   Whether a later step or the stream carries the cut turn's usage is
+   unprobed.
 8. `scripts/agy-probe.sh` saves stdout, stderr and exit status but not the
    argv, so a capture under `target/agy-probe/` cannot be matched to the
    flags it ran with except from the note's prose. Record the argv beside

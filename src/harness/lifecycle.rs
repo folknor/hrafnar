@@ -143,6 +143,10 @@ struct LeaseState {
     admission_error: Option<String>,
     closed: bool,
     keeper: Option<u32>,
+    /// The recorded keeper's harness has been reaped while the lease lives
+    /// on for a further process (a shared lease): no readiness is offered
+    /// for it again, however late its reader reports `init`.
+    retired: bool,
     /// The latest retry notice, carried onto a marker that goes up after it.
     retry_notice: Option<crate::inflight::RetryNoticeMark>,
 }
@@ -222,6 +226,7 @@ impl Lease {
                 reservation,
                 admission_error,
                 closed: false,
+                retired: false,
                 keeper: None,
                 retry_notice: None,
             }),
@@ -286,7 +291,12 @@ impl Lease {
             if state.admission_error.is_some() {
                 return LeaseOwner(lease.clone());
             }
-            let guard = lease.marker(session_id, state.keeper, state.reservation.as_deref());
+            let guard = lease.marker(
+                session_id,
+                state.keeper,
+                state.retired,
+                state.reservation.as_deref(),
+            );
             state.guards.push((session_id.clone(), guard));
         }
         LeaseOwner(lease)
@@ -332,6 +342,7 @@ impl Lease {
         &self,
         id: &crate::harness::SessionId,
         keeper: Option<u32>,
+        retired: bool,
         reservation: Option<&crate::inflight::Reservation>,
     ) -> crate::inflight::Guard {
         let mut guard = crate::inflight::mark_for(
@@ -346,7 +357,7 @@ impl Lease {
         );
         if let Some(keeper) = keeper {
             guard.record_keeper(keeper);
-            guard.record_ready(*self.0.ready.borrow() && self.offers_pid());
+            guard.record_ready(self.offered_with(retired));
         }
         if let Some(reservation) = reservation {
             reservation.register(&guard);
@@ -360,28 +371,67 @@ impl Lease {
         self.0.harness.interruptible()
     }
 
+    /// Whether the marker offers the recorded keeper for signalling now.
+    /// Called under the state lock, with `retired` passed from it.
+    fn offered_with(&self, retired: bool) -> bool {
+        *self.0.ready.borrow() && self.offers_pid() && !retired
+    }
+
+    /// A new keeper, so a new harness process: readiness is per process, and
+    /// this one has shown none yet. An earlier process's readiness offered on
+    /// the new keeper would let a SIGINT reach a harness too young to handle
+    /// it (agy dies silently on one in its first moments). The marker drops
+    /// the offer before it names the new keeper, so no reader ever sees the
+    /// new keeper offered on the old process's word.
     fn record_keeper(&self, keeper: u32) {
+        self.0.ready.send_replace(false);
         if let Ok(mut state) = self.0.state.lock() {
             state.keeper = Some(keeper);
+            state.retired = false;
             if state.closed {
                 return;
             }
             for (_, guard) in &mut state.guards {
+                guard.record_ready(false);
                 guard.record_keeper(keeper);
-                guard.record_ready(*self.0.ready.borrow() && self.offers_pid());
             }
         }
     }
 
+    /// The recorded keeper's harness has been reaped and the lease outlives
+    /// it, for a further process of the same invocation: withdraw the offer,
+    /// so the gap between processes reads as not yet signalable rather than
+    /// naming a reaped keeper as ready.
+    fn retire(&self) {
+        self.0.ready.send_replace(false);
+        if let Ok(mut state) = self.0.state.lock() {
+            state.retired = true;
+            if state.closed {
+                return;
+            }
+            for (_, guard) in &mut state.guards {
+                guard.record_ready(false);
+            }
+        }
+    }
+
+    /// Consume an interrupt request aimed at this invocation, without
+    /// closing: a runner that starts several processes on one lease checks
+    /// between them, so a request that landed after one process settled stops
+    /// the next from starting rather than marking it interrupted unsignalled.
+    pub fn take_interrupt_request(&self) -> bool {
+        self.settle(false)
+    }
+
     /// The harness has shown it can take a SIGINT and end its turn cleanly.
-    /// Codex: its first stdout byte; claude: its `init` event.
+    /// Codex: its first stdout byte; claude and agy: their `init` event.
     pub fn ready(&self) {
         // The fact first, so a `set_session` racing this under the lock sees it.
         self.0.ready.send_replace(true);
         let Ok(mut state) = self.0.state.lock() else {
             return;
         };
-        if state.closed || !self.offers_pid() {
+        if state.closed || !self.offered_with(state.retired) {
             return;
         }
         let keeper = state.keeper;
@@ -407,7 +457,12 @@ impl Lease {
         let Ok(id) = crate::harness::SessionId::parse(session_id) else {
             return;
         };
-        let mut guard = self.marker(&id, state.keeper, state.reservation.as_deref());
+        let mut guard = self.marker(
+            &id,
+            state.keeper,
+            state.retired,
+            state.reservation.as_deref(),
+        );
         if let Some(notice) = &state.retry_notice {
             guard.record_retry_notice(notice);
         }
@@ -448,7 +503,12 @@ impl Lease {
         let Ok(id) = crate::harness::SessionId::parse(session_id) else {
             return;
         };
-        let guard = self.marker(&id, state.keeper, state.reservation.as_deref());
+        let guard = self.marker(
+            &id,
+            state.keeper,
+            state.retired,
+            state.reservation.as_deref(),
+        );
         state.guards.push((id, guard));
     }
 
@@ -816,6 +876,11 @@ impl Run {
             self.wait(std::future::pending::<()>()).await;
         }
         let keeper = self.keeper.take().expect("waited above");
+        // A shared lease outlives this process: its keeper is gone, so the
+        // marker stops offering it before the request is settled.
+        if self.owner.is_none() {
+            self.lease.retire();
+        }
         // Consumed whatever became of the run, before handoff transfer; one
         // left behind would mark the session's next run as interrupted.
         let requested = self.lease.settle(self.owner.is_some());
@@ -957,6 +1022,36 @@ mod tests {
         assert_eq!(marker(&root, "s2").expect("marker")["signal_ready"], false);
         owner.ready();
         assert_eq!(marker(&root, "s2").expect("marker")["signal_ready"], true);
+    }
+
+    #[test]
+    fn readiness_is_per_process_on_a_shared_lease() {
+        let root = scratch("per-process");
+        let owner = Lease::known(
+            &crate::harness::SessionId::parse("a1").expect("id"),
+            Harness::Agy,
+            Path::new("/p"),
+            &crate::data::DataDir::at(root.clone()),
+            &crate::sessions::handoff::RunId::default(),
+            None,
+            None,
+        );
+        owner.record_keeper(11);
+        owner.ready();
+        assert_eq!(marker(&root, "a1").expect("marker")["signal_ready"], true);
+        // The process is reaped: the gap is not signalable, and a late
+        // `init` from its reader does not offer the reaped keeper again.
+        owner.retire();
+        assert_eq!(marker(&root, "a1").expect("marker")["signal_ready"], false);
+        owner.ready();
+        assert_eq!(marker(&root, "a1").expect("marker")["signal_ready"], false);
+        // The next process is offered only once it shows readiness itself.
+        owner.record_keeper(12);
+        let m = marker(&root, "a1").expect("marker");
+        assert_eq!(m["keeper"]["pid"], 12);
+        assert_eq!(m["signal_ready"], false);
+        owner.ready();
+        assert_eq!(marker(&root, "a1").expect("marker")["signal_ready"], true);
     }
 
     #[test]

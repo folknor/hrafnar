@@ -14,7 +14,12 @@ output. Each entry says what to do if you relied on the old behaviour.
   telling the model not to retry the refused call, at most five times per
   run; the denials and the count show on the digest
   (`denial_continuations` in the session log) and prefix the answer.
-  A running agy turn can't yet be interrupted or messaged.
+  `hrafnar interrupt`, `hrafnar message` and a signalled `hrafnar` end a
+  running agy turn as they do a codex, claude or maki one. An agy session
+  is continued only within 4 minutes of its last model output, its
+  measured cache lifetime; pass `--cold` past that.
+- The interrupted and stalled hints say the continuation window counts
+  from the session's last model output.
 
 ## 0.1.0
 

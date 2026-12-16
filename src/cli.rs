@@ -161,9 +161,9 @@ incidents, init, man, hook and help.
 More depth on any of this: `hrafnar man` lists the bundled topics.";
 
 /// Help templates name harnesses through markers, filled from
-/// `harness::Harness` by `render`: `{INTERRUPTIBLE}` (`claude, codex or maki`),
-/// `{UNINTERRUPTIBLE}` (`grok`), `{HARNESSES}` (`claude, codex, grok, maki`) and
-/// `{CUTOFFS}` (each harness's stale cutoff) and `{COMMAND_LIMITS}` (each
+/// `harness::Harness` by `render`: `{INTERRUPTIBLE}` (the harnesses whose
+/// turns can be interrupted), `{UNINTERRUPTIBLE}` (the rest), `{HARNESSES}`
+/// (every supported harness), `{CUTOFFS}` (each harness's stale cutoff) and `{COMMAND_LIMITS}` (each
 /// harness's shell command limit). Hand-written lists here drifted
 /// from the code that decides them, and a new harness would have been missing
 /// from every one.

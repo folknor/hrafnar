@@ -122,7 +122,7 @@ pub fn print_result(result: &HarnessResult, blocked: Option<&str>) {
 pub fn resume_hint(harness: Harness, session_id: &str) -> String {
     let cutoff = harness.stale_cutoff().as_secs() / 60;
     format!(
-        "interrupted; continue within {cutoff}m with:\n  \
+        "interrupted; continue within {cutoff}m of its last model output with:\n  \
          echo \"<message>\" | hrafnar message {session_id}"
     )
 }
@@ -132,7 +132,7 @@ pub fn resume_hint(harness: Harness, session_id: &str) -> String {
 pub fn stall_hint(harness: Harness, session_id: &str) -> String {
     let cutoff = harness.stale_cutoff().as_secs() / 60;
     format!(
-        "stalled; continue within {cutoff}m with:\n  \
+        "stalled; continue within {cutoff}m of its last model output with:\n  \
          echo \"<message>\" | hrafnar message {session_id}\n\
          or, if a retry notice above says the model is at capacity, rerun the request \
          on another of the profile's harnesses with --harness (`hrafnar list`)"

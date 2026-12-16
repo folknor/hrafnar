@@ -17,22 +17,22 @@ echo "Also check the error paths." | hrafnar message 1234abcd
 What happens depends on the state of the session:
 
 - **Idle session**: the message continues it as a new turn.
-- **Codex, claude or maki turn in flight**: `hrafnar` interrupts that turn,
-  which cuts it off and loses whatever it hadn't finished, and hands the
-  message to the `hrafnar` running it. That `hrafnar` continues the session
-  with the message, in its own environment, and its caller gets the answer
-  to the message as the run's result, labelled as such, with the exit status
-  of that turn. `hrafnar message` prints `delivered:` and exits 0 as soon as
-  the message is taken; it doesn't wait for the turn. If the turn finishes
+- **Codex, claude, maki or agy turn in flight**: `hrafnar` interrupts that
+  turn, which cuts it off and loses whatever it hadn't finished, and hands
+  the message to the `hrafnar` running it. That `hrafnar` continues the
+  session with the message, in its own environment, and its caller gets the
+  answer to the message as the run's result, labelled as such, with the
+  exit status of that turn. `hrafnar message` prints `delivered:` and exits
+  0 as soon as the message is taken; it doesn't wait for the turn. If the
+  turn finishes
   before the interrupt takes effect, its answer is in `hrafnar sessions` and
   the message still continues the session in the same run.
 - **A turn in flight whose run can't take the message**: when the run is
   stopping, something its turn started survived teardown, or it has already
   taken as many messages as one run takes, `hrafnar message` continues the
   session itself once the run has ended, as for an idle session.
-- **Grok or agy turn in flight**: refused. Grok has no way to stop a turn
-  from outside, and `hrafnar` doesn't yet stop agy turns. Send the message
-  once the turn ends.
+- **Grok turn in flight**: refused. Grok has no way to stop a turn from
+  outside. Send the message once the turn ends.
 - **A run already recording its result**: `hrafnar message` waits for it,
   then goes on as for whatever it finds next: the turn that run starts, if it
   starts one, or an idle session.
@@ -63,9 +63,12 @@ interrupted (`hrafnar man tree`).
 
 ## Interrupting without a message
 
-`hrafnar interrupt ID` ends a codex, claude or maki turn without sending
-anything. It waits for the run to record its session and for its `hrafnar`
-to confirm everything the run started is over, then prints the
+`hrafnar interrupt ID` ends a codex, claude, maki or agy turn without
+sending anything. An agy run that is continuing its session past a
+permission denial (`hrafnar man failures`) is interrupted in whichever of
+those turns it is on, or the next one once it starts if caught between
+them. It waits for the run to record its session and for its `hrafnar` to
+confirm everything the run started is over, then prints the
 `hrafnar message` command that continues it, or why the session can't be
 continued yet. A run that is already recording its result gets no signal;
 `hrafnar interrupt` waits for that handoff instead. The interrupted run exits
@@ -85,9 +88,10 @@ Interrupt a turn with `hrafnar message` or `hrafnar interrupt`, never by
 stopping or killing the `hrafnar` process. A signal to the process works in
 stages:
 
-1. The first SIGINT or SIGTERM ends its codex, claude and maki turns the way
-   `hrafnar interrupt` does, records them within a bounded wait, tears down
-   what is left, and then lets the command finish and print its result.
+1. The first SIGINT or SIGTERM ends its codex, claude, maki and agy turns
+   the way `hrafnar interrupt` does, records them within a bounded wait,
+   tears down what is left, and then lets the command finish and print its
+   result.
 2. A further signal exits without waiting. The sessions it was running stay
    refused until you check them, as under "Which sessions can be messaged".
    A `hrafnar message` forced to exit before it reports its outcome says
@@ -95,8 +99,8 @@ stages:
    or may still take it. Check `hrafnar sessions ID` before sending it again.
 
 SIGKILL loses the record and leaves the sessions refused, though what the
-runs started is still torn down. Grok and agy turns aren't ended gracefully
-at any stage. A session without a record can't be continued at all.
+runs started is still torn down. Grok turns aren't ended gracefully at any
+stage. A session without a record can't be continued at all.
 
 ## What a message inherits
 
@@ -198,8 +202,8 @@ A second message sent while the first continues an idle session itself
 waits until the first has launched, then finds the first one's turn in
 flight:
 
-- on codex, claude or maki it interrupts that turn
-- on grok or agy it is refused
+- on codex, claude, maki or agy it interrupts that turn
+- on grok it is refused
 - if the first turn has already finished, it continues the session once the
   first message is done with it
 

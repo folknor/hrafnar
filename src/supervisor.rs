@@ -371,7 +371,7 @@ impl Drop for Unrecorded {
 /// `hrafnar` quietly ignoring every `SIGTERM` after its first codex invocation,
 /// i.e. *harder* to kill than before, the opposite of the intent.
 ///
-/// With codex or claude runs in flight the first signal is a graceful stop: each run ends
+/// With runs of interruptible harnesses (`Harness::interruptible`) in flight the first signal is a graceful stop: each run ends
 /// its turn as `hrafnar interrupt` would, records its session, and only then does
 /// `hrafnar` exit. The signal is most often an orchestrating agent stopping the
 /// background task it launched `hrafnar` as (asked to "interrupt the agent",

@@ -32,8 +32,12 @@ party:
   interrupt; they gate nothing, and readers reclaim one once its owner and
   keeper are gone.
 - **Readiness**: the marker's `signal_ready` flag, set once the harness has
-  printed output. Before that, codex's node wrapper can die on `SIGINT`, so
-  nothing signals it.
+  printed output. Before that, codex's node wrapper can die on `SIGINT`, and
+  agy can die silently on one, so nothing signals it. Readiness is per
+  harness process: an invocation that runs several (agy continuing past a
+  permission denial) withdraws it when a process is reaped and before the
+  next keeper is named, so the gap between processes reads as not yet
+  signalable.
 - **Interrupt request**: an empty file named for the session and the exact
   run id, written by the interrupter before the signal. The owning run
   consumes it once the harness has been reaped, which is how it tells an
@@ -196,14 +200,26 @@ whatever is in flight later:
 1. A run that is, or recovers, a run this command runs inside of refuses.
 2. If the marker is `HandoffPending`, the harness has already exited, so it
    only waits for the receipt.
-3. Otherwise it waits up to `timings::INTERRUPT_PID_WAIT` for `signal_ready`.
-   If the receipt appears meanwhile, the run ended and there is nothing to
+3. Otherwise it waits up to `timings::INTERRUPT_PID_WAIT` for `signal_ready`,
+   counted afresh for each keeper the marker names and waived while that
+   keeper is gone (the gap between two processes of one invocation). If the
+   receipt appears meanwhile, the run ended and there is nothing to
    interrupt.
 4. It reobserves the marker, pins the keeper by pidfd and checks it belongs
    to the marker's owner. A changed run id or owner means wait for the
-   original run's receipt instead.
+   original run's receipt instead. The same run no longer ready, or a keeper
+   gone by the time it is pinned, means its process ended: back to step 3
+   for the next one. A live keeper that cannot be pinned means wait for the
+   receipt.
 5. It writes the interrupt request, then sends `SIGINT` to the keeper, which
-   forwards one `SIGINT` to the harness.
+   forwards one `SIGINT` to the harness. An agy run checks for the request
+   before it starts another process and ends interrupted instead. While the
+   request is unconsumed and the receipt not out, a further ready keeper of
+   the same run is signalled too, so while the interrupter waits a request
+   that missed its process does not sit unread under a running turn. One
+   cancelled in between, or whose wait for the next process's readiness
+   times out, leaves the request to that process's settlement:
+   that process runs its turn and, without an answer, ends interrupted.
 6. It waits for the receipt. If the owner dies without one, it reads once more
    before reporting the handoff missing, because publication can race the
    liveness check.
@@ -230,12 +246,13 @@ between the request and the signal.
 
 ## Fresh ids
 
-A fresh codex run learns its id from its own first event, and a fresh grok
-run may report one grok assigned; both are new sessions. Such an id is bound
-to its launch (`launches::Launch::bind_fresh`) before its first reuse, an
-auto-resume or a grok wake, or its first row, whichever comes first: it must
-have no row yet and be claimable. One that is not is never recorded or
-resumed by that launch, so nothing can continue it.
+A fresh codex or agy run learns its id from its own first event, and a fresh
+grok run may report one grok assigned; all are new sessions. Such an id is
+bound to its launch (`launches::Launch::bind_fresh`) before its first reuse,
+an auto-resume, a grok wake or an agy continuation, or its first row,
+whichever comes first: it must have no row yet and be claimable. One that
+is not is never recorded or resumed by that launch, so nothing can
+continue it.
 
 ## Stated consequences
 

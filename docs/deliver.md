@@ -14,7 +14,7 @@ another job owns. Where the message would otherwise continue the session, it
 prints `not delivered:` with the reason and exits 4, or 5 when the turn it
 acted on was interrupted. These exit 4 before anything is interrupted:
 
-- a grok or agy turn in flight
+- a grok turn in flight
 - a run started by a `hrafnar` build that can't confirm taking a message
 - a run whose `hrafnar` is stopping
 - a run whose `hrafnar` has already taken as many messages as one takes
