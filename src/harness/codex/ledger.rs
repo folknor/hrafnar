@@ -52,12 +52,14 @@ impl Counters {
         })
     }
 
-    fn add(&mut self, o: &Self) {
-        self.input += o.input;
-        self.cached += o.cached;
-        self.cache_write += o.cache_write;
-        self.output += o.output;
-        self.reasoning += o.reasoning;
+    fn checked_add(&self, other: &Self) -> Option<Self> {
+        Some(Self {
+            input: self.input.checked_add(other.input)?,
+            cached: self.cached.checked_add(other.cached)?,
+            cache_write: self.cache_write.checked_add(other.cache_write)?,
+            output: self.output.checked_add(other.output)?,
+            reasoning: self.reasoning.checked_add(other.reasoning)?,
+        })
     }
 
     /// What each counter rose by since `before`, when none went backwards.
@@ -72,7 +74,7 @@ impl Counters {
     }
 
     fn model_usage(&self) -> ModelUsage {
-        ModelUsage {
+        let usage = ModelUsage {
             input: self
                 .input
                 .saturating_sub(self.cached)
@@ -85,7 +87,20 @@ impl Counters {
             // Codex states no cost.
             cost_unknown: true,
             ..ModelUsage::default()
+        };
+        if usage.total_input().is_some() {
+            usage
+        } else {
+            unreported_model()
         }
+    }
+}
+
+fn unreported_model() -> ModelUsage {
+    ModelUsage {
+        usage_unreported: true,
+        cost_unknown: true,
+        ..ModelUsage::default()
     }
 }
 
@@ -120,7 +135,7 @@ pub(crate) fn ledger(before: &[u8], own: &[u8], fresh: bool, ended_cleanly: bool
             .last()
     };
     let mut seen: BTreeMap<String, Counters> = BTreeMap::new();
-    let mut by_model: BTreeMap<String, Counters> = BTreeMap::new();
+    let mut by_model: BTreeMap<String, Option<Counters>> = BTreeMap::new();
     let mut conflict = false;
     // Settlement belongs to the last real turn: a turn started after a
     // completed one must complete too. A turn that opens and aborts with no
@@ -209,24 +224,30 @@ pub(crate) fn ledger(before: &[u8], own: &[u8], fresh: bool, ended_cleanly: bool
             .and_then(|m| m.as_str())
             .unwrap_or("(model not stated)")
             .to_owned();
-        by_model.entry(model).or_default().add(&usage);
+        let sum = by_model.entry(model).or_insert(Some(Counters::default()));
+        *sum = sum.and_then(|sum| sum.checked_add(&usage));
     }
-    let mut recorded = Counters::default();
-    for c in by_model.values() {
-        recorded.add(c);
-    }
+    let recorded = by_model
+        .values()
+        .try_fold(Counters::default(), |sum, c| sum.checked_add(c.as_ref()?));
     // The end counter must be observed in the span: substituting the
     // baseline would certify a span with no counters as a complete zero.
-    let reconciled = match (baseline, last_total) {
-        (Some(start), Some(end)) => end.since(&start) == Some(recorded),
-        _ => false,
-    };
+    let reconciled = baseline
+        .zip(last_total)
+        .and_then(|(start, end)| end.since(&start))
+        .zip(recorded)
+        .is_some_and(|(movement, recorded)| movement == recorded);
+    let models: BTreeMap<_, _> = by_model
+        .into_iter()
+        .map(|(model, c)| (model, c.map_or_else(unreported_model, |c| c.model_usage())))
+        .collect();
     UsageLedger {
-        complete: reconciled && settled && ended_cleanly && !conflict,
-        models: by_model
-            .into_iter()
-            .map(|(model, c)| (model, c.model_usage()))
-            .collect(),
+        complete: reconciled
+            && settled
+            && ended_cleanly
+            && !conflict
+            && models.values().all(|m| !m.usage_unreported),
+        models,
     }
 }
 
@@ -285,7 +306,11 @@ mod tests {
         assert!(ledger.complete);
         let m = &ledger.models["m"];
         assert_eq!((m.input, m.cache_read, m.output), (50, 100, 7));
-        assert_eq!(m.total_input(), 150, "total input is codex's input_tokens");
+        assert_eq!(
+            m.total_input(),
+            Some(150),
+            "total input is codex's input_tokens"
+        );
         assert!(m.cost_unknown);
     }
 
@@ -310,6 +335,28 @@ mod tests {
     fn one_counter_short_and_another_over_does_not_cancel() {
         let own = lines(&[&record("a", 10, 0, 5), &total(11, 0, 4), DONE]);
         assert!(!ledger(b"", &own, true, true).complete);
+    }
+
+    #[test]
+    fn token_overflow_cannot_reconcile_a_ledger() {
+        let max = record("a", u64::MAX, 0, 2);
+        let extra = record("b", 1, 0, 1);
+        let later = record("c", 1, 0, 1);
+        let wrapped = total(1, 0, 4);
+        let own = lines(&[&max, &extra, &later, &wrapped, DONE]);
+        let overflow = ledger(b"", &own, true, true);
+        assert!(!overflow.complete);
+        let m = &overflow.models["m"];
+        assert!(m.usage_unreported);
+        assert_eq!(m.total_input(), None);
+        assert_eq!(m.output, 0);
+
+        let other = extra.replace(r#""model":"m""#, r#""model":"other""#);
+        let own = lines(&[&max, &other, &total(0, 0, 3), DONE]);
+        let overflow = ledger(b"", &own, true, true);
+        assert!(!overflow.complete);
+        assert_eq!(overflow.models["m"].total_input(), Some(u64::MAX));
+        assert_eq!(overflow.models["other"].total_input(), Some(1));
     }
 
     #[test]

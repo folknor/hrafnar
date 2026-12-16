@@ -63,8 +63,9 @@ warning while keeping the rows around it.
 - **`usage_ledger`**: claude and codex. What the invocation spent, per model:
   `input` (uncached only), `cache_read`, `cache_write`, `cache_write_5m`,
   `cache_write_1h`, `output`, `reasoning_output` (part of `output`) and
-  `cost_usd`. `complete` is false when the run was interrupted or some of its
-  usage went unreported or could not be reconciled (`hrafnar man usage`).
+  `cost_usd`. If a model's token sum overflows, its token fields are zero
+  with `usage_unreported: true`. `complete` describes coverage and is false
+  when the run was interrupted or its ledger is partial (`hrafnar man usage`).
   For claude, the digest's token usage is the main agent's; the ledger also
   counts subagents
 - **`transcript_span`**: claude and codex. The part of the session's

@@ -77,10 +77,10 @@ struct ModelTotals {
     #[serde(flatten)]
     usage: ModelUsage,
     /// Every input token, cache reads and writes included.
-    total_input: u64,
+    total_input: Option<u64>,
     /// Cache writes claude put in neither TTL. Always zero for codex, whose
     /// cache has no TTL to classify by.
-    cache_write_unclassified: u64,
+    cache_write_unclassified: Option<u64>,
     /// Invocations that spent on this model.
     invocations: u64,
     /// Some of them had a partial ledger: the totals are a lower bound.
@@ -291,11 +291,13 @@ fn add_row(group: &mut ProfileUsage, row: &sessions::SessionRow) {
         let totals = usage.models.entry(model.clone()).or_default();
         totals.usage.add(spent);
         totals.total_input = totals.usage.total_input();
-        totals.cache_write_unclassified = if codex {
-            0
-        } else {
-            unclassified(&totals.usage)
-        };
+        totals.cache_write_unclassified = totals.total_input.map(|_| {
+            if codex {
+                0
+            } else {
+                unclassified(&totals.usage)
+            }
+        });
         totals.invocations += 1;
         totals.partial |= !ledger.complete;
     }
@@ -427,44 +429,46 @@ fn render(report: &Report, root: Option<&std::path::Path>, since: Option<&str>) 
 
 fn unclassified(u: &ModelUsage) -> u64 {
     u.cache_write
-        .saturating_sub(u.cache_write_5m + u.cache_write_1h)
+        .saturating_sub(u.cache_write_5m)
+        .saturating_sub(u.cache_write_1h)
 }
 
 /// One model's usage on one line, in its harness's terms: codex states no
 /// cost and its cache has no TTL, so its line has neither.
 fn usage_text(harness: &str, u: &ModelUsage) -> String {
-    if is_codex(harness) {
+    let codex = is_codex(harness);
+    let cost = if codex {
+        "no reported cost".to_owned()
+    } else {
+        format!(
+            "reported cost ${:.4}{}",
+            u.cost_usd,
+            if u.cost_unknown { " or more" } else { "" }
+        )
+    };
+    let Some(total_input) = u.total_input() else {
+        return format!("tokens unreported, {cost}");
+    };
+    if codex {
         let reasoning = if u.reasoning_output > 0 {
             format!(" (reasoning {})", u.reasoning_output)
         } else {
             String::new()
         };
         return format!(
-            "input {} (cache read {}, cache write {}), output {}{reasoning}, no reported cost",
-            u.total_input(),
-            u.cache_read,
-            u.cache_write,
-            u.output
+            "input {total_input} (cache read {}, cache write {}), output {}{reasoning}, {cost}",
+            u.cache_read, u.cache_write, u.output
         );
     }
     let unclassified = unclassified(u);
     let mut line = format!(
-        "input {} (cache read {}, cache write {}: 5m {}, 1h {}",
-        u.total_input(),
-        u.cache_read,
-        u.cache_write,
-        u.cache_write_5m,
-        u.cache_write_1h
+        "input {total_input} (cache read {}, cache write {}: 5m {}, 1h {}",
+        u.cache_read, u.cache_write, u.cache_write_5m, u.cache_write_1h
     );
     if unclassified > 0 {
         line.push_str(&format!(", unclassified {unclassified}"));
     }
-    line.push_str(&format!(
-        "), output {}, reported cost ${:.4}{}",
-        u.output,
-        u.cost_usd,
-        if u.cost_unknown { " or more" } else { "" }
-    ));
+    line.push_str(&format!("), output {}, {cost}", u.output));
     line
 }
 
@@ -580,6 +584,49 @@ mod tests {
                 },
             )]),
         }
+    }
+
+    #[test]
+    fn grouped_token_overflow_keeps_cost_and_other_models() {
+        let mut group = ProfileUsage::default();
+        let mut first = ledger("opus", 0.25, true);
+        let opus = first.models.get_mut("opus").expect("opus");
+        opus.input = u64::MAX - 12;
+        let persisted = serde_json::to_value(&first).expect("ledger JSON");
+        assert!(
+            persisted["models"]["opus"]
+                .get("usage_unreported")
+                .is_none()
+        );
+        let first = serde_json::from_value(persisted).expect("old ledger");
+        for spent in [
+            first,
+            ledger("opus", 0.25, true),
+            ledger("opus", 0.25, true),
+            ledger("sonnet", 0.25, true),
+        ] {
+            add_row(
+                &mut group,
+                &row("s", sessions::SessionKind::Run, None, None, Some(spent)),
+            );
+        }
+        let report = Report {
+            profiles: BTreeMap::from([("p".to_owned(), group)]),
+            ..Report::default()
+        };
+        let models = &report.profiles["p"].harnesses["claude"].models;
+        let opus = &models["opus"];
+        assert!(opus.usage.usage_unreported);
+        assert_eq!(opus.invocations, 3);
+        assert_eq!(models["sonnet"].total_input, Some(13));
+        let json = serde_json::to_value(opus).expect("model JSON");
+        assert_eq!(json["usage_unreported"], true);
+        assert_eq!(json["output"], 0);
+        assert_eq!(json["cost_usd"], 0.75);
+        assert!(json["total_input"].is_null());
+        assert!(json["cache_write_unclassified"].is_null());
+        let text = render(&report, None, None);
+        assert!(text.contains("opus: tokens unreported, reported cost $0.7500"));
     }
 
     #[test]
@@ -848,8 +895,8 @@ mod tests {
         assert_eq!(shared_claude.usage.output, 3, "same name does not pool");
         assert_eq!(shared_codex.usage.output, 9);
         assert_eq!(shared_codex.usage.reasoning_output, 4);
-        assert_eq!(shared_codex.total_input, 32);
-        assert_eq!(shared_codex.cache_write_unclassified, 0);
+        assert_eq!(shared_codex.total_input, Some(32));
+        assert_eq!(shared_codex.cache_write_unclassified, Some(0));
         assert!(shared_codex.usage.cost_unknown);
     }
 

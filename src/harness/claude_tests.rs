@@ -328,6 +328,27 @@ fn a_claude_ledger_with_a_gap_or_unstated_work_is_partial() {
 }
 
 #[test]
+fn claude_ledger_token_overflow_survives_later_deltas_and_served_merges() {
+    let first = delta_result(0, "m", 0.25, u64::MAX - 12);
+    let second = delta_result(1, "m", 0.25, 1);
+    let third = delta_result(2, "m", 0.25, 1);
+    let mut served = super::claude_served(&claude_stream(&[&first, &second, &third]));
+    let resumed = delta_result(0, "m", 0.25, 1);
+    served.merge(super::claude_served(&resumed));
+    let ledger = served.ledger.expect("ledger");
+    let usage = &ledger.models["m"];
+    assert!(ledger.complete);
+    assert!(usage.usage_unreported);
+    assert_eq!(usage.total_input(), None);
+    assert_eq!(usage.output, 0);
+    assert_eq!(usage.cost_usd, 1.0);
+
+    let mut served = super::claude_served(&first);
+    served.merge(super::claude_served(&resumed));
+    assert!(served.ledger.expect("ledger").models["m"].usage_unreported);
+}
+
+#[test]
 fn a_repeated_or_unreadable_claude_delta_is_never_counted_twice_or_as_zero() {
     let first = delta_result(0, "m", 0.1, 1);
     let repeated = super::claude_served(&claude_stream(&[&first, &first]));
@@ -446,12 +467,19 @@ fn claude_usage_is_unknown_unless_every_result_was_read() {
             claude_stream(&[CLAUDE_INIT, &numbered(0), &numbered(0)]),
         ),
         (
+            "the maximum index",
+            claude_stream(&[CLAUDE_INIT, &numbered(u64::MAX)]),
+        ),
+        (
             "work after the last result",
             claude_stream(&[CLAUDE_INIT, last, tool]),
         ),
     ] {
         assert_eq!(super::claude_usage(&stdout), (None, None), "{why}");
     }
+    let max_delta = delta_result(u64::MAX, "m", 0.25, 1);
+    let served = super::claude_served(&max_delta);
+    assert!(!served.ledger.expect("ledger").complete);
     for dialect in [Dialect::Claude, Dialect::Maki] {
         let mut metrics = ClaudeMetrics::new(dialect);
         metrics.record_line(last.as_bytes());

@@ -82,7 +82,7 @@ The session list selects invocations of every harness. `--usage` counts
 recorded claude and codex invocations only: it does not include the Claude
 Code session that orchestrates them, or say when an item was done.
 
-## Partial and missing figures
+## Partial and unreported figures
 
 A `(partial)` model or a partial ledger is a lower bound. For claude, the
 run was interrupted, stopped or ended badly, or some of its usage was never
@@ -90,6 +90,11 @@ reported or could not be read. For codex, the run was interrupted or
 killed, its turn never settled, or the per-response figures codex recorded
 did not add up to its own running total. `or more` after a claude cost means
 claude left a model's cost unstated or unpriced.
+
+If a model's token sum overflows, its line says `tokens unreported`. Its
+reported cost and other models' token counts still appear. The JSON uses
+`usage_unreported: true` with zero token fields and `null` for the report's
+derived `total_input` and `cache_write_unclassified`.
 
 Rows recorded without a ledger, as older claude and codex rows are, are
 counted rather than summed. The cost such a claude row carries is claude's

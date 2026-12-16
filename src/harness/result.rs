@@ -509,6 +509,10 @@ pub struct ModelUsage {
     /// a breakdown of `output`, never added to it.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub reasoning_output: u64,
+    /// Token arithmetic overflowed. The token fields are zero placeholders;
+    /// another contribution cannot recover the lost counts. Cost is separate.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub usage_unreported: bool,
     pub cost_usd: f64,
     /// A contribution carried no cost: `cost_usd` is a lower bound. Every
     /// codex model has it, since codex states no cost at all.
@@ -522,20 +526,44 @@ fn is_zero_u64(n: &u64) -> bool {
 
 impl ModelUsage {
     /// Input of every kind: uncached, cache reads and cache writes.
-    pub fn total_input(&self) -> u64 {
-        self.input + self.cache_read + self.cache_write
+    pub fn total_input(&self) -> Option<u64> {
+        if self.usage_unreported {
+            return None;
+        }
+        // The two TTL counters also have a derived sum. Check it here so
+        // readers of older ledgers reject an unrepresentable breakdown too.
+        self.cache_write_5m.checked_add(self.cache_write_1h)?;
+        self.input
+            .checked_add(self.cache_read)?
+            .checked_add(self.cache_write)
     }
 
     pub fn add(&mut self, other: &ModelUsage) {
-        self.input += other.input;
-        self.cache_read += other.cache_read;
-        self.cache_write += other.cache_write;
-        self.cache_write_5m += other.cache_write_5m;
-        self.cache_write_1h += other.cache_write_1h;
-        self.output += other.output;
-        self.reasoning_output += other.reasoning_output;
-        self.cost_usd += other.cost_usd;
-        self.cost_unknown |= other.cost_unknown;
+        let mut sum = self.checked_token_sum(other).unwrap_or_else(|| Self {
+            usage_unreported: true,
+            ..Self::default()
+        });
+        sum.cost_usd = self.cost_usd + other.cost_usd;
+        sum.cost_unknown = self.cost_unknown || other.cost_unknown;
+        *self = sum;
+    }
+
+    fn checked_token_sum(&self, other: &Self) -> Option<Self> {
+        if self.usage_unreported || other.usage_unreported {
+            return None;
+        }
+        let sum = Self {
+            input: self.input.checked_add(other.input)?,
+            cache_read: self.cache_read.checked_add(other.cache_read)?,
+            cache_write: self.cache_write.checked_add(other.cache_write)?,
+            cache_write_5m: self.cache_write_5m.checked_add(other.cache_write_5m)?,
+            cache_write_1h: self.cache_write_1h.checked_add(other.cache_write_1h)?,
+            output: self.output.checked_add(other.output)?,
+            reasoning_output: self.reasoning_output.checked_add(other.reasoning_output)?,
+            ..Self::default()
+        };
+        sum.total_input()?;
+        Some(sum)
     }
 }
 

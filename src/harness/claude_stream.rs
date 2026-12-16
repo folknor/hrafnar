@@ -265,6 +265,7 @@ impl ModelDelta {
             reasoning_output: 0,
             cost_usd: self.cost_usd.unwrap_or_default(),
             cost_unknown: self.cost_usd.is_none() || self.cost_basis.as_deref() == Some("unknown"),
+            ..Default::default()
         }
     }
 }
@@ -300,7 +301,7 @@ impl ResultsRead {
                 && self
                     .indexes
                     .last()
-                    .is_some_and(|&last| last + 1 == u64::from(results)));
+                    .is_some_and(|&last| last.checked_add(1) == Some(u64::from(results))));
         results > 0 && self.eof && !self.unread && !self.work_after_result && numbered
     }
 }
@@ -651,7 +652,9 @@ impl ClaudeMetrics {
             ledger.gap = true;
             return;
         }
-        ledger.next_index = event.result_index.map_or(ledger.next_index, |i| i + 1);
+        if let Some(next) = event.result_index.and_then(|i| i.checked_add(1)) {
+            ledger.next_index = next;
+        }
         let Some(delta) = &event.model_usage_since_last_result else {
             return;
         };
