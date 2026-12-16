@@ -17,7 +17,9 @@ output. Each entry says what to do if you relied on the old behaviour.
   `hrafnar interrupt`, `hrafnar message` and a signalled `hrafnar` end a
   running agy turn as they do a codex, claude or maki one. An agy session
   is continued only within 4 minutes of its last model output, its
-  measured cache lifetime; pass `--cold` past that.
+  measured cache lifetime; pass `--cold` past that. agy's
+  `workspace-write` sandbox bounds its shell's commands but not a retry
+  agy approves outside it, nor its file tools.
 - The interrupted and stalled hints say the continuation window counts
   from the session's last model output.
 

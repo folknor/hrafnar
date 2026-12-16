@@ -1,6 +1,7 @@
 //! The agy adapter: Google's Antigravity CLI, `agy`, run headless with
 //! stream-json in both directions. agy is a closed binary, so everything here
-//! rests on its help, its release notes and probes of agy 1.5.32.
+//! rests on its help, its release notes and probes of agy 1.5.32; the facts
+//! and the probes that re-test them are in `reference/agy.md`.
 //!
 //! The rules this adapter runs under:
 //!

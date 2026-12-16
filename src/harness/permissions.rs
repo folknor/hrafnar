@@ -80,6 +80,11 @@ enum GrokPermissions {
 ///   mapped.
 /// - `--dangerously-skip-permissions` unsandboxes the shell even with
 ///   `--sandbox`, so `danger-full-access` passes the one without the other.
+/// - Under `auto` a shell command the sandbox refused can be retried outside
+///   it, and agy approved such a retry headless (a `touch` outside the
+///   workspace and a `git commit` without the `.git` grant both landed, no
+///   denial). So `workspace-write` contains the shell's first attempt, not
+///   every write; `reference/agy.md` has the probe.
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AgyPermissions {
     /// No level: agy's own settings and saved mode, no flags, no record.
@@ -352,7 +357,7 @@ pub(super) struct PermissionPlan {
 ///
 /// agy's terminal sandbox keeps `.git` read-only the same way (`git commit`:
 /// `.git/index.lock: Read-only file system`), and `--add-dir <project>/.git`
-/// lifts it (probed on agy 1.5.32), so agy gets the same grant. Not grok,
+/// lifts it (agy 1.5.32, `reference/agy.md`), so agy gets the same grant. Not grok,
 /// which selects writable paths through its own profile.
 fn project_git_grant(harness: Harness, root: &Path) -> Option<GrantedRoot> {
     use crate::git_watch::Layout;

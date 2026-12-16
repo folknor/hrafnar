@@ -76,3 +76,6 @@ interrupt. All steering waits are stop-aware.
 
 - Mutual cross-tree steering wait graph.
 - Collecting stale launch lock files safely.
+- Stale: the Claims section says the session flock is "never unlinked", but
+  the lock's holder now unlinks it on release, still holding it; the settled
+  fact is in `reference/steering.md`. Reword that line.

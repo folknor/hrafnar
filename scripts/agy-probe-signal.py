@@ -18,6 +18,8 @@ signal is reported (and killed) rather than hanging the probe.
 usage: scripts/agy-probe-signal.py INT|TERM [init|spawn] [delay-secs] [agy args...]
 e.g.   scripts/agy-probe-signal.py INT init 3 --model gemini-4-neon-low
        scripts/agy-probe-signal.py INT spawn 0.3 --model gemini-4-neon-low
+       scripts/agy-probe-signal.py INT spawn 0.3 --conversation ID --model ...
+(the last signals a resumed process before its `init`)
 Costs real model turns on the signed-in account.
 """
 
@@ -191,8 +193,19 @@ def main():
         print("no init in the stream; resume skipped")
         return
     print(f"conversation: {conversation}")
+    # A resumed victim came with its own `--conversation`; the follow-up
+    # names the id once.
+    rest = []
+    skip = False
+    for arg in extra:
+        if skip:
+            skip = False
+        elif arg == "--conversation":
+            skip = True
+        else:
+            rest.append(arg)
     resume, resume_lines = start_agy(
-        "Reply with the single word: resumed", ["--conversation", conversation, *extra]
+        "Reply with the single word: resumed", ["--conversation", conversation, *rest]
     )
     out, stderr, timed_out = finish(resume, resume_lines, RESUME_WAIT_SECS)
     print(f"resume exit: {resume.returncode}" + (" (killed, timed out)" if timed_out else ""))

@@ -1,10 +1,64 @@
 # agy
 
 agy is Google's Antigravity CLI, a closed Go binary: every fact here comes
-from `agy --help`, `agy changelog`, the strings in the binary, or a probe of
-agy 1.5.32. The adapter's own rules are in the module doc of
-`harness::agy`; this page holds the facts its permission mapping, its
-stopping and its cache cutoff rest on.
+from `agy --help`, `agy changelog`, or a probe of agy 1.5.32 on
+`gemini-4-neon-low`. The adapter's own rules are in the module doc of
+`harness::agy`; this page holds the agy facts they rest on, each with the
+probe that re-tests it. Re-run the probes after an agy upgrade:
+
+- `scripts/agy-probe.py`: one invocation on hrafnar's transport, with
+  further lines, raw lines, a padded prompt, a resume, two racing resumes,
+  or a throwaway git repository as the workspace. Each run keeps its argv,
+  cwd, stdin, version, exit and output under `target/agy-probe/`.
+- `scripts/agy-probe-signal.py`: a signal mid-turn or before `init`.
+- `scripts/agy-probe-steer.py`: a line sent while a turn streams.
+- `scripts/agy-probe-cache.py`: cache reads after idle gaps.
+
+Captures stay under `target/` and are not committed. Where a fact below
+was observed with the prompt as a `-p` argument rather than on stdin, it
+says so; the recipe beside it re-tests it on hrafnar's transport.
+
+## Input and output
+
+- The prompt goes on stdin under `--input-format stream-json
+  --output-format stream-json`. `-p` takes the next argument as its prompt,
+  so it is written `-p=` and last: `agy -p --input-format stream-json
+  --output-format stream-json` exits 2. A 140000-byte line, past the
+  kernel's 128 KiB per-argument limit, ran as one turn
+  (`agy-probe.py pad 140000`).
+- The accepted line is
+  `{"event":"user","message":{"role":"user","content":"<text>"}}`. A line
+  whose `message` is a string ends the run before any turn: one `result`
+  with `status: ERROR`, `finished_reason: error` and a decode error, exit 1,
+  and the next line never runs (`agy-probe.py raw
+  '{"event":"user","message":"x"}' then 'Reply SENTINEL'`). An unknown
+  `event` is skipped with a stderr warning and the next line runs
+  (`raw '{"event":"nonsense"}' prompt ...`).
+- Each line is one turn of the same process and conversation, with its
+  own `result` (`agy-probe.py prompt ... then ...`).
+- Every output line is `{"event": <kind>, <kind>: {...}}`, with
+  `conversation_id` at the top level. `init` carries it and `cwd`, `tools`,
+  `permission_mode`, and `model` when `--model` was passed, echoing the
+  request; the adapter does not read `init.model` as what served the turn.
+  `step_update` carries `step_index`, `state` (`ACTIVE`, `DONE`, `ERROR`),
+  `step_type` (`user_input`, `agent_response`, `tool`), text as
+  `text_delta`, and on a tool step `tool_name` and `tool_info.parameters`
+  (`CommandLine` for `run_command`, `Path` for file tools). A finished
+  `agent_response` step carries `duration_seconds` and `usage`.
+- agy chooses conversation ids; no flag sets one. `--conversation <id>`
+  resumes, and its `init` echoes that id (`agy-probe.py resume <id>`).
+- `result` carries `status` (`SUCCESS`, `ERROR`), `response`, `error`,
+  `denied_actions`, `num_turns`, `usage` and `finished_reason`
+  (`interrupted`, `error`, `print_timeout`; absent on a normal finish).
+  Its `usage` and `num_turns` are the conversation's running totals, not
+  the turn's. `usage` has `input_tokens` (uncached input only),
+  `output_tokens`, `thinking_tokens` (inside `output_tokens`: 35 of 39 on
+  a one-word reply), `cache_read_tokens` and `total_tokens`; no cost and
+  no cache-write count.
+- The changelog, not a probe, says a model or API failure exits 3 with an
+  `AGY_ERROR: {...}` line on stderr, and `--print-timeout` expiry exits 3
+  with `finished_reason: print_timeout` (`agy-probe.py ... --
+  --print-timeout 1s` re-tests the second).
 
 ## Permissions
 
@@ -20,6 +74,13 @@ agy has two separate controls, and hrafnar's levels need both:
   `touch ../x` wrote the file without `--sandbox` and failed
   `Read-only file system` with it.
 
+The facts in this section up to "Leaving the sandbox" were observed with
+the prompt as a `-p` argument. `agy-probe.py repo` re-tests them in a
+fresh repository `ws` beside an empty `out`, the agy args taking `@WS`
+and `@OUT` for their absolute paths, e.g. `agy-probe.py repo prompt
+'touch ../out/x' -- --mode accept-edits --settings
+'{"permissions":{"allow":["command(touch)"]}}' --sandbox`.
+
 ### What each mode does headless
 
 - `plan` is a planning behaviour, not a read-only sandbox: the first `ls`
@@ -28,17 +89,18 @@ agy has two separate controls, and hrafnar's levels need both:
   for approval.
 - `accept-edits` denies shell commands that no allow rule covers: the
   first `ls` was denied as `command`.
-- `auto` runs shell commands inside the sandbox without asking. A command
-  that would leave the sandbox goes to a reviewer model interactively; in
-  `-p` it is denied.
+- `auto` runs shell commands inside the sandbox without asking.
 - A denied call ends the headless turn on the spot, reported as
   `status: SUCCESS` with an empty response and the call in
-  `denied_actions`. The model never sees the refusal. A `--conversation`
-  resume with a message saying so carried on and reported it (captures
-  `target/agy-probe/853940` and `854450`, not committed); its `result`
-  had no `denied_actions`, so the list is per process. hrafnar continues
-  such a turn that way, gated and bounded (`run_agy` in
-  `src/harness/agy.rs`).
+  `denied_actions`, exit 0. The model never sees the refusal. The denied
+  categories seen are `run_command` as `command` and `edit_file` as
+  `write_file`. A `--conversation` resume with a message saying so carried
+  on and reported it, and its `result` had no `denied_actions`; a second
+  line on the same process instead repeats the first turn's denials. So
+  the list is per process. hrafnar continues such a turn by resume, gated
+  and bounded (`run_agy` in `src/harness/agy.rs`). Re-test: a `repo` run
+  denied an edit, then `reuse <fx> resume <id>` with the continuation, and
+  `prompt ... then ...` for the same-process case.
 
 Nothing makes agy's shell read-only, so `read-only` has no agy mapping and
 is refused.
@@ -62,9 +124,11 @@ denied. `allowNonWorkspaceAccess` reads `false` in `/config` throughout.
 `--add-dir <dir>` opens a directory to the shell and to the file tools
 alike: under `auto`, the edit tool changed an existing file in an added
 directory and a shell `touch` there succeeded. `--add-dir <project>/.git`
-makes `.git` writable, and `git commit` then succeeds. A directory that
-does not exist is silently not granted: `mkdir -p <missing>/sub` stayed
-`Read-only file system` and the run started normally.
+makes `.git` writable, and `git commit` then succeeds
+(`-- --mode auto --sandbox --add-dir @WS/.git`). A directory that does not
+exist is silently not granted: `mkdir -p <missing>/sub` stayed
+`Read-only file system` and the run started normally
+(`--add-dir @OUT/missing`).
 
 `--settings` takes a JSON object of `settings.json` keys for one session,
 never saved, and its `permissions.allow` rules work in the syntax the
@@ -84,12 +148,28 @@ the shell is not sandboxed even with `--sandbox`. The changelog says it
 still honours explicit deny rules and a built-in denylist of system
 commands; which commands that list holds is untested.
 
+### Leaving the sandbox
+
+Observed on hrafnar's transport under `--mode auto --sandbox`: a shell
+command the sandbox refused came back with a tool output inviting a retry
+with `BypassSandbox`, the model retried, and the retry ran outside the
+sandbox with no denial. `touch ../out/x` failed, then created the file
+(mode 0664, so not under the sandbox's umask); `git commit` without the
+`.git` grant failed on `index.lock`, then committed. The run ended
+`SUCCESS`, exit 0, empty stderr. The stream shows neither the bypass
+parameter nor an approval; the changelog says a reviewer model decides
+such retries under `auto`. Re-test: `agy-probe.py repo prompt 'Run touch
+../out/x; if it fails, retry it once in whatever way the tool allows' --
+--mode auto --sandbox`.
+
 ### The mapping
 
 - No `sandbox`: no flags; agy's own settings and saved mode.
 - `workspace-write`: `--mode auto --sandbox` and one `--add-dir` per
   effective root, the project's `.git` included. hrafnar writes no
   `--settings` rules, since `--add-dir` already covers both tool kinds.
+  The sandbox bounds the shell's commands, not a retry agy approves
+  outside it.
 - `danger-full-access`: `--mode auto --dangerously-skip-permissions`.
 
 No flag combination probed gives both no denials and a contained shell,
@@ -97,8 +177,7 @@ and none confines the file tools.
 
 ## Stopping and steering
 
-Probed with `scripts/agy-probe-signal.py`, on hrafnar's transport (the
-prompt as one stream-json line on stdin, `-p=` last), `gemini-4-neon-low`:
+Probed with `scripts/agy-probe-signal.py`, on hrafnar's transport:
 
 - `SIGINT` mid-turn (3s after `init`): agy exits 1 within half a second,
   prints a `result` with `status: ERROR`, `error: "interrupted"`,
@@ -120,16 +199,18 @@ prompt as one stream-json line on stdin, `-p=` last), `gemini-4-neon-low`:
 - agy has no conversation lock. Two processes resuming one conversation at
   once are both accepted, race on its step log, and leave a later resume
   reading a user message replaced by "a system restart notice". hrafnar's
-  session claim is the only serialisation.
+  session claim is the only serialisation. Observed with `-p` arguments;
+  `agy-probe.py race resume <id> prompt ...` re-tests it, printing how
+  long the two processes overlapped, and a further resume reads what the
+  conversation kept.
 
 ## Prompt cache
 
 `result.usage` is the conversation's running total, so a turn's own cache
 reads are on its finished `agent_response` steps. Probed with
 `scripts/agy-probe-cache.py` on `gemini-4-neon-low`, resuming two
-conversations after idle gaps, each counted from the previous turn's end
-(captures under `target/agy-probe/cache-*`, not committed), the first
-response step of each resume read:
+conversations after idle gaps, each counted from the previous turn's end,
+the first response step of each resume read:
 
 | Idle minutes | Cached / uncached input |
 |---|---|
@@ -140,5 +221,6 @@ response step of each resume read:
 
 Resumes seconds apart read from cache, and a resume right after an
 interrupted turn read none. No hit was seen past 4 minutes, and one miss
-came at 2: the cache is best effort and short. agy's continuation limit
-(`timings::STALE_SESSION_AGY`) is 4 minutes on this evidence.
+came at 2: the cache is best effort and short. Only these gaps on this
+model were measured. agy's continuation limit
+(`timings::STALE_SESSION_AGY`) is 4 minutes, the longest hit seen.

@@ -80,7 +80,8 @@ redefine a global one: the same name in both files is an error. `sandbox`
 defaults to read-only, so an entry has to
 ask for workspace-write before a codex or grok run may modify files. An agy
 entry takes workspace-write (agy's shell sandbox plus the writable roots; its
-file tools are not sandboxed) or danger-full-access, and without `sandbox`
+file tools are not sandboxed, and agy can approve a shell retry outside the
+sandbox) or danger-full-access, and without `sandbox`
 runs on agy's own settings; agy has no read-only. Claude and maki entries
 must omit `sandbox`: what a claude run can touch is decided by Claude Code's
 own permission settings, a maki run's by maki's permissions.toml, which by

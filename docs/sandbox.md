@@ -64,9 +64,10 @@ read-only mode, so an agy entry takes `workspace-write` or
 `danger-full-access` or omits `sandbox`.
 
 - **Omitted**: agy's own settings and saved mode; no level is recorded.
-- **`workspace-write`**: shell commands can write only the project and
-  the writable roots. File tools can still create new files elsewhere, and
-  by default can't edit existing ones. Shell commands run with umask 000.
+- **`workspace-write`**: shell commands in the sandbox can write only the
+  project and the roots, with umask 000, but agy may approve a refused
+  command's retry outside it. File tools can
+  create new files elsewhere, not edit existing ones by default.
 - **`danger-full-access`**: every call is approved and the shell is
   unsandboxed, short of agy's deny rules and blocked commands.
 
@@ -96,8 +97,8 @@ profile that doesn't.
 A `workspace-write` run can write inside the project directory, plus the
 roots in Writable roots below, plus what the harness always grants:
 temporary directories on codex and grok, and grok's own home on grok. Agy
-bounds only its shell this way. A codex write run also has network access,
-which lets build and test suites use unix sockets.
+bounds only its sandboxed shell this way. A codex write run also has
+network access, which lets build and test suites use unix sockets.
 
 Codex keeps some paths inside the project read-only on its own account:
 `.git`, `.agents`, `.codex` and `.aws`, and agy's sandbox keeps `.git`
