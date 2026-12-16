@@ -14,6 +14,8 @@ fn hrafnar(args: &[&str], xdg_config: &std::path::Path) -> std::process::Output 
     Command::new(env!("CARGO_BIN_EXE_hrafnar"))
         .args(args)
         .env("XDG_CONFIG_HOME", xdg_config)
+        .env_remove("HRAFNAR_CONFIG_FILE")
+        .env_remove("HRAFNAR_BROKER")
         .current_dir("/")
         .output()
         .expect("hrafnar runs")
@@ -40,7 +42,9 @@ fn broken_global_config() -> std::path::PathBuf {
 fn man_works_with_a_broken_global_config_and_no_project() {
     let dir = broken_global_config();
     // The broken config is real: a command that reads it fails.
-    assert!(!hrafnar(&["config"], &dir).status.success());
+    let list = hrafnar(&["list", "--all"], &dir);
+    assert!(!list.status.success());
+    assert!(String::from_utf8_lossy(&list.stderr).contains("failed to parse"));
 
     let index = hrafnar(&["man"], &dir);
     assert!(index.status.success(), "{index:?}");

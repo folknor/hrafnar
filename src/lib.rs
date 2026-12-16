@@ -64,7 +64,7 @@
 //!   print JSON on request: their readers are programs that join records.
 //! - **Every run starts a fresh session**: the archetype's prime, if any, then
 //!   stdin. Reviving a long-lived session on a cold cache reprocesses its whole
-//!   history, while a fresh one costs about one hrafnar's tokens and cannot act
+//!   history, while a fresh one costs about one review's tokens and cannot act
 //!   on stale context. Follow-ups go through `hrafnar message` while the cache
 //!   is warm.
 //!

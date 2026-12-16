@@ -63,7 +63,7 @@ impl GrokResult {
     /// all-default `GrokResult`. Treating that as "a turn ran but did not
     /// answer" infers the fact from successful parsing rather than from
     /// evidence, and the inference is load-bearing: `NoAnswer` returns `Ok`,
-    /// which tells `hrafnar resume` the prompt cache was warmed and refreshes the
+    /// which tells `hrafnar message` the prompt cache was warmed and refreshes the
     /// staleness clock. An unrecognised pre-turn failure would therefore mark a
     /// cold session warm. Requiring one of grok's own result fields keeps that
     /// claim tied to something grok actually said.

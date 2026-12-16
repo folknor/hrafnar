@@ -48,9 +48,7 @@ stdin. The flag takes these forms:
 An archetype whose prompt is empty or whitespace sends stdin unchanged, with
 no blank line in front. `-a` takes one name: a comma-separated list is
 refused, because one run is one session. An unknown name is an error that
-lists the configured archetypes. A positional archetype (`hrafnar security`)
-is a hidden alias for `-a security` and prints a warning; a positional
-`bare` means no archetype.
+lists the configured archetypes.
 
 ## Choosing the profile and harness
 
@@ -63,8 +61,6 @@ The run then picks one of the profile's harness entries: `--harness NAME`
 when given, otherwise the order `hrafnar man profiles` sets out. A chosen
 harness that isn't installed fails the run before anything launches.
 `hrafnar list` marks the harness a plain `-p NAME` would pick on this host.
-
-`--provider` is refused, with an error naming `-p` and `--harness`.
 
 ## The harness's environment
 

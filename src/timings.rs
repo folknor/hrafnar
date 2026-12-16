@@ -104,14 +104,12 @@ pub const GRACEFUL_STOP: Duration = Duration::from_secs(15);
 /// How often the signal supervisor checks whether those runs are recorded.
 pub const GRACEFUL_STOP_POLL: Duration = Duration::from_millis(100);
 
-/// How long since a session was last touched before `hrafnar resume` refuses to
-/// resume it, for harnesses without a cutoff of their own.
+/// Idle time after which `hrafnar message` requires `--cold` to continue
+/// a session, for harnesses without a cutoff of their own.
 ///
 /// Past this the harness's prompt cache is cold (Anthropic's is 5 min by
 /// default, ~1h with the right env vars, so ~55 min is the realistic cap), and
 /// resuming means reprocessing the whole session prefix at full cost.
-/// `hrafnar resume` is the *warm* follow-up path; a cold resume should be a
-/// fresh run instead.
 pub const STALE_SESSION: Duration = Duration::from_secs(55 * 60);
 
 /// Codex's cutoff: its prompt cache lasts ~30 min, so resumes are refused a few

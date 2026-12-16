@@ -1,20 +1,15 @@
 //! The command line. `hrafnar` with no subcommand is the run itself (stdin to
 //! the harnesses), with the archetype as `-a`, the profile as `-p` and the
 //! global `-C` selecting the project. The verbs are `message`, `interrupt`,
-//! `list`, `sessions`, `incidents`, `init` and `man`.
+//! `list` (`ls`), `sessions`, `transcript`, `incidents`, `init`, `man`, `hook` and `help`.
 //!
-//! Hidden migration aliases warn when used: the old positional archetype
-//! (`hrafnar security`, with `hrafnar bare` meaning none), `hrafnar resume <ID>`
-//! and `--session <ID>`, both now `hrafnar message <ID>`, and `hrafnar config`,
-//! now `hrafnar list --all`. A retired `--provider` is refused by the run, pointing at
-//! `-p` and `--harness`. Run flags beside a
-//! subcommand are refused by hand (`Cli::parse_checked`), because clap would
-//! accept them in front of one and silently drop them. Which commands accept
+//! `Cli::try_parse_checked` rejects run flags beside a subcommand, because
+//! clap would accept them in front of one and silently drop them. Which commands accept
 //! `-C` is one exhaustive policy here (`Cli::project_scope`).
 //!
 //! The help text is what orchestrating agents read in place of the docs, so it
 //! states the rules they would otherwise trip on: profile precedence and the
-//! sandbox default, the digest fields, exit status, and resume's limits. The
+//! sandbox default, the digest fields, exit status, and continuation limits. The
 //! harness lists and stale cutoffs in it are filled in from
 //! `harness::Harness` at runtime, so they cannot drift. Change the behaviour,
 //! change the help.
@@ -152,6 +147,9 @@ Examples:
   echo \"follow up\" | hrafnar message <ID>               Message a session, running or not
   hrafnar interrupt <ID>                                Stop a {INTERRUPTIBLE} run mid-turn
   hrafnar list                                          Archetypes and profiles
+
+Commands are message, interrupt, list (ls), sessions, transcript,
+incidents, init, man, hook and help.
 
 More depth on any of this: `hrafnar man` lists the bundled topics.";
 
@@ -310,10 +308,7 @@ that file alone: the global config is not read.";
     name = "hrafnar",
     about = "Send a prompt to a fresh AI session on one of several harnesses",
     override_usage = "echo <instructions> | hrafnar [OPTIONS]\n       hrafnar <COMMAND>",
-    after_help = AFTER_HELP.as_str(),
-    // Without this a subcommand name after a flag (`hrafnar -C bz config`) is
-    // taken as the legacy positional archetype.
-    subcommand_precedence_over_arg = true
+    after_help = AFTER_HELP.as_str()
 )]
 pub struct Cli {
     #[command(subcommand)]
@@ -361,24 +356,9 @@ pub struct RunArgs {
     #[arg(long, value_name = "HARNESS")]
     pub harness: Option<crate::harness::Harness>,
 
-    /// Retired: replaced by -p and --harness. Still accepted so the run can
-    /// refuse it with the replacement rather than clap's diagnostic.
-    #[arg(long = "provider", hide = true, value_name = "NAME")]
-    pub retired_provider: Option<String>,
-
     /// Print the assembled prompt instead of sending it
     #[arg(long)]
     pub dry_run: bool,
-
-    /// Migration alias: a positional archetype (`hrafnar security`), accepted
-    /// with a warning so orchestration procedures written against it keep
-    /// working; `bare` means none.
-    #[arg(hide = true, value_name = "ARCHETYPE")]
-    pub legacy_archetype: Option<String>,
-
-    /// Migration: `--session <ID>` is the old spelling of `hrafnar resume <ID>`.
-    #[arg(long, hide = true, value_name = "ID")]
-    pub session: Option<String>,
 }
 
 // Keep field access convenient while Clap owns the run-argument membership.
@@ -401,13 +381,11 @@ impl Cli {
     /// Parse, then refuse run flags beside a subcommand.
     ///
     /// The run flags belong to the run, and clap would otherwise accept them in
-    /// front of a subcommand and drop them: `hrafnar --dry-run resume <ID>`
+    /// front of a subcommand and drop them: `hrafnar --dry-run message <ID>`
     /// parsed, lost the `--dry-run`, and sent the turn for real. clap's own
-    /// `args_conflicts_with_subcommands` did this until `-C` arrived, but it
-    /// makes no exception for a global flag (`hrafnar -C bz config` became a run
-    /// primed with an archetype named `config`), and `conflicts_with` cannot name
-    /// a subcommand. So it is checked here, on explicit presence, so that a
-    /// defaulted run argument never looks supplied.
+    /// `args_conflicts_with_subcommands` also rejects the global `-C` flag.
+    /// Check explicit presence here so a defaulted run argument never looks
+    /// supplied.
     pub fn try_parse_checked<I, T>(args: I) -> Result<Self, clap::Error>
     where
         I: IntoIterator<Item = T>,
@@ -487,19 +465,6 @@ pub enum Command {
         no_continue: bool,
     },
 
-    /// Migration: the old name of `message`, for an idle session. Still
-    /// accepted, with a warning.
-    #[command(hide = true)]
-    Resume {
-        /// Session ID, as printed above the earlier run's response
-        #[arg(value_name = "ID")]
-        id: String,
-
-        /// Print what would be sent instead of sending it
-        #[arg(long)]
-        dry_run: bool,
-    },
-
     #[command(about = INTERRUPT_ABOUT.as_str(), after_help = INTERRUPT_AFTER_HELP.as_str())]
     Interrupt {
         /// Session ID of the run, as listed by `hrafnar sessions`
@@ -518,10 +483,6 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
-
-    /// Migration: the old name of `list --all`. Still accepted, with a warning.
-    #[command(hide = true)]
-    Config,
 
     /// List recent sessions, or show one session's artifacts by ID
     Sessions {
@@ -671,7 +632,7 @@ pub(crate) enum ProjectScope {
 impl Command {
     pub(crate) fn project_scope(&self) -> ProjectScope {
         match self {
-            Self::Message { .. } | Self::Resume { .. } => ProjectScope::Asserted,
+            Self::Message { .. } => ProjectScope::Asserted,
             Self::Sessions { id: Some(_), .. } | Self::Sessions { run: Some(_), .. } => {
                 ProjectScope::Asserted
             }
@@ -689,8 +650,7 @@ impl Command {
                 ..
             }
             | Self::Init
-            | Self::List { .. }
-            | Self::Config => ProjectScope::Selected,
+            | Self::List { .. } => ProjectScope::Selected,
             // The session names its own project, as for `sessions ID`.
             Self::Transcript { .. } => ProjectScope::Asserted,
             Self::Interrupt { .. } => ProjectScope::Unscoped("hrafnar interrupt"),
@@ -705,7 +665,6 @@ impl Cli {
     pub(crate) fn project_scope(&self) -> ProjectScope {
         match &self.command {
             Some(command) => command.project_scope(),
-            None if self.session.is_some() => ProjectScope::Asserted,
             None => ProjectScope::Selected,
         }
     }
@@ -817,7 +776,6 @@ mod tests {
         assert_eq!(cli.archetype.as_deref(), Some("security"));
         assert_eq!(cli.profile.as_deref(), Some("deep"));
         assert!(cli.dry_run);
-        assert!(cli.legacy_archetype.is_none());
     }
 
     #[test]
@@ -825,7 +783,6 @@ mod tests {
         let cli = parsed(&[]);
         assert!(cli.command.is_none());
         assert!(cli.archetype.is_none());
-        assert!(cli.legacy_archetype.is_none());
     }
 
     #[test]
@@ -894,30 +851,15 @@ mod tests {
     }
 
     #[test]
-    fn resume_takes_its_own_dry_run() {
-        match parsed(&["resume", "abc", "--dry-run"]).command {
-            Some(Command::Resume { id, dry_run }) => {
-                assert_eq!(id, "abc");
-                assert!(dry_run);
-            }
-            _ => panic!("expected resume"),
-        }
-    }
-
-    #[test]
     fn run_flags_in_front_of_a_subcommand_are_refused() {
-        // Accepting them meant dropping them: `--dry-run resume <ID>` parsed,
+        // Accepting them meant dropping them: `--dry-run message <ID>` parsed,
         // the subcommand never saw the flag, and a real turn was sent.
         for args in [
-            &["--dry-run", "resume", "abc"][..],
-            &["-p", "deep", "resume", "abc"],
-            &["-a", "bugs", "resume", "abc"],
-            &["--provider", "claude", "resume", "abc"],
-            &["--provider", "codex", "message", "abc"],
+            &["--dry-run", "message", "abc"][..],
+            &["-p", "deep", "message", "abc"],
+            &["-a", "bugs", "message", "abc"],
             &["--harness", "codex", "message", "abc"],
             &["--harness", "claude", "list"],
-            &["-p", "deep", "config"],
-            &["--session", "abc", "sessions"],
         ] {
             assert!(parse(args).is_err(), "{args:?} should be refused");
         }
@@ -929,16 +871,6 @@ mod tests {
         assert_eq!(cli.harness, Some(crate::harness::Harness::Claude));
         assert!(parsed(&[]).harness.is_none());
         assert!(parse(&["--harness", "gpt"]).is_err());
-    }
-
-    #[test]
-    fn retired_run_flags() {
-        // --provider still parses, so the run can refuse it by name.
-        assert_eq!(
-            parsed(&["--provider", "codex"]).retired_provider.as_deref(),
-            Some("codex")
-        );
-        assert!(parse(&["--stagger", "0"]).is_err(), "retired with fan-out");
     }
 
     #[test]
@@ -961,8 +893,6 @@ mod tests {
             Some(Command::List { projects: true, .. })
         ));
         assert!(parse(&["list", "--all", "--projects"]).is_err());
-        // The old name still parses, as `list --all`.
-        assert!(matches!(parsed(&["config"]).command, Some(Command::Config)));
     }
 
     #[test]
@@ -983,21 +913,6 @@ mod tests {
         let cli = parsed(&["--project", "bz", "-a", "bugs"]);
         assert!(cli.command.is_none());
         assert_eq!(cli.project.as_deref(), Some("bz"));
-        assert!(cli.legacy_archetype.is_none());
-    }
-
-    #[test]
-    fn the_old_positional_archetype_still_parses() {
-        let cli = parsed(&["security", "--profile", "deep"]);
-        assert!(cli.command.is_none());
-        assert_eq!(cli.legacy_archetype.as_deref(), Some("security"));
-        assert_eq!(cli.profile.as_deref(), Some("deep"));
-    }
-
-    #[test]
-    fn the_old_session_flag_still_parses() {
-        let cli = parsed(&["bugs", "--session", "abc", "--provider", "codex"]);
-        assert_eq!(cli.session.as_deref(), Some("abc"));
     }
 
     #[test]
@@ -1013,13 +928,10 @@ mod tests {
     fn project_scope_follows_the_effective_invocation_and_help() {
         let cases: &[(&[&str], ProjectScope)] = &[
             (&[], ProjectScope::Selected),
-            (&["config"], ProjectScope::Selected),
             (&["init"], ProjectScope::Selected),
             (&["sessions"], ProjectScope::Selected),
             (&["sessions", "s"], ProjectScope::Asserted),
             (&["message", "s"], ProjectScope::Asserted),
-            (&["resume", "s"], ProjectScope::Asserted),
-            (&["--session", "s"], ProjectScope::Asserted),
             (
                 &["sessions", "--all"],
                 ProjectScope::Unscoped("hrafnar sessions --all"),
@@ -1077,7 +989,6 @@ mod tests {
 
     #[test]
     fn a_subcommand_name_is_the_subcommand() {
-        assert!(matches!(parsed(&["config"]).command, Some(Command::Config)));
         assert!(matches!(
             parsed(&["sessions", "--all"]).command,
             Some(Command::Sessions { all: true, .. })

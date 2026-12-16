@@ -47,36 +47,6 @@ fn run_failed(r: &harness::HarnessResult) -> bool {
     !r.output.as_ref().is_ok_and(|turn| !turn.outcome.failed())
 }
 
-/// The archetype selection: `-a`, or the hidden positional alias.
-///
-/// The archetype is a flag because a positional archetype shares one namespace
-/// with the subcommands, where every new subcommand would shadow any project's
-/// archetype of that name. The positional alias is accepted with a warning so
-/// orchestration procedures written against it keep working, and while it
-/// exists the subcommand names stay reserved (`config::reserved_names`). A
-/// stray word such as `hrafnar secruity` is taken as an archetype and reported
-/// as an unknown one. A positional `bare` means no archetype.
-fn resolve_archetype_arg(flag: Option<&str>, legacy: Option<&str>) -> Result<Option<String>> {
-    match (flag, legacy) {
-        (Some(_), Some(positional)) => {
-            bail!("archetype given twice: -a and a positional '{positional}'\n  Use -a only.")
-        }
-        (Some(a), None) => Ok(Some(a.to_string())),
-        (None, Some("bare")) => {
-            errln!("warning: `hrafnar bare` is now plain `hrafnar`; no -a means no archetype");
-            Ok(None)
-        }
-        // The name is not echoed back: this runs before the config is loaded,
-        // so a typo would be recommended verbatim (`use hrafnar -a secruity`).
-        // The unknown-archetype error that follows lists what is configured.
-        (None, Some(positional)) => {
-            errln!("warning: the archetype is now a flag; use `hrafnar -a <name>`");
-            Ok(Some(positional.to_string()))
-        }
-        (None, None) => Ok(None),
-    }
-}
-
 /// A `hrafnar` started inside a session hrafnar launched, which cannot run a
 /// harness itself (`crate::broker` says why). The whole command goes to the
 /// hrafnar that launched the session, which runs it exactly as typed and
@@ -139,11 +109,8 @@ fn release_stdin() {
 fn launch_verb(cli: &Cli) -> Option<crate::launches::Verb> {
     use crate::launches::Verb;
     match &cli.command {
-        Some(cli::Command::Message { dry_run, .. } | cli::Command::Resume { dry_run, .. }) => {
-            (!dry_run).then_some(Verb::Message)
-        }
+        Some(cli::Command::Message { dry_run, .. }) => (!dry_run).then_some(Verb::Message),
         Some(_) => None,
-        None if cli.session.is_some() => (!cli.dry_run).then_some(Verb::Message),
         None => (!cli.dry_run).then_some(Verb::Run),
     }
 }
@@ -337,11 +304,6 @@ async fn dispatch(
             config_cmd::run(&project::select(selector)?, view)?;
             return Ok(CommandExit::Success);
         }
-        Some(cli::Command::Config) => {
-            errln!("warning: `hrafnar config` is now `hrafnar list --all`");
-            config_cmd::run(&project::select(selector)?, config_cmd::View::All)?;
-            return Ok(CommandExit::Success);
-        }
         Some(cli::Command::Message {
             id,
             launch: target,
@@ -367,13 +329,6 @@ async fn dispatch(
                 started,
                 &lifecycle,
                 launch,
-            )
-            .await;
-        }
-        Some(cli::Command::Resume { id, dry_run }) => {
-            errln!("warning: `hrafnar resume <ID>` is now `hrafnar message <ID>`");
-            return run_message(
-                id, *dry_run, false, false, selector, started, &lifecycle, launch,
             )
             .await;
         }
@@ -456,42 +411,7 @@ async fn dispatch(
         None => {}
     }
 
-    // Migration: `--session <ID>` is the old spelling of `hrafnar resume <ID>`.
-    // Everything that rode along with it is ignored rather than refused, so a
-    // procedure written against the old form keeps working until it is updated.
-    if let Some(ref session_id) = cli.session {
-        errln!("warning: `--session <ID>` is now `hrafnar message <ID>`");
-        if cli.profile.is_some() || cli.harness.is_some() || cli.retired_provider.is_some() {
-            errln!(
-                "warning: --profile/--harness/--provider are ignored on a resume; the \
-                 session keeps its own harness and settings"
-            );
-        }
-        return run_message(
-            session_id,
-            cli.dry_run,
-            false,
-            false,
-            selector,
-            started,
-            &lifecycle,
-            launch,
-        )
-        .await;
-    }
-
-    // Retired: replaced by -p and --harness. Still parsed, so the refusal can
-    // say what replaced it rather than clap's "unexpected argument".
-    if let Some(ref p) = cli.retired_provider {
-        bail!(
-            "--provider was removed: pick the profile with -p <name> and its harness \
-             with --harness {p}\n  `hrafnar list` lists each profile's harnesses."
-        );
-    }
-
-    let archetype_arg =
-        resolve_archetype_arg(cli.archetype.as_deref(), cli.legacy_archetype.as_deref())?;
-    let archetype_arg = archetype_arg.as_deref();
+    let archetype_arg = cli.archetype.as_deref();
 
     // A bare `hrafnar` (no arguments at all and nothing piped in) gets the help
     // text. Read before the config so this works outside a project too. With any
@@ -767,39 +687,5 @@ fn selected_root(sel: &str) -> Result<project::ProjectRoot> {
                 discover.dir().display()
             )
         }),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_archetype_flag_is_taken_as_given() {
-        let got = resolve_archetype_arg(Some("security"), None).expect("ok");
-        assert_eq!(got.as_deref(), Some("security"));
-        assert_eq!(resolve_archetype_arg(None, None).expect("ok"), None);
-    }
-
-    #[test]
-    fn the_old_positional_archetype_still_works() {
-        // Orchestration procedures written against `hrafnar security` keep
-        // working until they are updated; they get a warning, not a failure.
-        let got = resolve_archetype_arg(None, Some("security")).expect("ok");
-        assert_eq!(got.as_deref(), Some("security"));
-    }
-
-    #[test]
-    fn a_positional_bare_means_no_archetype() {
-        // `hrafnar bare` was the old way to say "no priming".
-        assert_eq!(resolve_archetype_arg(None, Some("bare")).expect("ok"), None);
-    }
-
-    #[test]
-    fn an_archetype_given_both_ways_is_refused() {
-        let err = resolve_archetype_arg(Some("a"), Some("b"))
-            .expect_err("ambiguous")
-            .to_string();
-        assert!(err.contains("twice"), "{err}");
     }
 }

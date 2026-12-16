@@ -51,9 +51,7 @@ pub fn reserved_names() -> &'static std::collections::BTreeSet<String> {
     &NAMES
 }
 
-/// `bare` is the explicit no-prime selector, and the legacy positional
-/// `hrafnar bare` means the same. Existing `bare = ""` definitions stay valid;
-/// a non-empty prompt would be ignored by both forms.
+/// Explicit selector for a run without priming.
 const BARE: &str = "bare";
 
 /// Which file a resolved value came from.
@@ -80,6 +78,7 @@ impl Layer {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AuditConfig {
     #[serde(default)]
     pub private: bool,
@@ -93,6 +92,7 @@ pub struct AuditConfig {
 /// Defaults under `[_defaults]`. Each field is `Option` so an absent key falls
 /// through to the next layer while a present one, even an empty list, wins.
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct DefaultsConfig {
     /// The profile used when `-p` is omitted.
     pub profile: Option<String>,

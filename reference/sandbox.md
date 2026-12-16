@@ -36,7 +36,7 @@ permission facts, because its effective grants are unavailable.
 
 ## What a resume inherits
 
-A `hrafnar resume` takes no profile, so permissions, model and effort come
+A `hrafnar message` takes no profile, so permissions, model and effort come
 from the session's last sidecar row (`InheritedSettings::from_record`),
 because they belong to the session, not the invocation. Each resume records
 what it launched with, so the chain carries forward. The parts that only

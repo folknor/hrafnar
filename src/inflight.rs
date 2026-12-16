@@ -240,10 +240,10 @@ fn dir(data_root: Option<&Path>) -> Option<PathBuf> {
 
 /// Is `id` safe to use as a path component for a session?
 ///
-/// The session id reaches here straight from `hrafnar resume <id>` on the command
+/// The session id reaches here straight from `hrafnar message <id>` on the command
 /// line or historical evidence. Launches use checked SessionId values, but
 /// these string-facing forensic APIs must also reject unsafe input. Using it
-/// unchecked as a path component let `hrafnar resume ../foo` escape the marker
+/// unchecked as a path component let `hrafnar message ../foo` escape the marker
 /// directory and write (and then, via `Guard::drop`, *delete*) a file elsewhere
 /// under the data dir.
 ///
@@ -1556,7 +1556,7 @@ mod tests {
 
     #[test]
     fn rejects_path_traversal() {
-        // `hrafnar resume ../sessions` would otherwise write and then delete a file
+        // `hrafnar message ../sessions` would otherwise write and then delete a file
         // outside the marker directory.
         assert!(!is_safe_session_id("../sessions"));
         assert!(!is_safe_session_id("../../etc/passwd"));

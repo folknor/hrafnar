@@ -154,7 +154,6 @@ pub struct SessionRow {
     pub assembled_prompt: String,
     pub response: Option<String>,
     pub error: Option<String>,
-    #[serde(alias = "review_version")]
     pub hrafnar_version: String,
     /// Served facts are evidence only. InheritedSettings selects request fields
     /// explicitly; these must never become model selectors or permissions.

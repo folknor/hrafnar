@@ -12,7 +12,7 @@ Built with LLMs. See [LLM.md](LLM.md).
 
 Every run starts a clean session. Reviving a long-lived session on a cold
 prompt cache reprocesses its whole history, which only grows; a fresh session
-costs about one hrafnar's worth of tokens. Each run prints its session ID, so
+costs about one review's worth of tokens. Each run prints its session ID, so
 you can follow up with `hrafnar message ID` while the cache is still warm.
 
 `hrafnar` is built to be driven by other agents as much as by people:
@@ -26,11 +26,11 @@ you can follow up with `hrafnar message ID` while the cache is still warm.
 
 ## Install
 
-`hrafnar` is a Rust crate. From a checkout:
-
 ```sh
-cargo install --path .
+cargo install hrafnar
 ```
+
+Or, from a checkout, `cargo install --path .`.
 
 It drives whichever harnesses are on your `PATH`: `claude`, `codex`, `grok`
 or `maki`. `hrafnar list --all` shows which ones this host has.
@@ -51,7 +51,7 @@ per harness that can serve it:
 
 ```toml
 [_defaults]
-profile = "hrafnar"
+profile = "review"
 prefer = ["codex", "claude"]
 
 [profiles.review]
@@ -61,7 +61,7 @@ claude = { model = "opus" }
 ```
 
 Give the project its archetypes, the priming prompts for each kind of
-hrafnar, in its `.hrafnar.toml`:
+review, in its `.hrafnar.toml`:
 
 ```toml
 [archetypes]
@@ -84,16 +84,13 @@ harness each profile would pick.
 ## Documentation
 
 `hrafnar --help` is the complete short form. `hrafnar man` lists the longer
-topics, which are the same pages as this repository's [docs](docs/):
+topics, which are the same pages as this repository's [docs](docs/). Good
+places to start:
 
 - **`run`**: a fresh run, from stdin to exit status
 - **`profiles`**: profile fields and how a run picks its harness
-- **`config`**: the config files, how they combine, and their errors
 - **`message`**: steering and continuing a session
-- **`sandbox`**: what a run can touch on each harness
-- **`sessions`**: what is recorded and how to query it
 - **`failures`**: what a failed run tells you, and what to do
-- **`projects`**: acting on another project with `-C`
 
 Changes that affect how you use `hrafnar` are in
 [CHANGELOG.md](CHANGELOG.md).

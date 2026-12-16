@@ -119,7 +119,7 @@ The `[_defaults]` table takes four keys:
 ### Audit id
 
 `hrafnar init` writes a 32-character hex `id`. When `id` is missing or empty,
-`hrafnar` generates one and saves it to `.hrafnar.toml` before the first
+`hrafnar` generates one and saves it to the project file before the first
 launch; the run fails if the file can't be written. Any other nonempty `id`
 is kept as written and treated as an opaque string.
 
@@ -191,18 +191,14 @@ stderr goes to your terminal unfiltered.
 
 ## Names an archetype can't use
 
-An archetype can't take the name of a subcommand, because the positional
-form `hrafnar NAME` runs the subcommand instead, silently. The reserved names
-come from the command line itself, hidden commands and aliases included:
+Subcommand names and aliases are reserved as archetype names.
 
 | Reserved word | Why |
 |---|---|
 | `message` | a subcommand |
-| `resume` | a subcommand (hidden alias of `message`) |
 | `interrupt` | a subcommand |
 | `list` | a subcommand |
 | `ls` | a subcommand (alias of `list`) |
-| `config` | a subcommand (hidden alias of `list --all`) |
 | `sessions` | a subcommand |
 | `transcript` | a subcommand |
 | `incidents` | a subcommand |
@@ -211,10 +207,8 @@ come from the command line itself, hidden commands and aliases included:
 | `hook` | a subcommand |
 | `help` | the generated help subcommand |
 
-`bare` is a selector, not a reserved word: `-a bare` and `hrafnar bare` mean
-no archetype, whether or not `[archetypes]` defines `bare`. `bare = ""` is
-valid; a nonempty prompt under that name is an error, since the selector
-never sends it.
+`-a bare` selects no archetype, whether or not `[archetypes]` defines `bare`.
+If you define it, use `bare = ""` because the selector never sends a prompt.
 
 ## Config errors and the fix
 
@@ -222,17 +216,10 @@ These errors stop every command that loads the config:
 
 | You see | Why | Fix |
 |---|---|---|
-| `unknown section 'NAME'` | Only the five sections above exist; host tables like `[HOST.HARNESS.PROFILE]` aren't one | Move a host's profiles to `[profiles.NAME.HARNESS]` |
-| `[codex.*] ... harness-scoped profile tables` | A profile table is keyed by harness first | Move each `[HARNESS.NAME]` to `[profiles.NAME.HARNESS]` |
-| `` `provider` was removed `` | A profile holds one entry per harness, not a `provider` key | Move the settings under `[profiles.NAME.HARNESS]` for the harness `provider` named |
-| `[_defaults].provider` or `.providers` | The harness comes from the profile | Set `profile = "NAME"` and order harnesses with `prefer` |
-| `[_groups]` | A run takes one archetype | Launch one `hrafnar -a NAME` per member |
+| `unknown section 'NAME'` | Only the five sections above exist | Use the section that matches the setting |
 | `profile 'NAME' is defined in both` | Profiles are add only across files | Rename the project's profile |
 | `[_audit] in` the global file | The audit block identifies one project | Move it to that project's `.hrafnar.toml` |
 | `[_projects]` or `claude_token_command` in a project | Both are global only | Move them to the global config |
-| `'NAME' is a reserved name` | The archetype shadows a subcommand | Rename the archetype |
+| `'NAME' is a reserved name` | The name is a subcommand or alias | Rename the archetype |
 | `archetype 'bare' ... has a prompt` | `bare` never sends a prompt | Use `bare = ""` or rename it |
 | `.hrafnar.toml already exists` from `hrafnar init` | A config is already in force there | Edit the existing file |
-
-`hrafnar config` prints `hrafnar list --all` with a warning; use
-`hrafnar list --all`.

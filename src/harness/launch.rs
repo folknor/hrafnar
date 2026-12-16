@@ -297,7 +297,7 @@ fn select_codex_home(
 }
 
 impl InheritedSettings {
-    /// What a `hrafnar resume` launches with comes from the session's last
+    /// What a `hrafnar message` launches with comes from the session's last
     /// recorded run: permissions, writable roots, model and effort, because they
     /// are properties of the session, not of the invocation driving it. A resume
     /// carries no profile, so without this a `workspace-write` session would

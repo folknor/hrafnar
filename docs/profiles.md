@@ -1,6 +1,6 @@
 # Profiles
 
-A profile is a named tier of work, such as a standard hrafnar, an
+A profile is a named tier of work, such as a standard review, an
 implementation that must build, or a cheap mechanical edit. You select one
 with `-p NAME`, and `hrafnar` launches one of its harness entries. This page
 explains how a run picks the profile and the entry, how profiles layer across
@@ -35,7 +35,7 @@ env = { RUST_LOG = "info" }
 grok = {}
 
 [_defaults]
-profile = "hrafnar"
+profile = "review"
 prefer  = ["codex", "claude", "maki"]
 ```
 
@@ -178,9 +178,6 @@ Each row below is an error a profile can produce at load or launch:
 |---|---|---|
 | `no harness entry` | The profile has only a `comment`, or nothing | Add an entry, `HARNESS = {}` for defaults |
 | `unknown key 'KEY'` in `[profiles.NAME]` | A key that is neither `comment` nor a harness | Move an entry field under `[profiles.NAME.HARNESS]`; fix a typo |
-| `` `provider` was removed `` | The profile names its harness in a `provider` key | Move the settings under `[profiles.NAME.HARNESS]` for that harness |
-| `[HARNESS.*] ... move each` | A `[HARNESS.NAME]` table defines the profile | Move it to `[profiles.NAME.HARNESS]` |
-| `unknown section` naming a host | A `[HOST.HARNESS.NAME]` table | Move the profiles to `[profiles.NAME.HARNESS]` |
 | `does not honour 'FIELD'` | The entry's harness ignores that field | Remove the field and configure the harness itself |
 | `writable_roots are not honoured at this sandbox level` | Roots on a level other than `workspace-write` | Remove the roots or set that level |
 | `'prompt_cache_ttl' is a claude setting` | The TTL on another harness's entry | Remove it from that entry |

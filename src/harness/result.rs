@@ -174,11 +174,7 @@ pub struct DigestSummary {
     /// Why `hrafnar` killed codex, when it did. Persisted so the hang class is
     /// greppable after the fact:
     /// `jq 'select(.digest.terminated_by_hrafnar != null)'`.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        alias = "terminated_by_review"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminated_by_hrafnar: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quiet_secs: Option<u64>,
@@ -206,11 +202,7 @@ pub struct DigestSummary {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_raw: Option<String>,
     /// hrafnar could not verify the run, even if it captured an answer.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        alias = "review_error"
-    )]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hrafnar_error: Option<String>,
     /// Ended by `hrafnar interrupt`: `jq 'select(.digest.interrupted)'`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -376,7 +368,7 @@ pub struct HarnessResult {
     pub writable_roots: Vec<String>,
     /// The model and reasoning effort this run launched with, recorded for the
     /// same reason `permissions` is: they are properties of the *run*, and a
-    /// `hrafnar resume` that cannot see them silently falls back to whatever
+    /// `hrafnar message` that cannot see them silently falls back to whatever
     /// the harness defaults to. `None` means "we passed nothing and the
     /// harness chose", which since `--ignore-user-config` means codex's
     /// built-in default rather than the operator's configured one.
@@ -406,7 +398,7 @@ pub struct HarnessResult {
 /// The two are different names, not two spellings of one: grok's `-m grok-4.7`
 /// is served as `grok-4.7-build`, and `-m grok-4.7-build` is refused as an
 /// unknown model id. So this is recorded but **never** inherited by a
-/// `hrafnar resume`: feeding it back to `-m` would fail the launch. Grok and
+/// `hrafnar message`: feeding it back to `-m` would fail the launch. Grok and
 /// claude report it, from their result objects; empty for codex. It and
 /// `cost_usd` are record-only: the row stores them and nothing reads them back.
 #[derive(Default, Clone, Debug, PartialEq)]

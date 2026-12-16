@@ -84,7 +84,6 @@ pub struct Meta {
     #[serde(rename = "provider")]
     pub harness: String,
     pub session_id: Option<String>,
-    #[serde(alias = "review_version")]
     pub hrafnar_version: String,
     // Historical schema-1 key: keep it even though Incident uses harness_version.
     pub codex_version: Option<String>,
@@ -104,7 +103,6 @@ pub struct Meta {
     pub captured: bool,
     pub recovered_from_transcript: bool,
     pub turns: u32,
-    #[serde(alias = "terminated_by_review")]
     pub terminated_by_hrafnar: Option<String>,
     pub quiet_secs: Option<u64>,
     pub last_rollout_event: Option<String>,

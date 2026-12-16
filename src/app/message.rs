@@ -9,7 +9,7 @@ use crate::{
     config, config_write, harness, inflight, input, interrupt_cmd, lock, project, sessions,
 };
 
-/// The harness a `hrafnar resume` talks to: the one the sidecar recorded for the
+/// The harness a `hrafnar message` talks to: the one the sidecar recorded for the
 /// session.
 ///
 /// A session belongs to exactly one harness, and the only place an operator

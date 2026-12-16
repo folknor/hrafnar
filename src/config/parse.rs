@@ -1,8 +1,6 @@
 //! Parsing one config file. The sections (`[archetypes]`, `[profiles]`,
 //! `[_defaults]`, `[_audit]`, `[_projects]`) are peeled off a `toml::Table`,
-//! and anything left over is an error: a retired harness-scoped
-//! `[<harness>.<profile>]` table gets a message saying where it moved, and any
-//! other table (a retired legacy host table, a typo) is an unknown section.
+//! and anything left over is an unknown section.
 //! Each `[profiles.<name>]` holds an optional `comment` and one entry per
 //! harness, each read strictly as a `Profile`, so a misspelled field is still
 //! an error. `[_audit]` in the global file is an error. The format itself is
@@ -32,26 +30,6 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
     let mut table: toml::Table =
         toml::from_str(raw).map_err(|e| anyhow::anyhow!("failed to parse {origin}: {e}"))?;
 
-    // Retired keys are refused rather than ignored, so a config written for
-    // the old behaviour says why it no longer does what it says.
-    if table.contains_key("_groups") {
-        bail!(
-            "[_groups] in {origin}: archetype groups were removed; a run takes one \
-             archetype, so launch one `hrafnar -a <name>` per member instead"
-        );
-    }
-    if let Some(toml::Value::Table(d)) = table.get("_defaults") {
-        for retired in ["providers", "provider"] {
-            if d.contains_key(retired) {
-                bail!(
-                    "[_defaults].{retired} in {origin}: the harness is chosen from the \
-                     profile now; write `profile = \"<name>\"` naming a [profiles.<name>] \
-                     table, and `prefer = [\"<harness>\", ...]` to order the harnesses a \
-                     profile may run on"
-                );
-            }
-        }
-    }
     let audit: AuditConfig = match table.remove("_audit") {
         Some(_) if layer == Layer::Global => bail!(
             "[_audit] in {origin}: the audit block identifies a project, so it belongs \
@@ -97,20 +75,11 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
         None => BTreeMap::new(),
     };
 
-    // Nothing else is a section. Both retired profile forms are named, since
-    // an existing file is the likeliest source of one.
     if let Some(key) = table.keys().next() {
-        if let Ok(harness) = key.parse::<Harness>() {
-            bail!(
-                "[{key}.*] in {origin}: harness-scoped profile tables were removed; \
-                 move each [{key}.<name>] to [profiles.<name>.{harness}]"
-            );
-        }
         bail!(
             "unknown section '{key}' in {origin}\n  \
              Sections are [archetypes], [profiles.<name>], [_defaults], [_audit] and \
-             [_projects]. Legacy host tables ([<host>.<harness>.<profile>]) were \
-             removed: move a host's profiles to [profiles.<name>.<harness>]."
+             [_projects]."
         );
     }
 
@@ -121,7 +90,7 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
         if name == BARE && !prime.trim().is_empty() {
             bail!(
                 "archetype 'bare' in {origin} has a prompt, but `bare` means no archetype \
-                 (`hrafnar bare` and `-a bare` ignore it)\n  \
+                 (`-a bare` sends only stdin)\n  \
                  Give it an empty prompt (bare = \"\") or rename it."
             );
         }
@@ -167,16 +136,6 @@ fn parse_profiles(
         let toml::Value::Table(fields) = v else {
             bail!("{at}: expected a table");
         };
-        // Checked before the other keys, so an old-format profile gets this
-        // advice rather than an unknown-key error for its `model`.
-        if fields.contains_key("provider") {
-            bail!(
-                "{at}: `provider` was removed; a profile now holds one entry per \
-                 harness. Move the settings under {}, naming the harness that \
-                 `provider` named.",
-                entry_table("<harness>")
-            );
-        }
         let mut comment = None;
         let mut entries = BTreeMap::new();
         for (key, value) in fields {
@@ -349,15 +308,6 @@ grok = {}
     }
 
     #[test]
-    fn the_retired_provider_key_says_where_settings_moved() {
-        let err = local_only("[profiles.x]\nprovider = \"codex\"\nmodel = \"m\"\n")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("`provider` was removed"), "{err}");
-        assert!(err.contains("[profiles.x.<harness>]"), "{err}");
-    }
-
-    #[test]
     fn unknown_profile_keys_name_the_allowed_ones() {
         let err = local_only("[profiles.x]\ngpt = {}\n")
             .unwrap_err()
@@ -436,38 +386,29 @@ grok = {}
     }
 
     #[test]
-    fn retired_keys_are_refused_by_name() {
-        for raw in [
-            "[_defaults]\nproviders = [\"claude\"]\n",
-            "[_defaults]\nprovider = \"claude\"\n",
+    fn unrecognized_config_uses_generic_errors() {
+        for (raw, expected) in [
+            ("[myhost.codex.deep]", "unknown section 'myhost'"),
+            ("[codex.deep]", "unknown section 'codex'"),
+            ("[_groups]", "unknown section '_groups'"),
+            ("[profiles.x]\nprovider = 'codex'", "unknown key 'provider'"),
+            (
+                "[_defaults]\nprovider = 'codex'",
+                "unknown field `provider`",
+            ),
+            (
+                "[_defaults]\nproviders = ['codex']",
+                "unknown field `providers`",
+            ),
         ] {
             let err = local_only(raw).unwrap_err().to_string();
-            assert!(err.contains("profile = "), "{err}");
-            assert!(err.contains("prefer = "), "{err}");
+            assert!(err.contains(expected), "{raw}: {err}");
         }
-        let err = local_only("[archetypes]\na = \"a\"\n[_groups]\ng = [\"a\"]\n")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("groups were removed"), "{err}");
     }
 
     #[test]
-    fn retired_profile_tables_say_where_they_moved() {
-        let err = local_only("[codex.deep]\nmodel = \"m\"\n")
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("move each [codex.<name>] to [profiles.<name>.codex]"),
-            "{err}"
-        );
-        let err = local_only("[myhost.codex.deep]\nmodel = \"m\"\n")
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unknown section 'myhost'"), "{err}");
-        assert!(err.contains("Legacy host tables"), "{err}");
-        assert!(err.contains("[profiles.<name>.<harness>]"), "{err}");
-        let err = local_only("stray = 1\n").unwrap_err().to_string();
-        assert!(err.contains("unknown section 'stray'"), "{err}");
+    fn config_and_resume_are_available_as_archetype_names() {
+        assert!(local_only("[archetypes]\nconfig = 'a'\nresume = 'b'").is_ok());
     }
 
     #[test]
@@ -480,10 +421,7 @@ grok = {}
 
     #[test]
     fn subcommand_names_are_reserved_as_archetype_names() {
-        // `-a` cannot collide with a subcommand, but the legacy positional form
-        // can: `hrafnar sessions` runs the subcommand, silently, instead of the
-        // archetype.
-        for name in ["sessions", "help", "init", "incidents", "config", "resume"] {
+        for name in ["sessions", "help", "init", "incidents"] {
             let as_archetype = format!("[archetypes]\n{name} = \"x\"\n");
             let err = local_only(&as_archetype).unwrap_err().to_string();
             assert!(err.contains("reserved"), "{name} as archetype: {err}");
@@ -492,8 +430,6 @@ grok = {}
 
     #[test]
     fn bare_may_only_be_an_empty_archetype() {
-        // `bare = ""` is in most existing configs and means what `hrafnar bare`
-        // means. A prompt under that name would be silently ignored by it.
         assert!(local_only("[archetypes]\nbare = \"\"\n").is_ok());
         let err = local_only("[archetypes]\nbare = \"be terse\"\n")
             .unwrap_err()
