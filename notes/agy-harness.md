@@ -55,20 +55,11 @@ what the code does not use yet, and the open questions. Read against agy
     one invocation, is rejected (`AgyStream::own_usage` says why). Closing
     it needs agy to state a turn's own spend or the total it started from;
     neither `agy --help` nor `agy conversations list` does, at 1.5.32.
-84. codex exec 0.178.0 (upstream 3192d64f37, in the rust-v0.178.0 tag)
-    changed `turn.completed` usage from the thread's running total to a
-    per-exec accumulator of positive deltas that starts at zero, so the
-    first completion of an exec still carries the whole running total.
-    `codex/rollout.rs` `ExecUsage` therefore trusts exactly one completion
-    and reports several as unknown. Two residues: (a) the accumulator adds
-    every rise after a compaction reset (100, 20, 30 reports 110, not 30),
-    so "a codex digest's tokens are the session's running total"
-    (`docs/session-log.md`, `docs/usage.md`, `docs/tree.md`, `kind.rs`,
-    `codex/ledger.rs`) is approximate under compaction, as it already was
-    under the old emitter (30, not the session's spend); (b) a goal run
-    with several completions now always reads unreported, where a sum
-    would be exact on 0.178.0 if hrafnar knew the codex version at digest
-    time (it probes it only for incidents).
+93. codex's ledger cannot reconcile a span in which codex reset its
+    counters: `ledger.rs` `Counters::since` is `None` when any counter
+    fell, and core's `fill_to_context_window` (on `ContextWindowExceeded`,
+    during compaction or sampling) zeroes them, so such a span reads
+    partial even with every `token_usage_record` read. Not probed live.
 85. codex's turn count is still counted from the captured head of stdout
     (`rollout::stream`), always `Some`: a completion past the 64 MiB capture
     cap or the drain cutoff makes the count low but reported as known.
@@ -76,11 +67,6 @@ what the code does not use yet, and the open questions. Read against agy
     whole; the count could move there and go unknown on a partial view,
     which would revise the ruling that codex's count is always known and
     the `Digest::turns` doc in `result.rs`.
-86. `Digest::usage`'s doc in `src/harness/result.rs` still names codex's
-    unknown case as "latest `turn.completed` had no readable usage, or none
-    came"; codex usage is now also unknown when the stream was not read
-    whole, codex exited nonzero, or it completed more than one turn
-    (`rollout::ExecUsage`). Doc-only; result.rs was another agent's file.
 69. `reference/agy.md` and `docs/limits.md` are less precise than the
     long-command captures (1684129, 1692617, 1749068). (a) The step-type
     list says `system_message` was "seen on resume"; it also appears on a
@@ -98,3 +84,11 @@ what the code does not use yet, and the open questions. Read against agy
     into the ledger map then drops one model's spend while preserving the
     ledger's completeness flag. Decide how the ledger should account for
     models whose names collide after credential redaction.
+90. A grok result's `usage`, `num_turns` and `total_cost_usd` are projected
+    from the process's own prompt ledger, and background wake prompts that
+    grok runs inside one process may not be billed into that result (the
+    source review of grok-build suggested so; not probed). If they are not,
+    a digest reported as exact undercounts that process's spend, and
+    `GrokTurn::absorb` cannot recover it. A probe of a run that backgrounds
+    a command and ends its turn, comparing the result's usage with grok's
+    own session record, would settle it.
