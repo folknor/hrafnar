@@ -51,9 +51,10 @@ struct GrokResult {
     #[serde(default)]
     message: Option<String>,
     /// Not read for its value, only as evidence that grok got as far as
-    /// running a turn. See `ran_a_turn`.
+    /// running a turn. See `ran_a_turn`. Untyped, so a count of an
+    /// unexpected shape does not reject the whole result.
     #[serde(rename = "numTurns", alias = "num_turns", default)]
-    num_turns: Option<u32>,
+    num_turns: Option<serde_json::Value>,
 }
 
 impl GrokResult {
@@ -297,6 +298,11 @@ pub(super) async fn run_grok(
                 // on `Err`, which would cost the sidecar row and any resume.
                 let reason = format!("wake-up turn for session {sid} failed: {e:#}");
                 errln!("grok: {reason}");
+                // The wake may have run and spent before it failed, and
+                // nothing it printed was read: the run's counts are
+                // unknown, not the earlier turns' subtotal.
+                run.turns = None;
+                run.usage = None;
                 run.out.digest = Some(wake_failure(&mut run.out, reason));
                 break;
             }
@@ -326,10 +332,12 @@ fn wake_failure(run: &mut RunOutput, reason: String) -> Digest {
 
 /// One grok turn's output with its counts, which a clean answer carries no
 /// digest for, and the running total over a run's wake turns.
+/// The counts are exact or `None`: one turn whose count or usage is unknown,
+/// or a sum that overflows, makes the run's unknown, never a subtotal.
 struct GrokTurn {
     out: RunOutput,
-    turns: u32,
-    usage: Usage,
+    turns: Option<u32>,
+    usage: Option<Usage>,
 }
 
 impl GrokTurn {
@@ -342,8 +350,14 @@ impl GrokTurn {
     /// counts and usage sum, served models union, costs sum where known, and
     /// every turn's leftovers stay on the run.
     fn absorb(&mut self, next: GrokTurn) {
-        self.turns += next.turns;
-        self.usage += &next.usage;
+        self.turns = self
+            .turns
+            .zip(next.turns)
+            .and_then(|(a, b)| a.checked_add(b));
+        self.usage = self.usage.take().zip(next.usage).map(|(mut sum, next)| {
+            sum += &next;
+            sum
+        });
         let mut next_out = next.out;
         let mut served = std::mem::take(&mut self.out.served);
         served.merge(std::mem::take(&mut next_out.served));
@@ -365,7 +379,7 @@ impl GrokTurn {
     /// failure created, describes the whole run, not its last grok process.
     fn finish(mut self) -> RunOutput {
         if let Some(d) = self.out.digest.as_mut() {
-            d.turns = Some(self.turns);
+            d.turns = self.turns;
             d.usage = self.usage;
         }
         self.out
@@ -569,15 +583,16 @@ async fn run_grok_turn(
     let lookup_id = fresh_id.clone().unwrap_or_else(|| session_id.to_string());
     let keep_id = |echoed: Option<String>| session.result_id(echoed);
     let served = result_served(&stdout);
-    let (turns, usage) = grok_usage(&stdout);
+    let counts = grok_counts(&stdout);
+    let (turns, usage) = (counts.turns, counts.usage);
     let with_usage = |digest: Digest| Digest {
-        turns: Some(turns),
+        turns,
         usage: usage.clone(),
         ..digest
     };
     // Tokens the model generated in this process; input tokens alone could
     // be counted for a request that failed before the model answered.
-    let model_evidence = (usage.output > 0 || usage.reasoning_output > 0).then_some(started_epoch);
+    let model_evidence = counts.generated.then_some(started_epoch);
 
     let run = match interpret_grok_output(&stdout, &stderr)? {
         GrokOutcome::Answered(answer) => RunOutput {
@@ -660,41 +675,59 @@ fn explain_grok_no_answer(
     out
 }
 
-/// Turn count and token usage from grok's result object, mapped onto the
-/// codex-shaped `Usage`: codex's `input_tokens` includes the cached part, so
-/// grok's separately-reported cache reads are added back in. Record-only, like
-/// `result_served`: a result without these fields records zeros.
-fn grok_usage(stdout: &str) -> (u32, Usage) {
-    #[derive(serde::Deserialize, Default)]
-    #[serde(default)]
-    struct RawUsage {
-        input_tokens: u64,
-        cache_read_input_tokens: u64,
-        output_tokens: u64,
-        reasoning_tokens: u64,
-    }
-    #[derive(serde::Deserialize)]
-    struct Raw {
-        #[serde(default)]
-        usage: RawUsage,
-        #[serde(rename = "numTurns", alias = "num_turns", default)]
-        num_turns: u32,
-    }
-    let Ok(raw) = serde_json::from_str::<Raw>(stdout.trim()) else {
-        return (0, Usage::default());
+/// One grok process's counts, each read on its own from the result object
+/// so that one unreadable field does not take the others with it.
+#[derive(Debug, Default, PartialEq)]
+struct GrokCounts {
+    /// `numTurns`; `None` when absent or not a count.
+    turns: Option<u32>,
+    /// The token usage mapped onto the codex-shaped `Usage`: codex's
+    /// `input_tokens` includes the cached part, so grok's separately reported
+    /// cache reads are added back in. `None` unless all four counters are
+    /// readable: a real grok 1.0.40 result carries all four, and a missing
+    /// one is unknown, never zero.
+    usage: Option<Usage>,
+    /// The model generated tokens: positive output or reasoning, read even
+    /// when the rest of the usage is not.
+    generated: bool,
+}
+
+fn grok_counts(stdout: &str) -> GrokCounts {
+    let Ok(serde_json::Value::Object(raw)) = serde_json::from_str(stdout.trim()) else {
+        return GrokCounts::default();
     };
-    let u = raw.usage;
-    (
-        raw.num_turns,
-        // Grok reports no cache writes; nothing is inferred for them.
-        Usage::from_parts(
-            u.input_tokens,
+    let turns = raw
+        .get("numTurns")
+        .or_else(|| raw.get("num_turns"))
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok());
+    let counter = |key: &str| {
+        raw.get("usage")
+            .and_then(|u| u.get(key))
+            .and_then(serde_json::Value::as_u64)
+    };
+    let (input, cache_read, output, reasoning) = (
+        counter("input_tokens"),
+        counter("cache_read_input_tokens"),
+        counter("output_tokens"),
+        counter("reasoning_tokens"),
+    );
+    let generated = output.is_some_and(|n| n > 0) || reasoning.is_some_and(|n| n > 0);
+    // Grok reports no cache writes; nothing is inferred for them.
+    let usage = (|| {
+        Some(Usage::from_parts(
+            input?,
             0,
-            u.cache_read_input_tokens,
-            u.output_tokens,
-            u.reasoning_tokens,
-        ),
-    )
+            cache_read?,
+            output?,
+            reasoning?,
+        ))
+    })();
+    GrokCounts {
+        turns,
+        usage,
+        generated,
+    }
 }
 
 /// A grok run that produced a real answer.

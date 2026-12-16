@@ -250,6 +250,7 @@ fn claude_last_result_in_the_stream_is_the_answer() {
 fn claude_usage_and_served_are_read_from_the_result() {
     let (turns, usage) = super::claude_usage(CLAUDE_OK);
     assert_eq!(turns, Some(2));
+    let usage = usage.expect("usage");
     // Uncached input, cache writes and cache reads together, as codex counts
     // input; the reads are the cached share.
     assert_eq!(usage.total_input, 4 + 25470 + 22520);
@@ -350,28 +351,90 @@ fn claude_usage_counts_every_result_and_ignores_other_events() {
     let last = r#"{"type":"result","num_turns":1,"usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":5,"output_tokens":7,"output_tokens_details":{"thinking_tokens":4}}}"#;
     let assistant =
         r#"{"type":"assistant","num_turns":99,"usage":{"input_tokens":999,"output_tokens":999}}"#;
-    let stdout = claude_stream(&[CLAUDE_INIT, CLAUDE_OK, assistant, "not json", last]);
+    let stdout = claude_stream(&[CLAUDE_INIT, CLAUDE_OK, assistant, last]);
     let (turns, usage) = super::claude_usage(&stdout);
     assert_eq!(turns, Some(3));
+    let usage = usage.expect("every result carried usage");
     assert_eq!(usage.total_input, 4 + 25470 + 22520 + 2 + 3 + 5);
     assert_eq!(usage.cached_input, 22520 + 5);
     assert_eq!(usage.output, 149 + 7);
     assert_eq!(usage.reasoning_output, 4);
-    let (turns, usage) = super::claude_usage(r#"{"type":"result"}"#);
-    assert_eq!((turns, usage.total_input), (None, 0));
+    assert_eq!(super::claude_usage(r#"{"type":"result"}"#), (None, None));
     // A count without usage is still a count; none at all is unknown.
-    let (turns, _) = super::claude_usage(r#"{"type":"result","num_turns":2}"#);
-    assert_eq!(turns, Some(2));
-    assert_eq!(super::claude_usage(CLAUDE_INIT).0, None);
-    // One result with an unreadable count makes the sum a subtotal:
-    // unknown, not partial. Its usage still counts.
-    let mistyped = r#"{"type":"result","num_turns":"2","usage":{"input_tokens":6}}"#;
+    let (turns, usage) = super::claude_usage(r#"{"type":"result","num_turns":2}"#);
+    assert_eq!((turns, usage), (Some(2), None));
+    assert_eq!(super::claude_usage(CLAUDE_INIT), (None, None));
+    // One result with an unreadable count makes the count unknown, and its
+    // usage still counts toward a whole sum.
+    let mistyped = r#"{"type":"result","num_turns":"2","usage":{"input_tokens":6,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":1}}"#;
     let (turns, usage) = super::claude_usage(&claude_stream(&[CLAUDE_INIT, last, mistyped]));
-    assert_eq!((turns, usage.total_input), (None, 2 + 3 + 5 + 6));
-    // A count stays readable beside usage that does not decode.
-    let undecodable = r#"{"type":"result","num_turns":1,"usage":"none"}"#;
-    let (turns, usage) = super::claude_usage(&claude_stream(&[CLAUDE_INIT, last, undecodable]));
-    assert_eq!((turns, usage.total_input), (Some(2), 2 + 3 + 5));
+    assert_eq!(
+        (turns, usage.map(|u| u.total_input)),
+        (None, Some(2 + 3 + 5 + 6))
+    );
+    // A count stays readable beside usage that does not decode, and the
+    // other result's usage is a subtotal: unknown, never the whole.
+    for unreadable in [
+        r#"{"type":"result","num_turns":1,"usage":"none"}"#,
+        r#"{"type":"result","num_turns":1,"usage":{}}"#,
+        r#"{"type":"result","num_turns":1,"usage":{"input_tokens":6,"output_tokens":1}}"#,
+        r#"{"type":"result","num_turns":1}"#,
+    ] {
+        let (turns, usage) = super::claude_usage(&claude_stream(&[CLAUDE_INIT, last, unreadable]));
+        assert_eq!((turns, usage), (Some(2), None), "{unreadable}");
+    }
+    // A sibling field of an unexpected shape does not drop readable usage.
+    let odd_cost = last.replace(r#""num_turns":1"#, r#""num_turns":1,"total_cost_usd":"x""#);
+    assert!(super::claude_usage(&odd_cost).1.is_some());
+}
+
+/// Usage is the whole only when every result the stream printed was read:
+/// an unreadable line, a stream cut before its end, a gap or repeat in
+/// claude's result numbering, or work after the last result leaves it
+/// unknown, and the count with it.
+#[test]
+fn claude_usage_is_unknown_unless_every_result_was_read() {
+    let last = r#"{"type":"result","num_turns":1,"usage":{"input_tokens":2,"cache_creation_input_tokens":3,"cache_read_input_tokens":5,"output_tokens":7}}"#;
+    let numbered = |i: u64| {
+        last.replace(
+            r#""num_turns":1"#,
+            &format!(r#""num_turns":1,"result_index":{i}"#),
+        )
+    };
+    let whole = claude_stream(&[CLAUDE_INIT, &numbered(0), &numbered(1)]);
+    assert_eq!(super::claude_usage(&whole).0, Some(2));
+    assert!(super::claude_usage(&whole).1.is_some());
+    let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#;
+    for (why, stdout) in [
+        (
+            "an unreadable line",
+            claude_stream(&[CLAUDE_INIT, last, "{\"type\":\"res"]),
+        ),
+        (
+            "a gap",
+            claude_stream(&[CLAUDE_INIT, &numbered(0), &numbered(2)]),
+        ),
+        (
+            "a repeat",
+            claude_stream(&[CLAUDE_INIT, &numbered(0), &numbered(0)]),
+        ),
+        (
+            "work after the last result",
+            claude_stream(&[CLAUDE_INIT, last, tool]),
+        ),
+    ] {
+        assert_eq!(super::claude_usage(&stdout), (None, None), "{why}");
+    }
+    for dialect in [Dialect::Claude, Dialect::Maki] {
+        let mut metrics = ClaudeMetrics::new(dialect);
+        metrics.record_line(last.as_bytes());
+        assert_eq!(metrics.whole_usage(), None, "{dialect:?}: no end of file");
+        metrics.eof();
+        assert!(metrics.whole_usage().is_some(), "{dialect:?}");
+        metrics.skipped();
+        assert_eq!(metrics.whole_usage(), None, "{dialect:?}: a skipped line");
+        assert_eq!(metrics.turn_count(), None, "{dialect:?}");
+    }
 }
 
 #[tokio::test]

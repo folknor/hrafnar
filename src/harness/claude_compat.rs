@@ -455,8 +455,7 @@ pub(super) async fn run_claude_compat(
     let mut served = metrics.served();
     let auth_failure = metrics.auth_failure();
     let turns = metrics.turn_count();
-    let usage = metrics.usage;
-    let usage_unreported = metrics.results == 0;
+    let usage = metrics.whole_usage();
     let denials = match &launch.settings.claude_token {
         // The descriptions quote tool input from the stream, which was read
         // before it was scrubbed.
@@ -476,8 +475,7 @@ pub(super) async fn run_claude_compat(
     // by, whatever became of it, as codex's always are.
     let digest = Digest {
         turns,
-        usage: usage.clone(),
-        usage_unreported,
+        usage,
         denials: denials.clone(),
         ..status_digest(status)
     };
@@ -668,9 +666,9 @@ fn summarize_output(dialect: Dialect, stdout: &str) -> ClaudeMetrics {
 }
 
 #[cfg(test)]
-fn claude_usage(stdout: &str) -> (Option<u32>, Usage) {
+fn claude_usage(stdout: &str) -> (Option<u32>, Option<Usage>) {
     let metrics = summarize_claude_output(stdout);
-    (metrics.turn_count(), metrics.usage)
+    (metrics.turn_count(), metrics.whole_usage())
 }
 
 #[cfg(test)]

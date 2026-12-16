@@ -77,10 +77,15 @@ pub(super) struct ClaudeMetrics {
     turns_missing: bool,
     /// How many `result` events were seen at all, usage or not.
     turn_results: u32,
+    /// The usage of every `result` that carried readable usage, summed;
+    /// `whole_usage` says whether the sum is the invocation's.
     pub(super) usage: Usage,
-    /// How many `result` events reported usage. Usage comes only from them,
-    /// so with none the totals are unknown, not zero.
+    /// How many `result` events reported readable usage. Usage comes only
+    /// from them, so unless every result did, the sum is a subtotal.
     pub(super) results: u32,
+    /// Whether every `result` the stream printed was read. Counting what
+    /// was recognised cannot see a result that was not.
+    results_read: ResultsRead,
     models: std::collections::BTreeSet<String>,
     cost_usd: Option<f64>,
     auth: AuthEvidence,
@@ -267,6 +272,42 @@ impl ModelDelta {
     }
 }
 
+/// The evidence that the `result` events counted are all the stream printed,
+/// so their summed turns and usage are the invocation's, not a subtotal.
+/// Kept apart from `AuthEvidence::skipped`, which also fires on a readable
+/// result whose unrelated fields have an unexpected shape, and from the
+/// ledger's `gap`, which also fires on a delta it cannot read.
+#[derive(Default, Clone)]
+struct ResultsRead {
+    /// A non-blank line was skipped by the framer or could not be read as
+    /// an event at all: it may have been a result.
+    unread: bool,
+    /// The stream reached end of file.
+    eof: bool,
+    /// claude numbers its results (`result_index`, from 0): the indexes
+    /// seen, how many results carried one, and whether one repeated. maki
+    /// and older claude print none, and stream completeness stands alone.
+    indexes: std::collections::BTreeSet<u64>,
+    indexed: u32,
+    repeated: bool,
+    /// Model or tool work arrived after the last result: work no result
+    /// has accounted for.
+    work_after_result: bool,
+}
+
+impl ResultsRead {
+    fn whole(&self, results: u32) -> bool {
+        let numbered = self.indexed == 0
+            || (self.indexed == results
+                && !self.repeated
+                && self
+                    .indexes
+                    .last()
+                    .is_some_and(|&last| last + 1 == u64::from(results)));
+        results > 0 && self.eof && !self.unread && !self.work_after_result && numbered
+    }
+}
+
 /// What the stream showed about a credential failure, for deciding whether the
 /// prompt may be resent. Observed on claude 2.1.330 for an expired, unrefreshable
 /// login: `system` hook and `init` events, then one main-agent `assistant`
@@ -322,11 +363,18 @@ impl ActivityEvent {
     }
 }
 
+/// A `result`'s usage, decoded apart from every other field, so a sibling
+/// field of an unexpected shape cannot drop readable usage.
+#[derive(serde::Deserialize)]
+struct UsageEvent {
+    /// `None` when the result carried no usage: its totals are unknown.
+    #[serde(default)]
+    usage: Option<ClaudeMetricUsage>,
+}
+
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 struct ClaudeMetricEvent {
-    /// `None` when the result carried no usage: its totals are unknown.
-    usage: Option<ClaudeMetricUsage>,
     #[serde(rename = "modelUsage")]
     model_usage: Option<serde_json::Map<String, serde_json::Value>>,
     total_cost_usd: Option<f64>,
@@ -342,6 +390,10 @@ struct ResultEnvelope {
     /// unknown without dropping the event's usage with it.
     #[serde(default)]
     num_turns: Option<serde_json::Value>,
+    /// Untyped for the same reason; one that is not a number counts as a
+    /// result whose place in the sequence is unknown.
+    #[serde(default)]
+    result_index: Option<serde_json::Value>,
 }
 
 /// The ledger's own reading of a claude `result`, decoded apart from every
@@ -358,13 +410,16 @@ struct LedgerEvent {
     model_usage_since_last_result: Option<std::collections::BTreeMap<String, ModelDelta>>,
 }
 
-#[derive(Default, serde::Deserialize)]
-#[serde(default)]
+/// The core counters are required, as both claude and maki always print
+/// them: a usage object without one is unreadable, not zero. The thinking
+/// breakdown is claude's alone and absent from maki's.
+#[derive(serde::Deserialize)]
 struct ClaudeMetricUsage {
     input_tokens: u64,
     cache_creation_input_tokens: u64,
     cache_read_input_tokens: u64,
     output_tokens: u64,
+    #[serde(default)]
     output_tokens_details: Option<ClaudeMetricUsageDetails>,
 }
 
@@ -384,10 +439,12 @@ impl ClaudeMetrics {
 
     pub(super) fn skipped(&mut self) {
         self.auth.skipped = true;
+        self.results_read.unread = true;
     }
 
     pub(super) fn eof(&mut self) {
         self.auth.eof = true;
+        self.results_read.eof = true;
     }
 
     /// The credential failure this stream showed, if any. Replay is offered
@@ -487,12 +544,31 @@ impl ClaudeMetrics {
         // whose usage does not decode still states its turns, and one whose
         // count does not keeps its usage.
         let Ok(envelope) = serde_json::from_slice::<ResultEnvelope>(line) else {
+            if !line.iter().all(u8::is_ascii_whitespace) {
+                self.results_read.unread = true;
+            }
             return;
         };
+        let read = &mut self.results_read;
         if envelope.kind.as_deref() != Some("result") {
+            // Both dialects print the model's responses as `assistant`
+            // events and tool results as `user` events.
+            if self.turn_results > 0
+                && matches!(envelope.kind.as_deref(), Some("assistant" | "user"))
+            {
+                read.work_after_result = true;
+            }
             return;
         }
         self.turn_results += 1;
+        read.work_after_result = false;
+        if let Some(index) = envelope.result_index {
+            read.indexed += 1;
+            match index.as_u64() {
+                Some(index) if read.indexes.insert(index) => {}
+                _ => read.repeated = true,
+            }
+        }
         match envelope
             .num_turns
             .as_ref()
@@ -503,10 +579,7 @@ impl ClaudeMetrics {
             Some(sum) => self.turns = sum,
             None => self.turns_missing = true,
         }
-        let Ok(event) = serde_json::from_slice::<ClaudeMetricEvent>(line) else {
-            return;
-        };
-        if let Some(usage) = event.usage {
+        if let Ok(UsageEvent { usage: Some(usage) }) = serde_json::from_slice::<UsageEvent>(line) {
             self.results += 1;
             self.usage += &Usage::from_parts(
                 usage.input_tokens,
@@ -518,6 +591,9 @@ impl ClaudeMetrics {
                     .map_or(0, |details| details.thinking_tokens),
             );
         }
+        let Ok(event) = serde_json::from_slice::<ClaudeMetricEvent>(line) else {
+            return;
+        };
         // maki writes no `modelUsage`; the model ID in its other events is the
         // one it requested, not one the backend reported, so nothing else is
         // read as the served model.
@@ -611,10 +687,18 @@ impl ClaudeMetrics {
         }
     }
 
-    /// The invocation's `num_turns`, when every `result` it printed stated
-    /// one. `None` with no `result` at all: the turns ran unreported.
+    /// The invocation's `num_turns`, when every `result` it printed was read
+    /// and stated one. `None` with no `result` at all: the turns ran
+    /// unreported.
     pub(super) fn turn_count(&self) -> Option<u32> {
-        (self.turn_results > 0 && !self.turns_missing).then_some(self.turns)
+        (!self.turns_missing && self.results_read.whole(self.turn_results)).then_some(self.turns)
+    }
+
+    /// The invocation's usage, when every `result` it printed was read and
+    /// carried readable usage; otherwise the sum is a subtotal, and unknown.
+    pub(super) fn whole_usage(&self) -> Option<Usage> {
+        (self.results == self.turn_results && self.results_read.whole(self.turn_results))
+            .then(|| self.usage.clone())
     }
 
     pub(super) fn served(&self) -> Served {

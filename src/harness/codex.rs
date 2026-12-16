@@ -1020,10 +1020,9 @@ async fn run_codex_json(
         exit: status,
         // The `turn.completed` events seen, so zero is a count, not unknown.
         turns: Some(turns),
-        usage,
         // Codex's counts come only from `turn.completed`: a run that saw
-        // none never reported them.
-        usage_unreported: turns == 0,
+        // none never reported them, and `stream` leaves that `None`.
+        usage,
         incident_path,
         denials: super::Denials::default(),
         harness: Some(super::HarnessForensics::Codex(super::CodexForensics {

@@ -304,7 +304,9 @@ pub(crate) struct Stream {
     pub session_id: Option<String>,
     pub interim_message: Option<String>,
     pub turns: u32,
-    pub usage: super::super::Usage,
+    /// The latest `turn.completed`'s usage; `None` when none came or the
+    /// latest one's was unreadable.
+    pub usage: Option<super::super::Usage>,
     pub log_lines: Vec<String>,
     pub turn_error: Option<String>,
     /// The last retry notice codex printed (`is_retry_notice`). Never a turn
@@ -344,7 +346,7 @@ pub(crate) fn stream(content: &str) -> Stream {
     let mut session_id: Option<String> = None;
     let mut interim_message: Option<String> = None;
     let mut turns: u32 = 0;
-    let mut usage = Usage::default();
+    let mut usage: Option<Usage> = None;
     let mut log_lines: Vec<String> = Vec::new();
     let mut turn_error: Option<String> = None;
     let mut retry_notice: Option<String> = None;
@@ -419,18 +421,21 @@ pub(crate) fn stream(content: &str) -> Stream {
             // (codex exec's `usage_from_last_total`), seeded from the rollout
             // on a resume: the latest one stands, and summing would count
             // every earlier turn again. What this invocation alone spent is
-            // the ledger (`super::ledger`).
+            // the ledger (`super::ledger`). Exec's `Usage` always carries
+            // these four counters; a completion missing one, or its usage,
+            // leaves the total unknown rather than zero or a stale earlier
+            // total.
             Some("turn.completed") => {
                 turns += 1;
-                if let Some(u) = val.get("usage") {
-                    let get = |k: &str| u.get(k).and_then(serde_json::Value::as_u64).unwrap_or(0);
-                    usage = Usage {
-                        total_input: get("input_tokens"),
-                        cached_input: get("cached_input_tokens"),
-                        output: get("output_tokens"),
-                        reasoning_output: get("reasoning_output_tokens"),
-                    };
-                }
+                usage = val.get("usage").and_then(|u| {
+                    let get = |k: &str| u.get(k).and_then(serde_json::Value::as_u64);
+                    Some(Usage {
+                        total_input: get("input_tokens")?,
+                        cached_input: get("cached_input_tokens")?,
+                        output: get("output_tokens")?,
+                        reasoning_output: get("reasoning_output_tokens")?,
+                    })
+                });
             }
             _ => {}
         }

@@ -146,8 +146,10 @@ fn grok_turns_and_usage_are_read_from_the_result() {
       },
       "num_turns": 2
     }"#;
-    let (turns, usage) = super::grok_usage(out);
-    assert_eq!(turns, 2);
+    let counts = super::grok_counts(out);
+    assert_eq!(counts.turns, Some(2));
+    assert!(counts.generated);
+    let usage = counts.usage.expect("all four counters");
     assert_eq!(
         usage.total_input,
         6716 + 30592,
@@ -156,8 +158,26 @@ fn grok_turns_and_usage_are_read_from_the_result() {
     assert_eq!(usage.cached_input, 30592);
     assert_eq!(usage.output, 154);
     assert_eq!(usage.reasoning_output, 82);
-    let (turns, usage) = super::grok_usage("not json");
-    assert_eq!((turns, usage.total_input), (0, 0));
+    assert_eq!(super::grok_counts("not json"), super::GrokCounts::default());
+}
+
+/// A count or usage grok did not print, or printed in a shape this cannot
+/// read, is unknown, never zero; each is read apart from the other, and
+/// model work stays evident from a readable output count alone.
+#[test]
+fn grok_counts_it_cannot_read_are_unknown_not_zero() {
+    let counts = super::grok_counts(r#"{"stopReason":"end_turn","numTurns":1}"#);
+    assert_eq!((counts.turns, counts.usage), (Some(1), None));
+    let counts = super::grok_counts(GROK_OK);
+    assert_eq!(counts.usage, None, "total_tokens alone is no breakdown");
+    let partial =
+        r#"{"stopReason":"end_turn","numTurns":"1","usage":{"input_tokens":5,"output_tokens":3}}"#;
+    let counts = super::grok_counts(partial);
+    assert_eq!((counts.turns, counts.usage), (None, None));
+    assert!(counts.generated, "positive output is model work");
+    // A mistyped count does not reject the result itself.
+    let outcome = super::interpret_grok_output(partial, "").expect("a result");
+    assert!(matches!(outcome, super::GrokOutcome::Answered(_)));
 }
 
 #[test]
@@ -286,8 +306,8 @@ fn wake_turns_fold_into_one_run_and_a_final_wake_failure_carries_the_totals() {
     first.model_evidence = Some(100);
     let mut run = super::GrokTurn {
         out: first,
-        turns: 2,
-        usage: usage(10),
+        turns: Some(2),
+        usage: Some(usage(10)),
     };
     let mut wake = grok_run(super::Outcome::answered(super::Answer::Captured), None);
     wake.session_id = Some("echoed".into());
@@ -295,8 +315,8 @@ fn wake_turns_fold_into_one_run_and_a_final_wake_failure_carries_the_totals() {
     wake.served = super::Served::new(["grok-b".to_string()], None);
     run.absorb(super::GrokTurn {
         out: wake,
-        turns: 3,
-        usage: usage(5),
+        turns: Some(3),
+        usage: Some(usage(5)),
     });
     run.out.digest = Some(super::wake_failure(&mut run.out, "unverifiable".into()));
     let out = run.finish();
@@ -312,8 +332,41 @@ fn wake_turns_fold_into_one_run_and_a_final_wake_failure_carries_the_totals() {
     assert!(out.outcome.failed(), "the wake failure fails the run");
     let digest = out.digest.expect("the wake failure made a digest");
     assert_eq!(digest.turns, Some(5));
-    assert_eq!(digest.usage.total_input, 10 + 1 + 5 + 1);
-    assert_eq!(digest.usage.cached_input, 2);
+    let usage = digest.usage.expect("both turns' usage known");
+    assert_eq!(usage.total_input, 10 + 1 + 5 + 1);
+    assert_eq!(usage.cached_input, 2);
+}
+
+/// One wake whose count or usage is unknown makes the run's unknown, not
+/// the other turns' subtotal.
+#[test]
+fn a_wake_with_unknown_counts_makes_the_run_counts_unknown() {
+    let known = super::Usage::from_parts(1, 0, 0, 1, 0);
+    let mut run = super::GrokTurn {
+        out: grok_run(super::Outcome::answered(super::Answer::Captured), None),
+        turns: Some(2),
+        usage: Some(known.clone()),
+    };
+    run.absorb(super::GrokTurn {
+        out: grok_run(
+            super::Outcome::answered(super::Answer::Captured),
+            Some(super::status_digest(Exit::Code(1))),
+        ),
+        turns: Some(1),
+        usage: None,
+    });
+    assert_eq!((run.turns, run.usage.clone()), (Some(3), None));
+    run.absorb(super::GrokTurn {
+        out: grok_run(
+            super::Outcome::answered(super::Answer::Captured),
+            Some(super::status_digest(Exit::Code(1))),
+        ),
+        turns: Some(u32::MAX),
+        usage: Some(known),
+    });
+    assert_eq!(run.turns, None, "an overflowing count is unknown");
+    let digest = run.finish().digest.expect("digest");
+    assert_eq!((digest.turns, digest.usage), (None, None));
 }
 
 #[test]
@@ -346,7 +399,10 @@ fn review_verification_failure_preserves_a_real_answer_and_observed_status() {
 fn review_verification_failure_preserves_harness_failure_and_usage() {
     let mut last = super::status_digest(Exit::Code(7));
     last.turns = Some(3);
-    last.usage.output = 42;
+    last.usage = Some(super::Usage {
+        output: 42,
+        ..super::Usage::default()
+    });
     let mut run = grok_run(
         super::Outcome::no_answer().stated("cancelled".to_string()),
         Some(last),
@@ -360,7 +416,7 @@ fn review_verification_failure_preserves_harness_failure_and_usage() {
         Some("cannot read update log")
     );
     assert_eq!(digest.turns, Some(3));
-    assert_eq!(digest.usage.output, 42);
+    assert_eq!(digest.usage.map(|u| u.output), Some(42));
     assert!(run.outcome.failed());
 }
 

@@ -1694,7 +1694,7 @@ async fn a_claude_run_launches_with_background_off_and_reports_its_answer() {
         .expect("a clean answer still records its digest");
     assert!(digest.exit.success());
     assert!(
-        digest.usage_unreported,
+        digest.usage.is_none(),
         "a result without usage leaves the totals unknown, not zero"
     );
     let args = std::fs::read_to_string(scratch.root.join("args")).expect("args");
@@ -2346,11 +2346,11 @@ async fn claude_answer_with_nonzero_exit_keeps_answer_and_all_turn_usage() {
         "{CLAUDE_STUB_INIT}\n{}\n{}\nexit 7",
         claude_stub_result(
             false,
-            r#",\"result\":\"LAUNCHED\",\"usage\":{\"input_tokens\":11,\"output_tokens\":13}"#,
+            r#",\"result\":\"LAUNCHED\",\"usage\":{\"input_tokens\":11,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":13}"#,
         ),
         claude_stub_result(
             false,
-            r#",\"result\":\"THE ANSWER\",\"usage\":{\"input_tokens\":17,\"output_tokens\":19}"#,
+            r#",\"result\":\"THE ANSWER\",\"usage\":{\"input_tokens\":17,\"cache_creation_input_tokens\":0,\"cache_read_input_tokens\":0,\"output_tokens\":19}"#,
         ),
     );
     let run = run_claude_stub(&scratch, &body, &fast_runtime(&scratch), None)
@@ -2366,8 +2366,9 @@ async fn claude_answer_with_nonzero_exit_keeps_answer_and_all_turn_usage() {
     assert!(summary.hrafnar_error.is_none());
     assert!(!run.outcome.failed());
     assert_eq!(digest.turns, Some(2));
-    assert_eq!(digest.usage.total_input, 28);
-    assert_eq!(digest.usage.output, 32);
+    let usage = digest.usage.expect("every result carried usage");
+    assert_eq!(usage.total_input, 28);
+    assert_eq!(usage.output, 32);
 }
 
 #[tokio::test]
@@ -3521,10 +3522,11 @@ async fn agy_continues_a_turn_cut_short_on_a_denial_and_reports_it() {
 /// does.
 async fn agy_interrupt_stub(
     scratch: &Scratch,
+    resume: bool,
     mode: &str,
     ready_file: Option<&str>,
 ) -> (FixtureRun, Result<hrafnar::interrupt_cmd::Outcome>) {
-    let (launch, mut runtime) = protocol_fixture(scratch, Harness::Agy, false, None, mode);
+    let (launch, mut runtime) = protocol_fixture(scratch, Harness::Agy, resume, None, mode);
     runtime.timings.stall_grace = None;
     let data_root = scratch.data_root();
     let owner = async {
@@ -3555,7 +3557,7 @@ async fn agy_interrupt_stub(
 #[tokio::test]
 async fn review_interrupt_ends_an_agy_turn_and_keeps_its_session() {
     let scratch = Scratch::new();
-    let (run, outcome) = agy_interrupt_stub(&scratch, "await-interrupt", None).await;
+    let (run, outcome) = agy_interrupt_stub(&scratch, false, "await-interrupt", None).await;
     assert!(outcome.expect("the verb succeeds").interrupted);
     let summary = summary_of(&run);
     assert!(summary.interrupted);
@@ -3571,14 +3573,35 @@ async fn review_interrupt_ends_an_agy_turn_and_keeps_its_session() {
     let digest = run.digest.as_ref().expect("digest");
     assert_eq!(digest.exit.code(), Some(1));
     // A fresh conversation's interrupted result carries its whole spend.
-    assert!(!digest.usage_unreported);
-    assert_eq!(digest.usage.total_input, 5);
-    assert_eq!(digest.usage.output, 3);
+    let usage = digest.usage.as_ref().expect("a fresh total is exact");
+    assert_eq!(usage.total_input, 5);
+    assert_eq!(usage.output, 3);
+    assert!(!summary.usage_unreported);
     assert_eq!(run.session_id.as_deref(), Some(STUB_SESSION));
     assert!(!hrafnar::inflight::take_interrupt_request(
         STUB_SESSION,
         Some(&scratch.data_root())
     ));
+}
+
+/// A resumed agy turn cut short by an interrupt: its result's usage is the
+/// conversation's running total, which cannot be told apart from what this
+/// turn spent, so the usage is unknown while the result count stays known,
+/// and the persisted row writes zeros beside `usage_unreported`.
+#[tokio::test]
+async fn an_interrupted_resumed_agy_turn_reports_its_usage_unreported() {
+    let scratch = Scratch::new();
+    let (run, outcome) = agy_interrupt_stub(&scratch, true, "await-interrupt", None).await;
+    assert!(outcome.expect("the verb succeeds").interrupted);
+    assert!(run.outcome.interrupted(), "{:?}", run.outcome);
+    assert_eq!(run.session_id.as_deref(), Some(STUB_SESSION));
+    let digest = run.digest.as_ref().expect("digest");
+    assert_eq!(digest.turns, Some(1));
+    assert_eq!(digest.usage, None);
+    let summary = summary_of(&run);
+    assert!(summary.usage_unreported);
+    assert_eq!(summary.turns, Some(1));
+    assert_eq!((summary.input_tokens, summary.output_tokens), (0, 0));
 }
 
 /// An interrupt sent as a denial-cut process ends, in the gap before its
@@ -3588,7 +3611,8 @@ async fn review_interrupt_ends_an_agy_turn_and_keeps_its_session() {
 #[tokio::test]
 async fn an_interrupt_during_agy_denial_recovery_ends_the_run_interrupted() {
     let scratch = Scratch::new();
-    let (run, outcome) = agy_interrupt_stub(&scratch, "denied-then-await", Some("cut-done")).await;
+    let (run, outcome) =
+        agy_interrupt_stub(&scratch, false, "denied-then-await", Some("cut-done")).await;
     assert!(outcome.expect("the verb succeeds").interrupted);
     assert!(run.outcome.interrupted(), "{:?}", run.outcome);
     assert!(run.outcome.unverified.is_none(), "{:?}", run.outcome);
@@ -3658,8 +3682,9 @@ async fn agy_launch_argv_table_learns_fresh_ids_and_sends_the_prompt_on_stdin() 
             assert_eq!(result.effort, None);
             let digest = result.digest.as_ref().expect("digest");
             assert_eq!(digest.turns, Some(1));
-            assert_eq!(digest.usage.total_input, 4);
-            assert_eq!(digest.usage.cached_input, 1);
+            let usage = digest.usage.as_ref().expect("usage");
+            assert_eq!(usage.total_input, 4);
+            assert_eq!(usage.cached_input, 1);
             let mut expected: Vec<String> = Vec::new();
             match requested {
                 Some(hrafnar::config::SandboxLevel::WorkspaceWrite) => {

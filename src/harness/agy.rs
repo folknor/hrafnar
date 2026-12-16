@@ -1020,8 +1020,7 @@ impl AgyProcess {
             // Known even when `usage` is not: a process that returned
             // `Err` printed no `init`, so no result went uncounted.
             turns: Some(self.results),
-            usage_unreported: self.usage.is_none(),
-            usage: self.usage.unwrap_or_default(),
+            usage: self.usage,
             denials: self.denials,
             ..status_digest(self.status)
         };
@@ -1395,7 +1394,7 @@ mod tests {
         assert!(out.text.ends_with("report"));
         let digest = out.digest.expect("digest");
         assert_eq!(digest.turns, Some(2));
-        assert_eq!(digest.usage, Usage::from_parts(30, 0, 7, 10, 0));
+        assert_eq!(digest.usage, Some(Usage::from_parts(30, 0, 7, 10, 0)));
         assert_eq!(digest.denials.count, 1);
         let line = digest.denials.line().expect("denials line");
         assert!(
@@ -1411,7 +1410,7 @@ mod tests {
         let mut run = process(1, Some(Usage::default()), false);
         run.absorb(process(0, None, true));
         let digest = run.finish(Harness::Agy).digest.expect("digest");
-        assert!(digest.usage_unreported);
+        assert_eq!(digest.usage, None);
         // The result count stays known beside it.
         assert_eq!(digest.turns, Some(2));
     }

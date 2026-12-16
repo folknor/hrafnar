@@ -36,7 +36,9 @@ warning while keeping the rows around it.
   and on a claude or maki row a `turns` of 0 beside `usage_unreported`
   also means unknown. `usage_unreported` is true when the invocation's
   whole token usage could not be established, so the zeros beside it mean
-  unknown; the turn count can still be known, as an agy run's is. A
+  unknown: usage some of the run did not report, or reported in a form
+  hrafnar could not read, is never recorded as a partial sum, on any
+  harness. The turn count can still be known, as an agy run's is. A
   codex digest's tokens are the session's running total, earlier
   invocations included; the invocation's own are its
   `usage_ledger`. An agy digest's tokens are the invocation's own; a

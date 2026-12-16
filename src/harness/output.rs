@@ -157,7 +157,7 @@ fn render_digest(out: &mut String, outcome: &Outcome, d: &Digest) {
         &d.status_facts(),
     );
     render_denials(out, &d.denials);
-    render_usage(out, d.turns, &d.usage, d.usage_unreported);
+    render_usage(out, d.turns, d.usage.as_ref());
     if let Some(evidence) = &d.harness {
         match evidence {
             HarnessForensics::Codex(c) => c.render(out),
@@ -189,13 +189,14 @@ pub(crate) fn print_digest_summary(d: &super::DigestSummary, harness: Option<sup
     render_usage(
         &mut out,
         d.turns_known(harness),
-        &Usage {
-            total_input: d.input_tokens,
-            cached_input: d.cached_input_tokens,
-            output: d.output_tokens,
-            reasoning_output: d.reasoning_output_tokens,
-        },
-        d.usage_unreported,
+        (!d.usage_unreported)
+            .then_some(Usage {
+                total_input: d.input_tokens,
+                cached_input: d.cached_input_tokens,
+                output: d.output_tokens,
+                reasoning_output: d.reasoning_output_tokens,
+            })
+            .as_ref(),
     );
     if let Some(ref path) = d.incident_path {
         let _ = writeln!(out, "incident: {path}");
@@ -232,18 +233,62 @@ fn render_denials(out: &mut String, denials: &Denials) {
 
 /// The turn count and the token usage are each printed or marked unreported
 /// on their own: agy knows its count when a resumed turn's spend is unknown.
-fn render_usage(out: &mut String, turns: Option<u32>, usage: &Usage, unreported: bool) {
+fn render_usage(out: &mut String, turns: Option<u32>, usage: Option<&Usage>) {
     let _ = match turns {
         Some(turns) => writeln!(out, "turns: {turns}"),
         None => writeln!(out, "turns: unreported"),
     };
-    if unreported {
+    let Some(usage) = usage else {
         let _ = writeln!(out, "usage: unreported");
         return;
-    }
+    };
     let _ = writeln!(
         out,
         "usage: input={} cached={} output={} reasoning={}",
         usage.total_input, usage.cached_input, usage.output, usage.reasoning_output
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn usage_lines(turns: Option<u32>, usage: Option<&Usage>) -> String {
+        let mut out = String::new();
+        render_usage(&mut out, turns, usage);
+        out
+    }
+
+    /// The count and the usage are printed or marked unreported each on its
+    /// own, and known zero usage is printed as zeros, never as unreported.
+    #[test]
+    fn render_usage_marks_count_and_usage_unreported_apart() {
+        let spent = Usage::from_parts(1, 2, 3, 4, 5);
+        assert_eq!(
+            usage_lines(Some(2), Some(&spent)),
+            "turns: 2\nusage: input=6 cached=3 output=4 reasoning=5\n"
+        );
+        assert_eq!(
+            usage_lines(Some(0), Some(&Usage::default())),
+            "turns: 0\nusage: input=0 cached=0 output=0 reasoning=0\n"
+        );
+        assert_eq!(usage_lines(Some(3), None), "turns: 3\nusage: unreported\n");
+        assert_eq!(
+            usage_lines(None, Some(&spent)),
+            "turns: unreported\nusage: input=6 cached=3 output=4 reasoning=5\n"
+        );
+        assert_eq!(
+            usage_lines(None, None),
+            "turns: unreported\nusage: unreported\n"
+        );
+    }
+
+    /// An unclean outcome with no digest renders a default one, which
+    /// claims no spend.
+    #[test]
+    fn a_default_digest_reports_usage_unreported() {
+        let mut out = String::new();
+        render_digest(&mut out, &Outcome::no_answer(), &Digest::default());
+        assert!(out.contains("usage: unreported\n"), "{out}");
+    }
 }

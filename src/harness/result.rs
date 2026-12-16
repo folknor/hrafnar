@@ -65,14 +65,20 @@ pub struct Digest {
     /// one). Not comparable across harnesses, and not normalised: no
     /// harness reports the other's unit. `None` when the count is unknown:
     /// claude or maki printed no `result`, or one without a readable
-    /// `num_turns`. Known independently of `usage_unreported`.
+    /// `num_turns`, or their stream was not read whole; grok printed a
+    /// result without a readable `numTurns`, or a wake-up failed. Known
+    /// independently of `usage`.
     pub turns: Option<u32>,
-    pub usage: Usage,
-    /// The invocation's whole token usage could not be established (claude:
-    /// no `result` carried usage; codex: no `turn.completed`; agy: a process
-    /// whose own spend it cannot state, such as a resumed turn cut short),
-    /// so `usage` is unknown rather than zero.
-    pub usage_unreported: bool,
+    /// The invocation's token usage, exact or `None`: never a partial sum
+    /// passed off as the whole, and never zeros standing in for a figure
+    /// nobody reported. `None` when it could not be established: claude or
+    /// maki saw a `result` without readable usage, or did not read every
+    /// result; codex's latest `turn.completed` had no readable usage, or
+    /// none came; grok's result had no readable usage, or a wake-up failed;
+    /// agy had a process whose own spend it cannot state, such as a resumed
+    /// turn cut short. `Default` is unknown, so a digest built without
+    /// counts never claims zero spend.
+    pub usage: Option<Usage>,
     /// Directory of the forensic bundle written for a suspicious run (stderr,
     /// raw stream, transcript tail, argv, codex version). `None` on clean runs.
     pub incident_path: Option<std::path::PathBuf>,
@@ -259,6 +265,9 @@ impl Digest {
     /// under the field names the logs have always used.
     pub fn summary(&self, outcome: &super::Outcome) -> DigestSummary {
         use super::outcome::{Answer, EndedBy};
+        // The persisted row keeps its flat shape: unknown usage is zeros
+        // beside `usage_unreported`.
+        let usage = self.usage.clone().unwrap_or_default();
         DigestSummary {
             exit_code: self.exit.code(),
             signal: self.exit.signal_name(),
@@ -273,11 +282,11 @@ impl Digest {
                 .codex()
                 .and_then(|c| c.transcript.as_ref())
                 .map(|t| t.stream_error),
-            input_tokens: self.usage.total_input,
-            cached_input_tokens: self.usage.cached_input,
-            output_tokens: self.usage.output,
-            reasoning_output_tokens: self.usage.reasoning_output,
-            usage_unreported: self.usage_unreported,
+            input_tokens: usage.total_input,
+            cached_input_tokens: usage.cached_input,
+            output_tokens: usage.output,
+            reasoning_output_tokens: usage.reasoning_output,
+            usage_unreported: self.usage.is_none(),
             incident_path: self
                 .incident_path
                 .as_ref()
@@ -325,8 +334,8 @@ impl DigestSummary {
     /// The turn count, `None` when unknown. Rows from before `turns` could
     /// be `null` wrote an unknown claude or maki count as `0` beside
     /// `usage_unreported`, so that pair on those harnesses reads as unknown.
-    /// A current row writes it only for results that all said `num_turns: 0`
-    /// without usage, which claude does not print.
+    /// A current row writes that pair only when every result said
+    /// `num_turns: 0` and usage was not whole, which claude does not print.
     pub fn turns_known(&self, harness: Option<super::Harness>) -> Option<u32> {
         let legacy_unknown = self.usage_unreported
             && self.turns == Some(0)

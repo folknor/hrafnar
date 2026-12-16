@@ -62,6 +62,7 @@ fn harness_extension_projects_the_unchanged_flat_digest_schema() {
     let digest = Digest {
         exit: Exit::Signal(libc::SIGKILL),
         turns: Some(2),
+        usage: Some(crate::harness::Usage::default()),
         incident_path: Some("/bundle".into()),
         harness: Some(HarnessForensics::Codex(CodexForensics {
             transcript: Some(
@@ -90,4 +91,6 @@ fn harness_extension_projects_the_unchanged_flat_digest_schema() {
     );
     let generic = Digest::default().summary(&Outcome::no_answer());
     assert!(generic.task_complete.is_none() && generic.quiet_secs.is_none());
+    // A digest built without counts claims no spend.
+    assert!(generic.usage_unreported);
 }

@@ -5,6 +5,13 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A digest's usage is exact or `usage: unreported`, never a partial sum or
+  zeros standing in for a figure nobody reported. Newly unreported: a grok
+  result without readable `usage` or `numTurns` (the count becomes
+  `turns: unreported`), a grok run whose wake-up turn failed, a claude or
+  maki run where any result lacked readable usage or the stream was not read
+  whole, a codex run whose last `turn.completed` had no readable usage, and
+  a failed run printed without a digest, which used to show zeros.
 - `--help` and `hrafnar man limits` say hrafnar sets no command deadline in
   codex, grok, maki and agy, rather than that each sets its own, and
   `man limits` states agy's behaviour: no hard limit, a long command is
