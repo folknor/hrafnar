@@ -25,6 +25,7 @@ Do not use your Memory functionality. Durable context belongs in CLAUDE.md or th
 - When committing other changes: always tag along brokkrs 'results.db' and markdown files if dirty.
 - Write substantive engineering-focused commit messages.
 - Has `Cargo.lock` changed? Commit it.
+- A user-facing change (flags, commands, config, output) gets a terse entry under `## Unreleased` in `CHANGELOG.md`, in the same commit.
 - Never `git push` unless the user explicitly asks. Stop after the commit.
 
 ### Subagents

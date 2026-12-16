@@ -49,6 +49,16 @@ in the rollout: no `stream_error`, abort or limit event. Recovery salvages
 the output; it doesn't explain the death, which is why suspicious runs get
 an incident bundle with stderr and `RUST_BACKTRACE=1`.
 
+One observed cause of a mid-turn death is auth: codex streams each turn over
+a WebSocket, and a `401` on it is a hard error with no HTTP fallback (only a
+`426` falls back), leaving stderr full of `401 Unauthorized` on
+`wss://api.openai.com/v1/responses`. Forcing HTTP through a duplicate
+provider with `supports_websockets` unset does not help on a restricted API
+key: it trades the `401` for a `403` on `GET /v1/models` (missing
+`api.model.read`). The fix is outside `hrafnar`, a ChatGPT login
+(`codex login`) or a key with the missing scopes; `hrafnar` only recovers
+and auto-resumes.
+
 A turn codex refuses is not a death. Codex ends it with an `error` and
 `turn.failed` pair carrying the same message (content flagged, rate limit,
 auth, or a harness error) and exits promptly on its own. Observed on
