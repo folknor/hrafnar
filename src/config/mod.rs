@@ -198,6 +198,11 @@ pub struct Profile {
     /// `env.CLAUDE_CODE_PROMPT_CACHE_TTL` is read as this setting; both
     /// together is an error.
     pub prompt_cache_ttl: Option<crate::harness::PromptCacheTtl>,
+    /// Claude and codex only: the context window in tokens, which hrafnar
+    /// sets on every launch and every message to the session
+    /// (`harness::ContextWindow`). Setting the same thing through `env` or a
+    /// codex `config` override as well is an error.
+    pub context_window: Option<crate::harness::ContextWindow>,
 }
 
 impl Profile {

@@ -3131,6 +3131,8 @@ fi
                 config,
                 writable_roots: vec![external.to_string_lossy().into_owned()],
                 prompt_cache_ttl: None,
+                context_window: hrafnar::harness::ContextWindow::honoured_by(harness)
+                    .then(|| hrafnar::harness::ContextWindow::new(400_000)),
             },
         ),
         prompt: "prompt with spaces\nand a second line".into(),
@@ -3255,6 +3257,8 @@ async fn codex_launch_argv_table_covers_permissions_overrides_and_resume_output(
                     "sandbox_workspace_write.network_access=true".into(),
                 ]);
             }
+            // The profile's context window, on the fresh run and the resume.
+            expected.extend(["-c".into(), "model_context_window=400000".into()]);
             expected.extend(
                 [
                     "-c",

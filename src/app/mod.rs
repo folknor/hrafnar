@@ -680,6 +680,7 @@ fn panicked_result(harness: harness::Harness, why: &str) -> harness::HarnessResu
     harness::HarnessResult {
         credential: None,
         prompt_cache_ttl: None,
+        context_window: None,
         run_id: None,
         _reservation: None,
         harness,

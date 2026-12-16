@@ -26,6 +26,13 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ### Added
 
+- **`context_window` on claude and codex profile entries.** A token count,
+  such as `context_window = 400000`: how full the conversation may get before
+  the harness compacts it. `hrafnar` sets it on the run and on every message
+  to the session, records it, and shows it in `hrafnar list --all`. Claude
+  takes at least 100000. Unset, each harness keeps its own default, which for
+  claude Anthropic retunes over time (`hrafnar man profiles`).
+
 - **`hrafnar transcript` reads a session whose first turn is in flight.**
   A claude or codex run's first turn has no record until it ends; the
   transcript is now found where that run keeps it, instead of failing as a

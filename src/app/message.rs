@@ -700,6 +700,9 @@ pub(super) async fn run_message(
     if let Some(ref e) = inherited.effort {
         errln!("effort: {e} (inherited from the session record)");
     }
+    if let Some(window) = inherited.context_window {
+        errln!("context window: {window} (inherited from the session record)");
+    }
     if let Some(ttl) = inherited.prompt_cache_ttl {
         errln!("prompt cache ttl: {ttl} (inherited from the session record)");
         // The age gate allows a continuation well past a 5-minute cache.

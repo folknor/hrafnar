@@ -140,6 +140,7 @@ impl RecordCtx {
             credential: result.credential.map(str::to_owned),
             usage_ledger: result.served.ledger.clone(),
             prompt_cache_ttl: result.prompt_cache_ttl,
+            context_window: result.context_window,
             // The launch's provenance, below, through `Tags::stamp`.
             labels: std::collections::BTreeMap::new(),
             claude_code_session: None,
@@ -1001,6 +1002,7 @@ mod tests {
         harness::HarnessResult {
             credential: None,
             prompt_cache_ttl: None,
+            context_window: None,
             run_id: None,
             _reservation: None,
             harness: harness::Harness::Codex,

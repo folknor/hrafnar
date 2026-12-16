@@ -33,7 +33,8 @@ pub(crate) use artifacts::{
 use claude_compat::{Dialect, run_claude_compat};
 pub use kind::{Harness, UnknownHarness};
 pub use launch::{
-    InheritedSettings, LaunchSpec, ProfileOrigin, PromptCacheTtl, RunSettings, codex_home_selector,
+    ContextWindow, InheritedSettings, LaunchSpec, ProfileOrigin, PromptCacheTtl, RunSettings,
+    codex_home_selector,
 };
 use lifecycle::{Lease, LeaseUse, Run};
 pub use lifecycle::{ProcessSpec, Stdin};
@@ -307,6 +308,10 @@ pub async fn invoke(
         .settings
         .prompt_cache_ttl
         .filter(|_| harness == Harness::Claude);
+    let context_window = launch
+        .settings
+        .context_window
+        .filter(|_| ContextWindow::honoured_by(harness));
     if permissions.harness() != harness || selection_check.is_err() || reservation_error.is_some() {
         if reservation_error.is_none()
             && let Some(owner) = &runtime.launch
@@ -318,6 +323,7 @@ pub async fn invoke(
         return HarnessResult {
             credential,
             prompt_cache_ttl,
+            context_window,
             run_id: reservation_error.is_none().then(|| runtime.run_id.clone()),
             _reservation: runtime.reservation.clone(),
             harness,
@@ -443,6 +449,7 @@ pub async fn invoke(
         Ok(run) => HarnessResult {
             credential,
             prompt_cache_ttl,
+            context_window,
             run_id: Some(runtime.run_id.clone()),
             _reservation: runtime.reservation.clone(),
             harness,
@@ -468,6 +475,7 @@ pub async fn invoke(
         Err(e) => HarnessResult {
             credential,
             prompt_cache_ttl,
+            context_window,
             run_id: Some(runtime.run_id.clone()),
             _reservation: runtime.reservation.clone(),
             harness,

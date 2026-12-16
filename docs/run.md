@@ -74,8 +74,8 @@ with these on top, each over the one before:
 - a few variables `hrafnar` sets to steer the harness, such as claude's
   shell command timeout
 - the profile entry's `env`
-- for claude, the profile's `prompt_cache_ttl` and a `claude_token_command`
-  token
+- for claude, the profile's `prompt_cache_ttl` and `context_window`, and a
+  `claude_token_command` token
 - `PWD`, always the project root, and the variable that relays a nested
   `hrafnar` to this one
 

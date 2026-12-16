@@ -43,6 +43,8 @@ warning while keeping the rows around it.
   include the session's earlier spend
 - **`prompt_cache_ttl`**: claude only, the prompt cache TTL `hrafnar` set,
   absent when none was
+- **`context_window`**: claude and codex, the context window in tokens
+  `hrafnar` set, absent when none was
 - **`labels`**: the launch's `--label`s, as given
 - **`claude_code_session`**: the Claude Code session that started this
   `hrafnar` tree (`hrafnar man usage`)

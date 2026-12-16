@@ -96,6 +96,8 @@ for it, and `hrafnar` announces each one as it starts:
   created with one
 - for claude, the profile's `prompt_cache_ttl`, over any value in the
   message's own environment
+- for claude and codex, the profile's `context_window`, over any value in
+  the message's own environment
 
 A maki session records no effort. Maki resumes at the thinking level its own
 config sets, else the one it last used anywhere on the host, not necessarily

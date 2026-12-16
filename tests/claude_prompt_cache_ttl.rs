@@ -1,7 +1,7 @@
-//! A claude profile's `prompt_cache_ttl` reaches claude on the fresh run and on
-//! every `hrafnar message` to its session, over an opposite value in the
-//! environment `hrafnar` runs in: a message carries no profile env, so the
-//! value travels on the session record. Run as child processes, the real
+//! A claude profile's `prompt_cache_ttl` and `context_window` reach claude on
+//! the fresh run and on every `hrafnar message` to its session, over opposite
+//! values in the environment `hrafnar` runs in: a message carries no profile
+//! env, so the values travel on the session record. Run as child processes, the real
 //! command end to end, in a home, config, data and temp directory of its own.
 
 use std::process::{Command, Stdio};
@@ -22,12 +22,13 @@ fn scratch() -> std::path::PathBuf {
     }
 }
 
-/// A claude that answers, and appends the TTL it was given to `seen`.
+/// A claude that answers, and appends the TTL and window it was given to
+/// `seen`.
 fn stub(seen: &std::path::Path) -> String {
     format!(
         r#"#!/bin/sh
 cat > /dev/null
-printf '%s\n' "${{CLAUDE_CODE_PROMPT_CACHE_TTL:-unset}}" >> '{}'
+printf '%s %s\n' "${{CLAUDE_CODE_PROMPT_CACHE_TTL:-unset}}" "${{CLAUDE_CODE_AUTO_COMPACT_WINDOW:-unset}}" >> '{}'
 SID=""
 prev=""
 for a in "$@"; do
@@ -60,6 +61,7 @@ impl Env {
             .env("PATH", &self.path)
             // The opposite of the profile's, which must not win.
             .env("CLAUDE_CODE_PROMPT_CACHE_TTL", "1h")
+            .env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000000")
             .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("HRAFNAR_BROKER")
@@ -78,7 +80,7 @@ impl Env {
 }
 
 #[test]
-fn a_profiles_prompt_cache_ttl_reaches_every_message_over_the_environment() {
+fn a_profiles_cache_ttl_and_context_window_reach_every_message_over_the_environment() {
     let root = scratch();
     for dir in ["home", "config/hrafnar", "bin", "project", "tmp"] {
         std::fs::create_dir_all(root.join(dir)).expect("scratch dir");
@@ -86,7 +88,8 @@ fn a_profiles_prompt_cache_ttl_reaches_every_message_over_the_environment() {
     std::fs::write(
         root.join("config/hrafnar/config.toml"),
         "[_defaults]\nprofile = \"p\"\n\
-         [profiles.p]\nclaude = { model = \"sonnet\", prompt_cache_ttl = \"5m\" }\n",
+         [profiles.p]\nclaude = { model = \"sonnet\", prompt_cache_ttl = \"5m\", \
+         context_window = 400000 }\n",
     )
     .expect("global config");
     let project = root.join("project");
@@ -129,12 +132,16 @@ fn a_profiles_prompt_cache_ttl_reaches_every_message_over_the_environment() {
             stderr.contains("prompt cache ttl: 5m (inherited from the session record)"),
             "{stderr}"
         );
+        assert!(
+            stderr.contains("context window: 400000 (inherited from the session record)"),
+            "{stderr}"
+        );
     }
     let seen = std::fs::read_to_string(&seen).expect("the stub ran");
     assert_eq!(
         seen.lines().collect::<Vec<_>>(),
-        ["5m", "5m", "5m"],
-        "the fresh run and both messages ran on the profile's TTL"
+        ["5m 400000", "5m 400000", "5m 400000"],
+        "the fresh run and both messages ran on the profile's TTL and window"
     );
     let _ = std::fs::remove_dir_all(root);
 }

@@ -1,6 +1,6 @@
 //! Harness-specific semantic checks after the shared profile schema is read.
 use super::{Harness, Profile};
-use crate::harness::{ModelSpec, Permissions};
+use crate::harness::{ContextWindow, ModelSpec, Permissions};
 use anyhow::{Result, bail};
 
 impl Profile {
@@ -38,6 +38,9 @@ impl Profile {
                 );
             }
         }
+        if let Some(window) = self.context_window {
+            self.validate_context_window(harness, window)?;
+        }
         if !self.writable_roots.is_empty()
             && !Permissions::profile(harness, self.sandbox.as_ref()).accepts_profile_roots()
         {
@@ -60,6 +63,55 @@ impl Profile {
             &self.config,
         )
         .validate(harness)
+    }
+
+    /// One spelling per entry, so what the row records is what the child got:
+    /// the profile's `env` is applied under hrafnar's value and a codex
+    /// `config` override after it, and either would make the record lie.
+    fn validate_context_window(&self, harness: Harness, window: ContextWindow) -> Result<()> {
+        if !ContextWindow::honoured_by(harness) {
+            bail!(
+                "'context_window' is a claude and codex setting; {harness} has none, so \
+                 remove it from this entry"
+            );
+        }
+        if window.tokens() == 0 {
+            bail!("'context_window' must be a positive number of tokens");
+        }
+        if harness == Harness::Claude {
+            if window.tokens() < ContextWindow::CLAUDE_MIN {
+                bail!(
+                    "'context_window' for claude must be at least {} tokens; claude raises \
+                     anything smaller to that",
+                    ContextWindow::CLAUDE_MIN
+                );
+            }
+            if self
+                .env
+                .as_ref()
+                .is_some_and(|env| env.contains_key(ContextWindow::CLAUDE_VAR))
+            {
+                bail!(
+                    "set the context window once: 'context_window' and env.{} are the same \
+                     setting",
+                    ContextWindow::CLAUDE_VAR
+                );
+            }
+        }
+        if harness == Harness::Codex
+            && self.config.iter().any(|entry| {
+                entry
+                    .split_once('=')
+                    .is_some_and(|(key, _)| key.trim() == ContextWindow::CODEX_KEY)
+            })
+        {
+            bail!(
+                "set the context window once: 'context_window' and a '{}' config override \
+                 are the same setting",
+                ContextWindow::CODEX_KEY
+            );
+        }
+        Ok(())
     }
 }
 
@@ -141,6 +193,59 @@ mod tests {
             Some(crate::harness::PromptCacheTtl::FiveMinutes),
             "and is read as the setting, so messages carry it"
         );
+    }
+
+    #[test]
+    fn context_window_is_claudes_and_codexs_and_set_once() {
+        let parse = |text: &str| parse_file(text, "s.toml", Layer::Global);
+        for harness in ["grok", "maki"] {
+            let error = parse(&format!("[profiles.t.{harness}]\ncontext_window = 400000"))
+                .expect_err("claude and codex only")
+                .to_string();
+            assert!(error.contains("claude and codex setting"), "{error}");
+        }
+        for harness in ["claude", "codex"] {
+            let file = parse(&format!("[profiles.t.{harness}]\ncontext_window = 400000"))
+                .expect("honoured");
+            let entry = &file.profiles["t"].entries[&harness.parse::<Harness>().expect("harness")];
+            assert_eq!(
+                entry.context_window.map(ContextWindow::tokens),
+                Some(400_000)
+            );
+            assert!(
+                parse(&format!("[profiles.t.{harness}]\ncontext_window = 0")).is_err(),
+                "zero is no window"
+            );
+            assert!(
+                parse(&format!("[profiles.t.{harness}]\ncontext_window = -1")).is_err(),
+                "negative"
+            );
+            assert!(
+                parse(&format!("[profiles.t.{harness}]\ncontext_window = '400k'")).is_err(),
+                "a number, not a string"
+            );
+        }
+        let error = parse("[profiles.t.claude]\ncontext_window = 99999")
+            .expect_err("below claude's floor")
+            .to_string();
+        assert!(error.contains("100000"), "{error}");
+        parse("[profiles.t.codex]\ncontext_window = 99999").expect("codex has no floor");
+        let error = parse(
+            "[profiles.t.claude]\ncontext_window = 400000\n\
+             env = { CLAUDE_CODE_AUTO_COMPACT_WINDOW = '500000' }",
+        )
+        .expect_err("two spellings")
+        .to_string();
+        assert!(error.contains("once"), "{error}");
+        let error = parse(
+            "[profiles.t.codex]\ncontext_window = 400000\n\
+             config = ['model_context_window = 500000']",
+        )
+        .expect_err("two spellings")
+        .to_string();
+        assert!(error.contains("once"), "{error}");
+        parse("[profiles.t.codex]\nconfig = ['model_context_window=500000']")
+            .expect("the raw override alone is still the operator's to write");
     }
 
     #[test]

@@ -140,6 +140,20 @@ every harness:
   values counts as this setting; setting both is an error. Unset, claude
   uses whatever its environment says, or its own default. What it changed
   shows in `hrafnar sessions --usage`.
+- **`context_window`**: claude and codex only, a number of tokens: how full
+  the conversation may get before the harness compacts it into a summary
+  and carries on. `hrafnar` sets it for the run and for every message to the
+  session, over any value in its own environment, and records it. Unset, the
+  harness uses its own default; claude's is a per-model value Anthropic
+  changes over time, so set it where you want a run to behave the same from
+  one week to the next.
+  - Claude: at least `100000`. Claude caps it at the model's real context
+    size and compacts a little below it, at about 92% of a 400000 window.
+    Setting `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW` as well is an error.
+  - Codex: codex replaces the model's window with it, silently capped at the
+    most that model allows, and compacts at 90% of it. A raw
+    `model_context_window` in `config` as well is an error. Subagents codex
+    starts itself use their own default.
 
 ### Codex model and effort precedence
 
@@ -170,6 +184,9 @@ Each row below is an error a profile can produce at load or launch:
 | `writable_roots are not honoured at this sandbox level` | Roots on a level other than `workspace-write` | Remove the roots or set that level |
 | `'prompt_cache_ttl' is a claude setting` | The TTL on another harness's entry | Remove it from that entry |
 | `set the prompt cache TTL once` | Both `prompt_cache_ttl` and `env.CLAUDE_CODE_PROMPT_CACHE_TTL` | Keep one |
+| `'context_window' is a claude and codex setting` | The window on a grok or maki entry | Remove it from that entry |
+| `'context_window' for claude must be at least 100000` | A claude window below claude's minimum | Raise it |
+| `set the context window once` | Both `context_window` and `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW`, or a raw codex `model_context_window` | Keep one |
 | `config override 'KEY' must be a string` | The last raw `model` or `model_reasoning_effort` isn't a string | Quote its value or remove it |
 | `defined in both` | The project redefines a global profile | Rename the project's profile |
 | `has no HARNESS entry` | `--harness` names a harness the profile lacks | Pick one of the listed harnesses |

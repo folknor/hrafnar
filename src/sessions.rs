@@ -212,6 +212,11 @@ pub struct SessionRow {
     /// none was set: the child then ran on whatever its environment carried.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_cache_ttl: Option<crate::harness::PromptCacheTtl>,
+    /// Claude and codex: the context window in tokens hrafnar set for this
+    /// invocation, from the profile or, on a message, from the session's
+    /// latest row. Absent when none was set: the harness then used its own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_window: Option<crate::harness::ContextWindow>,
     /// The launch's `--label`s, as given (`launches::Tags`). What a query
     /// counts this invocation under is `labels::Index::effective`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -302,6 +307,7 @@ impl SessionRow {
             credential: None,
             usage_ledger: None,
             prompt_cache_ttl: None,
+            context_window: None,
             labels: std::collections::BTreeMap::new(),
             claude_code_session: None,
             caller: None,

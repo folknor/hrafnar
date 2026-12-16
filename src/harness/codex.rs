@@ -411,6 +411,14 @@ pub(super) async fn run_codex(
         args.push("sandbox_workspace_write.network_access=true".to_string());
     }
 
+    // The profile's context window, carried to every resume from the session
+    // record (`ContextWindow`). Config validation refuses a raw override of
+    // the same key, so the value recorded is the one codex got.
+    if let Some(window) = launch.settings.context_window {
+        args.push("-c".to_string());
+        args.push(format!("{}={window}", super::ContextWindow::CODEX_KEY));
+    }
+
     // Keep raw config after generated settings; ModelSpec owns its selector
     // precedence and the values recorded for restoration.
     args.extend_from_slice(selection.config_args());

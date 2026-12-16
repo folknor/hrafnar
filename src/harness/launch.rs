@@ -52,6 +52,54 @@ impl std::fmt::Display for PromptCacheTtl {
     }
 }
 
+/// The context window a run works in, in tokens: how full the conversation
+/// may get before the harness compacts it. A launch policy like the prompt
+/// cache TTL: recorded on every row and inherited by a message, which would
+/// otherwise revert to the harness's own default (claude's `auto` is a value
+/// Anthropic retunes under us).
+///
+/// - claude: `CLAUDE_CODE_AUTO_COMPACT_WINDOW`, which claude reads per
+///   process and ranks above `--autocompact` and every settings scope, so
+///   setting it also overrides whatever value hrafnar's own environment
+///   carries. Unsuffixed it counts tokens. Claude raises anything below
+///   `CLAUDE_MIN` to it and caps it at the model's real window, and compacts
+///   a little below it (about 367K of 400K).
+/// - codex: `-c model_context_window=N`, which replaces the model catalog's
+///   window, silently clamped to the model's `max_context_window`. Codex
+///   compacts at 90% of it, and an unconfigurable 95% forces compaction.
+///   Codex's own subagents reset it, so it never reaches them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(transparent)]
+pub struct ContextWindow(u64);
+
+impl ContextWindow {
+    /// The variable claude reads it from.
+    pub const CLAUDE_VAR: &'static str = "CLAUDE_CODE_AUTO_COMPACT_WINDOW";
+    /// The codex config key it is passed as.
+    pub const CODEX_KEY: &'static str = "model_context_window";
+    /// The smallest window claude accepts.
+    pub const CLAUDE_MIN: u64 = 100_000;
+
+    pub fn new(tokens: u64) -> Self {
+        Self(tokens)
+    }
+
+    pub fn tokens(self) -> u64 {
+        self.0
+    }
+
+    /// The harnesses that take it: grok and maki are unexamined.
+    pub fn honoured_by(harness: Harness) -> bool {
+        matches!(harness, Harness::Claude | Harness::Codex)
+    }
+}
+
+impl std::fmt::Display for ContextWindow {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}", self.0)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunSettings {
     pub(super) selection: ModelSpec,
@@ -72,6 +120,8 @@ pub struct RunSettings {
     /// Claude only: the prompt cache TTL hrafnar sets for the child, over
     /// the profile env and the inherited environment.
     pub(super) prompt_cache_ttl: Option<PromptCacheTtl>,
+    /// Claude and codex only: the context window hrafnar sets for the child.
+    pub(super) context_window: Option<ContextWindow>,
 }
 
 impl RunSettings {
@@ -100,6 +150,9 @@ impl RunSettings {
             prompt_cache_ttl: (harness == Harness::Claude)
                 .then(|| profile.prompt_cache_ttl())
                 .flatten(),
+            context_window: profile
+                .context_window
+                .filter(|_| ContextWindow::honoured_by(harness)),
         }
     }
 
@@ -134,6 +187,7 @@ impl RunSettings {
             claude_token: None,
             token_command_session: false,
             prompt_cache_ttl: inherited.prompt_cache_ttl,
+            context_window: inherited.context_window,
         })
     }
 
@@ -174,6 +228,10 @@ impl RunSettings {
         self.prompt_cache_ttl
     }
 
+    pub fn context_window(&self) -> Option<ContextWindow> {
+        self.context_window
+    }
+
     pub fn env_keys(&self) -> Vec<String> {
         self.env
             .as_ref()
@@ -199,6 +257,7 @@ pub struct InheritedSettings {
     pub effort: Option<String>,
     pub codex_home: Option<crate::recorded_path::RecordedPath>,
     pub prompt_cache_ttl: Option<PromptCacheTtl>,
+    pub context_window: Option<ContextWindow>,
 }
 
 /// The `CODEX_HOME` a continuation passes so codex reopens the store the
@@ -276,6 +335,9 @@ impl InheritedSettings {
                 Harness::Claude => record.prompt_cache_ttl,
                 Harness::Codex | Harness::Grok | Harness::Maki => None,
             },
+            context_window: record
+                .context_window
+                .filter(|_| ContextWindow::honoured_by(harness)),
         }
     }
 }
@@ -313,6 +375,7 @@ mod tests {
                 writable_roots: vec!["/requested".into()],
                 sandbox: Some(config::SandboxLevel::WorkspaceWrite),
                 prompt_cache_ttl: None,
+                context_window: None,
             },
             layer: config::Layer::Global,
             table: "[profiles.deep.codex]".into(),

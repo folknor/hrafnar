@@ -441,6 +441,9 @@ fn write_profile(
         if !p.writable_roots.is_empty() {
             writeln!(out, "{pad}writable_roots: {}", p.writable_roots.join(", "))?;
         }
+        if let Some(window) = p.context_window {
+            writeln!(out, "{pad}context_window: {window}")?;
+        }
         let keys = env_keys(p);
         if !keys.is_empty() {
             writeln!(out, "{pad}env: {}", keys.join(", "))?;
