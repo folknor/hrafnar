@@ -19,7 +19,9 @@ spelling of them. A codex or grok entry that omits `sandbox` runs
 | `workspace-write` | `workspace-write` | `workspace` | unsupported | unsupported | `--sandbox` |
 | `danger-full-access` | `danger-full-access` | `none` | unsupported | unsupported | `--dangerously-skip-permissions` |
 
-Both agy levels also pin `--mode auto`.
+Agy's `workspace-write` also pins `--mode accept-edits` and agy's
+`proceed-in-sandbox` tool permission; `danger-full-access` pins
+`--mode auto`.
 
 `danger-full-access` turns the harness's sandbox off: the run can write
 anything you can.
@@ -59,15 +61,13 @@ loosen them. In a trusted one it can do both.
 
 ## Agy runs
 
-agy sandboxes its shell commands but not its file tools, and has no
-read-only mode, so an agy entry takes `workspace-write` or
+agy has no read-only mode, so an agy entry takes `workspace-write` or
 `danger-full-access` or omits `sandbox`.
 
 - **Omitted**: agy's own settings and saved mode; no level is recorded.
-- **`workspace-write`**: shell commands in the sandbox can write only the
-  project and the roots, with umask 000, but agy may approve a refused
-  command's retry outside it. File tools can
-  create new files elsewhere, not edit existing ones by default.
+- **`workspace-write`**: shell commands and file edits can write only the
+  project and the roots; shell commands run with umask 000. Any other
+  write is denied, unless an allow rule of yours matches it.
 - **`danger-full-access`**: every call is approved and the shell is
   unsandboxed, short of agy's deny rules and blocked commands.
 
@@ -96,8 +96,8 @@ profile that doesn't.
 
 A `workspace-write` run can write inside the project directory, plus the
 roots in Writable roots below, plus what the harness always grants:
-temporary directories on codex and grok, and grok's own home on grok. Agy
-bounds only its sandboxed shell this way. A codex write run also has
+temporary directories on codex and grok, and grok's own home on grok.
+A codex write run also has
 network access, which lets build and test suites use unix sockets.
 
 Codex keeps some paths inside the project read-only on its own account:
@@ -180,7 +180,7 @@ happen outside the run. Grok gets no automatic `.git` grant.
 A writable `.git` lets a run leave behind something git executes later,
 outside any sandbox, the next time anyone runs git in that repository: a
 hook, or a config entry naming a program. Claude and maki runs can always
-write `.git`, and agy's file tools aren't sandboxed. So every run, on
+write `.git`. So every run, on
 every harness and level, is checked.
 
 At launch `hrafnar` notes these files, in both the git directory and the

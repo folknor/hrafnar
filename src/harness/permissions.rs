@@ -64,27 +64,33 @@ enum GrokPermissions {
     InheritSaved,
 }
 
+/// The session settings `workspace-write` passes to agy with `--settings`.
+const AGY_CONTAINED: &str = r#"{"toolPermission":"proceed-in-sandbox"}"#;
+
 /// agy has a terminal sandbox but no read-only mode, so it honours two of
 /// hrafnar's levels and runs on its own settings when the level is omitted.
 ///
 /// - `--mode` is pinned on both managed levels, because the stream never
-///   reports the Agent Mode and a saved `plan` or `accept-edits` would deny
-///   every shell command, and a denial ends a headless turn.
+///   reports the Agent Mode and a saved one would decide what is denied.
+/// - `workspace-write` is `--mode accept-edits --sandbox` with the session
+///   setting `toolPermission` `proceed-in-sandbox`. Under it sandboxed
+///   commands and file edits in the project and the `--add-dir` roots run
+///   unasked, while a command's `BypassSandbox` retry and a file-tool write
+///   outside the roots are denied, in the denial shape `run_agy` continues
+///   past. Not `--mode auto`: Auto's reviewer approved a bypass retry
+///   headless even under `proceed-in-sandbox`, so a refused `touch ../x`
+///   landed outside. An operator allow rule matching the command still
+///   approves its bypass; that is the operator's rule, and it applies.
 /// - `--sandbox` is the shell-sandbox switch: under `accept-edits` a granted
 ///   `touch ../x` wrote without it and was refused `Read-only file system`
-///   with it. `auto` turns it on implicitly, so passing it states the
-///   containment instead of relying on that.
+///   with it.
 /// - `--mode plan` is not read-only: it denied the first `ls`, and with file
 ///   tools alone it wrote a plan artifact and stopped for approval. Nothing
 ///   else makes agy's shell read-only, so `read-only` is refused, never
 ///   mapped.
 /// - `--dangerously-skip-permissions` unsandboxes the shell even with
 ///   `--sandbox`, so `danger-full-access` passes the one without the other.
-/// - Under `auto` a shell command the sandbox refused can be retried outside
-///   it, and agy approved such a retry headless (a `touch` outside the
-///   workspace and a `git commit` without the `.git` grant both landed, no
-///   denial). So `workspace-write` contains the shell's first attempt, not
-///   every write; `reference/agy.md` has the probe.
+/// - `reference/agy.md` has the probes, under "Leaving the sandbox".
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum AgyPermissions {
     /// No level: agy's own settings and saved mode, no flags, no record.
@@ -186,7 +192,7 @@ impl Permissions {
     }
 
     /// The native token that tells the levels apart. For agy that is the flag
-    /// beside the pinned `--mode auto`; `agy_args` renders the whole set.
+    /// beside the pinned `--mode`; `agy_args` renders the whole set.
     pub fn selector(&self) -> Option<&str> {
         match &self.0 {
             NativePermissions::Claude | NativePermissions::Maki => None,
@@ -225,7 +231,13 @@ impl Permissions {
         let mut args: Vec<String> = match &self.0 {
             NativePermissions::Agy(AgyPermissions::Own) => return Ok(Vec::new()),
             NativePermissions::Agy(AgyPermissions::Workspace) => {
-                vec!["--mode".into(), "auto".into(), "--sandbox".into()]
+                vec![
+                    "--mode".into(),
+                    "accept-edits".into(),
+                    "--sandbox".into(),
+                    "--settings".into(),
+                    AGY_CONTAINED.into(),
+                ]
             }
             NativePermissions::Agy(AgyPermissions::FullAccess) => vec![
                 "--mode".into(),
@@ -609,7 +621,15 @@ mod tests {
         assert_eq!(write.roots(), RootPolicy::Derive);
         assert_eq!(
             write.agy_args(&["/r".into()]).expect("write"),
-            ["--mode", "auto", "--sandbox", "--add-dir", "/r"]
+            [
+                "--mode",
+                "accept-edits",
+                "--sandbox",
+                "--settings",
+                r#"{"toolPermission":"proceed-in-sandbox"}"#,
+                "--add-dir",
+                "/r"
+            ]
         );
         let full = Permissions::profile(Harness::Agy, Some(&SandboxLevel::DangerFullAccess));
         assert_eq!(full.roots(), RootPolicy::Ignore);

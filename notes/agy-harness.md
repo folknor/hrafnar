@@ -21,8 +21,7 @@ what the code does not use yet, and the open questions. Read against agy
   Mode; `agy -p=/config` showed the saved `agentMode` `auto` and
   `enableTerminalSandbox` `false`.
 - Rule syntax also has `mcp(server/tool)`; `unsandboxed(...)` is
-  deprecated. A `toolPermission` mode `proceed-in-sandbox` approves
-  commands inside the sandbox and asks for one that would leave it.
+  deprecated.
 - Context: workspace `AGENTS.md`, `GEMINI.md`, `.agents/rules/*.md`, global
   rules under `~/.gemini/` and `~/.gemini/config/`, each cut at 24 KB.
   Custom agents live in `.agents/agents/`.
@@ -43,9 +42,6 @@ what the code does not use yet, and the open questions. Read against agy
 4. Whether a nested `hrafnar` run from agy's sandboxed shell reaches the
    broker: the shell must receive `HRAFNAR_BROKER` and be able to connect
    to the socket under hrafnar's data root. Unprobed.
-5. Whether a `--settings` deny rule can confine agy's file tools to the
-   project and roots in a `workspace-write` run without also denying the
-   project. Unprobed; today they can create new files anywhere.
 7. `src/cli.rs` help text still names harnesses by hand in several places
    (the sandbox and denial paragraphs), against the `render` rationale that
    hand lists drift. Agy was added to them by hand; no test covers them.
@@ -63,17 +59,13 @@ what the code does not use yet, and the open questions. Read against agy
     the struct. The doc on `harness::settled_so_far` still says it gates
     only "before grok wakes the same session again", though agy's
     continuation loop uses it too.
-11. `workspace-write` does not contain agy's shell: under `--mode auto
-    --sandbox` a refused command was retried outside the sandbox and ran,
-    with no denial (`reference/agy.md`, "Leaving the sandbox"). Candidate
-    fix, unprobed: `--settings '{"toolPermission":"proceed-in-sandbox"}'`,
-    which the changelog says asks before a bypass, so `-p` would deny it.
-    Accept it only if, under it, ordinary sandboxed writes and `--add-dir`
-    grants still work, a requested out-of-root retry leaves the fixture
-    unchanged with a result of known shape, and a denied bypass matches the
-    adapter's strict denial cut so the continuation carries the same policy
-    and finishes the work. It is a change to the agy-2 mapping (no
-    generated `--settings`) and needs that ruling revisited.
+13. Whether a `toolPermission` saved in the operator's agy settings files
+    overrides the `--settings` one `workspace-write` passes. Unprobed: it
+    needs a settings file written under `~/.gemini/`. A mismatch would
+    show as `init.permission_mode`, which the adapter does not read.
+15. Accept-edits under `workspace-write` drops Auto's review of
+    irreversible actions inside the sandbox; which actions Auto would
+    have stopped is unprobed.
 12. Permission facts in `reference/agy.md` observed with the prompt as a
     `-p` argument (modes, `.git` grant, `--add-dir`, missing roots,
     `--settings` rules, skip-permissions, the conversation race) have not

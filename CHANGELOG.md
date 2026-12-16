@@ -18,8 +18,10 @@ output. Each entry says what to do if you relied on the old behaviour.
   running agy turn as they do a codex, claude or maki one. An agy session
   is continued only within 4 minutes of its last model output, its
   measured cache lifetime; pass `--cold` past that. agy's
-  `workspace-write` sandbox bounds its shell's commands but not a retry
-  agy approves outside it, nor its file tools.
+  `workspace-write` confines both its shell and its file tools to the
+  project and the writable roots: a command that needs to leave the
+  sandbox, such as a signed `git commit`, is denied unless an agy allow
+  rule of your own matches it.
 - The interrupted and stalled hints say the continuation window counts
   from the session's last model output.
 

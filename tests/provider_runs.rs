@@ -3668,7 +3668,16 @@ async fn agy_launch_argv_table_learns_fresh_ids_and_sends_the_prompt_on_stdin() 
                         "{:?}",
                         result.writable_roots
                     );
-                    expected.extend(["--mode", "auto", "--sandbox"].map(str::to_owned));
+                    expected.extend(
+                        [
+                            "--mode",
+                            "accept-edits",
+                            "--sandbox",
+                            "--settings",
+                            r#"{"toolPermission":"proceed-in-sandbox"}"#,
+                        ]
+                        .map(str::to_owned),
+                    );
                     for root in &result.writable_roots {
                         expected.extend(["--add-dir".to_owned(), root.clone()]);
                     }

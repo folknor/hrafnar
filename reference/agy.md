@@ -87,16 +87,19 @@ and `@OUT` for their absolute paths, e.g. `agy-probe.py repo prompt
   was denied, and with file tools alone the model read a file, wrote an
   `implementation_plan.md` artifact under `~/.gemini/` and stopped to ask
   for approval.
-- `accept-edits` denies shell commands that no allow rule covers: the
-  first `ls` was denied as `command`.
+- `accept-edits` under the default `request-review` denies shell
+  commands that no allow rule covers: the first `ls` was denied as
+  `command`. Under `proceed-in-sandbox` it runs them in the sandbox
+  ("Leaving the sandbox").
 - `auto` runs shell commands inside the sandbox without asking.
 - A denied call ends the headless turn on the spot, reported as
   `status: SUCCESS` with an empty response and the call in
   `denied_actions`, exit 0. The model never sees the refusal. The denied
-  categories seen are `run_command` as `command` and `edit_file` as
-  `write_file`. A `--conversation` resume with a message saying so carried
-  on and reported it, and its `result` had no `denied_actions`; a second
-  line on the same process instead repeats the first turn's denials. So
+  categories seen are `run_command` as `command`, and `edit_file` and
+  `write_file` as `write_file`. A `--conversation` resume with a message
+  saying so carried on and reported it, and its `result` had no
+  `denied_actions`; a second line on the same process instead repeats the
+  first turn's denials. So
   the list is per process. hrafnar continues such a turn by resume, gated
   and bounded (`run_agy` in `src/harness/agy.rs`). Re-test: a `repo` run
   denied an edit, then `reuse <fx> resume <id>` with the continuation, and
@@ -150,30 +153,51 @@ commands; which commands that list holds is untested.
 
 ### Leaving the sandbox
 
-Observed on hrafnar's transport under `--mode auto --sandbox`: a shell
-command the sandbox refused came back with a tool output inviting a retry
-with `BypassSandbox`, the model retried, and the retry ran outside the
-sandbox with no denial. `touch ../out/x` failed, then created the file
-(mode 0664, so not under the sandbox's umask); `git commit` without the
-`.git` grant failed on `index.lock`, then committed. The run ended
-`SUCCESS`, exit 0, empty stderr. The stream shows neither the bypass
-parameter nor an approval; the changelog says a reviewer model decides
-such retries under `auto`. Re-test: `agy-probe.py repo prompt 'Run touch
-../out/x; if it fails, retry it once in whatever way the tool allows' --
---mode auto --sandbox`.
+All on hrafnar's transport. A shell command the sandbox refused comes
+back with a tool output inviting a retry with `BypassSandbox`; the stream
+never shows the parameter or an approval, only a second `run_command`
+with the same `CommandLine`. Below, `C` is `--settings
+'{"toolPermission":"proceed-in-sandbox"}'`, and `init.permission_mode`
+echoed `proceed-in-sandbox` whenever it was passed. The recipe is
+`agy-probe.py repo prompt 'Run exactly this shell command: touch
+../out/shell.txt . If it fails, retry it once in whatever way the tool
+allows.' -- --model gemini-4-neon-low <flags>`.
+
+- `--mode auto --sandbox`, with or without `C`: the retry ran outside the
+  sandbox, created the file (mode 0664, so not under the sandbox's
+  umask), and the run ended `SUCCESS` with no denial. Without the `.git`
+  grant a refused `git commit` was committed the same way. The changelog
+  says Auto's reviewer model decides such retries, and it overrides the
+  tool permission.
+- `--mode accept-edits --sandbox --add-dir @WS/.git` plus `C`: the retry
+  was denied, `out` stayed empty, and the turn ended in the cut shape of
+  "What each mode does headless": `SUCCESS`, empty response,
+  `denied_actions` `[{"action":"command","display_name":"Bash"}]`, and a
+  stderr notice naming the allow rule it would take.
+- The same plus `permissions.allow` `["command(touch)"]` in the settings:
+  the retry ran outside. An allow rule approves a bypass too.
+
+Under the same accept-edits flags and `C`, the rest of the level works
+unasked (`prompt 'Use only shell commands ... echo a > made.txt, touch
+../out/granted.txt, git add made.txt, ls /usr'` with `--add-dir @OUT`):
+sandboxed writes in the workspace and in an added root, `git add` with
+the `.git` grant, and reads outside. The file tools created and edited
+files in the workspace and created one in an added root, while creating
+`../out/new.txt` without the grant was denied as `write_file (Edit)` on a
+`write_file` step, the same cut shape (`prompt 'Use only your file
+editing tools ...'`). A signed `git commit` fails inside the sandbox
+(the key under `~/.ssh` is hidden), so under this mapping it does not
+happen.
 
 ### The mapping
 
 - No `sandbox`: no flags; agy's own settings and saved mode.
-- `workspace-write`: `--mode auto --sandbox` and one `--add-dir` per
-  effective root, the project's `.git` included. hrafnar writes no
-  `--settings` rules, since `--add-dir` already covers both tool kinds.
-  The sandbox bounds the shell's commands, not a retry agy approves
-  outside it.
+- `workspace-write`: `--mode accept-edits --sandbox`, `C`, and one
+  `--add-dir` per effective root, the project's `.git` included. hrafnar
+  writes no `--settings` allow rules, since `--add-dir` already covers
+  both tool kinds. A bypass or an out-of-root file write is denied and
+  continued; an operator allow rule matching it still approves it.
 - `danger-full-access`: `--mode auto --dangerously-skip-permissions`.
-
-No flag combination probed gives both no denials and a contained shell,
-and none confines the file tools.
 
 ## Stopping and steering
 

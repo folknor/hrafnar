@@ -51,11 +51,13 @@
 //!   conversation.
 //! - Permissions come from the run's `PermissionPlan` as flags before `-p=`
 //!   (`Permissions::agy_args`): none when the profile omits `sandbox`, so
-//!   agy's own settings and saved mode apply; `--mode auto --sandbox` plus
+//!   agy's own settings and saved mode apply; `--mode accept-edits
+//!   --sandbox`, `toolPermission` `proceed-in-sandbox` as `--settings`, and
 //!   one `--add-dir` per effective root for `workspace-write`;
 //!   `--mode auto --dangerously-skip-permissions` for `danger-full-access`.
 //!   hrafnar writes no `--settings` allow rules: `--add-dir` opens a root to
-//!   the shell and the file tools alike.
+//!   the shell and the file tools alike, and anything past the roots is
+//!   denied and continued like any other denial.
 
 use super::stream::{Capture, Observer, read_stream};
 use super::*;
@@ -355,14 +357,15 @@ const AGY_CALL_MAX: usize = 400;
 
 /// Whether a tool agy ran falls under the permission category it reports in
 /// `denied_actions`. Probed pairs only (`run_command` refused as `command`,
-/// `edit_file` as `write_file`), plus agy's other writing file tools; an
-/// unknown pairing names no call rather than a wrong one.
+/// `edit_file` and `write_file` as `write_file`), plus agy's other writing
+/// file tools; an unknown pairing names no call rather than a wrong one.
 fn tool_in_category(action: &str, tool: &str) -> bool {
     match action {
         "command" => tool == "run_command",
         "write_file" => matches!(
             tool,
             "edit_file"
+                | "write_file"
                 | "write_to_file"
                 | "replace_file_content"
                 | "multi_replace_file_content"
@@ -1192,6 +1195,20 @@ mod tests {
         ] {
             assert!(prompt.contains(needle), "{needle}: {prompt}");
         }
+
+        // A new file outside the roots is refused through `write_file` itself.
+        let stream = decode(
+            None,
+            &[
+                init(SID),
+                tool(2, "write_file", r#"{"Path":"/out/new.txt"}"#),
+                result(CUT),
+            ],
+        );
+        let call = cut_of(&stream, "")
+            .and_then(|cut| cut.call)
+            .expect("write_file is in the write_file category");
+        assert!(call.contains("/out/new.txt"), "{call}");
 
         // A last tool step of another category names no call.
         let stream = decode(

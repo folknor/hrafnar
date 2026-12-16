@@ -79,9 +79,9 @@ anything launches. A project's .hrafnar.toml may add profiles but never
 redefine a global one: the same name in both files is an error. `sandbox`
 defaults to read-only, so an entry has to
 ask for workspace-write before a codex or grok run may modify files. An agy
-entry takes workspace-write (agy's shell sandbox plus the writable roots; its
-file tools are not sandboxed, and agy can approve a shell retry outside the
-sandbox) or danger-full-access, and without `sandbox`
+entry takes workspace-write (agy's shell and file tools confined to the
+project plus the writable roots; anything past them is denied) or
+danger-full-access, and without `sandbox`
 runs on agy's own settings; agy has no read-only. Claude and maki entries
 must omit `sandbox`: what a claude run can touch is decided by Claude Code's
 own permission settings, a maki run's by maki's permissions.toml, which by
