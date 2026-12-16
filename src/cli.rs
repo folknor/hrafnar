@@ -118,7 +118,8 @@ digest between the session line and the response:
   permission denied how many tool calls the permission gate refused, and
                     the first few; on claude or maki an answer beside it
                     stands, but was reached without those calls; agy ends
-                    the turn there, with no answer
+                    the turn there, so hrafnar continues the session past
+                    it (at most 5 times) and says how many times
   turns / usage     turn count and token usage (input, cached, output, reasoning)
   transcript        codex's rollout file and its last events
   incident          a forensic bundle for the run (see `hrafnar incidents`)

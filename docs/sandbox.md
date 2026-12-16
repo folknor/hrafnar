@@ -71,7 +71,7 @@ read-only mode, so an agy entry takes `workspace-write` or
   unsandboxed, short of agy's deny rules and blocked commands.
 
 agy's own permission rules apply at every level. A call that would ask
-for approval is denied and ends the turn, and the run fails naming it
+for approval is denied and ends the turn; `hrafnar` continues past it
 (`hrafnar man failures`).
 
 ## Read-only

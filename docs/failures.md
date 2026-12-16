@@ -42,11 +42,11 @@ exists and you can inspect it or message it. Read the digest top down:
   gate refused that many tool calls, the first few named with the command,
   path or action each was refused for. On claude and maki this doesn't fail
   the run: an answer beside it is kept, but it was reached without those
-  calls, so check whether it depended on them. Agy ends the turn at the
-  first refusal, so on agy it comes with a `turn failed` naming the denial
-  and there is no answer. A refused call that the run needed means the
-  harness's permissions are too narrow for the task (see
-  `hrafnar man sandbox`).
+  calls, so check whether it depended on them. Agy ends the turn at a
+  refusal, so `hrafnar` continues the session, telling the model what was
+  refused, up to five times, and says how often; then the run fails.
+  A refused call the run needed means too narrow permissions
+  (`hrafnar man sandbox`).
 
 `hrafnar sessions ID` shows the same digest later (see
 `hrafnar man sessions`).
@@ -101,9 +101,10 @@ codex runs get a second chance, in two steps:
 processes running.
 
 Claude, grok, maki and agy classify their own turns, so `hrafnar` never
-resumes them. A turn of theirs that ends without an answer is reported with
-the reason the harness gave. A claude, maki or agy run killed or crashed
-after it started is a death, and keeps its session ID. An agy model or API
+resumes a death of theirs. A turn of theirs that ends without an answer
+is reported with the reason the harness gave. A claude, maki or
+agy run killed or crashed after it started is a death, and keeps its
+session ID. An agy model or API
 failure is a stated failure whose reason quotes agy's `AGY_ERROR` line.
 
 A run that never started has no session. Maki saves a session only once it
@@ -166,7 +167,7 @@ and couldn't get it. The cases are:
 - an agy result with no status, an unknown status or finish reason, no
   response text beside a success, or more than one result for the prompt;
   an agy process that exited cleanly with no result; or agy lines naming a
-  conversation other than the session's
+  conversation other than the session's; agy not continued
 - grok background work `hrafnar` could not check, a wake turn that could not
   launch, or the wake limit (see "A finished run with no report")
 

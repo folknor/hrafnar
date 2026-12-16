@@ -10,7 +10,10 @@ output. Each entry says what to do if you relied on the old behaviour.
   when omitted), `env`, `sandbox` (`workspace-write` or
   `danger-full-access`; agy's own settings when omitted) and
   `writable_roots` with `workspace-write`, and refuses `effort` and
-  `config`. A turn agy cuts short on a permission denial fails the run.
+  `config`. A turn agy cuts short on a permission denial is continued,
+  telling the model not to retry the refused call, at most five times per
+  run; the denials and the count show on the digest
+  (`denial_continuations` in the session log) and prefix the answer.
   A running agy turn can't yet be interrupted or messaged.
 
 ## 0.1.0

@@ -71,8 +71,10 @@ pub struct Digest {
     /// raw stream, transcript tail, argv, codex version). `None` on clean runs.
     pub incident_path: Option<std::path::PathBuf>,
     /// Tool calls the harness's permission gate refused during the run.
-    /// Evidence beside the outcome, never part of it: a run with denials that
-    /// answered is still an answer.
+    /// Evidence beside the outcome: a run with denials that answered is still
+    /// an answer. The one exception is agy, which ends the turn at a denial:
+    /// its adapter makes a cut turn a stated failure, and continues past it
+    /// (`Denials::continued`) so a later turn can answer.
     pub denials: Denials,
 
     pub harness: Option<HarnessForensics>,
@@ -86,6 +88,10 @@ pub struct Digest {
 pub struct Denials {
     pub count: u32,
     pub shown: Vec<String>,
+    /// How many times hrafnar continued the session past a turn the harness
+    /// cut short on a denial (agy only), so the run's answer, if any, came
+    /// from a later turn the denial did not end.
+    pub continued: u32,
 }
 
 impl Denials {
@@ -105,6 +111,14 @@ impl Denials {
         }
     }
 
+    /// Add a later turn's denials to this run's, keeping the bound.
+    pub fn absorb(&mut self, other: Denials) {
+        self.count += other.count;
+        let room = Self::SHOWN.saturating_sub(self.shown.len());
+        self.shown.extend(other.shown.into_iter().take(room));
+        self.continued += other.continued;
+    }
+
     /// The digest line, `None` when nothing was refused.
     pub fn line(&self) -> Option<String> {
         if self.is_empty() {
@@ -119,6 +133,13 @@ impl Denials {
         let hidden = (self.count as usize).saturating_sub(self.shown.len());
         if hidden > 0 {
             line.push_str(&format!(" (+{hidden} more)"));
+        }
+        if self.continued > 0 {
+            let times = if self.continued == 1 { "time" } else { "times" };
+            line.push_str(&format!(
+                "; hrafnar continued the session past them {} {times}",
+                self.continued
+            ));
         }
         Some(line)
     }
@@ -207,13 +228,17 @@ pub struct DigestSummary {
     /// Ended by `hrafnar interrupt`: `jq 'select(.digest.interrupted)'`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
-    /// Tool calls the permission gate refused (claude and maki):
+    /// Tool calls the permission gate refused (claude, maki and agy):
     /// `jq 'select(.digest.permission_denials > 0)'`.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub permission_denials: u32,
     /// The first few refused calls, described (`Denials`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub denied: Vec<String>,
+    /// Times hrafnar continued an agy session past a turn cut short on a
+    /// denial (`Denials::continued`).
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub denial_continuations: u32,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -263,6 +288,7 @@ impl Digest {
             interrupted: matches!(outcome.ended_by, EndedBy::Interrupted(_)),
             permission_denials: self.denials.count,
             denied: self.denials.shown.clone(),
+            denial_continuations: self.denials.continued,
         }
     }
 
@@ -291,6 +317,7 @@ impl DigestSummary {
         Denials {
             count: self.permission_denials,
             shown: self.denied.clone(),
+            continued: self.denial_continuations,
         }
     }
 

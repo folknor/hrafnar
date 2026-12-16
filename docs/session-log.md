@@ -38,7 +38,8 @@ warning while keeping the rows around it.
   included; the invocation's own are its `usage_ledger`. An agy digest's
   tokens are the invocation's own. Its `permission_denials` counts
   the tool calls claude's, maki's or agy's permission gate refused, and
-  `denied` describes the first few
+  `denied` describes the first few; `denial_continuations` counts the
+  times `hrafnar` continued an agy session past a turn a denial cut short
 - **`served_model`**, **`cost_usd`**, **`grok_trust`**, **`leftovers`**:
   what the harness reported serving, and what the run left running. For
   claude with a `usage_ledger`, `cost_usd` is its sum; without one, it can

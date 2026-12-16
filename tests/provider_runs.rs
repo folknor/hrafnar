@@ -3032,6 +3032,17 @@ printf '{"text":"fixture answer","stopReason":"end_turn","sessionId":"%s","numTu
 [ -n "$sid" ] || sid=01920000-0000-7000-8000-000000000001
 printf '{"event":"init","conversation_id":"%s","init":{}}\n' "$sid"
 [ "$STUB_MODE" != death ] || exit 7
+cat "$STUB_DIR/prompt" >> "$STUB_DIR/prompts"
+if [ "$STUB_MODE" = denied ] && [ ! -f "$STUB_DIR/denied-once" ]; then
+    : > "$STUB_DIR/denied-once"
+    printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":1,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"/outside/file.txt"}}}}\n' "$sid"
+    printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"","num_turns":1,"denied_actions":[{"action":"write_file","display_name":"Edit"}]}}\n' "$sid"
+    exit 0
+fi
+[ "$STUB_MODE" != always-denied ] || {
+    printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"","num_turns":1,"denied_actions":[{"action":"command","display_name":"Bash"}]}}\n' "$sid"
+    exit 0
+}
 printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"fixture answer","usage":{"input_tokens":3,"output_tokens":2,"cache_read_tokens":1}}}\n' "$sid"
 printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"fixture answer","num_turns":1}}\n' "$sid"
 "#
@@ -3432,6 +3443,61 @@ async fn maki_launch_argv_table_carries_no_permission_or_effort_flags() {
             );
         }
     }
+}
+
+/// A turn agy cuts short on a denial is continued on the same session with a
+/// message naming the refused call; the answer stands, never as a clean one.
+/// A model that keeps being refused fails the run at the cap.
+#[tokio::test]
+async fn agy_continues_a_turn_cut_short_on_a_denial_and_reports_it() {
+    for resume in [false, true] {
+        let scratch = Scratch::new();
+        let (launch, runtime) = protocol_fixture(&scratch, Harness::Agy, resume, None, "denied");
+        let result = invoke(launch, None, &runtime, None).await;
+        assert_eq!(result.session_id.as_deref(), Some(STUB_SESSION));
+        let turn = result.output.as_ref().expect("turn");
+        assert!(
+            turn.outcome.has_answer() && !turn.outcome.failed(),
+            "{turn:?}"
+        );
+        assert!(
+            turn.text.starts_with("(agy refused 1 tool call;"),
+            "{}",
+            turn.text
+        );
+        assert!(turn.text.ends_with("fixture answer"), "{}", turn.text);
+        let digest = result.digest.as_ref().expect("digest");
+        assert_eq!(digest.turns, 2);
+        assert_eq!(digest.denials.count, 1);
+        assert_eq!(digest.denials.continued, 1);
+        let prompts = std::fs::read_to_string(scratch.root.join("prompts")).expect("prompts");
+        let lines: Vec<&str> = prompts.lines().collect();
+        assert_eq!(lines.len(), 2, "{prompts}");
+        assert!(lines[1].contains("edit_file"), "{}", lines[1]);
+        assert!(lines[1].contains("/outside/file.txt"), "{}", lines[1]);
+        assert!(lines[1].contains("Do not retry"), "{}", lines[1]);
+        let argv = std::fs::read_to_string(scratch.root.join("argv")).expect("argv");
+        assert!(
+            argv.contains(&format!("--conversation\n{STUB_SESSION}\n")),
+            "{argv}"
+        );
+    }
+
+    let scratch = Scratch::new();
+    let (launch, runtime) = protocol_fixture(&scratch, Harness::Agy, false, None, "always-denied");
+    let result = invoke(launch, None, &runtime, None).await;
+    let turn = result.output.as_ref().expect("turn");
+    assert!(turn.outcome.failed());
+    let stated = turn.outcome.stated_failure().expect("the last denial");
+    assert!(
+        stated.contains("permission denial: command (Bash)"),
+        "{stated}"
+    );
+    assert!(stated.contains("stops there"), "{stated}");
+    let digest = result.digest.as_ref().expect("digest");
+    assert_eq!(digest.denials.count, 6);
+    assert_eq!(digest.denials.continued, 5);
+    assert_eq!(digest.turns, 6);
 }
 
 #[tokio::test]

@@ -184,9 +184,11 @@ The workaround is a continuation turn. The conversation survives the cut:
   the process: a continuation line queued behind the task ran as the next
   turn on the same process, with the same good outcome
   (`notes/agy-deny.jsonl`).
-- `denied_actions` on a `result` is the conversation's, like `usage`: the
-  continuation turn's `result` still listed the first turn's denial. New
-  denials are the difference from the previous `result`.
+- `denied_actions` on a `result` is the process's, not the conversation's:
+  the same-process continuation's `result` still listed the first turn's
+  denial, but the resumed process's `result` (capture 854450, resuming the
+  denied 853940) had cumulative `usage` and no `denied_actions` at all.
+  hrafnar continues by resume, so each process's list is its own.
 
 Per-run grants through `--settings` work, in the rule syntax the denial
 notice names:
@@ -257,3 +259,16 @@ missing `--add-dir` directory is silently not granted.
 5. Whether a `--settings` deny rule can confine agy's file tools to the
    project and roots in a `workspace-write` run without also denying the
    project. Unprobed; today they can create new files anywhere.
+6. The 12-minute cache claim in "Probed" rests on cumulative figures. In the
+   captures of the two racing resumes, each run's own DONE `agent_response`
+   step has `cache_read_tokens: 0`; the 10.2k appears only in `result.usage`,
+   which is the conversation's total. So the cache outliving a 12-minute idle
+   gap is unestablished, and item 2 above builds on it. Re-probe from the
+   steps' own usage, then correct the note.
+7. `src/cli.rs` help text still names harnesses by hand in several places
+   (the sandbox and denial paragraphs), against the `render` rationale that
+   hand lists drift. Agy was added to them by hand; no test covers them.
+8. `scripts/agy-probe.sh` saves stdout, stderr and exit status but not the
+   argv, so a capture under `target/agy-probe/` cannot be matched to the
+   flags it ran with except from the note's prose. Record the argv beside
+   the capture.

@@ -15,8 +15,9 @@
 //!   `--input-format stream-json`, then stdin closes. `-p <prompt>` would
 //!   bound the prompt by the kernel's per-argument limit (128 KiB); a 162 KB
 //!   line was probed on a resume and answered from the conversation's
-//!   history. Each line agy reads is one turn of the same process, which is
-//!   also the channel a continuation after a permission denial needs.
+//!   history. Each line agy reads is one turn of the same process; a
+//!   continuation after a permission denial still goes to a new process
+//!   (`run_agy` says why).
 //! - The `result` event decides the turn; the exit status is forensics, kept
 //!   on the digest (exit 2 is a usage error with no stream, exit 3 a model or
 //!   API failure with an `AGY_ERROR: {...}` line on stderr, exit 1 a signal
@@ -24,7 +25,10 @@
 //! - agy cuts a turn short the moment a tool call needs a permission headless
 //!   mode cannot ask for, and still reports `status: SUCCESS` with an empty
 //!   `response` and exit 0. The only sign is the result's `denied_actions`,
-//!   so a result naming any denial is never an answer.
+//!   so a result naming any denial is never an answer, and `run_agy`
+//!   continues the session past it. `denied_actions` is per process: a
+//!   second line on the same process repeats the first turn's denials, a
+//!   resumed process starts with none.
 //! - `result.usage` and `num_turns` are the conversation's running totals,
 //!   not the turn's. Each finished `agent_response` step carries its own
 //!   usage, so an invocation's spend is the sum of its own steps, never a
@@ -119,6 +123,16 @@ pub(super) struct AgyStream {
     steps: std::collections::BTreeMap<u64, Usage>,
     results: Vec<AgyResult>,
     evidence: ModelEvidence,
+    /// The last tool step of the conversation seen before the latest result:
+    /// its tool name and parameters, the candidate for a refused call.
+    last_tool: Option<(String, serde_json::Value)>,
+    /// The tool step as it stood when each result arrived, one per result.
+    tool_before_result: Vec<Option<(String, serde_json::Value)>>,
+    /// Lines over the observer's cap, discarded unread: any of them could
+    /// have been a tool step or a result.
+    skipped: u32,
+    /// stdout reached its end, so no line is missing after the last one.
+    eof: bool,
 }
 
 /// What a line told the reader to do beyond recording it.
@@ -156,11 +170,19 @@ impl AgyStream {
                 Seen::Nothing
             }
             Some("result") => {
-                if let Some(body) = event.get("result")
-                    && self.ours(body, "result")
-                {
+                let Some(body) = event.get("result") else {
+                    // A result with no body still ended a turn: it must not
+                    // vanish and leave another looking like the only one.
+                    self.protocol
+                        .push("agy printed a result event with no result".to_owned());
+                    return Seen::Nothing;
+                };
+                if self.ours(body, "result") {
                     match serde_json::from_value::<AgyResult>(body.clone()) {
-                        Ok(result) => self.results.push(result),
+                        Ok(result) => {
+                            self.results.push(result);
+                            self.tool_before_result.push(self.last_tool.clone());
+                        }
                         Err(e) => self
                             .protocol
                             .push(format!("agy printed a malformed result: {e}")),
@@ -220,8 +242,22 @@ impl AgyStream {
     }
 
     fn step(&mut self, step: &serde_json::Value) {
-        if step.get("step_type").and_then(|t| t.as_str()) != Some("agent_response") {
-            return;
+        match step.get("step_type").and_then(|t| t.as_str()) {
+            Some("agent_response") => {}
+            Some("tool") => {
+                // A tool step that names no tool still replaces the last
+                // one: an older call must never be blamed for its refusal.
+                self.last_tool = step.get("tool_name").and_then(|t| t.as_str()).map(|name| {
+                    let parameters = step
+                        .get("tool_info")
+                        .and_then(|i| i.get("parameters"))
+                        .cloned()
+                        .unwrap_or(serde_json::Value::Null);
+                    (name.to_owned(), parameters)
+                });
+                return;
+            }
+            _ => return,
         }
         // The model is producing this response, so its request's prefix was
         // processed: evidence for the cold-cache clock.
@@ -280,9 +316,97 @@ enum AgyTurn {
         text: String,
         outcome: Outcome,
         denials: Denials,
+        /// The stream shows a turn agy cut short on a denial and nothing
+        /// else wrong: the shape a continuation may follow.
+        cut: Option<Cut>,
     },
     /// No `init` was accepted: nothing of the session can be vouched for.
     NotStarted(String),
+}
+
+/// A turn agy ended at a permission denial, as the model will be told it.
+#[derive(Debug, Clone, PartialEq)]
+struct Cut {
+    /// agy's categories for the refused calls (`write_file (Edit)`).
+    refused: Vec<String>,
+    /// The refused call itself, named only when the last tool step before
+    /// the result is of the one refused category: a `DONE` tool step is not
+    /// by itself a refusal (agy ends a refused step `DONE` with no output,
+    /// and a call that ran ends the same way), and one step cannot account
+    /// for several denials.
+    call: Option<String>,
+}
+
+/// How much of a refused call's parameters the continuation quotes.
+const AGY_CALL_MAX: usize = 400;
+
+/// Whether a tool agy ran falls under the permission category it reports in
+/// `denied_actions`. Probed pairs only (`run_command` refused as `command`,
+/// `edit_file` as `write_file`), plus agy's other writing file tools; an
+/// unknown pairing names no call rather than a wrong one.
+fn tool_in_category(action: &str, tool: &str) -> bool {
+    match action {
+        "command" => tool == "run_command",
+        "write_file" => matches!(
+            tool,
+            "edit_file"
+                | "write_to_file"
+                | "replace_file_content"
+                | "multi_replace_file_content"
+                | "sed_file"
+        ),
+        _ => false,
+    }
+}
+
+impl Cut {
+    fn new(denied: &[DeniedAction], tool: Option<&(String, serde_json::Value)>) -> Self {
+        let call = match (denied, tool) {
+            ([only], Some((name, parameters))) if tool_in_category(&only.action, name) => {
+                // The argument that identifies the call first, so a long
+                // edit body cannot crowd it out of the bound.
+                let target = ["Path", "CommandLine"]
+                    .iter()
+                    .find_map(|key| parameters.get(key).and_then(|v| v.as_str()));
+                Some(match target {
+                    Some(target) => format!("{name} {}", truncate(target, AGY_CALL_MAX)),
+                    None => format!("{name} {}", truncate(&parameters.to_string(), AGY_CALL_MAX)),
+                })
+            }
+            _ => None,
+        };
+        Self {
+            refused: denied.iter().map(DeniedAction::describe).collect(),
+            call,
+        }
+    }
+}
+
+/// The message that continues a cut turn. The model never saw the refusal,
+/// so it is told what was refused, not to retry it by any route, and to
+/// carry on; `earlier` repeats what earlier continuations in this run named,
+/// so a later cut does not drop them.
+fn continuation_prompt(cut: &Cut, earlier: &[String]) -> String {
+    let what = match (&cut.call, cut.refused.len()) {
+        (Some(call), _) => format!("Your last tool call ({call}) was"),
+        (None, 1) => "Your last tool call was".to_owned(),
+        (None, _) => "Tool calls you made were".to_owned(),
+    };
+    let mut prompt = format!(
+        "{what} refused by the permission system (refused: {}), and your turn \
+         was cut off before you could see the refusal. Do not retry what was refused, \
+         and do not attempt the same action through another tool or command. Carry on \
+         with the rest of the task without it, and say in your final answer what you \
+         could not do because of the refusal.",
+        cut.refused.join(", ")
+    );
+    if !earlier.is_empty() {
+        prompt.push_str(&format!(
+            " Calls refused earlier in this task, also not to be retried: {}.",
+            earlier.join("; ")
+        ));
+    }
+    prompt
 }
 
 /// The `AGY_ERROR` payload agy printed on stderr, quoted and bounded.
@@ -317,6 +441,7 @@ fn interpret(stream: &AgyStream, stderr: &str, clean_exit: bool) -> AgyTurn {
     let mut denials = Denials::default();
     let mut text = String::new();
     let mut answer = false;
+    let cut = cut_turn(stream, error_line.is_some());
     match stream.results.as_slice() {
         [] => {
             if clean_exit && error_line.is_none() {
@@ -339,6 +464,18 @@ fn interpret(stream: &AgyStream, stderr: &str, clean_exit: bool) -> AgyTurn {
                 .collect();
             for d in &denied {
                 denials.push(d);
+            }
+            // The unread results' denials are still evidence. One process
+            // repeats its earlier denials on each later result, so only
+            // descriptions not yet counted are added.
+            let mut seen: std::collections::BTreeSet<String> = denied.iter().cloned().collect();
+            for later in rest {
+                for d in later.denied_actions.iter().flatten() {
+                    let d = d.describe();
+                    if seen.insert(d.clone()) {
+                        denials.push(&d);
+                    }
+                }
             }
             if !denied.is_empty() {
                 stated.push(format!(
@@ -410,7 +547,36 @@ fn interpret(stream: &AgyStream, stderr: &str, clean_exit: bool) -> AgyTurn {
         text,
         outcome,
         denials,
+        cut,
     }
+}
+
+/// The denial cut, read strictly from the stream: exactly the probed shape
+/// (one `SUCCESS` result, an empty `response`, denials, no error or finish
+/// reason, no `AGY_ERROR`) on a stream read whole, with no protocol fault
+/// and no line skipped unread. Anything else is some other failure, and
+/// continuing would paper over it. The process facts (its exit, the prompt
+/// write, stderr read whole) are the runner's to add.
+fn cut_turn(stream: &AgyStream, agy_error: bool) -> Option<Cut> {
+    let [result] = stream.results.as_slice() else {
+        return None;
+    };
+    let denied = result.denied_actions.as_deref().unwrap_or_default();
+    let shape = result.status.as_deref() == Some("SUCCESS")
+        && result
+            .response
+            .as_deref()
+            .is_some_and(|r| r.trim().is_empty())
+        && !denied.is_empty()
+        && result.error.as_deref().is_none_or(|e| e.trim().is_empty())
+        && result.finished_reason.as_deref().is_none_or(str::is_empty);
+    let whole = stream.started() && stream.protocol.is_empty() && stream.skipped == 0 && stream.eof;
+    (shape && whole && !agy_error).then(|| {
+        Cut::new(
+            denied,
+            stream.tool_before_result.first().and_then(Option::as_ref),
+        )
+    })
 }
 
 /// The argv after the harness command's own leading args. `-p=` comes last:
@@ -475,6 +641,68 @@ impl Observer for AgyObserver {
             self.lease.ready();
         }
     }
+
+    fn skipped(&mut self) {
+        if let Ok(mut stream) = self.stream.lock() {
+            stream.skipped += 1;
+        }
+    }
+
+    fn eof(&mut self) {
+        if let Ok(mut stream) = self.stream.lock() {
+            stream.eof = true;
+        }
+    }
+}
+
+/// How many times one run continues a session past a turn agy cut short on
+/// a permission denial. Each continuation names what was refused and tells
+/// the model not to retry it, so a model that keeps reaching for refused
+/// calls is the only thing the cap stops; reaching it fails the run with the
+/// last denial as its stated reason.
+const AGY_MAX_CONTINUATIONS: u32 = 5;
+
+/// Run agy, and continue the session past every turn agy cuts short on a
+/// permission denial, up to `AGY_MAX_CONTINUATIONS`.
+///
+/// Headless agy ends the turn the moment a tool call needs a permission it
+/// cannot ask for: no further inference, an empty `response`, `status:
+/// SUCCESS`, exit 0, the call in `denied_actions`. The model never sees the
+/// refusal. So a cut turn (`cut_turn`, read strictly, on a process that also
+/// exited 0, took its prompt and left stderr whole) is followed by a resume,
+/// `--conversation` and a message naming the refused call and telling the
+/// model not to retry it (`continuation_prompt`). A resume rather than a
+/// second stdin line on the same process: each process is its own denial
+/// baseline (a resumed result carries no earlier `denied_actions`, while a
+/// second line on one process repeats them), and the process boundary is
+/// where teardown and nested runs are confirmed settled before the session
+/// is touched again.
+///
+/// One lease and one claim for the whole run, as grok's wakes: the marker
+/// stays up between processes, so `hrafnar message` keeps refusing the
+/// turn in flight, and a fresh id is bound to the launch before its first
+/// continuation. Before each continuation: no stop requested, everything
+/// started so far settled (`settled_so_far`), the cap not reached. A
+/// continuation that cannot launch or never reaches `init` keeps the earlier
+/// output and fails the run as unverified; one that started is the run's
+/// outcome. Denials, usage and result counts cover every process, and an
+/// answered run keeps its answer with the denials and the continuation count
+/// on its digest and a prefix on its text: it is an answer, never a clean one.
+/// Recovery runs here, not after the run: a cut turn is a stated failure,
+/// which vetoes every outer retry, and a turn `hrafnar message` starts on an
+/// idle session never passes through the launch's recovery at all.
+/// Notes that stderr was read to its end, so the capture's prefix is all of
+/// it when it is under the cap.
+struct StderrEnd(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Observer for StderrEnd {
+    fn line_cap(&self) -> Option<usize> {
+        None
+    }
+    fn line(&mut self, _: &[u8]) {}
+    fn eof(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 pub(super) async fn run_agy(
@@ -485,24 +713,16 @@ pub(super) async fn run_agy(
 ) -> Result<RunOutput> {
     let harness = Harness::Agy;
     let session = &launch.start;
-    let selection = &launch.settings.selection;
-    selection.validate(harness)?;
+    launch.settings.selection.validate(harness)?;
     session.validate(harness)?;
-    // The effective paths, the same list the launch announces and records.
+    // The effective paths, the same list the launch announces and records,
+    // and the same flags on every continuation.
     let permission_args = plan.permissions.agy_args(&plan.paths)?;
     let project_root = launch.root.as_path();
-    let spec = ProcessSpec::new(
-        runtime.commands.get(harness),
-        launch_args(session, selection, permission_args),
-        project_root,
-        &[],
-        launch.settings.env.as_ref(),
-        &[],
-        Stdin::Pipe(prompt_line(&launch.prompt)),
-    );
     // A resume's marker goes up before the spawn, so `hrafnar message` finds
     // the turn in flight once the launch signal releases its lock; a fresh
-    // run's goes up when `init` names the conversation.
+    // run's goes up when `init` names the conversation. Closed when this
+    // function returns, however it does.
     let owner = match session {
         SessionStart::Resume(id) => Lease::known_as(
             id,
@@ -526,8 +746,229 @@ pub(super) async fn run_agy(
         ),
     };
     let lease = Lease::clone(&owner);
-    let (mut run, pipes) = Run::spawn(harness, &spec, session, LeaseUse::Owned(owner), runtime)?;
-    let decoded = std::sync::Arc::new(std::sync::Mutex::new(AgyStream::new(session.id())));
+    let first = run_agy_process(
+        launch,
+        session,
+        &launch.prompt,
+        permission_args.clone(),
+        &lease,
+        launched,
+        runtime,
+    )
+    .await?;
+    let sid = first.session.clone();
+    let mut run = first;
+    let mut continued = 0;
+    // What each continuation named, repeated to the next so a later cut does
+    // not drop an earlier instruction.
+    let mut refused: Vec<String> = Vec::new();
+    let mut bound = false;
+    while let Some(cut) = run.cut.clone() {
+        let Some(sid) = sid.as_deref() else {
+            break;
+        };
+        if continued == AGY_MAX_CONTINUATIONS {
+            let stated = format!(
+                "{}; hrafnar had already continued the session past {AGY_MAX_CONTINUATIONS} \
+                 denials and stops there",
+                run.outcome.stated.take().unwrap_or_default()
+            );
+            run.outcome.stated = Some(stated);
+            errln!("agy: session {sid} was cut short on a permission denial again; giving up");
+            break;
+        }
+        // A fresh id is bound to the launch before it is resumed
+        // (`crate::claims`); one that cannot be is never continued.
+        if !bound && matches!(session, SessionStart::Fresh { .. }) {
+            if let Some(owner) = &runtime.launch
+                && let Err(why) = owner.bind_fresh(sid)
+            {
+                run.fail(format!("agy continuation not launched: {why}"));
+                break;
+            }
+            bound = true;
+        }
+        // A signal can arrive between turns: do not start one only to have
+        // it torn down. Run::spawn's admission gate closes the rest of the
+        // race.
+        if runtime.lifecycle.stop_requested() {
+            run.fail("agy continuation not launched: hrafnar was signalled to stop".to_owned());
+            break;
+        }
+        // Never resume beside processes or nested runs the turns so far
+        // left unconfirmed.
+        if let Err(why) = super::settled_so_far(runtime).await {
+            run.fail(format!("agy continuation not launched: {why}"));
+            break;
+        }
+        errln!(
+            "agy: session {sid} was cut short on a permission denial ({}); continuing it \
+             (continuation {}/{AGY_MAX_CONTINUATIONS})",
+            cut.refused.join(", "),
+            continued + 1
+        );
+        let prompt = continuation_prompt(&cut, &refused);
+        refused.push(cut.call.clone().unwrap_or_else(|| cut.refused.join(", ")));
+        let resume = match SessionId::parse(sid) {
+            Ok(id) => SessionStart::Resume(id),
+            Err(e) => {
+                run.fail(format!("invalid agy continuation session id: {e}"));
+                break;
+            }
+        };
+        match run_agy_process(
+            launch,
+            &resume,
+            &prompt,
+            permission_args.clone(),
+            &lease,
+            None,
+            runtime,
+        )
+        .await
+        {
+            // Counted once agy accepted the resume (`init` echoed the id):
+            // only then did the session actually go on.
+            Ok(next) => {
+                continued += 1;
+                run.absorb(next);
+            }
+            Err(e) => {
+                // Keep what the run already has: `invoke` drops the session
+                // id on `Err`, which would cost its row and any later message.
+                run.fail(format!("agy continuation of session {sid} failed: {e:#}"));
+                break;
+            }
+        }
+    }
+    run.denials.continued = continued;
+    Ok(run.finish(harness))
+}
+
+/// One agy process, and once continued, the run so far: the last process's
+/// text, outcome, exit and cut; every process's denials, usage, result
+/// count, model evidence and leftovers.
+struct AgyProcess {
+    text: String,
+    outcome: Outcome,
+    denials: Denials,
+    cut: Option<Cut>,
+    /// `None` once any process reported no step usage: a partial sum would
+    /// read as the whole.
+    usage: Option<Usage>,
+    results: u32,
+    status: crate::process::Exit,
+    model_evidence: Option<u64>,
+    session: Option<String>,
+    leftovers: crate::contained::Leftovers,
+}
+
+impl AgyProcess {
+    fn absorb(&mut self, next: AgyProcess) {
+        let mut denials = std::mem::take(&mut self.denials);
+        denials.absorb(next.denials);
+        let mut leftovers = std::mem::take(&mut self.leftovers);
+        leftovers.merge(next.leftovers);
+        let usage = match (self.usage.take(), next.usage) {
+            (Some(mut sum), Some(more)) => {
+                sum += &more;
+                Some(sum)
+            }
+            _ => None,
+        };
+        *self = AgyProcess {
+            denials,
+            leftovers,
+            usage,
+            results: self.results + next.results,
+            model_evidence: self.model_evidence.max(next.model_evidence),
+            session: self.session.take(),
+            ..next
+        };
+    }
+
+    /// The run cannot be continued past its cut: it fails as unverified,
+    /// its earlier output kept.
+    fn fail(&mut self, reason: String) {
+        errln!("agy: {reason}");
+        self.cut = None;
+        self.outcome.unverified = Some(reason);
+    }
+
+    fn finish(self, harness: Harness) -> RunOutput {
+        let text = if !self.outcome.has_answer() && self.text.trim().is_empty() {
+            self.outcome.placeholder(harness)
+        } else if self.denials.continued > 0 {
+            let calls = if self.denials.count == 1 {
+                "call"
+            } else {
+                "calls"
+            };
+            let times = if self.denials.continued == 1 {
+                "time"
+            } else {
+                "times"
+            };
+            format!(
+                "(agy refused {} tool {calls}; hrafnar continued the session past the refusal \
+                 {} {times}, and the refused calls did not run)\n{}",
+                self.denials.count, self.denials.continued, self.text
+            )
+        } else {
+            self.text
+        };
+        let digest = Digest {
+            turns: self.results,
+            usage_unreported: self.usage.is_none(),
+            usage: self.usage.unwrap_or_default(),
+            denials: self.denials,
+            ..status_digest(self.status)
+        };
+        RunOutput {
+            text,
+            outcome: self.outcome,
+            model_evidence: self.model_evidence,
+            session_id: self.session,
+            harness_home: None,
+            transcript_span: None,
+            digest: Some(digest),
+            // agy names the requested model in `init`, which is the request
+            // echoed, not evidence of what served it.
+            served: Served::default(),
+            leftovers: self.leftovers,
+        }
+    }
+}
+
+/// One agy process: one prompt line on stdin, the stream read to its end.
+/// Every process shares the run's lease, so the marker outlives each one.
+async fn run_agy_process(
+    launch: &super::LaunchSpec,
+    start: &SessionStart,
+    prompt: &str,
+    permission_args: Vec<String>,
+    lease: &Lease,
+    launched: Option<LaunchSignal>,
+    runtime: &HarnessRuntime,
+) -> Result<AgyProcess> {
+    let harness = Harness::Agy;
+    let spec = ProcessSpec::new(
+        runtime.commands.get(harness),
+        launch_args(start, &launch.settings.selection, permission_args),
+        launch.root.as_path(),
+        &[],
+        launch.settings.env.as_ref(),
+        &[],
+        Stdin::Pipe(prompt_line(prompt)),
+    );
+    let (mut run, pipes) = Run::spawn(
+        harness,
+        &spec,
+        start,
+        LeaseUse::Shared(lease.clone()),
+        runtime,
+    )?;
+    let decoded = std::sync::Arc::new(std::sync::Mutex::new(AgyStream::new(start.id())));
     // Every line is decoded as it arrives; nothing is read back from the
     // captured bytes, so the capture keeps none.
     let stdout_task = tokio::spawn(read_stream(
@@ -540,10 +981,11 @@ pub(super) async fn run_agy(
     ));
     let stdout_shared = new_shared_buf();
     let stderr_shared = new_shared_buf();
-    let stderr_task = tokio::spawn(read_capped(
+    let stderr_whole = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stderr_task = tokio::spawn(read_stream(
         pipes.stderr,
-        STDERR_CAPTURE_CAP,
-        std::sync::Arc::clone(&stderr_shared),
+        Capture::head(std::sync::Arc::clone(&stderr_shared), STDERR_CAPTURE_CAP),
+        StderrEnd(std::sync::Arc::clone(&stderr_whole)),
     ));
     run.track(&stdout_task);
     run.track(&stderr_task);
@@ -573,12 +1015,14 @@ pub(super) async fn run_agy(
         .lock()
         .map(|stream| stream.clone())
         .unwrap_or_default();
-    let (text, outcome, denials) = match interpret(&stream, &stderr, status.success()) {
+    let stdin_ok = ended.stdin.is_ok();
+    let (text, outcome, denials, cut) = match interpret(&stream, &stderr, status.success()) {
         AgyTurn::Turn {
             text,
             outcome,
             denials,
-        } => (text, outcome, denials),
+            cut,
+        } => (text, outcome, denials, cut),
         AgyTurn::NotStarted(_) if stopped_by_signal => {
             anyhow::bail!("not started: hrafnar was signalled to stop before agy's init event");
         }
@@ -602,30 +1046,27 @@ pub(super) async fn run_agy(
             outcome
         }
     };
-    let text = if !outcome.has_answer() && text.trim().is_empty() {
-        outcome.placeholder(harness)
-    } else {
-        text
-    };
-    let usage = stream.usage();
-    let digest = Digest {
-        turns: u32::try_from(stream.results.len()).unwrap_or(u32::MAX),
-        usage_unreported: usage.is_none(),
-        usage: usage.unwrap_or_default(),
-        denials,
-        ..status_digest(status)
-    };
-    Ok(RunOutput {
+    // The process facts the stream cannot give: it exited 0 as a cut turn
+    // does, took its whole prompt, was not ended by hrafnar, and its stderr
+    // was read whole, so no `AGY_ERROR` line can have gone unseen.
+    let cut = cut.filter(|_| {
+        status.success()
+            && stdin_ok
+            && !interrupt_requested
+            && !stopped_by_signal
+            && stderr_buf.len() < STDERR_CAPTURE_CAP
+            && stderr_whole.load(std::sync::atomic::Ordering::SeqCst)
+    });
+    Ok(AgyProcess {
         text,
         outcome,
+        denials,
+        cut,
+        usage: stream.usage(),
+        results: u32::try_from(stream.results.len()).unwrap_or(u32::MAX),
+        status,
         model_evidence: stream.evidence.at(),
-        session_id: session.result_id(stream.session.clone()),
-        harness_home: None,
-        transcript_span: None,
-        digest: Some(digest),
-        // agy names the requested model in `init`, which is the request
-        // echoed, not evidence of what served it.
-        served: Served::default(),
+        session: start.result_id(stream.session.clone()),
         leftovers,
     })
 }
@@ -642,6 +1083,7 @@ mod tests {
         for line in lines {
             stream.record(line.as_bytes());
         }
+        stream.eof = true;
         stream
     }
 
@@ -668,9 +1110,197 @@ mod tests {
                 text,
                 outcome,
                 denials,
+                ..
             } => (text, outcome, denials),
             AgyTurn::NotStarted(why) => panic!("not started: {why}"),
         }
+    }
+
+    fn cut_of(stream: &AgyStream, stderr: &str) -> Option<Cut> {
+        match interpret(stream, stderr, true) {
+            AgyTurn::Turn { cut, .. } => cut,
+            AgyTurn::NotStarted(why) => panic!("not started: {why}"),
+        }
+    }
+
+    fn tool(index: u64, name: &str, parameters: &str) -> String {
+        format!(
+            r#"{{"event":"step_update","step_update":{{"conversation_id":"{SID}","step_index":{index},"state":"DONE","step_type":"tool","tool_name":"{name}","tool_info":{{"name":"{name}","parameters":{parameters}}}}}}}"#
+        )
+    }
+
+    const CUT: &str = r#""status":"SUCCESS","response":"","num_turns":1,"denied_actions":[{"action":"write_file","display_name":"Edit"}]"#;
+
+    #[test]
+    fn a_denial_cut_names_the_refused_call_only_when_its_category_matches() {
+        // The captured shape: the edit step ends DONE with no output, and the
+        // result names its category.
+        let stream = decode(
+            None,
+            &[
+                init(SID),
+                tool(2, "run_command", r#"{"CommandLine":"git log -1"}"#),
+                step(3, 10, 0, 5, 0),
+                tool(4, "edit_file", r#"{"Path":"/x/deny.txt"}"#),
+                result(CUT),
+            ],
+        );
+        let cut = cut_of(&stream, "").expect("a cut turn");
+        assert_eq!(cut.refused, ["write_file (Edit)"]);
+        let call = cut.call.clone().expect("matching category");
+        assert!(
+            call.contains("edit_file") && call.contains("/x/deny.txt"),
+            "{call}"
+        );
+        let prompt = continuation_prompt(&cut, &["run_command x".to_owned()]);
+        for needle in [
+            "edit_file",
+            "write_file (Edit)",
+            "Do not retry",
+            "another tool",
+            "run_command x",
+        ] {
+            assert!(prompt.contains(needle), "{needle}: {prompt}");
+        }
+
+        // A last tool step of another category names no call.
+        let stream = decode(
+            None,
+            &[
+                init(SID),
+                tool(2, "run_command", r#"{"CommandLine":"ls"}"#),
+                result(CUT),
+            ],
+        );
+        let cut = cut_of(&stream, "").expect("still a cut turn");
+        assert_eq!(cut.call, None);
+        assert!(continuation_prompt(&cut, &[]).starts_with("Your last tool call was refused"));
+    }
+
+    #[test]
+    fn only_the_exact_denial_shape_on_a_whole_stream_is_continued() {
+        let cut_shape = [init(SID), result(CUT)];
+        assert!(cut_of(&decode(None, &cut_shape), "").is_some());
+        // An AGY_ERROR beside it, a line skipped unread, a stream not read to
+        // its end, a second result, text, an error or a finish reason: some
+        // other failure, never continued.
+        assert!(cut_of(&decode(None, &cut_shape), "AGY_ERROR: {}\n").is_none());
+        let mut skipped = decode(None, &cut_shape);
+        skipped.skipped = 1;
+        assert!(cut_of(&skipped, "").is_none());
+        let mut partial = decode(None, &cut_shape);
+        partial.eof = false;
+        assert!(cut_of(&partial, "").is_none());
+        let twice = decode(None, &[init(SID), result(CUT), result(CUT)]);
+        assert!(cut_of(&twice, "").is_none());
+        // A bodiless result is a fault, not an absence.
+        let bodiless = decode(
+            None,
+            &[init(SID), r#"{"event":"result"}"#.into(), result(CUT)],
+        );
+        assert!(cut_of(&bodiless, "").is_none());
+        // A later result's new denials stay on the digest; a repeat does not
+        // count twice.
+        let later = decode(
+            None,
+            &[
+                init(SID),
+                result(CUT),
+                result(
+                    r#""status":"SUCCESS","response":"","denied_actions":[{"action":"write_file","display_name":"Edit"},{"action":"command"}]"#,
+                ),
+            ],
+        );
+        let (_, _, denials) = turn(&later, "", true);
+        assert_eq!(denials.count, 2);
+        // An unnamed tool step leaves no older call to blame.
+        let unnamed = decode(
+            None,
+            &[
+                init(SID),
+                tool(2, "edit_file", r#"{"Path":"/old"}"#),
+                r#"{"event":"step_update","step_update":{"conversation_id":"0bb64ad1-d49f-4ca4-92c4-03636a38478e","step_index":3,"state":"DONE","step_type":"tool"}}"#.into(),
+                result(CUT),
+            ],
+        );
+        assert_eq!(cut_of(&unnamed, "").expect("cut").call, None);
+        for body in [
+            r#""status":"SUCCESS","response":"done","denied_actions":[{"action":"command"}]"#,
+            r#""status":"SUCCESS","denied_actions":[{"action":"command"}]"#,
+            r#""status":"ERROR","response":"","denied_actions":[{"action":"command"}]"#,
+            r#""status":"SUCCESS","response":"","error":"x","denied_actions":[{"action":"command"}]"#,
+            r#""status":"SUCCESS","response":"","finished_reason":"error","denied_actions":[{"action":"command"}]"#,
+            r#""status":"SUCCESS","response":""#,
+        ] {
+            assert!(
+                cut_of(&decode(None, &[init(SID), result(body)]), "").is_none(),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn continued_turns_fold_denials_usage_and_counts_and_keep_the_first_id() {
+        let process = |denied: u32, usage: Option<Usage>, answer: bool| AgyProcess {
+            text: if answer {
+                "report".into()
+            } else {
+                String::new()
+            },
+            outcome: if answer {
+                Outcome::answered(Answer::Captured)
+            } else {
+                Outcome::no_answer().stated("cut".into())
+            },
+            denials: {
+                let mut d = Denials::default();
+                for _ in 0..denied {
+                    d.push("write_file (Edit)");
+                }
+                d
+            },
+            cut: None,
+            usage,
+            results: 1,
+            status: crate::process::Exit::Code(0),
+            model_evidence: Some(u64::from(denied)),
+            session: Some(SID.into()),
+            leftovers: crate::contained::Leftovers::default(),
+        };
+        let mut run = process(1, Some(Usage::from_parts(10, 0, 0, 5, 0)), false);
+        run.absorb(process(0, Some(Usage::from_parts(20, 0, 7, 5, 0)), true));
+        run.denials.continued = 1;
+        let out = run.finish(Harness::Agy);
+        assert!(out.outcome.has_answer() && !out.outcome.failed());
+        assert!(
+            out.text.starts_with("(agy refused 1 tool call;"),
+            "{}",
+            out.text
+        );
+        assert!(out.text.ends_with("report"));
+        let digest = out.digest.expect("digest");
+        assert_eq!(digest.turns, 2);
+        assert_eq!(digest.usage, Usage::from_parts(30, 0, 7, 10, 0));
+        assert_eq!(digest.denials.count, 1);
+        let line = digest.denials.line().expect("denials line");
+        assert!(
+            line.contains("continued the session past them 1 time"),
+            "{line}"
+        );
+        let summary = digest.summary(&out.outcome);
+        assert_eq!(summary.denial_continuations, 1);
+        assert_eq!(summary.denials(), digest.denials);
+        assert_eq!(out.session_id.as_deref(), Some(SID));
+
+        // One process with no step usage makes the total unknown, not partial.
+        let mut run = process(1, Some(Usage::default()), false);
+        run.absorb(process(0, None, true));
+        assert!(
+            run.finish(Harness::Agy)
+                .digest
+                .expect("digest")
+                .usage_unreported
+        );
     }
 
     #[test]

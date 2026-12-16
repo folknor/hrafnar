@@ -435,6 +435,11 @@ fn print_launch(view: &crate::launches::LaunchView, depth: usize) {
         ) {
             outln!("{pad}    {usage}");
         }
+        // An attempt that answered past refused calls is not a clean one,
+        // and this view's status alone would read as if it were.
+        if let Some(line) = a.digest.as_ref().and_then(|d| d.denials().line()) {
+            outln!("{pad}    {line}");
+        }
         if let Some(e) = &a.error {
             outln!("{pad}    error: {e}");
         }

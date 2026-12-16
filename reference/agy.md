@@ -32,7 +32,12 @@ agy has two separate controls, and hrafnar's levels need both:
   `-p` it is denied.
 - A denied call ends the headless turn on the spot, reported as
   `status: SUCCESS` with an empty response and the call in
-  `denied_actions`. hrafnar treats that as a failed run.
+  `denied_actions`. The model never sees the refusal. A `--conversation`
+  resume with a message saying so carried on and reported it (captures
+  `target/agy-probe/853940` and `854450`, not committed); its `result`
+  had no `denied_actions`, so the list is per process. hrafnar continues
+  such a turn that way, gated and bounded (`run_agy` in
+  `src/harness/agy.rs`).
 
 Nothing makes agy's shell read-only, so `read-only` has no agy mapping and
 is refused.
