@@ -81,6 +81,10 @@ const AGY_CONTAINED: &str = r#"{"toolPermission":"proceed-in-sandbox"}"#;
 ///   headless even under `proceed-in-sandbox`, so a refused `touch ../x`
 ///   landed outside. An operator allow rule matching the command still
 ///   approves its bypass; that is the operator's rule, and it applies.
+///   Accept-edits gives up no review Auto was seen to give inside the
+///   sandbox: an asked-for `git reset --hard ; git clean -fd` over
+///   uncommitted and untracked work ran unasked under both modes, and the
+///   sandbox has no network, so an external send has to leave it.
 /// - `--sandbox` is the shell-sandbox switch: under `accept-edits` a granted
 ///   `touch ../x` wrote without it and failed with it.
 /// - No known agy configuration runs shell reads while refusing writes:
