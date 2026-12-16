@@ -15,7 +15,8 @@ still cached after the gap. Implicit caching is best effort: one miss is a
 data point, not a lifetime.
 
 Every turn's argv, stdout and stderr are saved under
-`target/agy-probe/cache-<pid>/`, and a table is printed at the end.
+`target/agy-probe/cache-<pid>/` in the script's checkout, and a table is
+printed at the end.
 
 usage: scripts/agy-probe-cache.py MODEL GAP_MINUTES...
 e.g.   scripts/agy-probe-cache.py gemini-4-neon-low 1 5 10 20 40
@@ -27,7 +28,9 @@ import os
 import subprocess
 import sys
 import time
+from pathlib import Path
 
+CAPTURE_ROOT = Path(__file__).resolve().parent.parent / "target" / "agy-probe"
 TURN_WAIT_SECS = 300
 FIRST = (
     "Remember the code word ALBATROSS. Reply with only the word: ready"
@@ -82,7 +85,7 @@ def main():
         sys.exit(__doc__)
     model = sys.argv[1]
     gaps = [float(g) for g in sys.argv[2:]]
-    out_dir = os.path.join("target", "agy-probe", f"cache-{os.getpid()}")
+    out_dir = CAPTURE_ROOT / f"cache-{os.getpid()}"
     os.makedirs(out_dir, exist_ok=True)
     version = subprocess.run(["agy", "--version"], capture_output=True, text=True)
     print(f"agy: {version.stdout.strip()}  model: {model}  captures: {out_dir}", flush=True)
