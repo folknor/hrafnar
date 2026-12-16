@@ -151,6 +151,7 @@ async fn codex_first_byte_and_session_facts_survive_reader_abort() {
             scanning: true,
             evidence: crate::harness::codex::CodexEvidence::new(0),
             progress: std::sync::Arc::default(),
+            usage: std::sync::Arc::default(),
         },
     ));
     writer
@@ -212,6 +213,50 @@ async fn read_error_offers_eligible_partial_once() {
         seen.lock().expect("test operation succeeds").lines,
         [b"last".to_vec()]
     );
+}
+
+/// Codex usage is read live: a completion past the capture cap still counts,
+/// and a reader that ends on a read error never vouches for the whole.
+#[tokio::test]
+async fn codex_usage_is_read_live_and_needs_the_end_of_the_stream() {
+    let done = b"{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":5,\"cached_input_tokens\":0,\"output_tokens\":2,\"reasoning_output_tokens\":0}}\n";
+    let owner = Lease::learned(
+        Harness::Codex,
+        Path::new("/nonexistent"),
+        &crate::data::DataDir::unavailable(),
+        &crate::sessions::handoff::RunId::default(),
+        None,
+        None,
+    );
+    let observer = |usage: &Arc<Mutex<crate::harness::codex::rollout::ExecUsage>>| {
+        crate::harness::codex::CodexObserver {
+            lease: Lease::clone(&owner),
+            scanning: false,
+            evidence: crate::harness::codex::CodexEvidence::new(0),
+            progress: Arc::default(),
+            usage: Arc::clone(usage),
+        }
+    };
+    let usage = Arc::default();
+    let head = new_shared_buf();
+    read_stream(
+        &done[..],
+        Capture::head(Arc::clone(&head), 0),
+        observer(&usage),
+    )
+    .await;
+    assert!(head.lock().expect("lock").is_empty(), "nothing captured");
+    let read = usage.lock().expect("lock").usage(true);
+    assert_eq!(read.map(|u| u.total_input), Some(5));
+
+    let usage = Arc::default();
+    read_stream(
+        ErrorAfter(std::io::Cursor::new(done.to_vec())),
+        Capture::head(new_shared_buf(), 0),
+        observer(&usage),
+    )
+    .await;
+    assert!(usage.lock().expect("lock").usage(true).is_none());
 }
 
 #[tokio::test]

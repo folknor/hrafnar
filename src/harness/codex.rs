@@ -67,6 +67,9 @@ pub(super) struct CodexObserver {
     pub(super) evidence: CodexEvidence,
     /// What the stall watchdog reads from stdout (`watch::StdoutProgress`).
     pub(super) progress: std::sync::Arc<watch::StdoutProgress>,
+    /// The invocation's usage, read from every line; the runner reads it
+    /// once the reader has been joined.
+    pub(super) usage: std::sync::Arc<std::sync::Mutex<rollout::ExecUsage>>,
 }
 
 impl super::stream::Observer for CodexObserver {
@@ -78,7 +81,20 @@ impl super::stream::Observer for CodexObserver {
     fn line_cap(&self) -> Option<usize> {
         Some(1 << 20)
     }
+    fn skipped(&mut self) {
+        if let Ok(mut usage) = self.usage.lock() {
+            usage.skipped();
+        }
+    }
+    fn eof(&mut self) {
+        if let Ok(mut usage) = self.usage.lock() {
+            usage.eof();
+        }
+    }
     fn line(&mut self, line: &[u8]) {
+        if let Ok(mut usage) = self.usage.lock() {
+            usage.line(line);
+        }
         let Ok(val) = serde_json::from_slice::<serde_json::Value>(line) else {
             return;
         };
@@ -650,6 +666,7 @@ async fn run_codex_json(
     // signal; see the reaping comment further down.
     let evidence = CodexEvidence::new(super::now_epoch_secs());
     let progress = std::sync::Arc::new(watch::StdoutProgress::default());
+    let exec_usage = std::sync::Arc::new(std::sync::Mutex::new(rollout::ExecUsage::default()));
     let stdout_shared = new_shared_buf();
     let stderr_shared = new_shared_buf();
     let stdout_task = tokio::spawn(super::stream::read_stream(
@@ -660,6 +677,7 @@ async fn run_codex_json(
             scanning: scanning_for_session_id,
             evidence: evidence.clone(),
             progress: std::sync::Arc::clone(&progress),
+            usage: std::sync::Arc::clone(&exec_usage),
         },
     ));
     let stderr_task = tokio::spawn(read_capped(
@@ -756,8 +774,8 @@ async fn run_codex_json(
     // forensic signal, not a fatal error: the digest still reports what ran.
     let stdin_write_error = write_res.err().map(|e| e.to_string());
 
-    // Parse the NDJSON stream: session id, streamed final message, turn count,
-    // summed usage, and any non-JSON log lines. We do NOT bail on a non-zero
+    // Parse the NDJSON stream: session id, streamed final message, turn count
+    // and any non-JSON log lines. We do NOT bail on a non-zero
     // exit here: the whole point of the digest is that a halted or errored run
     // still yields whatever it produced, with the exit status recorded.
     let stdout = String::from_utf8_lossy(&stdout_buf);
@@ -765,12 +783,17 @@ async fn run_codex_json(
         session_id: parsed_session_id,
         interim_message: stream_message,
         turns,
-        usage,
         log_lines,
         turn_error,
         retry_notice: parsed_retry_notice,
         stop,
     } = rollout::stream(&stdout);
+    // `collect_reader` joined the reader, even one it aborted, so the live
+    // fold is final here.
+    let usage = exec_usage
+        .lock()
+        .ok()
+        .and_then(|u| u.usage(matches!(status, crate::process::Exit::Code(0))));
     // The live reader's copy knows when it arrived; the parsed one is the
     // fallback for a reader cut off before it.
     let retry_notice = progress
@@ -1020,8 +1043,7 @@ async fn run_codex_json(
         exit: status,
         // The `turn.completed` events seen, so zero is a count, not unknown.
         turns: Some(turns),
-        // Codex's counts come only from `turn.completed`: a run that saw
-        // none never reported them, and `stream` leaves that `None`.
+        // Exact or unknown: `rollout::ExecUsage` says when it is the whole.
         usage,
         incident_path,
         denials: super::Denials::default(),

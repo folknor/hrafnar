@@ -23,6 +23,7 @@ fn evidence_of(start: u64, lines: &[&str]) -> Option<u64> {
         scanning: false,
         evidence: evidence.clone(),
         progress: std::sync::Arc::default(),
+        usage: std::sync::Arc::default(),
     };
     for line in lines {
         observer.line(line.as_bytes());

@@ -304,9 +304,6 @@ pub(crate) struct Stream {
     pub session_id: Option<String>,
     pub interim_message: Option<String>,
     pub turns: u32,
-    /// The latest `turn.completed`'s usage; `None` when none came or the
-    /// latest one's was unreadable.
-    pub usage: Option<super::super::Usage>,
     pub log_lines: Vec<String>,
     pub turn_error: Option<String>,
     /// The last retry notice codex printed (`is_retry_notice`). Never a turn
@@ -341,12 +338,111 @@ pub(crate) fn incomplete_stop(message: &str) -> Option<super::super::Stop> {
     Some(Stop::new(kind, token))
 }
 
+/// An invocation's token usage, read from every line of exec's stdout as it
+/// arrives, never from the capped capture, which can end before the stream:
+/// past the capture cap, or where the reader was cut off after the drain
+/// grace. Exact or unknown: it is `Some` only when nothing could hide a
+/// figure the reported one leaves out.
+///
+/// Exactly one `turn.completed` is required. Codex exec has reported its
+/// usage two ways: before 0.178.0 each completion carried the thread's
+/// running total (`usage_from_last_total`); from 0.178.0 each carries what
+/// the turn added to an accumulator that starts at zero per exec, so the
+/// first completion of an exec still carries the whole running total. One
+/// completion reads the same under both. Several (exec continuing across
+/// goal turns) would be summed under one scheme and replaced under the
+/// other, and the payload does not say which, so their usage is unknown.
+#[derive(Default)]
+pub(crate) struct ExecUsage {
+    completions: u32,
+    usage: Option<super::super::Usage>,
+    /// Turn work after the completion: a later turn that started or failed
+    /// spent tokens no completion reported.
+    after_completion: bool,
+    /// A line that was skipped, did not parse as an exec event, or was
+    /// codex stating that events were dropped or replaced: any of them
+    /// could have been, or hidden, a later completion.
+    gap: bool,
+    eof: bool,
+}
+
+/// exec's own words for an event it lost: the app-server lag warning, and
+/// the stand-in for an event it could not serialize (codex-rs
+/// `exec/src/lib.rs` `lagged_event_warning_message`,
+/// `event_processor_with_jsonl_output.rs` `emit`).
+const LOST_EVENT_MARKERS: [&str; 2] = [
+    "in-process app-server event stream lagged; dropped ",
+    "failed to serialize exec json event: ",
+];
+
+impl ExecUsage {
+    pub(crate) fn line(&mut self, line: &[u8]) {
+        if line.trim_ascii().is_empty() {
+            return;
+        }
+        // exec's stdout is JSONL only (tracing goes to stderr), so a line
+        // that is not a typed event is a damaged one, whatever it held.
+        let Ok(val) = serde_json::from_slice::<serde_json::Value>(line) else {
+            self.gap = true;
+            return;
+        };
+        let Some(kind) = val.get("type").and_then(|t| t.as_str()) else {
+            self.gap = true;
+            return;
+        };
+        if LOST_EVENT_MARKERS
+            .iter()
+            .any(|m| line.windows(m.len()).any(|w| w == m.as_bytes()))
+        {
+            self.gap = true;
+        }
+        match kind {
+            // Exec's `Usage` always carries these four counters; a
+            // completion missing one, or its usage, leaves usage unknown.
+            "turn.completed" => {
+                self.completions = self.completions.saturating_add(1);
+                self.after_completion = false;
+                self.usage = val.get("usage").and_then(|u| {
+                    let get = |k: &str| u.get(k).and_then(serde_json::Value::as_u64);
+                    Some(super::super::Usage {
+                        total_input: get("input_tokens")?,
+                        cached_input: get("cached_input_tokens")?,
+                        output: get("output_tokens")?,
+                        reasoning_output: get("reasoning_output_tokens")?,
+                    })
+                });
+            }
+            "turn.started" | "turn.failed" | "item.started" | "item.updated" | "item.completed"
+                if self.completions > 0 =>
+            {
+                self.after_completion = true;
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn skipped(&mut self) {
+        self.gap = true;
+    }
+
+    pub(crate) fn eof(&mut self) {
+        self.eof = true;
+    }
+
+    /// The usage, given whether codex exited 0. A nonzero or unknown exit
+    /// counts against it: exec's writer can abandon output on the way out,
+    /// and a record it never wrote leaves no gap the reader can see.
+    pub(crate) fn usage(&self, exited_zero: bool) -> Option<super::super::Usage> {
+        let whole =
+            exited_zero && self.eof && !self.gap && self.completions == 1 && !self.after_completion;
+        if whole { self.usage.clone() } else { None }
+    }
+}
+
 pub(crate) fn stream(content: &str) -> Stream {
-    use super::super::Usage;
     let mut session_id: Option<String> = None;
     let mut interim_message: Option<String> = None;
     let mut turns: u32 = 0;
-    let mut usage: Option<Usage> = None;
     let mut log_lines: Vec<String> = Vec::new();
     let mut turn_error: Option<String> = None;
     let mut retry_notice: Option<String> = None;
@@ -417,26 +513,9 @@ pub(crate) fn stream(content: &str) -> Stream {
                     turn_error = Some(m.to_string());
                 }
             }
-            // The usage is the thread's running total, not the turn's
-            // (codex exec's `usage_from_last_total`), seeded from the rollout
-            // on a resume: the latest one stands, and summing would count
-            // every earlier turn again. What this invocation alone spent is
-            // the ledger (`super::ledger`). Exec's `Usage` always carries
-            // these four counters; a completion missing one, or its usage,
-            // leaves the total unknown rather than zero or a stale earlier
-            // total.
-            Some("turn.completed") => {
-                turns += 1;
-                usage = val.get("usage").and_then(|u| {
-                    let get = |k: &str| u.get(k).and_then(serde_json::Value::as_u64);
-                    Some(Usage {
-                        total_input: get("input_tokens")?,
-                        cached_input: get("cached_input_tokens")?,
-                        output: get("output_tokens")?,
-                        reasoning_output: get("reasoning_output_tokens")?,
-                    })
-                });
-            }
+            // Usage is not read here: this is the captured head, which can
+            // end before the stream does. `ExecUsage` reads it live.
+            Some("turn.completed") => turns += 1,
             _ => {}
         }
     }
@@ -445,11 +524,90 @@ pub(crate) fn stream(content: &str) -> Stream {
         session_id,
         interim_message,
         turns,
-        usage,
         log_lines,
         turn_error,
         retry_notice,
         stop,
+    }
+}
+
+#[cfg(test)]
+mod exec_usage_tests {
+    use super::*;
+
+    const DONE: &str = r#"{"type":"turn.completed","usage":{"input_tokens":10,"cached_input_tokens":4,"output_tokens":3,"reasoning_output_tokens":1}}"#;
+
+    fn fold(lines: &[&str], eof: bool) -> ExecUsage {
+        let mut u = ExecUsage::default();
+        for line in lines {
+            u.line(line.as_bytes());
+        }
+        if eof {
+            u.eof();
+        }
+        u
+    }
+
+    #[test]
+    fn one_completion_read_whole_after_a_clean_exit_is_the_usage() {
+        let u = fold(&[r#"{"type":"turn.started"}"#, DONE, ""], true);
+        let usage = u.usage(true).expect("whole stream, one completion");
+        assert_eq!(
+            (
+                usage.total_input,
+                usage.cached_input,
+                usage.output,
+                usage.reasoning_output
+            ),
+            (10, 4, 3, 1)
+        );
+        assert!(
+            u.usage(false).is_none(),
+            "a nonzero exit may have dropped a record"
+        );
+    }
+
+    #[test]
+    fn anything_that_could_hide_a_later_figure_leaves_usage_unknown() {
+        assert!(
+            fold(&[DONE], false).usage(true).is_none(),
+            "no eof: reader cut off"
+        );
+        let mut skipped = fold(&[DONE], false);
+        skipped.skipped();
+        skipped.eof();
+        assert!(
+            skipped.usage(true).is_none(),
+            "an oversized line went unread"
+        );
+        for later in [
+            "not json",
+            "null",
+            r#"{"no":"type"}"#,
+            r#"{"type":"turn.started"}"#,
+            r#"{"type":"turn.failed","error":{"message":"x"}}"#,
+            r#"{"type":"item.completed","item":{"type":"agent_message"}}"#,
+            DONE,
+        ] {
+            assert!(fold(&[DONE, later], true).usage(true).is_none(), "{later}");
+        }
+        let lag = r#"{"type":"item.completed","item":{"type":"error","message":"in-process app-server event stream lagged; dropped 3 events"}}"#;
+        assert!(
+            fold(&[lag, DONE], true).usage(true).is_none(),
+            "codex said it lost events"
+        );
+        let partial = r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#;
+        assert!(
+            fold(&[partial], true).usage(true).is_none(),
+            "missing counters"
+        );
+        assert!(fold(&[], true).usage(true).is_none(), "no completion");
+    }
+
+    #[test]
+    fn non_turn_events_after_the_completion_do_not_count_against_it() {
+        let notice = r#"{"type":"error","message":"Reconnecting... 1/5"}"#;
+        assert!(fold(&[DONE, notice], true).usage(true).is_some());
     }
 }
 
