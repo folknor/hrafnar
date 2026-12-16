@@ -215,8 +215,27 @@ happen.
   `--add-dir` per effective root, the project's `.git` included. hrafnar
   writes no `--settings` allow rules, since `--add-dir` already covers
   both tool kinds. A bypass or an out-of-root file write is denied and
-  continued; an operator allow rule matching it still approves it.
+  continued; an operator allow rule matching it still approves it. One
+  more `--add-dir` grants the live broker's socket directory ("Nested
+  hrafnar calls").
 - `danger-full-access`: `--mode auto --dangerously-skip-permissions`.
+
+### Nested hrafnar calls
+
+Under the `workspace-write` flags without the broker grant, the shell
+received `HRAFNAR_BROKER`, `HRAFNAR_WORKER_RUN` and `HRAFNAR_CONFIG_FILE`,
+but hrafnar's data directory under `~/.local/share` was hidden:
+`ls` of the broker directory said `No such file or directory`, and a
+nested `hrafnar list` failed with `cannot reach the hrafnar that launched
+this session (<socket>): No such file or directory`. With that directory
+granted by `--add-dir`, the socket was listed and the nested `hrafnar
+list` was relayed and answered, so agy's sandbox allows the AF_UNIX
+`connect`, and the shell's processes descend from the agy process, as
+the broker's ancestry check needs. The recipe is a hrafnar run of the
+built binary with `HRAFNAR_CONFIG_FILE` naming a config whose agy profile
+is `workspace-write` (and, for the second half, lists the broker
+directory in `writable_roots`), prompted to run `printenv HRAFNAR_BROKER`,
+`ls` of the broker directory and the built binary's `list`.
 
 ## Stopping and steering
 

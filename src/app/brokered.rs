@@ -37,8 +37,14 @@ const SIGNAL_GRACE: Duration = Duration::from_secs(30);
 /// Start the broker for a run, or say why not and run without one: a run
 /// works without it, only nested calls inside it do not.
 pub(super) fn start(data: &crate::data::DataDir, lifecycle: &Lifecycle) -> Option<broker::Broker> {
-    let dir = data.root()?.join("broker");
+    // Absolute, because the socket path is handed to a harness whose cwd is
+    // the project root, not this process's cwd (`-C`): a relative data base
+    // would name a different socket there, and agy's `--add-dir` grant of
+    // this directory (`harness::agy`) a different directory.
     let base = data.absolute_base();
+    let dir = crate::data::DataDir::at(base.clone()?)
+        .root()?
+        .join("broker");
     let exec: Executor = Arc::new(move |request, caller, scope, signals| {
         let base = base.clone();
         Box::pin(async move { relay(request, &caller, base.as_deref(), scope, signals).await })

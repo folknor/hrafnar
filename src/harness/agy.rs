@@ -53,7 +53,8 @@
 //!   (`Permissions::agy_args`): none when the profile omits `sandbox`, so
 //!   agy's own settings and saved mode apply; `--mode accept-edits
 //!   --sandbox`, `toolPermission` `proceed-in-sandbox` as `--settings`, and
-//!   one `--add-dir` per effective root for `workspace-write`;
+//!   one `--add-dir` per effective root, plus the broker's socket
+//!   directory so nested `hrafnar` calls reach it, for `workspace-write`;
 //!   `--mode auto --dangerously-skip-permissions` for `danger-full-access`.
 //!   hrafnar writes no `--settings` allow rules: `--add-dir` opens a root to
 //!   the shell and the file tools alike, and anything past the roots is
@@ -732,8 +733,13 @@ pub(super) async fn run_agy(
     launch.settings.selection.validate(harness)?;
     session.validate(harness)?;
     // The effective paths, the same list the launch announces and records,
-    // and the same flags on every continuation.
-    let permission_args = plan.permissions.agy_args(&plan.paths)?;
+    // and the same flags on every continuation, which share this
+    // invocation's broker.
+    let broker_dir = runtime
+        .broker
+        .as_ref()
+        .and_then(|broker| broker.path().parent());
+    let permission_args = plan.permissions.agy_args(&plan.paths, broker_dir)?;
     let project_root = launch.root.as_path();
     // A resume's marker goes up before the spawn, so `hrafnar message` finds
     // the turn in flight once the launch signal releases its lock; a fresh

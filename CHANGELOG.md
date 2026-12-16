@@ -21,7 +21,8 @@ output. Each entry says what to do if you relied on the old behaviour.
   `workspace-write` confines both its shell and its file tools to the
   project and the writable roots: a command that needs to leave the
   sandbox, such as a signed `git commit`, is denied unless an agy allow
-  rule of your own matches it.
+  rule of your own matches it. It also opens `hrafnar`'s socket
+  directory, so a nested `hrafnar` call from agy's shell works.
 - The interrupted and stalled hints say the continuation window counts
   from the session's last model output.
 

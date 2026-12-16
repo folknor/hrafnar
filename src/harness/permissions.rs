@@ -230,7 +230,22 @@ impl Permissions {
 
     /// agy's permission flags, placed before `-p=`. A refused level fails
     /// the launch here, in the runner, so no path reaches agy with it.
-    pub(super) fn agy_args(&self, roots: &[String]) -> anyhow::Result<Vec<String>> {
+    ///
+    /// `broker` is the directory holding the live broker's socket. agy's
+    /// terminal sandbox hides hrafnar's data directory, so under
+    /// `workspace-write` a nested `hrafnar` in the shell gets
+    /// `HRAFNAR_BROKER` but cannot open the socket (probed on agy 1.5.32:
+    /// "No such file or directory"); one more `--add-dir` for that directory
+    /// is all it takes, the connect and the broker's ancestry check both pass
+    /// inside the sandbox. It is a live transport, not a root: never in the
+    /// plan, so never announced or recorded, and rendered afresh by each
+    /// process from its own invocation's broker. `Own` gets none, by the rule
+    /// that an omitted `sandbox` means agy's own settings and no flags.
+    pub(super) fn agy_args(
+        &self,
+        roots: &[String],
+        broker: Option<&Path>,
+    ) -> anyhow::Result<Vec<String>> {
         let mut args: Vec<String> = match &self.0 {
             NativePermissions::Agy(AgyPermissions::Own) => return Ok(Vec::new()),
             NativePermissions::Agy(AgyPermissions::Workspace) => {
@@ -253,7 +268,11 @@ impl Permissions {
             ),
             other => anyhow::bail!("agy launched with {other:?} permissions"),
         };
-        for root in roots {
+        let broker = broker
+            .filter(|_| matches!(self.0, NativePermissions::Agy(AgyPermissions::Workspace)))
+            .map(|dir| dir.to_string_lossy().into_owned())
+            .filter(|dir| !roots.contains(dir));
+        for root in roots.iter().chain(&broker) {
             args.push("--add-dir".into());
             args.push(root.clone());
         }
@@ -619,25 +638,43 @@ mod tests {
     fn agy_honours_two_levels_and_never_relaxes_a_refused_one() {
         let own = Permissions::profile(Harness::Agy, None);
         assert_eq!(own.recorded_level(), None);
-        assert_eq!(own.agy_args(&[]).expect("own"), Vec::<String>::new());
+        let broker = Some(Path::new("/b"));
+        assert_eq!(
+            own.agy_args(&[], broker).expect("own"),
+            Vec::<String>::new()
+        );
         let write = Permissions::profile(Harness::Agy, Some(&SandboxLevel::WorkspaceWrite));
         assert_eq!(write.roots(), RootPolicy::Derive);
+        let contained = [
+            "--mode",
+            "accept-edits",
+            "--sandbox",
+            "--settings",
+            r#"{"toolPermission":"proceed-in-sandbox"}"#,
+            "--add-dir",
+            "/r",
+        ];
         assert_eq!(
-            write.agy_args(&["/r".into()]).expect("write"),
-            [
-                "--mode",
-                "accept-edits",
-                "--sandbox",
-                "--settings",
-                r#"{"toolPermission":"proceed-in-sandbox"}"#,
-                "--add-dir",
-                "/r"
-            ]
+            write.agy_args(&["/r".into()], None).expect("write"),
+            contained
+        );
+        let mut with_broker = contained.to_vec();
+        with_broker.extend(["--add-dir", "/b"]);
+        assert_eq!(
+            write.agy_args(&["/r".into()], broker).expect("write"),
+            with_broker
+        );
+        assert_eq!(
+            write
+                .agy_args(&["/r".into(), "/b".into()], broker)
+                .expect("write"),
+            with_broker,
+            "a broker directory the profile already grants is not granted twice"
         );
         let full = Permissions::profile(Harness::Agy, Some(&SandboxLevel::DangerFullAccess));
         assert_eq!(full.roots(), RootPolicy::Ignore);
         assert_eq!(
-            full.agy_args(&[]).expect("full"),
+            full.agy_args(&[], broker).expect("full"),
             ["--mode", "auto", "--dangerously-skip-permissions"]
         );
         for refused in [
@@ -646,9 +683,12 @@ mod tests {
             Permissions::restore(Harness::Agy, Some("read-only"), None, &[]),
         ] {
             assert_eq!(refused.selector(), None);
-            assert!(refused.agy_args(&[]).is_err());
+            assert!(refused.agy_args(&[], None).is_err());
             let again = Permissions::restore(Harness::Agy, refused.recorded_level(), None, &[]);
-            assert!(again.agy_args(&[]).is_err(), "a refusal survives a resume");
+            assert!(
+                again.agy_args(&[], None).is_err(),
+                "a refusal survives a resume"
+            );
         }
         for p in [write, full] {
             let again = Permissions::restore(Harness::Agy, p.recorded_level(), None, &[]);

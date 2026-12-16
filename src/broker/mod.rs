@@ -30,6 +30,9 @@
 //! The transport is a `SOCK_SEQPACKET` socket. hrafnar runs codex with
 //! network enabled at both sandbox levels (`harness::codex` says why), so
 //! codex installs no seccomp filter that would block `connect` from inside.
+//! agy's terminal sandbox allows the `connect` but hides hrafnar's data
+//! directory, so a contained agy run is granted the socket's directory
+//! (`Permissions::agy_args`).
 
 pub mod client;
 pub mod peer;

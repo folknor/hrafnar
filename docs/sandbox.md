@@ -65,9 +65,11 @@ agy has no read-only mode, so an agy entry takes `workspace-write` or
 `danger-full-access` or omits `sandbox`.
 
 - **Omitted**: agy's own settings and saved mode; no level is recorded.
+  Nested calls need `hrafnar`'s data dir visible.
 - **`workspace-write`**: shell commands and file edits can write only the
-  project and the roots; shell commands run with umask 000. Any other
-  write is denied, unless an allow rule of yours matches it.
+  project, the roots and the nested-call socket's directory;
+  shell commands run with umask 000. Any other write is denied, unless an
+  allow rule of yours matches it.
 - **`danger-full-access`**: every call is approved and the shell is
   unsandboxed, short of agy's deny rules and blocked commands.
 
