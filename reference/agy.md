@@ -270,11 +270,21 @@ step woke the model, and the result's `response` held both the interim
 line and the reported output, exit 0. The binary's `run_command` schema
 has the model pick `WaitMsBeforeAsync`, 500 to 10000 ms, before the command
 is backgrounded; hrafnar passes no `--print-timeout`, so the headless run
-waits for background tasks. Not run under the `workspace-write` flags. The
-recipe is `agy-probe.py repo wait 2400 prompt "Run exactly this shell
-command and wait for it to finish, then report its full output verbatim:
-sleep 1500; echo CMDLIMIT-DONE." -- --model gemini-4-neon-low --mode auto
---dangerously-skip-permissions`.
+waits for background tasks. The recipe is `agy-probe.py repo wait 2400
+prompt "Run exactly this shell command and wait for it to finish, then
+report its full output verbatim: sleep 1500; echo CMDLIMIT-DONE. Do not
+set any timeout or background option beyond what the tool requires." --
+--model gemini-4-neon-low --mode auto --dangerously-skip-permissions`.
+
+Under the `workspace-write` flags ("The mapping", with `--add-dir @WS`
+for the root) the same holds and the backgrounded command stays in the
+sandbox: `sleep 300; touch ../out/late.txt; echo CMDLIMIT-DONE` showed
+the same step shape and exit 0, and its `touch` failed with `No such file
+or directory` while `out` existed, where the unsandboxed shell writes
+there ("Skipping permissions"). The recipe is the one above with `wait
+900`, that command, and `-- --model gemini-4-neon-low --mode accept-edits
+--sandbox --settings '{"toolPermission":"proceed-in-sandbox"}' --add-dir
+@WS`.
 
 ## Stopping and steering
 
