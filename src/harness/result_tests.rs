@@ -3,6 +3,47 @@
 use crate::process::Exit;
 
 #[test]
+fn usage_arithmetic_rejects_overflow() {
+    use super::Usage;
+
+    let max = u64::MAX;
+    assert!(Usage::from_parts(max, 1, 0, 0, 0).is_none());
+    assert!(Usage::from_parts(max, 0, 1, 0, 0).is_none());
+    assert_eq!(
+        Usage::from_parts(max - 2, 1, 1, 0, 0)
+            .expect("usage")
+            .total_input,
+        max
+    );
+    let ones = Usage {
+        total_input: 1,
+        cached_input: 1,
+        output: 1,
+        reasoning_output: 1,
+    };
+    for usage in [
+        Usage {
+            total_input: max,
+            ..Usage::default()
+        },
+        Usage {
+            cached_input: max,
+            ..Usage::default()
+        },
+        Usage {
+            output: max,
+            ..Usage::default()
+        },
+        Usage {
+            reasoning_output: max,
+            ..Usage::default()
+        },
+    ] {
+        assert!(usage.checked_add(&ones).is_none(), "{usage:?}");
+    }
+}
+
+#[test]
 fn post_answer_status_is_recorded_without_inventing_a_turn_failure() {
     assert!(super::answered_status_digest(Exit::Code(0)).is_none());
     for status in [Exit::Unknown, Exit::Code(7)] {

@@ -307,7 +307,7 @@ fn wake_turns_fold_into_one_run_and_a_final_wake_failure_carries_the_totals() {
     let mut run = super::GrokTurn {
         out: first,
         turns: Some(2),
-        usage: Some(usage(10)),
+        usage: usage(10),
     };
     let mut wake = grok_run(super::Outcome::answered(super::Answer::Captured), None);
     wake.session_id = Some("echoed".into());
@@ -316,7 +316,7 @@ fn wake_turns_fold_into_one_run_and_a_final_wake_failure_carries_the_totals() {
     run.absorb(super::GrokTurn {
         out: wake,
         turns: Some(3),
-        usage: Some(usage(5)),
+        usage: usage(5),
     });
     run.out.digest = Some(super::wake_failure(&mut run.out, "unverifiable".into()));
     let out = run.finish();
@@ -345,7 +345,7 @@ fn a_wake_with_unknown_counts_makes_the_run_counts_unknown() {
     let mut run = super::GrokTurn {
         out: grok_run(super::Outcome::answered(super::Answer::Captured), None),
         turns: Some(2),
-        usage: Some(known.clone()),
+        usage: known.clone(),
     };
     run.absorb(super::GrokTurn {
         out: grok_run(
@@ -362,7 +362,7 @@ fn a_wake_with_unknown_counts_makes_the_run_counts_unknown() {
             Some(super::status_digest(Exit::Code(1))),
         ),
         turns: Some(u32::MAX),
-        usage: Some(known),
+        usage: known,
     });
     assert_eq!(run.turns, None, "an overflowing count is unknown");
     let digest = run.finish().digest.expect("digest");

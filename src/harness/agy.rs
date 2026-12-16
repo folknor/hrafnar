@@ -311,10 +311,14 @@ impl AgyStream {
         };
         // A response that only called tools has no text, but its output
         // tokens are the model's work all the same.
-        if usage.output > 0 {
+        if usage.output_tokens > 0 {
             self.evidence.stamp();
         }
-        self.steps.insert(index, usage);
+        if let Some(usage) = usage.into_usage() {
+            self.steps.insert(index, usage);
+        } else {
+            self.steps.remove(&index);
+        }
     }
 
     /// The process's own spend, or `None` when it cannot be established
@@ -352,7 +356,8 @@ impl AgyStream {
         if self.requested.is_none()
             && let Some(total) = result.usage.as_ref().and_then(raw_usage)
         {
-            return Some(total);
+            // An overflowing whole-session total cannot be replaced by steps.
+            return total.into_usage();
         }
         let ran_to_result = result.status.as_deref() == Some("SUCCESS")
             && result.finished_reason.as_deref().is_none_or(str::is_empty);
@@ -362,22 +367,26 @@ impl AgyStream {
         if ended_by_hrafnar || !ran_to_result || !priced {
             return None;
         }
-        Some(self.steps.values().fold(Usage::default(), |mut sum, u| {
-            sum += u;
-            sum
-        }))
+        self.steps
+            .values()
+            .try_fold(Usage::default(), |sum, usage| sum.checked_add(usage))
     }
 }
 
-fn raw_usage(value: &serde_json::Value) -> Option<Usage> {
-    let usage = serde_json::from_value::<RawUsage>(value.clone()).ok()?;
-    Some(Usage::from_parts(
-        usage.input_tokens,
-        0,
-        usage.cache_read_tokens,
-        usage.output_tokens,
-        usage.thinking_tokens,
-    ))
+fn raw_usage(value: &serde_json::Value) -> Option<RawUsage> {
+    serde_json::from_value(value.clone()).ok()
+}
+
+impl RawUsage {
+    fn into_usage(self) -> Option<Usage> {
+        Usage::from_parts(
+            self.input_tokens,
+            0,
+            self.cache_read_tokens,
+            self.output_tokens,
+            self.thinking_tokens,
+        )
+    }
 }
 
 /// What a finished agy process amounts to: a turn, or nothing established.
@@ -968,13 +977,11 @@ impl AgyProcess {
         denials.absorb(next.denials);
         let mut leftovers = std::mem::take(&mut self.leftovers);
         leftovers.merge(next.leftovers);
-        let usage = match (self.usage.take(), next.usage) {
-            (Some(mut sum), Some(more)) => {
-                sum += &more;
-                Some(sum)
-            }
-            _ => None,
-        };
+        let usage = self
+            .usage
+            .take()
+            .zip(next.usage)
+            .and_then(|(sum, more)| sum.checked_add(&more));
         *self = AgyProcess {
             denials,
             leftovers,
@@ -1381,8 +1388,8 @@ mod tests {
             session: Some(SID.into()),
             leftovers: crate::contained::Leftovers::default(),
         };
-        let mut run = process(1, Some(Usage::from_parts(10, 0, 0, 5, 0)), false);
-        run.absorb(process(0, Some(Usage::from_parts(20, 0, 7, 5, 0)), true));
+        let mut run = process(1, Usage::from_parts(10, 0, 0, 5, 0), false);
+        run.absorb(process(0, Usage::from_parts(20, 0, 7, 5, 0), true));
         run.denials.continued = 1;
         let out = run.finish(Harness::Agy);
         assert!(out.outcome.has_answer() && !out.outcome.failed());
@@ -1394,7 +1401,7 @@ mod tests {
         assert!(out.text.ends_with("report"));
         let digest = out.digest.expect("digest");
         assert_eq!(digest.turns, Some(2));
-        assert_eq!(digest.usage, Some(Usage::from_parts(30, 0, 7, 10, 0)));
+        assert_eq!(digest.usage, Usage::from_parts(30, 0, 7, 10, 0));
         assert_eq!(digest.denials.count, 1);
         let line = digest.denials.line().expect("denials line");
         assert!(
@@ -1436,7 +1443,7 @@ mod tests {
         assert!(denials.is_empty());
         assert_eq!(
             stream.own_usage(false),
-            Some(Usage::from_parts(12487 + 2488, 0, 10228, 290, 198)),
+            Usage::from_parts(12487 + 2488, 0, 10228, 290, 198),
             "a resume's steps, never the conversation's cumulative result usage"
         );
         assert_eq!(stream.session.as_deref(), Some(SID));
@@ -1450,7 +1457,7 @@ mod tests {
         let interrupted = result(
             r#""status":"ERROR","error":"interrupted","finished_reason":"interrupted","response":"1","usage":{"input_tokens":12462,"output_tokens":1348,"thinking_tokens":40,"cache_read_tokens":0}"#,
         );
-        let cut_spend = Some(Usage::from_parts(12462, 0, 0, 1348, 40));
+        let cut_spend = Usage::from_parts(12462, 0, 0, 1348, 40);
         // A fresh conversation's running total started at zero: exact, even
         // interrupted and even when hrafnar sent the signal.
         let fresh = decode(None, &[init(SID), interrupted.clone()]);
@@ -1513,12 +1520,12 @@ mod tests {
         repaired.insert(3, step(2, 1, 0, 1, 0));
         assert_eq!(
             decode(Some(SID), &repaired).own_usage(false),
-            Some(Usage::from_parts(11, 0, 0, 6, 0))
+            Usage::from_parts(11, 0, 0, 6, 0)
         );
         // A fresh result with no total falls back to its steps.
         assert_eq!(
             decode(None, &repaired).own_usage(false),
-            Some(Usage::from_parts(11, 0, 0, 6, 0))
+            Usage::from_parts(11, 0, 0, 6, 0)
         );
         // No result, two results, or a stream not read to its end: unknown.
         let died = decode(None, &[init(SID), step(1, 10, 0, 5, 0)]);
@@ -1528,6 +1535,33 @@ mod tests {
         let mut cut_off = decode(None, &[init(SID), interrupted]);
         cut_off.eof = false;
         assert_eq!(cut_off.own_usage(false), None);
+    }
+
+    #[test]
+    fn overflowing_agy_usage_is_unknown() {
+        let fresh = decode(
+            None,
+            &[
+                init(SID),
+                step(1, 10, 0, 5, 0),
+                result(&format!(
+                    r#""status":"SUCCESS","response":"x","usage":{{"input_tokens":{},"cache_read_tokens":1,"output_tokens":5}}"#,
+                    u64::MAX
+                )),
+            ],
+        );
+        assert_eq!(fresh.own_usage(false), None);
+
+        let resumed = decode(
+            Some(SID),
+            &[
+                init(SID),
+                step(1, 0, 0, u64::MAX, 0),
+                step(2, 10, 0, 1, 0),
+                result(r#""status":"SUCCESS","response":"x""#),
+            ],
+        );
+        assert_eq!(resumed.own_usage(false), None);
     }
 
     #[test]

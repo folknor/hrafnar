@@ -354,10 +354,11 @@ impl GrokTurn {
             .turns
             .zip(next.turns)
             .and_then(|(a, b)| a.checked_add(b));
-        self.usage = self.usage.take().zip(next.usage).map(|(mut sum, next)| {
-            sum += &next;
-            sum
-        });
+        self.usage = self
+            .usage
+            .take()
+            .zip(next.usage)
+            .and_then(|(sum, next)| sum.checked_add(&next));
         let mut next_out = next.out;
         let mut served = std::mem::take(&mut self.out.served);
         served.merge(std::mem::take(&mut next_out.served));
@@ -714,15 +715,7 @@ fn grok_counts(stdout: &str) -> GrokCounts {
     );
     let generated = output.is_some_and(|n| n > 0) || reasoning.is_some_and(|n| n > 0);
     // Grok reports no cache writes; nothing is inferred for them.
-    let usage = (|| {
-        Some(Usage::from_parts(
-            input?,
-            0,
-            cache_read?,
-            output?,
-            reasoning?,
-        ))
-    })();
+    let usage = (|| Usage::from_parts(input?, 0, cache_read?, output?, reasoning?))();
     GrokCounts {
         turns,
         usage,

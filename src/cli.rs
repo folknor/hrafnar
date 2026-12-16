@@ -128,6 +128,7 @@ grok run omits it when it captured a clean answer and exited 0:
                     hrafnar continues it past a denial it recognises (at
                     most 5 times) and says how many times
   turns / usage     turn count and token usage (input, cached, output, reasoning)
+                    shown as unreported when unknown or too large to count
   transcript        codex's rollout file and its last events
   incident          a forensic bundle for the run (see `hrafnar incidents`)
 The output ends with a `runtime:` line. The exit status is 1 when the run

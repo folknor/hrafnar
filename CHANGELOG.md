@@ -5,6 +5,7 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A digest prints `usage: unreported` if summing its token counters overflows.
 - A digest's usage is exact or `usage: unreported`, never a partial sum or
   zeros standing in for a figure nobody reported. Newly unreported: a grok
   result without readable `usage` or `numTurns` (the count becomes

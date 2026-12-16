@@ -77,12 +77,9 @@ pub(super) struct ClaudeMetrics {
     turns_missing: bool,
     /// How many `result` events were seen at all, usage or not.
     turn_results: u32,
-    /// The usage of every `result` that carried readable usage, summed;
-    /// `whole_usage` says whether the sum is the invocation's.
-    pub(super) usage: Usage,
-    /// How many `result` events reported readable usage. Usage comes only
-    /// from them, so unless every result did, the sum is a subtotal.
-    pub(super) results: u32,
+    /// The sum of the results read so far. Once a result has unreadable
+    /// usage or the sum overflows, later results cannot restore it.
+    usage: Option<Usage>,
     /// Whether every `result` the stream printed was read. Counting what
     /// was recognised cannot see a result that was not.
     results_read: ResultsRead,
@@ -579,9 +576,9 @@ impl ClaudeMetrics {
             Some(sum) => self.turns = sum,
             None => self.turns_missing = true,
         }
-        if let Ok(UsageEvent { usage: Some(usage) }) = serde_json::from_slice::<UsageEvent>(line) {
-            self.results += 1;
-            self.usage += &Usage::from_parts(
+        let result_usage = (|| {
+            let usage = serde_json::from_slice::<UsageEvent>(line).ok()?.usage?;
+            Usage::from_parts(
                 usage.input_tokens,
                 usage.cache_creation_input_tokens,
                 usage.cache_read_input_tokens,
@@ -589,8 +586,16 @@ impl ClaudeMetrics {
                 usage
                     .output_tokens_details
                     .map_or(0, |details| details.thinking_tokens),
-            );
-        }
+            )
+        })();
+        self.usage = if self.turn_results == 1 {
+            result_usage
+        } else {
+            self.usage
+                .take()
+                .zip(result_usage)
+                .and_then(|(sum, usage)| sum.checked_add(&usage))
+        };
         let Ok(event) = serde_json::from_slice::<ClaudeMetricEvent>(line) else {
             return;
         };
@@ -697,8 +702,11 @@ impl ClaudeMetrics {
     /// The invocation's usage, when every `result` it printed was read and
     /// carried readable usage; otherwise the sum is a subtotal, and unknown.
     pub(super) fn whole_usage(&self) -> Option<Usage> {
-        (self.results == self.turn_results && self.results_read.whole(self.turn_results))
-            .then(|| self.usage.clone())
+        if self.results_read.whole(self.turn_results) {
+            self.usage.clone()
+        } else {
+            None
+        }
     }
 
     pub(super) fn served(&self) -> Served {

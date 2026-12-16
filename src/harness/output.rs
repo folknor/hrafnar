@@ -263,7 +263,7 @@ mod tests {
     /// own, and known zero usage is printed as zeros, never as unreported.
     #[test]
     fn render_usage_marks_count_and_usage_unreported_apart() {
-        let spent = Usage::from_parts(1, 2, 3, 4, 5);
+        let spent = Usage::from_parts(1, 2, 3, 4, 5).expect("usage");
         assert_eq!(
             usage_lines(Some(2), Some(&spent)),
             "turns: 2\nusage: input=6 cached=3 output=4 reasoning=5\n"

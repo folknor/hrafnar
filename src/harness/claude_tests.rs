@@ -78,10 +78,11 @@ async fn claude_output_past_the_cap_keeps_its_final_result_and_middle_metrics() 
     assert!(matches!(outcome, super::ClaudeOutcome::Answered { .. }));
     let metrics = metrics.lock().expect("metrics").clone();
     assert_eq!(metrics.turns, 5);
-    assert_eq!(metrics.usage.total_input, 10 + 20 + 30 + 4 + 25470 + 22520);
-    assert_eq!(metrics.usage.cached_input, 30 + 22520);
-    assert_eq!(metrics.usage.output, 40 + 149);
-    assert_eq!(metrics.usage.reasoning_output, 5);
+    let usage = metrics.whole_usage().expect("usage");
+    assert_eq!(usage.total_input, 10 + 20 + 30 + 4 + 25470 + 22520);
+    assert_eq!(usage.cached_input, 30 + 22520);
+    assert_eq!(usage.output, 40 + 149);
+    assert_eq!(usage.reasoning_output, 5);
     assert_eq!(
         metrics.served().model_label().as_deref(),
         Some("claude-opus-5-5,claude-sonnet-4")
@@ -386,6 +387,32 @@ fn claude_usage_counts_every_result_and_ignores_other_events() {
     // A sibling field of an unexpected shape does not drop readable usage.
     let odd_cost = last.replace(r#""num_turns":1"#, r#""num_turns":1,"total_cost_usd":"x""#);
     assert!(super::claude_usage(&odd_cost).1.is_some());
+}
+
+#[test]
+fn overflowing_usage_stays_unknown_after_later_results() {
+    let result = |input: u64, cached: u64, output: u64| {
+        format!(
+            r#"{{"type":"result","num_turns":1,"usage":{{"input_tokens":{input},"cache_creation_input_tokens":0,"cache_read_input_tokens":{cached},"output_tokens":{output}}}}}"#
+        )
+    };
+    let small = result(1, 0, 1);
+    let input_overflow = result(u64::MAX, 1, 0);
+    let output_max = result(0, 0, u64::MAX);
+    for dialect in [Dialect::Claude, Dialect::Maki] {
+        for lines in [
+            [&input_overflow, &small, &small],
+            [&small, &output_max, &small],
+        ] {
+            let mut metrics = ClaudeMetrics::new(dialect);
+            for line in lines {
+                metrics.record_line(line.as_bytes());
+            }
+            metrics.eof();
+            assert_eq!(metrics.turn_count(), Some(3));
+            assert_eq!(metrics.whole_usage(), None);
+        }
+    }
 }
 
 /// Usage is the whole only when every result the stream printed was read:
@@ -832,7 +859,7 @@ fn maki_zero_cost_is_unknown_and_no_served_model_is_invented() {
     let zero = maki_result("false", Some(r#""end_turn""#), "x");
     let metrics = super::summarize_output(Dialect::Maki, &claude_stream(&[MAKI_INIT, &zero]));
     assert_eq!(metrics.turns, 1);
-    assert_eq!(metrics.usage.output, 2);
+    assert_eq!(metrics.whole_usage().expect("usage").output, 2);
     assert_eq!(
         metrics.served(),
         super::Served::default(),

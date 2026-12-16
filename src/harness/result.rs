@@ -31,22 +31,25 @@ impl Usage {
         cache_read: u64,
         output: u64,
         reasoning_output: u64,
-    ) -> Self {
-        Self {
-            total_input: uncached_input + cache_creation + cache_read,
+    ) -> Option<Self> {
+        Some(Self {
+            total_input: uncached_input
+                .checked_add(cache_creation)?
+                .checked_add(cache_read)?,
             cached_input: cache_read,
             output,
             reasoning_output,
-        }
+        })
     }
-}
 
-impl std::ops::AddAssign<&Usage> for Usage {
-    fn add_assign(&mut self, other: &Usage) {
-        self.total_input += other.total_input;
-        self.cached_input += other.cached_input;
-        self.output += other.output;
-        self.reasoning_output += other.reasoning_output;
+    /// A sum is known only if every counter fits.
+    pub fn checked_add(&self, other: &Self) -> Option<Self> {
+        Some(Self {
+            total_input: self.total_input.checked_add(other.total_input)?,
+            cached_input: self.cached_input.checked_add(other.cached_input)?,
+            output: self.output.checked_add(other.output)?,
+            reasoning_output: self.reasoning_output.checked_add(other.reasoning_output)?,
+        })
     }
 }
 
@@ -77,7 +80,8 @@ pub struct Digest {
     /// none came; grok's result had no readable usage, or a wake-up failed;
     /// agy had a process whose own spend it cannot state, such as a resumed
     /// turn cut short. `Default` is unknown, so a digest built without
-    /// counts never claims zero spend.
+    /// counts never claims zero spend. A counter sum that overflows also
+    /// makes usage unknown.
     pub usage: Option<Usage>,
     /// Directory of the forensic bundle written for a suspicious run (stderr,
     /// raw stream, transcript tail, argv, codex version). `None` on clean runs.
