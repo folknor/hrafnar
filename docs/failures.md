@@ -192,10 +192,8 @@ The run fails with `hrafnar failed:` when either of these happens:
 
 `hrafnar` doesn't wake grok after a stated failure.
 
-Claude and grok runs keep shell commands in the foreground for the same
-reason, so the model waits for them, with a 20 minute ceiling per command.
-`hrafnar` sets both limits through environment variables, so a profile's
-`env` can change them. A model can still give a command a shorter timeout.
+For shell command timeouts and when grok moves a command to the background,
+see `hrafnar man limits`.
 
 ## Processes left running
 

@@ -21,11 +21,16 @@ The limits on one command, a nested `hrafnar` call included, are:
   ask for longer: under a `dontAsk` allowlist that names commands, a call
   carrying its own `timeout` is refused, and the maximum is the same 20
   minutes anyway.
-- **Grok: no hard limit.** A command holds the foreground for the timeout
-  the model gave it, at most 20 minutes and 2 minutes when it gave none,
-  then moves to the background and keeps running. After the model's turn
-  ends, grok waits up to 20 minutes more for it, then kills it, and
-  `hrafnar` wakes the model to read whatever output it missed.
+- **Grok: conditional time limits.** A command holds the foreground for
+  the timeout the model gave it (2 minutes by default), capped by the
+  applicable foreground budget. When that wait expires, grok backgrounds
+  the command if it can and kills it otherwise. `hrafnar` defaults both
+  budgets to 20 minutes. A profile's `env` can override
+  `GROK_FOREGROUND_BLOCK_BUDGET_MS` for backgroundable commands or
+  `GROK_MAX_FOREGROUND_BLOCK_MS` for commands that must stay in the
+  foreground. When the model's turn ends, grok waits up to 20 minutes for
+  pending background work and kills what is still running.
+  `hrafnar man failures` explains when the model is woken to read results.
 - **Agy: no hard limit.** `hrafnar` sets none, and agy kills none. A
   command still running after the wait the model gave it, at most 10
   seconds, moves to the background and keeps running. The headless run

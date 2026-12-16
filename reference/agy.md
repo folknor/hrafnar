@@ -230,6 +230,18 @@ happen.
   hrafnar calls").
 - `danger-full-access`: `--mode auto --dangerously-skip-permissions`.
 
+On agy 1.5.32, `--settings` overrides a saved `toolPermission`. In the
+zero-turn probe, with `{"toolPermission":"request-review"}` saved in
+`~/.gemini/antigravity-cli/settings.json`, this command reported
+`request-review`:
+
+```sh
+agy --mode accept-edits --sandbox -p=/config --output-format json
+```
+
+The same command with `--settings '{"toolPermission":"proceed-in-sandbox"}'`
+reported `proceed-in-sandbox`.
+
 ### Nested hrafnar calls
 
 Under the `workspace-write` flags without the broker grant, the shell

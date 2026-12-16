@@ -117,9 +117,11 @@ impl Harness {
     /// Whether a row's digest token counts are the session's running total
     /// rather than the invocation's own: codex reports cumulative usage, so a
     /// resumed codex session's digest includes every earlier turn. Its
-    /// per-invocation spend is the row's `UsageLedger`. agy's `result` usage
-    /// is cumulative too, but its digest is summed from the invocation's own
-    /// response steps instead (`agy::AgyStream`).
+    /// per-invocation spend is the row's `UsageLedger`. agy's digest sums
+    /// each process's own usage. A fresh process can use its `result` total
+    /// because it started at zero. Otherwise agy usage comes from a complete
+    /// sum of that process's response steps, or is unreported
+    /// (`agy::AgyStream::own_usage`).
     pub fn digest_usage_is_session_total(self) -> bool {
         match self {
             Harness::Codex => true,
