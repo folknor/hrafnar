@@ -64,8 +64,9 @@ pub struct Digest {
     /// harness reports the other's unit.
     pub turns: u32,
     pub usage: Usage,
-    /// The harness never reported its totals (claude: no `result` event), so
-    /// `turns` and `usage` are unknown rather than zero.
+    /// The invocation's whole token usage could not be established (claude:
+    /// no `result` event, so `turns` is unknown too; agy: a turn cut short
+    /// on a resumed conversation), so `usage` is unknown rather than zero.
     pub usage_unreported: bool,
     /// Directory of the forensic bundle written for a suspicious run (stderr,
     /// raw stream, transcript tail, argv, codex version). `None` on clean runs.
@@ -185,8 +186,9 @@ pub struct DigestSummary {
     pub cached_input_tokens: u64,
     pub output_tokens: u64,
     pub reasoning_output_tokens: u64,
-    /// The turn and token counts above were never reported, so their zeros
-    /// mean unknown: `jq 'select(.digest.usage_unreported)'`.
+    /// The token counts above could not be established, so their zeros mean
+    /// unknown (`Digest::usage_unreported` says when `turns` is unknown
+    /// too): `jq 'select(.digest.usage_unreported)'`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_unreported: bool,
     /// Forensic-bundle directory for a suspicious run (see `incident.rs`).

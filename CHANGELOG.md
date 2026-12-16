@@ -5,6 +5,10 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- An interrupted agy run on a fresh conversation now reports its token
+  usage instead of `usage: unreported`. An agy turn agy did not finish on
+  a resumed conversation now reports usage unreported, where it could
+  report only the responses that finished.
 - `--help` and `hrafnar man run` now say when a digest is printed (always,
   except a grok run's clean answer), and that a nested `hrafnar` call from
   an agy session without `sandbox` can fail to reach its launcher. The

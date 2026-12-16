@@ -3036,7 +3036,7 @@ if [ "$STUB_MODE" = denied-then-await ] && [ -f "$STUB_DIR/denied-once" ]; then 
 # agy's answer to SIGINT mid-turn: the interrupted result, exit 1. Its
 # handler is in place by `init`.
 interrupted() {
-    printf '{"event":"result","result":{"conversation_id":"%s","status":"ERROR","error":"interrupted","finished_reason":"interrupted","response":"partial"}}\n' "$sid"
+    printf '{"event":"result","result":{"conversation_id":"%s","status":"ERROR","error":"interrupted","finished_reason":"interrupted","response":"partial","usage":{"input_tokens":5,"output_tokens":3}}}\n' "$sid"
     printf 'error: interrupted\n' >&2
     exit 1
 }
@@ -3059,7 +3059,7 @@ esac
     exit 0
 }
 printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":1,"state":"DONE","step_type":"agent_response","text_delta":"fixture answer","usage":{"input_tokens":3,"output_tokens":2,"cache_read_tokens":1}}}\n' "$sid"
-printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"fixture answer","num_turns":1}}\n' "$sid"
+printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"fixture answer","num_turns":1,"usage":{"input_tokens":3,"output_tokens":2,"cache_read_tokens":1}}}\n' "$sid"
 "#
         }
     };
@@ -3568,7 +3568,12 @@ async fn review_interrupt_ends_an_agy_turn_and_keeps_its_session() {
         "{:?}",
         summary.terminated_by_hrafnar
     );
-    assert_eq!(run.digest.as_ref().expect("digest").exit.code(), Some(1));
+    let digest = run.digest.as_ref().expect("digest");
+    assert_eq!(digest.exit.code(), Some(1));
+    // A fresh conversation's interrupted result carries its whole spend.
+    assert!(!digest.usage_unreported);
+    assert_eq!(digest.usage.total_input, 5);
+    assert_eq!(digest.usage.output, 3);
     assert_eq!(run.session_id.as_deref(), Some(STUB_SESSION));
     assert!(!hrafnar::inflight::take_interrupt_request(
         STUB_SESSION,

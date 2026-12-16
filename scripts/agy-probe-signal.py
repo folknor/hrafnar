@@ -15,6 +15,10 @@ does.
 Every wait is bounded, so an agy that never prints `init` or ignores the
 signal is reported (and killed) rather than hanging the probe.
 
+Every run writes the raw stdout and stderr of the signalled process and of
+the resume to target/agy-probe/signal-<pid>/ under this script's checkout,
+since the printout elides text deltas and cuts long lines.
+
 usage: scripts/agy-probe-signal.py INT|TERM [init|spawn] [delay-secs] [agy args...]
 e.g.   scripts/agy-probe-signal.py INT init 3 --model gemini-4-neon-low
        scripts/agy-probe-signal.py INT spawn 0.3 --model gemini-4-neon-low
@@ -24,16 +28,27 @@ Costs real model turns on the signed-in account.
 """
 
 import json
+import os
 import queue
 import signal
 import subprocess
 import sys
 import threading
 import time
+from pathlib import Path
 
 INIT_WAIT_SECS = 60
 EXIT_WAIT_SECS = 45
 RESUME_WAIT_SECS = 120
+CAPTURE_ROOT = Path(__file__).resolve().parent.parent / "target" / "agy-probe"
+
+
+def save(name, lines, stderr):
+    out_dir = CAPTURE_ROOT / f"signal-{os.getpid()}"
+    os.makedirs(out_dir, exist_ok=True)
+    (out_dir / f"{name}.stdout").write_text("".join(line + "\n" for line in lines))
+    (out_dir / f"{name}.stderr").write_text(stderr)
+    return out_dir
 
 
 def user(text):
@@ -174,6 +189,7 @@ def main():
     else:
         print(f"signal: SIG{sys.argv[1]} {delay}s after {anchor}; exited {elapsed:.1f}s later")
     print(f"exit: {child.returncode}")
+    print(f"captures: {save('signalled', seen + out, stderr)}")
     print("--- stdout (text deltas and tool list elided)")
     for line in seen + out:
         shown = summarize(line)
@@ -208,6 +224,7 @@ def main():
         "Reply with the single word: resumed", ["--conversation", conversation, *rest]
     )
     out, stderr, timed_out = finish(resume, resume_lines, RESUME_WAIT_SECS)
+    save("resume", out, stderr)
     print(f"resume exit: {resume.returncode}" + (" (killed, timed out)" if timed_out else ""))
     print(f"resume's own steps: {own_steps(out)}")
     for line in out:

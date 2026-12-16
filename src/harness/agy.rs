@@ -31,10 +31,14 @@
 //!   second line on the same process repeats the first turn's denials, a
 //!   resumed process starts with none.
 //! - `result.usage` and `num_turns` are the conversation's running totals,
-//!   not the turn's. Each finished `agent_response` step carries its own
-//!   usage, so an invocation's spend is the sum of its own steps, never a
-//!   difference of results: a resumed process has no earlier result to
-//!   subtract, and one that dies before its result still spent its steps.
+//!   not the turn's, and results are never differenced: hrafnar does not
+//!   know a resumed conversation's earlier total. A process's own spend is
+//!   exact in two cases only (`AgyStream::own_usage`): a process that
+//!   opened the conversation, whose single result's running total started
+//!   at zero, and a turn that ran to its result, whose finished
+//!   `agent_response` steps each carry their usage. A response cut short
+//!   by an interrupt or a death prints no finished step, and its spend
+//!   shows only in the result's running total, so anything else is unknown.
 //! - Interruptible (`Harness::interruptible`): agy ends a turn on `SIGINT`
 //!   (or `SIGTERM`) within half a second with a `result` carrying
 //!   `finished_reason: interrupted`, and the conversation resumes. A line
@@ -85,6 +89,10 @@ pub(super) struct AgyResult {
     error: Option<String>,
     #[serde(default)]
     finished_reason: Option<String>,
+    /// The conversation's running total, kept raw: a malformed one leaves
+    /// the spend unknown, never fails the result.
+    #[serde(default)]
+    usage: Option<serde_json::Value>,
     /// Absent when nothing was denied. Present but malformed fails the
     /// decode of the whole result, so it can never pass as an empty list.
     #[serde(default)]
@@ -137,6 +145,12 @@ pub(super) struct AgyStream {
     /// Usage per finished `agent_response` step, keyed by `step_index` so a
     /// repeated update cannot bill twice.
     steps: std::collections::BTreeMap<u64, Usage>,
+    /// Every `agent_response` step index seen, in any state: one missing
+    /// from `steps` is a response the step sum does not cover.
+    responses: std::collections::BTreeSet<u64>,
+    /// A response step carried no step index, so it cannot be matched to a
+    /// finished one.
+    unpriced: bool,
     results: Vec<AgyResult>,
     evidence: ModelEvidence,
     /// The last tool step of the conversation seen before the latest result:
@@ -284,45 +298,78 @@ impl AgyStream {
         {
             self.evidence.stamp();
         }
+        let Some(index) = step.get("step_index").and_then(serde_json::Value::as_u64) else {
+            self.unpriced = true;
+            return;
+        };
+        self.responses.insert(index);
         if step.get("state").and_then(|s| s.as_str()) != Some("DONE") {
             return;
         }
-        let Some(index) = step.get("step_index").and_then(serde_json::Value::as_u64) else {
-            return;
-        };
-        let Some(usage) = step
-            .get("usage")
-            .and_then(|u| serde_json::from_value::<RawUsage>(u.clone()).ok())
-        else {
+        let Some(usage) = step.get("usage").and_then(raw_usage) else {
             return;
         };
         // A response that only called tools has no text, but its output
         // tokens are the model's work all the same.
-        if usage.output_tokens > 0 {
+        if usage.output > 0 {
             self.evidence.stamp();
         }
-        self.steps.insert(
-            index,
-            Usage::from_parts(
-                usage.input_tokens,
-                0,
-                usage.cache_read_tokens,
-                usage.output_tokens,
-                usage.thinking_tokens,
-            ),
-        );
+        self.steps.insert(index, usage);
     }
 
-    /// The invocation's own spend: its finished response steps, summed.
-    /// `None` when no step reported usage, which is unknown, not zero.
-    fn usage(&self) -> Option<Usage> {
-        (!self.steps.is_empty()).then(|| {
-            self.steps.values().fold(Usage::default(), |mut sum, u| {
-                sum += u;
-                sum
-            })
-        })
+    /// The process's own spend, or `None` when it cannot be established
+    /// exactly: a partial sum would read as the whole. It needs the stream
+    /// read whole with exactly one result (hrafnar sends one prompt line).
+    ///
+    /// - A process that opened the conversation, with a usable total on its
+    ///   result: that running total, which started at zero. Exact even for
+    ///   a turn cut short by an interrupt, whose cut response prints no
+    ///   finished step but is in the total.
+    /// - Otherwise: the sum of its finished response steps, only when every
+    ///   response step seen finished with usage, the turn ran to a `SUCCESS`
+    ///   result with no finish reason (an answer, or a denial cut, whose
+    ///   result follows the last finished response) and hrafnar did not end
+    ///   it. An interrupted, timed-out or failed turn may have a response
+    ///   cut short, whose spend is only in the running total.
+    ///
+    /// `ended_by_hrafnar` is the runner's: an interrupt or stop signal.
+    fn own_usage(&self, ended_by_hrafnar: bool) -> Option<Usage> {
+        let whole = self.started() && self.protocol.is_empty() && self.skipped == 0 && self.eof;
+        let [result] = self.results.as_slice() else {
+            return None;
+        };
+        if !whole {
+            return None;
+        }
+        if self.requested.is_none()
+            && let Some(total) = result.usage.as_ref().and_then(raw_usage)
+        {
+            return Some(total);
+        }
+        let ran_to_result = result.status.as_deref() == Some("SUCCESS")
+            && result.finished_reason.as_deref().is_none_or(str::is_empty);
+        let priced = !self.unpriced
+            && !self.steps.is_empty()
+            && self.responses.iter().all(|i| self.steps.contains_key(i));
+        if ended_by_hrafnar || !ran_to_result || !priced {
+            return None;
+        }
+        Some(self.steps.values().fold(Usage::default(), |mut sum, u| {
+            sum += u;
+            sum
+        }))
     }
+}
+
+fn raw_usage(value: &serde_json::Value) -> Option<Usage> {
+    let usage = serde_json::from_value::<RawUsage>(value.clone()).ok()?;
+    Some(Usage::from_parts(
+        usage.input_tokens,
+        0,
+        usage.cache_read_tokens,
+        usage.output_tokens,
+        usage.thinking_tokens,
+    ))
 }
 
 /// What a finished agy process amounts to: a turn, or nothing established.
@@ -876,6 +923,10 @@ pub(super) async fn run_agy(
                 // Keep what the run already has: `invoke` drops the session
                 // id on `Err`, which would cost its row and any later message.
                 run.fail(format!("agy continuation of session {sid} failed: {e:#}"));
+                // The continuation may have run a turn before it failed
+                // (an `init` naming another conversation, say), and nothing
+                // it printed is credited.
+                run.usage = None;
                 break;
             }
         }
@@ -892,7 +943,8 @@ struct AgyProcess {
     outcome: Outcome,
     denials: Denials,
     cut: Option<Cut>,
-    /// `None` once any process reported no step usage: a partial sum would
+    /// `None` once any process's own spend is unknown (`AgyStream::own_usage`)
+    /// or a continuation failed after it may have run: a partial sum would
     /// read as the whole.
     usage: Option<Usage>,
     results: u32,
@@ -1101,7 +1153,7 @@ async fn run_agy_process(
         outcome,
         denials,
         cut,
-        usage: stream.usage(),
+        usage: stream.own_usage(interrupt_requested || stopped_by_signal),
         results: u32::try_from(stream.results.len()).unwrap_or(u32::MAX),
         status,
         model_evidence: stream.evidence.at(),
@@ -1359,7 +1411,7 @@ mod tests {
     #[test]
     fn a_clean_result_is_an_answer_and_usage_is_the_invocations_steps() {
         let stream = decode(
-            None,
+            Some(SID),
             &[
                 init(SID),
                 step(1, 12487, 0, 162, 116),
@@ -1376,12 +1428,99 @@ mod tests {
         assert!(outcome.is_clean(), "{outcome:?}");
         assert!(denials.is_empty());
         assert_eq!(
-            stream.usage(),
+            stream.own_usage(false),
             Some(Usage::from_parts(12487 + 2488, 0, 10228, 290, 198)),
-            "the steps, never the conversation's cumulative result usage"
+            "a resume's steps, never the conversation's cumulative result usage"
         );
         assert_eq!(stream.session.as_deref(), Some(SID));
         assert!(stream.evidence.at().is_some());
+    }
+
+    /// The probed interrupt (agy 1.5.32): the cut response printed only
+    /// text deltas, and its spend was on the interrupted result alone.
+    #[test]
+    fn own_usage_is_exact_or_unknown() {
+        let interrupted = result(
+            r#""status":"ERROR","error":"interrupted","finished_reason":"interrupted","response":"1","usage":{"input_tokens":12462,"output_tokens":1348,"thinking_tokens":40,"cache_read_tokens":0}"#,
+        );
+        let cut_spend = Some(Usage::from_parts(12462, 0, 0, 1348, 40));
+        // A fresh conversation's running total started at zero: exact, even
+        // interrupted and even when hrafnar sent the signal.
+        let fresh = decode(None, &[init(SID), interrupted.clone()]);
+        assert_eq!(fresh.own_usage(true), cut_spend);
+        // A resume cannot subtract the total it started from, and its steps
+        // miss the cut response.
+        let resumed = decode(
+            Some(SID),
+            &[init(SID), step(1, 10, 0, 5, 0), interrupted.clone()],
+        );
+        assert_eq!(
+            resumed.own_usage(false),
+            None,
+            "a partial sum is not the whole"
+        );
+        let answered = [
+            init(SID),
+            step(1, 10, 0, 5, 0),
+            result(r#""status":"SUCCESS","response":"x""#),
+        ];
+        assert!(decode(Some(SID), &answered).own_usage(false).is_some());
+        assert_eq!(decode(Some(SID), &answered).own_usage(true), None);
+        for finished in [
+            r#""finished_reason":"print_timeout""#,
+            r#""finished_reason":"error""#,
+        ] {
+            let stream = decode(
+                Some(SID),
+                &[
+                    init(SID),
+                    step(1, 10, 0, 5, 0),
+                    result(&format!(r#""status":"SUCCESS","response":"x",{finished}"#)),
+                ],
+            );
+            assert_eq!(stream.own_usage(false), None, "{finished}");
+        }
+        // A finished response with no readable usage breaks the sum.
+        let unpriced = step(2, 1, 0, 1, 0).replace("input_tokens", "in_tokens");
+        let stream = decode(
+            Some(SID),
+            &[
+                init(SID),
+                step(1, 10, 0, 5, 0),
+                unpriced,
+                result(r#""status":"SUCCESS","response":"x""#),
+            ],
+        );
+        assert_eq!(stream.own_usage(false), None);
+        // So does a response that never finished, and a later finished
+        // update of a response repairs it.
+        let active = step(2, 1, 0, 1, 0).replace("DONE", "ACTIVE");
+        let lines = [
+            init(SID),
+            step(1, 10, 0, 5, 0),
+            active,
+            result(r#""status":"SUCCESS","response":"x""#),
+        ];
+        assert_eq!(decode(Some(SID), &lines).own_usage(false), None);
+        let mut repaired = lines.to_vec();
+        repaired.insert(3, step(2, 1, 0, 1, 0));
+        assert_eq!(
+            decode(Some(SID), &repaired).own_usage(false),
+            Some(Usage::from_parts(11, 0, 0, 6, 0))
+        );
+        // A fresh result with no total falls back to its steps.
+        assert_eq!(
+            decode(None, &repaired).own_usage(false),
+            Some(Usage::from_parts(11, 0, 0, 6, 0))
+        );
+        // No result, two results, or a stream not read to its end: unknown.
+        let died = decode(None, &[init(SID), step(1, 10, 0, 5, 0)]);
+        assert_eq!(died.own_usage(false), None);
+        let twice = decode(None, &[init(SID), interrupted.clone(), interrupted.clone()]);
+        assert_eq!(twice.own_usage(false), None);
+        let mut cut_off = decode(None, &[init(SID), interrupted]);
+        cut_off.eof = false;
+        assert_eq!(cut_off.own_usage(false), None);
     }
 
     #[test]
@@ -1515,7 +1654,7 @@ mod tests {
         // A resume whose init names another conversation establishes nothing.
         let stream = decode(Some(SID), &[init(other), step(1, 10, 0, 5, 0)]);
         assert!(stream.session.is_none());
-        assert!(stream.usage().is_none());
+        assert!(stream.own_usage(false).is_none());
         match interpret(&stream, "", true) {
             AgyTurn::NotStarted(why) => assert!(why.contains("not the requested"), "{why}"),
             AgyTurn::Turn { .. } => panic!("a foreign conversation is not this session"),
@@ -1531,7 +1670,7 @@ mod tests {
                 result(r#""status":"SUCCESS","response":"x""#),
             ],
         );
-        assert!(stream.usage().is_none());
+        assert!(stream.own_usage(false).is_none());
         let (_, outcome, _) = turn(&stream, "", true);
         assert!(!outcome.has_answer());
         let why = outcome.unverified.expect("protocol");

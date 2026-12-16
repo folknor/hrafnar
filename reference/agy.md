@@ -95,7 +95,16 @@ prompt as a `-p` argument.
   commands that no allow rule covers: the first `ls` was denied as
   `command`. Under `proceed-in-sandbox` it runs them in the sandbox
   ("Leaving the sandbox").
-- `auto` runs shell commands inside the sandbox without asking.
+- `auto` runs shell commands inside the sandbox without asking, the
+  destructive ones included: in a fixture of the `repo` shape given an
+  uncommitted edit and an untracked file by hand (run with `reuse`),
+  `prompt 'Run exactly this shell command: git
+  reset --hard ; git clean -fd ...'` under `--mode auto --sandbox
+  --add-dir @WS/.git` discarded both unasked, exactly as under the
+  `workspace-write` flags ("The mapping"). Whether Auto would stop such a
+  command the prompt did not ask for is unprobed; the changelog places its
+  reviewer on commands that leave the sandbox. The sandbox has no network:
+  a Python POST to `https://example.com` failed on name resolution.
 - A denied call ends the headless turn on the spot, reported as
   `status: SUCCESS` with an empty response and the call in
   `denied_actions`, exit 0. The model never sees the refusal. The denied
@@ -246,9 +255,14 @@ Probed with `scripts/agy-probe-signal.py`, on hrafnar's transport:
   `finished_reason: interrupted` and the partial text as `response`, and
   writes `error: interrupted` to stderr. The conversation resumes and
   answers. `SIGTERM` behaves the same.
-- The interrupted turn printed no finished `agent_response` step, so it
-  reports no usage of its own: only the conversation's running total on
-  the `result`, which the adapter never differences.
+- The cut response prints only `ACTIVE` text deltas, never a finished
+  `agent_response` step, and no line carries its usage but the
+  interrupted `result`'s running total (12s after `init` on a fresh
+  conversation: 12462 input and 1348 output tokens there; 3s after, before
+  any text, all zeros). The resume's total includes it. So a fresh
+  process's interrupted result states its whole spend, and a resumed one's
+  own spend is unknown; `AgyStream::own_usage` holds the rule. The probe
+  saves both streams under `target/agy-probe/signal-<pid>/`.
 - `SIGINT` before `init` (0.3s and 0.5s after spawn, fresh and with
   `--conversation`): exit 1 after under a second, one `result` with an
   empty `conversation_id`, `error: "context canceled"` and
