@@ -5,6 +5,15 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `--help` and `hrafnar man limits` say hrafnar sets no command deadline in
+  codex, grok, maki and agy, rather than that each sets its own, and
+  `man limits` states agy's behaviour: no hard limit, a long command is
+  backgrounded and the headless run waits for it.
+- The digest prints its turn count whenever the count is known, even when
+  usage is unreported (an agy turn cut short on a resumed conversation,
+  a codex run with no completed turn), and records an unknown count as
+  `turns: null`. A claude or maki result without a readable `num_turns`
+  now makes the count unknown rather than a subtotal.
 - An interrupted agy run on a fresh conversation now reports its token
   usage instead of `usage: unreported`. An agy turn agy did not finish on
   a resumed conversation now reports usage unreported, where it could
