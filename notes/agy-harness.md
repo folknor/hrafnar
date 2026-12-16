@@ -92,3 +92,23 @@ what the code does not use yet, and the open questions. Read against agy
     `GrokTurn::absorb` cannot recover it. A probe of a run that backgrounds
     a command and ends its turn, comparing the result's usage with grok's
     own session record, would settle it.
+94. Two durable statements read as if a codex exec is always one turn.
+    `reference/codex.md` ("Interrupting a run") says "an exec run is a
+    single turn", and the `/goal` comment in `src/prompt.rs` says a goal
+    does nothing headless. On 0.178 exec follows goal turns rooted in its
+    prompt (`finish_turn`, 30 s wait for the next turn), and the goals
+    feature is on by default with goal tools the model can call, which
+    hrafnar does not disable. The slash form is still not parsed, but a
+    multi-completion exec is possible. No recorded codex invocation has
+    completed more than one turn, so it is unprobed.
+95. While exec waits for the next goal turn, it drops every notification
+    unprocessed, and token-usage updates count only for the current turn
+    id. If no next turn is adopted and the goal goes inactive without an
+    error, spend reported in that window reaches no `turn.completed`, so
+    the sole completion's usage can be low while still reported as exact.
+    Read from codex source only, not probed.
+96. Small codex stream leftovers. `ExecUsage` reads four of exec's five
+    counters (`cache_write_input_tokens` is ignored), and the comment in
+    `rollout::stream` calling non-JSON lines "Plain-text log line (codex
+    ERROR/WARN, apply_patch dump)" is stale, since exec stdout is JSONL
+    only on 0.178.
