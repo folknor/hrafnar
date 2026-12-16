@@ -212,17 +212,32 @@ impl RecordCtx {
         (audit_written, sidecar_written)
     }
 
+    #[cfg(test)]
     fn record_task(&self, outcome: &TaskOutcome) {
+        let rows = self.record_rows(outcome);
+        self.publish_receipts(outcome, rows);
+    }
+
+    /// Write the rows of `outcome`'s pending invocations, and say which of
+    /// them is the final run and whether its sidecar row was written; None
+    /// when nothing was pending. Their receipts are `publish_receipts`'s,
+    /// split off so a message can be taken (`take_message`) between the two:
+    /// after the rows, so its age gate sees them, and before the receipts,
+    /// which tell its sender the run has decided.
+    fn record_rows(&self, outcome: &TaskOutcome) -> Option<FinalRun> {
         let pending = &outcome.invocations[outcome.prerecorded..];
         if pending.is_empty() {
-            return;
+            return None;
         }
         // The final run is the last invocation that launched: one refused
         // before it got a run id never ran, and must not hand off over the
         // run before it.
-        let mut final_run = &pending.last().expect("nonempty").result;
-        let mut recorded = false;
-        for invocation in pending {
+        let mut final_run = FinalRun {
+            index: pending.len() - 1,
+            launched: false,
+            recorded: false,
+        };
+        for (index, invocation) in pending.iter().enumerate() {
             let written = self.record_as(
                 &invocation.result,
                 invocation.kind.clone(),
@@ -230,12 +245,24 @@ impl RecordCtx {
                 invocation.brief.as_deref(),
             );
             if invocation.result.run_id.is_some() {
-                final_run = &invocation.result;
-                recorded = written;
+                final_run = FinalRun {
+                    index,
+                    launched: true,
+                    recorded: written,
+                };
             }
         }
+        Some(final_run)
+    }
+
+    fn publish_receipts(&self, outcome: &TaskOutcome, rows: Option<FinalRun>) {
+        let Some(rows) = rows else {
+            return;
+        };
+        let pending = &outcome.invocations[outcome.prerecorded..];
+        let final_run = &pending[rows.index].result;
         for invocation in pending {
-            let _ = self.publish(&invocation.result, final_run, recorded);
+            let _ = self.publish(&invocation.result, final_run, rows.recorded);
         }
     }
 
@@ -865,14 +892,27 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
     // printed early here.
     let mut outcome = outcome;
     let mut taken = 0;
-    while let Some((sid, message)) =
-        take_message(&ctx, &launch.runtime, outcome.last_launched(), taken)
-    {
-        taken += 1;
+    loop {
+        // Rows, then the message, then the receipts (`RecordCtx::record_rows`).
+        // A run whose own row was not written is never continued: the age
+        // gate would be judging a session without it.
+        let rows = ctx.record_rows(&outcome);
+        let next = match rows {
+            Some(FinalRun {
+                launched: true,
+                recorded: true,
+                ..
+            }) => take_message(&ctx, &launch.runtime, outcome.last_launched(), taken),
+            _ => None,
+        };
         let previous = outcome.last_launched().run_id.clone();
         let on_token = outcome.last_launched().credential
             == Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND);
-        ctx.record_task(&outcome);
+        ctx.publish_receipts(&outcome, rows);
+        let Some((sid, message)) = next else {
+            break;
+        };
+        taken += 1;
         let spec = harness::LaunchSpec {
             start: harness::SessionStart::Resume(sid.clone()),
             prompt: message.clone(),
@@ -891,8 +931,16 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             prerecorded: 0,
         };
     }
-    ctx.record_task(&outcome);
     outcome
+}
+
+/// `RecordCtx::record_rows`: which pending invocation is the final run, and
+/// whether it launched and its sidecar row was written.
+#[derive(Clone, Copy)]
+struct FinalRun {
+    index: usize,
+    launched: bool,
+    recorded: bool,
 }
 
 /// The settings a turn continuing this launch's session with a message runs
@@ -938,6 +986,15 @@ const MESSAGES_PER_LAUNCH: usize = 16;
 /// auto-resume has: processes the run started survived teardown, the
 /// session's id could not be bound to this launch, or `hrafnar` is stopping.
 /// Nor past `MESSAGES_PER_LAUNCH`.
+///
+/// Nor when the session's cache is past the continuation limit
+/// (`cache_is_warm`): a turn interrupted deep in a long tool call may hold no
+/// model evidence for longer than the cache lives. The message is left to its
+/// sender, whose own age gate then judges the session with this run's rows in
+/// it, and either refuses or, under `--cold`, continues it saying so. So the
+/// rows must be written before this is called (`RecordCtx::record_rows`): a
+/// caller that takes first is judged on the rows before the turn, which is
+/// provisional.
 pub(super) fn take_message(
     ctx: &RecordCtx,
     runtime: &harness::HarnessRuntime,
@@ -960,12 +1017,38 @@ pub(super) fn take_message(
     {
         return None;
     }
+    if !cache_is_warm(&ctx.data, sid.as_str(), ended.harness) {
+        return None;
+    }
     let message = crate::inflight::take_message(&runtime.data, &sid, run)?;
     errln!(
         "session {}: a message was sent to it; continuing the session with it",
         sid.as_str()
     );
     Some((sid, message))
+}
+
+/// Whether a message may continue `session` without `--cold`, by the rule
+/// `hrafnar message` applies to a turn it starts itself
+/// (`message::continuation_gate`): refused when no window can be bounded
+/// (`CacheClock::Unanchored`) or when the clock is past the harness's
+/// `stale_cutoff`; allowed when the age is unknown. A session with no rows
+/// here is not one this run can judge, so it is declined too.
+fn cache_is_warm(data: &crate::data::DataDir, session: &str, harness: harness::Harness) -> bool {
+    let snapshot = sessions::query::Snapshot::read_in(data);
+    let Some(clock) = snapshot.find(session).map(|s| s.cache_clock()) else {
+        return false;
+    };
+    warm_by_clock(clock, crate::harness::now_epoch_secs(), harness)
+}
+
+fn warm_by_clock(clock: sessions::query::CacheClock, now: u64, harness: harness::Harness) -> bool {
+    if clock == sessions::query::CacheClock::Unanchored {
+        return false;
+    }
+    sessions::Age::at_epoch(clock.epoch(), now)
+        .elapsed_secs()
+        .is_none_or(|elapsed| elapsed <= harness.stale_cutoff().as_secs())
 }
 
 /// Label the answer of a turn a message started, so whoever reads this
@@ -1223,6 +1306,38 @@ mod tests {
             assert_eq!(outcome.invocations[0].kind, sessions::SessionKind::Run);
             assert_eq!(outcome.invocations[1].kind, sessions::SessionKind::Resume);
         }
+    }
+
+    #[test]
+    fn a_message_is_taken_only_within_the_continuation_limit() {
+        use sessions::query::CacheClock;
+        let codex = harness::Harness::Codex;
+        let cutoff = codex.stale_cutoff().as_secs();
+        let now = 1_000_000;
+        assert!(warm_by_clock(CacheClock::Warm(now - cutoff), now, codex));
+        assert!(!warm_by_clock(
+            CacheClock::Warm(now - cutoff - 1),
+            now,
+            codex
+        ));
+        assert!(warm_by_clock(
+            CacheClock::Unknown { opener: Some(now) },
+            now,
+            codex
+        ));
+        assert!(!warm_by_clock(
+            CacheClock::Unknown {
+                opener: Some(now - cutoff - 1)
+            },
+            now,
+            codex
+        ));
+        assert!(warm_by_clock(
+            CacheClock::Unknown { opener: None },
+            now,
+            codex
+        ));
+        assert!(!warm_by_clock(CacheClock::Unanchored, now, codex));
     }
 
     #[test]

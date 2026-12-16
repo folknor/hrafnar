@@ -36,8 +36,11 @@ one window to be continued, never more. A record from before `hrafnar`
 recorded this evidence counts from when its turn ended, and one with no usable
 timestamp is never refused as cold.
 
-The limit is checked when `hrafnar message` starts the next turn itself; a
-message taken by a run in flight goes to that run's turn without it.
+A run in flight that a message interrupts continues the session with it only
+within the limit, counting the turn it interrupted. Past it, the run leaves
+the message to `hrafnar message`, which applies the limit as above: it
+refuses, though the turn was already interrupted, or under `--cold`
+continues the session itself.
 
 When `hrafnar` refuses a cold session, start a fresh run. Restate in its
 instructions what the new session needs to know: the question, what has been
