@@ -5,17 +5,9 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
-- With `claude_token_command` set, a claude run without a token of its own
-  starts its first claude on the command's token. Claude's own login is no
-  longer tried first, there is no retry, and nothing is printed when the
-  token works: the "attempting recovery" and "replacement claude started"
-  lines are gone, as is `hrafnar message`'s `credential:` line. A failing
-  command now stops the run before anything launches; a host that logs
-  claude in another way gives the run its own `CLAUDE_CODE_OAUTH_TOKEN`.
-- The token command runs in its own process group and must not prompt on
-  the terminal. Its stderr is shown only when it fails. Once it has exited
-  and its stdout has ended, whatever it left running in its process group
-  is killed.
+- A fresh claude run whose own login is refused and is relaunched with the
+  `claude_token_command` token no longer announces the recovery: the
+  "attempting recovery" and "replacement claude started" lines are gone.
 - `hrafnar ps` lists what is running on this host now, across projects:
   each run or message still going, with its turn state, sessions, project,
   harness, profile, launch id and labels, including runs queued behind the

@@ -2,8 +2,8 @@
 
 What Claude Code was observed to do, which the rules in
 `src/harness/claude_compat.rs` and `claude_stream.rs` rest on, and the
-token command's session credential, which spans several modules. maki
-shares the runner; its own evidence is in [maki.md](maki.md).
+token retry that spans several modules. maki shares the runner; its own
+evidence is in [maki.md](maki.md).
 
 ## Turns classify themselves
 
@@ -104,25 +104,24 @@ On claude 2.1.330 the failed run printed, in order:
    API status
 
 `ClaudeMetrics` classifies that as `AuthFailure::BeforeWork` only from a
-fully observed stream with no work in it; anything less is `Unknown`. A
-`BeforeWork` run is kept out of the session log, since it advanced no
-session. No auth failure is replayed: the credential was chosen before the
-first process started, so a resend would meet the same refusal.
+fully observed stream with no work in it; anything less is `Unknown`, and
+is never replayed, because a resend could repeat work.
 
 ### How the token command is used
 
 `[_defaults].claude_token_command` is used on two paths, and the rule for
-each is spread over `app`, `app::message`, the session log and the adapter:
+each is spread over `app::launch`, the session log and the adapter:
 
-- **A fresh run** (`app::run`) fetches the token before its first claude
-  process when the command is configured and the child's effective
-  environment has no token. The fetch comes after the launch is journaled
-  and before the host launch lock, so a slow helper holds up no other
-  launch; a helper that fails launches nothing. The session is a
-  token-command session from birth, and every message the launch takes
-  into it runs on the same settings. There is no attempt on claude's own
-  login first: an operator whose only credential is the token would see
-  every such attempt refused.
+- **A fresh run** (`app::launch::claude_auth_retry`) retries on
+  `BeforeWork` when the command is configured, the child's effective
+  environment has no token, teardown was clean and no stop was requested.
+  The first attempt is settled first: audited, kept out of the sidecar
+  because it advanced no session, and given its own handoff naming itself,
+  so waiters on its id don't hang behind an unrelated launch. A handoff that
+  can't be published stops the retry. The prompt is then relaunched as a new
+  session, not resent into the old one, because the failed attempt already
+  wrote the prompt to its transcript. That new session is a token-command
+  session.
 - **A message or resume** never replays. Being a token-command session is a
   property of the session, fixed when it is created: every marker of it
   declares it (`credential` on the in-flight marker, `login` for the

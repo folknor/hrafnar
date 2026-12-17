@@ -144,35 +144,34 @@ Claude Code doesn't pass `CLAUDE_CODE_OAUTH_TOKEN` to the commands it runs.
 If you export that token from a login shell, a `hrafnar` started inside a
 Claude Code session launches claude without it. That claude falls back to its
 own saved login and, if the login has expired, fails after about 30s with
-"OAuth session expired and could not be refreshed". Without
-`claude_token_command`, `hrafnar` says when this happens.
+"OAuth session expired and could not be refreshed". `hrafnar` says when this
+happens.
 
-`claude_token_command` fixes this. With it set, the token is claude's
-credential: `hrafnar` never tries claude's own login first. A host that logs
-claude in some other way gives the run a `CLAUDE_CODE_OAUTH_TOKEN` of its own
-(in the environment, or in the profile's `env`), and then the command is not
-run.
-
-`hrafnar` runs the command through `/bin/sh -c`, from `$HOME`, with stdin
-closed, in a process group of its own, and with 60s to finish. It must not
-prompt: a read from the terminal stops it until the 60s run out. The token
-is whatever it prints on stdout, read to its end, so the command counts as
-finished once it has exited and its stdout has ended. Then anything still
-running in its process group is killed. A stop of `hrafnar` kills the group
-early. Nothing of a command that
-succeeds is shown: its stderr is shown only when it fails, as part of the
-error.
+`claude_token_command` fixes this. `hrafnar` runs it through `/bin/sh -c`,
+from `$HOME`, with stdin closed and 60s to finish, at most once per `hrafnar`
+process, and reads the token from its stdout. A fresh run tries claude's own
+login first, so one synced global file serves hosts that log claude in other
+ways.
 
 `hrafnar` runs the command in two cases:
 
-- **A fresh claude run** whose claude would otherwise have no token: the
-  command runs before anything is launched, and the run's first claude
-  process gets the token as `CLAUDE_CODE_OAUTH_TOKEN`. Nothing is printed
-  about it. If the command fails, the run stops there with the reason and
-  launches nothing. A claude that refuses the token is reported and never
-  retried.
-- **`hrafnar message` continues a session created with the token**: the
-  command runs up front, before a turn in flight is interrupted. A
+- **A fresh claude run fails to authenticate** before doing anything else:
+  the model produced nothing, no tool ran, the whole output was read, the run
+  ended on that failure, every process it started was torn down, and it had
+  no token of its own (inherited, or set in the profile's `env`). `hrafnar`
+  then launches the run once more as a new session, with the token as
+  `CLAUDE_CODE_OAUTH_TOKEN`. This is routine recovery, and `hrafnar` says
+  nothing about it; the run's output is the replacement's. The failed
+  attempt has ended, so its hold on the host's launch lock is released, and
+  the retry takes the lock
+  again, so any wait it prints is on other `hrafnar` launches. The retry
+  holds the lock only until its claude has started, not for the 30s
+  spacing a run's first launch holds it for.
+  Startup hooks run again. The failed attempt stays in the audit log but
+  not in `hrafnar sessions`.
+- **`hrafnar message` continues a session created with the token**, such as
+  the session the retry above started: the command runs up front, without
+  trying claude's own login, and before a turn in flight is interrupted. A
   `CLAUDE_CODE_OAUTH_TOKEN` in `hrafnar`'s own environment is used instead,
   since claude reads that one anyway; the session still counts as created
   with the token. If the command isn't configured or gives no token,
@@ -180,12 +179,16 @@ error.
   message that fails to authenticate is never resent, because its prompt
   may already be in the session; `hrafnar` says how to recover.
 
+Once `hrafnar` decides to retry, `hrafnar interrupt` no longer targets the
+failed attempt; stopping `hrafnar` itself still prevents the retry.
+
 `hrafnar` passes the token only to that claude process. It removes the token
 from everything it reads back from the run before printing or recording it:
 claude's output, and the command lines of processes left at teardown. The
 teardown keeper scrubs those command lines too, including in the log it
-writes if `hrafnar` itself has died. The session records only the fact that
-the command was used, never the token.
+writes if `hrafnar` itself has died. The session records only that the
+command was used, and only when claude accepted the token. The command's own
+stderr goes to your terminal unfiltered.
 
 ## Names an archetype can't use
 

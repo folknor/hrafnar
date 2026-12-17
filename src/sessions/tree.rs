@@ -4,8 +4,8 @@
 //!
 //! The node is the invocation, not the session, because a session can span
 //! invocations (a resume, an automatic recovery) and an invocation can have
-//! no session row at all (a claude run refused credentials before any work,
-//! a failed resume): those are in the audit log only, yet a nested run they
+//! no session row at all (a claude attempt abandoned for its token retry, a
+//! failed resume): those are in the audit log only, yet a nested run they
 //! started still names them. So the index reads the session log and every
 //! audit file under the data directory, the session log winning where both
 //! hold a run. Rows written before run ids were recorded are not nodes.
@@ -239,8 +239,8 @@ mod tests {
 
     #[test]
     fn an_audit_only_attempt_keeps_its_children_reachable() {
-        // P relays C1 and C2. C1's startup launched G before claude refused
-        // C1 credentials: C1 has no session row, but G still names it.
+        // P relays C1, whose startup launched G before C1 was abandoned for
+        // its token retry C2: C1 has no session row, but G still names it.
         let mut index = Index::default();
         index.insert(node("p", None, Some("sp"), Source::SessionLog));
         index.insert(node("c2", Some("p"), Some("s2"), Source::SessionLog));

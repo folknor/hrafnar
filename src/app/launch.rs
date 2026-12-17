@@ -225,7 +225,7 @@ impl RecordCtx {
     /// after the rows, so its age gate sees them, and before the receipts,
     /// which tell its sender the run has decided.
     fn record_rows(&self, outcome: &TaskOutcome) -> Option<FinalRun> {
-        let pending = &outcome.invocations;
+        let pending = &outcome.invocations[outcome.prerecorded..];
         if pending.is_empty() {
             return None;
         }
@@ -259,11 +259,26 @@ impl RecordCtx {
         let Some(rows) = rows else {
             return;
         };
-        let pending = &outcome.invocations;
+        let pending = &outcome.invocations[outcome.prerecorded..];
         let final_run = &pending[rows.index].result;
         for invocation in pending {
             let _ = self.publish(&invocation.result, final_run, rows.recorded);
         }
+    }
+
+    /// Record an attempt that is being abandoned for a replacement: audit only,
+    /// never the session sidecar (it advanced no session), and publish its own
+    /// receipt now, naming itself with no sidecar written, so anything waiting
+    /// on its id settles instead of waiting on an unrelated replacement. This
+    /// is where its id stops being a target for `hrafnar interrupt`. False when
+    /// its audit row could not be written or its receipt could not be
+    /// published, in which case the replacement must not launch: the
+    /// abandoned attempt would be unaccounted for, or its waiters stuck.
+    fn settle_abandoned(&self, result: &harness::HarnessResult, prompt: &str) -> bool {
+        let (audited, _) =
+            self.record_policy(result, sessions::SessionKind::Run, prompt, None, false);
+        let published = self.publish(result, result, false);
+        audited && published
     }
 
     /// A message's brief is its own text, including one this process took
@@ -419,6 +434,25 @@ fn done(written: bool) -> crate::launches::State {
 pub(super) struct Launch {
     pub(super) spec: harness::LaunchSpec,
     pub(super) runtime: harness::HarnessRuntime,
+    /// The host launch lock the first attempt was started under, held for
+    /// the launch spacing (`app::run`) unless something takes it sooner. The
+    /// claude auth retry takes it before taking the lock again: the lock is
+    /// per open file, so this process would otherwise wait on its own hold.
+    pub(super) host_lock: HostLockSlot,
+    /// Where the host launch lock is, for the retry to take it again.
+    pub(super) host_lock_path: std::path::PathBuf,
+}
+
+/// The first attempt's hold on the host launch lock; empty once released.
+pub(super) type HostLockSlot = std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>;
+
+/// Release the hold in `slot`, if any is left. Idempotent.
+pub(super) fn release_host_lock(slot: &HostLockSlot) {
+    drop(
+        slot.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take(),
+    );
 }
 
 impl Launch {
@@ -454,6 +488,9 @@ struct RecordedInvocation {
 pub(super) struct TaskOutcome {
     invocations: Vec<RecordedInvocation>,
     selected: usize,
+    /// Leading invocations already recorded and published before the task
+    /// went on (an abandoned attempt settled before its replacement launched).
+    prerecorded: usize,
 }
 
 impl TaskOutcome {
@@ -466,6 +503,7 @@ impl TaskOutcome {
                 brief: None,
             }],
             selected: 0,
+            prerecorded: 0,
         }
     }
     #[cfg(test)]
@@ -607,24 +645,166 @@ fn after_auto_resume(
             },
         ],
         selected,
+        prerecorded: 0,
     }
 }
 
-/// What to tell the operator when claude stated it could not authenticate.
-/// Never resent: the credential is chosen before the first process starts
-/// (`app::run`), so a resend would meet the same refusal. `None` for any
-/// other stated failure.
-fn claude_auth_hint(launch: &Launch, result: &harness::HarnessResult) -> Option<&'static str> {
-    outcome_of(result).and_then(|o| o.auth)?;
-    Some(if launch.spec.settings.gives_claude_token() {
-        "claude refused the CLAUDE_CODE_OAUTH_TOKEN it was given (its own, or the one \
-         claude_token_command printed)."
+/// A fresh claude run that failed to authenticate before doing anything is
+/// launched once more as a new session, with a token from the global
+/// `claude_token_command`. `Err` hands the first result back untouched when
+/// that does not apply; otherwise the first attempt is already settled.
+///
+/// Only a failure the stream shows came before any model output or tool
+/// activity, in a fully observed stream, is resent: anything else may have
+/// done work a resend would repeat. Not when the child already had a token
+/// (inherited or from the profile): that is the credential that was refused.
+/// Not after a stop. Startup hooks run again, as on any relaunch. The first
+/// attempt is settled (audited, kept out of the sidecar, its receipt
+/// published) before the command runs, so its id stops being a target for
+/// `hrafnar interrupt` there; a receipt that cannot be published stops the
+/// retry, since waiters on that id would otherwise hang behind it.
+///
+/// A recovery it will attempt is not announced, before or after the
+/// replacement starts: it is routine whenever the command is configured, and
+/// an operator or orchestrator shown any line about it reports it as a fault. One it will
+/// not attempt prints the bare failure, `why`, and its reason.
+async fn claude_auth_retry(
+    launch: &Launch,
+    ctx: &RecordCtx,
+    first: harness::HarnessResult,
+    why: &str,
+) -> Result<TaskOutcome, Box<harness::HarnessResult>> {
+    let prov = launch.spec.harness;
+    let Some(auth) = outcome_of(&first).and_then(|o| o.auth) else {
+        errln!("{prov} ended the turn without a final answer: {why}");
+        return Err(Box::new(first));
+    };
+    let hint = if launch.runtime.claude_token.is_none() {
+        Some(
+            "claude could not authenticate. If claude is logged in through \
+             CLAUDE_CODE_OAUTH_TOKEN in your login shell: Claude Code does not pass that \
+             variable to the commands it runs, so a hrafnar started from inside a Claude Code \
+             session lacks it. Launch from a terminal, or set [_defaults].claude_token_command \
+             in the global hrafnar config (`hrafnar man config`).",
+        )
+    } else if launch.spec.settings.has_own_claude_token() {
+        Some(
+            "claude refused the CLAUDE_CODE_OAUTH_TOKEN it was given; not retrying with claude_token_command.",
+        )
+    } else if auth != harness::AuthFailure::BeforeWork {
+        Some(
+            "claude failed to authenticate after it may have done work, or its output was not \
+             fully read; not retrying, since a resend could repeat that work.",
+        )
+    } else if !first.leftovers.is_clean() {
+        // A startup hook can leave something running even when the model was
+        // never reached; a replacement must not run beside it.
+        Some(
+            "not retrying: processes the failed attempt started survived teardown, or its \
+             teardown could not be confirmed.",
+        )
+    } else if launch.runtime.lifecycle.stop_requested() {
+        Some("hrafnar is stopping; not retrying.")
     } else {
-        "claude could not authenticate. If claude is logged in through \
-         CLAUDE_CODE_OAUTH_TOKEN in your login shell: Claude Code does not pass that \
-         variable to the commands it runs, so a hrafnar started from inside a Claude Code \
-         session lacks it. Launch from a terminal, or set [_defaults].claude_token_command \
-         in the global hrafnar config (`hrafnar man config`)."
+        None
+    };
+    if let Some(hint) = hint {
+        errln!("{prov} ended the turn without a final answer: {why}");
+        errln!("{hint}");
+        return Err(Box::new(first));
+    }
+    let settled = |first| TaskOutcome {
+        invocations: vec![RecordedInvocation {
+            result: first,
+            kind: sessions::SessionKind::Run,
+            prompt: launch.spec.prompt.clone(),
+            brief: None,
+        }],
+        selected: 0,
+        prerecorded: 1,
+    };
+    // Audited either way; only a published receipt lets the retry go on.
+    if !ctx.settle_abandoned(&first, &launch.spec.prompt) {
+        errln!(
+            "not retrying: the failed attempt could not be audited, or its handoff could not be published"
+        );
+        return Ok(settled(first));
+    }
+    let token = match launch.runtime.fetch_claude_token().await {
+        Some(Ok(token)) => token,
+        Some(Err(why)) => {
+            errln!("claude could not authenticate, and claude_token_command gave no token: {why}");
+            return Ok(settled(first));
+        }
+        None => return Ok(settled(first)),
+    };
+    if launch.runtime.lifecycle.stop_requested() {
+        errln!("hrafnar is stopping; not retrying.");
+        return Ok(settled(first));
+    }
+    let spec = harness::LaunchSpec {
+        start: harness::SessionStart::Fresh { id: None },
+        settings: launch.spec.settings.clone().with_claude_token(token),
+        ..launch.spec.clone()
+    };
+    // A launch of its own, so it takes the host's launch lock like any other
+    // and releases it once spawned. The first attempt ended, so its hold is
+    // released first, as it would be at the end of any run: the lock is per
+    // open file, and taking it again while this process still held it would
+    // wait out the rest of its spacing on itself, then print that wait as if
+    // another launch had caused it.
+    release_host_lock(&launch.host_lock);
+    let lock_path = launch.host_lock_path.clone();
+    let lock = tokio::task::spawn_blocking(move || {
+        let file = crate::lock::open_lock_file(&lock_path)?;
+        crate::lock::acquire_blocking(&file)?;
+        Ok::<_, anyhow::Error>(file)
+    })
+    .await
+    .map_err(anyhow::Error::from)
+    .and_then(|r| r);
+    let lock = match lock {
+        Ok(lock) => lock,
+        Err(e) => {
+            errln!("not retrying: could not take the launch lock: {e}");
+            return Ok(settled(first));
+        }
+    };
+    let (launched_tx, launched_rx) = tokio::sync::oneshot::channel();
+    let invoke = harness::invoke(
+        spec,
+        Some(launched_tx),
+        &launch.runtime,
+        first.run_id.clone(),
+    );
+    tokio::pin!(invoke);
+    let second = tokio::select! {
+        result = &mut invoke => {
+            drop(lock);
+            result
+        }
+        _ = launched_rx => {
+            drop(lock);
+            invoke.await
+        }
+    };
+    Ok(TaskOutcome {
+        invocations: vec![
+            RecordedInvocation {
+                result: first,
+                kind: sessions::SessionKind::Run,
+                prompt: launch.spec.prompt.clone(),
+                brief: None,
+            },
+            RecordedInvocation {
+                result: second,
+                kind: sessions::SessionKind::Run,
+                prompt: launch.spec.prompt.clone(),
+                brief: None,
+            },
+        ],
+        selected: 1,
+        prerecorded: 1,
     })
 }
 
@@ -669,14 +849,13 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             );
             TaskOutcome::single(first, launch.spec.prompt.clone())
         }
-        AfterRun::StatedFailure(why) => {
-            errln!("{prov} ended the turn without a final answer: {why}");
-            if let Some(hint) = claude_auth_hint(&launch, &first) {
-                errln!("{hint}");
+        AfterRun::StatedFailure(why) => match claude_auth_retry(&launch, &ctx, first, &why).await {
+            Ok(outcome) => outcome,
+            Err(first) => {
+                errln!("not auto-resuming: {prov} stated a reason, so a retry would hit it again");
+                TaskOutcome::single(*first, launch.spec.prompt.clone())
             }
-            errln!("not auto-resuming: {prov} stated a reason, so a retry would hit it again");
-            TaskOutcome::single(first, launch.spec.prompt.clone())
-        }
+        },
         AfterRun::AutoResume {
             session: sid,
             nudge,
@@ -720,17 +899,18 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             _ => None,
         };
         let previous = outcome.last_launched().run_id.clone();
+        let on_token = outcome.last_launched().credential
+            == Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND);
         ctx.publish_receipts(&outcome, rows);
         let Some((sid, message)) = next else {
             break;
         };
         taken += 1;
         took_message(&ctx, taken);
-        // The launch's own settings, token included: its session's credential
-        // was fixed before its first process started, and never changes.
         let spec = harness::LaunchSpec {
             start: harness::SessionStart::Resume(sid.clone()),
             prompt: message.clone(),
+            settings: continuation_settings(&launch, on_token).await,
             ..launch.spec.clone()
         };
         let next = harness::invoke(spec, None, &launch.runtime, previous).await;
@@ -742,6 +922,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
                 prompt: message,
             }],
             selected: 0,
+            prerecorded: 0,
         };
     }
     outcome
@@ -754,6 +935,30 @@ struct FinalRun {
     index: usize,
     launched: bool,
     recorded: bool,
+}
+
+/// The settings a turn continuing this launch's session with a message runs
+/// on: the launch's own, except that a session running on a
+/// `claude_token_command` token (`on_token`: the turn it continues did, as
+/// after the claude auth retry) continues as one, on a freshly fetched token
+/// unless the environment already supplies one, as `hrafnar message` does.
+/// Without it claude falls back to its own login, the one already refused.
+async fn continuation_settings(launch: &Launch, on_token: bool) -> harness::RunSettings {
+    let settings = launch.spec.settings.clone();
+    if !on_token {
+        return settings;
+    }
+    if settings.has_own_claude_token() {
+        return settings.in_token_command_session();
+    }
+    match launch.runtime.fetch_claude_token().await {
+        Some(Ok(token)) => settings.with_claude_token(token),
+        Some(Err(why)) => {
+            errln!("claude_token_command gave no token for the continued turn: {why}");
+            settings.in_token_command_session()
+        }
+        None => settings.in_token_command_session(),
+    }
 }
 
 /// How many messages one launch takes into its own session
@@ -1109,6 +1314,7 @@ mod tests {
             assert_eq!(audit.lines().count(), 2);
             let runtime = harness::HarnessRuntime::from_config(
                 crate::supervisor::Lifecycle::default(),
+                None,
                 None,
                 data.clone(),
                 &scope,

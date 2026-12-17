@@ -14,9 +14,9 @@ printed, so a session can neither invent a nested run nor hide one.
 
 The unit is the invocation, one launch of one harness, named by its
 `run_id`. A session can span several invocations (a message, an automatic
-recovery), and an invocation can have no session of its own: a claude run
-refused credentials before doing any work, or a message whose launch failed,
-is recorded in the audit log only. So a job's tree is a tree of invocations:
+recovery), and an invocation can have no session of its own: a claude attempt
+abandoned for its token retry, or a message whose launch failed, is recorded
+in the audit log only. So a job's tree is a tree of invocations:
 
 - `hrafnar sessions ID` lists, under `nested:`, the runs each of the
   session's invocations started, each with its harness, `kind`, session and
@@ -106,9 +106,9 @@ the audit log only are not listed; `--launch` shows them.
 
 A launch is one `hrafnar` command that runs a harness: a run, or a message.
 It is recorded from the moment it starts, before it waits for anything, and
-can make more than one invocation: an automatic recovery, or a message it
-takes into its session. A command from inside a session is a launch of its
-own, a child of the invocation that ran it.
+can make more than one invocation: an automatic recovery, or a claude token
+retry. A command from inside a session is a launch of its own, a child of
+the invocation that ran it.
 
 Name a launch with `--launch-id ID`: 1 to 128 letters, digits, `-` or `_`,
 never used before on this host. A used id is refused before anything runs.

@@ -2,8 +2,8 @@
 //! message), recorded from the moment it is admitted, so a caller can name
 //! every invocation its own command made, and its nested runs, in one query.
 //!
-//! A launch can make several invocations (an automatic recovery, a message
-//! it takes into its session), and dies, when it dies, at any point: before any invocation,
+//! A launch can make several invocations (an automatic recovery, a claude
+//! token retry), and dies, when it dies, at any point: before any invocation,
 //! mid-turn, between recording steps. The session and audit logs are written
 //! only when an invocation ends, so neither can say what a launch did. This
 //! store is written as the launch goes, and says what it saw and what it did

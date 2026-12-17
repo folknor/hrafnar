@@ -265,6 +265,7 @@ rollout_started
 /// comfortably shorter than the quiet grace).
 fn fast_runtime(scratch: &Scratch) -> HarnessRuntime {
     HarnessRuntime {
+        claude_token: None,
         broker: None,
         depth: 0,
         settlements: std::sync::Arc::default(),

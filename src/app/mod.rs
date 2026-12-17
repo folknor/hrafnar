@@ -504,7 +504,7 @@ async fn dispatch(
         );
     }
 
-    let mut settings = harness::RunSettings::from_profile(prov_name, Some(&definition));
+    let settings = harness::RunSettings::from_profile(prov_name, Some(&definition));
     // The project, family and selection are known now and nothing has
     // launched: journaled before the lock wait, so `hrafnar ps` shows a run
     // queued behind it with its project, harness and profile. The family is
@@ -524,34 +524,13 @@ async fn dispatch(
         )?;
     }
 
-    // With claude_token_command configured the token is the credential: a
-    // claude whose child has no token of its own (inherited, or in the
-    // profile's env) is started on it from its very first process, never on
-    // claude's own login first. Fetched here, once the launch is journaled
-    // (so `hrafnar ps` shows what it waits on) and before the host lock, so a
-    // slow helper holds up no other launch; a failure launches nothing.
-    if prov_name == harness::Harness::Claude
-        && !settings.has_own_claude_token()
-        && let Some(command) = cfg.claude_token_command.as_deref()
-    {
-        match harness::claude_token::fetch(command, &lifecycle).await {
-            Ok(token) => settings = settings.with_claude_token(token),
-            Err(why) => bail!(
-                "{why}\n  Nothing was launched. claude_token_command is the credential for \
-                 claude runs; fix it, or give the run a CLAUDE_CODE_OAUTH_TOKEN of its own \
-                 (in the environment, or the profile's env)."
-            ),
-        }
-        if lifecycle.stop_requested() {
-            bail!("hrafnar is stopping; nothing was launched");
-        }
-    }
-
     // Harness execution and recording live in launch; views live in history.
     // The host-wide launch lock spaces out `hrafnar` calls fired together.
     let lock_path = std::env::temp_dir().join("hrafnar.lock");
-    let host_lock = lock::open_lock_file(&lock_path)?;
-    lock::acquire_blocking(&host_lock)?;
+    let lock_file = lock::open_lock_file(&lock_path)?;
+    lock::acquire_blocking(&lock_file)?;
+    let host_lock: launch::HostLockSlot =
+        std::sync::Arc::new(std::sync::Mutex::new(Some(lock_file)));
 
     // Refresh the cached audit id from the project file. ensure_audit_id locks
     // and rereads that file, so concurrent first runs share the persisted id.
@@ -577,6 +556,7 @@ async fn dispatch(
     let mut harness_runtime = harness::HarnessRuntime::from_config(
         lifecycle.clone(),
         cfg.stall_timeout(),
+        cfg.claude_token_command.as_deref(),
         data.clone(),
         &scope,
     );
@@ -603,18 +583,21 @@ async fn dispatch(
             root: project_root,
         },
         runtime: harness_runtime,
+        host_lock: std::sync::Arc::clone(&host_lock),
+        host_lock_path: lock_path.clone(),
     };
     let mut handle = tokio::spawn(run_launch(job, std::sync::Arc::clone(&ctx)));
 
     // Hold the lock for the launch spacing, so the next queued `hrafnar` on this
     // host launches that much later. A run that is over sooner releases it
     // then: it is no longer talking to its harness, and its result should not
-    // wait on the spacing.
+    // wait on the spacing. The claude auth retry releases it sooner still,
+    // before it takes the lock for its replacement.
     let joined = tokio::select! {
         joined = &mut handle => Some(joined),
         () = tokio::time::sleep(crate::timings::LAUNCH_SPACING) => None,
     };
-    drop(host_lock);
+    launch::release_host_lock(&host_lock);
     let joined = match joined {
         Some(joined) => joined,
         None => handle.await,

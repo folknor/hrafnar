@@ -53,6 +53,7 @@ Some invocations go to the audit log only and never to the session log:
 
 - a resume whose launch failed, which never established a turn
 - a claude run refused credentials before doing any work
+- a claude attempt abandoned for its token retry (see `hrafnar man config`)
 
 An automatic recovery records two rows, the dead run and its resume, in the
 order they were invoked. The resume's `assembled_prompt` is the recovery
