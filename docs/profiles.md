@@ -162,6 +162,10 @@ every harness:
     most that model allows, and compacts at 90% of it. A raw
     `model_context_window` in `config` as well is an error. Subagents codex
     starts itself use their own default.
+- **`claudemd`**: claude only, a list of files: exactly the instruction
+  files the session reads, in place of those claude finds itself; `[]` for
+  none, unset for claude's own. Relative paths are relative to the project
+  the run targets. See `hrafnar man instructions`.
 
 ### Codex model and effort precedence
 
@@ -193,6 +197,10 @@ Each row below is an error a profile can produce at load or launch:
 | `'context_window' is a claude and codex setting` | The window on a grok, maki or agy entry | Remove it from that entry |
 | `'context_window' for claude must be at least 100000` | A claude window below claude's minimum | Raise it |
 | `set the context window once` | Both `context_window` and `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW`, or a raw codex `model_context_window` | Keep one |
+| `'claudemd' is a claude setting` | `claudemd` on another harness's entry | Remove it from that entry |
+| `hrafnar sets CLAUDE_CODE_DISABLE_CLAUDE_MDS itself` | That variable in a claude entry's `env` | Remove it; `claudemd = []` reads none |
+| `claudemd entry` or `claudemd file` | A `claudemd` path that does not expand, or a file that cannot be read | Fix the path or the file |
+| `the claudemd files come to more than` | The files and their imports exceed one argument | Name fewer files |
 | `config override 'KEY' must be a string` | The last raw `model` or `model_reasoning_effort` isn't a string | Quote its value or remove it |
 | `defined in both` | The project redefines a global profile | Rename the project's profile |
 | `has no HARNESS entry` | `--harness` names a harness the profile lacks | Pick one of the listed harnesses |

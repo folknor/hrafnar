@@ -668,6 +668,21 @@ pub(super) async fn run_message(
                 &target.config,
             )
             .await?;
+            // The session's instruction files are read again for the resume;
+            // one gone missing must refuse here, before a live turn is
+            // interrupted, not after.
+            if let Some(files) = record
+                .as_ref()
+                .filter(|r| r.harness == harness::Harness::Claude.as_str())
+                .and_then(|r| r.claudemd.as_ref())
+            {
+                harness::claudemd::assemble(files).map_err(|e| {
+                    anyhow::anyhow!(
+                        "{e:#}\n  The session's claudemd files are read again on every message. \
+                         Nothing was sent, and no turn was interrupted."
+                    )
+                })?;
+            }
             let checks = (ready.credential(), ready.refuse_undeclared);
             prepared = Some(ready);
             checks
@@ -920,6 +935,14 @@ pub(super) async fn run_message(
     }
     if let Some(ref e) = inherited.effort {
         errln!("effort: {e} (inherited from the session record)");
+    }
+    if let Some(files) = &inherited.claudemd {
+        let files = if files.is_empty() {
+            "none".to_owned()
+        } else {
+            files.join(", ")
+        };
+        errln!("claudemd: {files} (inherited from the session record)");
     }
     if let Some(window) = inherited.context_window {
         errln!("context window: {window} (inherited from the session record)");

@@ -101,6 +101,12 @@ any run that changes git hooks or config is warned about at exit, by path
 (`hrafnar man sandbox`). A claude run started from inside a Claude Code session
 may fail to authenticate, since Claude Code does not pass CLAUDE_CODE_OAUTH_TOKEN
 on; a global [_defaults].claude_token_command fixes that (`hrafnar man config`).
+A claude entry's `claudemd = [\"AGENTS.md\", ...]` gives the session exactly
+those instruction files and what they @-import, in place of the CLAUDE.md files
+claude would find; `claudemd = []` gives it none, and unset leaves claude to find
+its own. A relative path is relative to the project the run targets (-C), from
+whichever config sets it; a message reads the recorded files again
+(`hrafnar man instructions`).
 
 Output: a `--- <harness> ---` header, then `session: <ID>`, then the
 response. When hrafnar prints a turn's response, it prints a digest between
@@ -269,8 +275,11 @@ interrupted; the message is refused until it ends. A run already recording
 waits for its handoff. A run started by a hrafnar build that cannot hand off
 its result must finish first. The project, the harness binary, a claude
 session's claude_token_command token and a HOME claude can represent (UTF-8),
-and a codex session's saved home being selectable, are checked before
-anything is interrupted; a failure there interrupts nothing.
+a recorded claude session's claudemd files being readable (not under
+--no-continue or --launch, where the run that takes the message reads
+them), and a codex
+session's saved home being selectable, are checked before anything is
+interrupted; a failure there interrupts nothing.
 
 The session must come from a run on this host: its harness is read from the
 record that run left (`hrafnar sessions` lists them), and an ID with no record
@@ -278,8 +287,9 @@ is refused. A launch id (the `launch:` line) is refused naming its session.
 The run continues in the project the session was started in,
 whatever the current directory; -C only asserts it. Under HRAFNAR_CONFIG_FILE
 -C is refused and the session must belong to the pinned project. There is no -a, -p or --harness. Stdin is sent as-is, with no
-archetype prime, and the session keeps the sandbox, model, effort and claude
-credential source it was started with.
+archetype prime, and the session keeps the sandbox, model, effort, claude
+credential source and claudemd files it was started with; the files are read
+again for each message (`hrafnar man instructions`).
 
 Continuing only pays off while the model host's prompt cache is warm, so a session
 last touched more than {CUTOFFS}

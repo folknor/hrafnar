@@ -388,6 +388,8 @@ pub struct HarnessResult {
     pub prompt_cache_ttl: Option<super::PromptCacheTtl>,
     /// Claude and codex: the context window hrafnar set for the run.
     pub context_window: Option<super::ContextWindow>,
+    /// Claude: the resolved instruction files hrafnar gave the run.
+    pub claudemd: Option<Vec<String>>,
     pub run_id: Option<crate::sessions::handoff::RunId>,
     /// Holds namespace ownership through recovery, durable recording and IPC.
     pub(crate) _reservation: Option<std::sync::Arc<crate::inflight::Reservation>>,

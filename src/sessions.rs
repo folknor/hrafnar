@@ -219,6 +219,13 @@ pub struct SessionRow {
     /// refused before launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub context_window: Option<crate::harness::ContextWindow>,
+    /// Claude: the instruction files this invocation asked claude to read in
+    /// place of its own CLAUDE.md discovery (`harness::claudemd`), as
+    /// absolute paths, from the profile or, on a message, from the session's
+    /// latest row; recorded as requested, like `context_window`. Empty when
+    /// the profile named none; absent when the run had no `claudemd`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claudemd: Option<Vec<String>>,
     /// The launch's `--label`s, as given (`launches::Tags`). What a query
     /// counts this invocation under is `labels::Index::effective`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -310,6 +317,7 @@ impl SessionRow {
             usage_ledger: None,
             prompt_cache_ttl: None,
             context_window: None,
+            claudemd: None,
             labels: std::collections::BTreeMap::new(),
             claude_code_session: None,
             caller: None,

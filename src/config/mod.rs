@@ -203,6 +203,10 @@ pub struct Profile {
     /// (`harness::ContextWindow`). Setting the same thing through `env` or a
     /// codex `config` override as well is an error.
     pub context_window: Option<crate::harness::ContextWindow>,
+    /// Claude only: the instruction files the session reads, in place of the
+    /// CLAUDE.md files claude would discover (`harness::claudemd`). Empty
+    /// reads none; unset leaves claude's own discovery alone.
+    pub claudemd: Option<Vec<String>>,
 }
 
 impl Profile {

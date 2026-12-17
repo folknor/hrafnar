@@ -52,6 +52,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/profiles.md"),
     },
     Topic {
+        name: "instructions",
+        summary: "claudemd: exactly which instruction files a claude session reads",
+        path: "docs/instructions.md",
+        content: include_str!("../docs/instructions.md"),
+    },
+    Topic {
         name: "sandbox",
         summary: "what each sandbox level lets a run touch, per harness; writable roots",
         path: "docs/sandbox.md",

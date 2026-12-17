@@ -5,6 +5,13 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- New claude profile setting `claudemd`: a list of instruction files the
+  session reads in place of the CLAUDE.md files claude finds itself, with
+  their `@` imports; `[]` reads none. Relative paths are relative to the
+  project the run targets. Messages read the recorded files again.
+  `hrafnar` now sets `CLAUDE_CODE_DISABLE_CLAUDE_MDS` on every claude
+  launch, `0` without the setting, and a claude entry's `env` may no longer
+  set it: write `claudemd = []` instead.
 - A fresh claude run whose own login is refused and is relaunched with the
   `claude_token_command` token no longer announces the recovery: the
   "attempting recovery" and "replacement claude started" lines are gone.

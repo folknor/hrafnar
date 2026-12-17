@@ -63,6 +63,11 @@ a run's check, at the end of its turn, for a message waiting to continue it.
   absent when none was
 - **`context_window`**: claude and codex, the context window in tokens
   `hrafnar` set, absent when none was
+- **`claudemd`**: claude only, the absolute paths of the files the run asked
+  claude to read in place of the ones it finds itself, recorded once
+  resolved, so also on an attempt that failed afterwards, before claude
+  started or after. `[]` when the profile named none; absent when the run
+  had no `claudemd` setting, or its paths did not resolve
 - **`labels`**: the launch's `--label`s, as given
 - **`claude_code_session`**: the Claude Code session that started this
   `hrafnar` tree (`hrafnar man usage`)

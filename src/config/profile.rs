@@ -50,6 +50,23 @@ impl Profile {
                 );
             }
         }
+        if self.claudemd.is_some() && harness != Harness::Claude {
+            bail!("'claudemd' is a claude setting; {harness} has none");
+        }
+        // hrafnar states the switch on every claude launch (`claudemd`);
+        // `claudemd = []` is how a profile turns discovery off.
+        if harness == Harness::Claude
+            && self
+                .env
+                .as_ref()
+                .is_some_and(|env| env.contains_key(crate::harness::claudemd::DISABLE_VAR))
+        {
+            bail!(
+                "hrafnar sets {} itself; remove it from env, and write claudemd = [] for a \
+                 session that reads no CLAUDE.md",
+                crate::harness::claudemd::DISABLE_VAR
+            );
+        }
         if let Some(window) = self.context_window {
             self.validate_context_window(harness, window)?;
         }
@@ -215,6 +232,39 @@ mod tests {
             Some(crate::harness::PromptCacheTtl::FiveMinutes),
             "and is read as the setting, so messages carry it"
         );
+    }
+
+    #[test]
+    fn claudemd_is_claudes_and_owns_its_switch() {
+        let parse = |text: &str| parse_file(text, "s.toml", Layer::Global);
+        for harness in ["codex", "grok", "maki", "agy"] {
+            let error = parse(&format!("[profiles.t.{harness}]\nclaudemd = []"))
+                .expect_err("claude only")
+                .to_string();
+            assert!(error.contains("claude setting"), "{error}");
+        }
+        let file = parse("[profiles.t.claude]\nclaudemd = ['AGENTS.md', '~/.claude/CLAUDE.md']")
+            .expect("loads");
+        assert_eq!(
+            file.profiles["t"].entries[&Harness::Claude]
+                .claudemd
+                .as_deref(),
+            Some(&["AGENTS.md".to_owned(), "~/.claude/CLAUDE.md".to_owned()][..])
+        );
+        let empty = parse("[profiles.t.claude]\nclaudemd = []").expect("empty loads");
+        assert_eq!(
+            empty.profiles["t"].entries[&Harness::Claude].claudemd,
+            Some(Vec::new()),
+            "empty is set, not unset"
+        );
+        for entry in ["claudemd = []\n", ""] {
+            let error = parse(&format!(
+                "[profiles.t.claude]\n{entry}env = {{ CLAUDE_CODE_DISABLE_CLAUDE_MDS = '1' }}"
+            ))
+            .expect_err("hrafnar sets the switch")
+            .to_string();
+            assert!(error.contains("remove it from env"), "{error}");
+        }
     }
 
     #[test]

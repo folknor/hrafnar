@@ -201,6 +201,36 @@ The message age gate stays at 55 minutes whatever the TTL; a message to a
 5-minute session past five minutes is warned that its prefix may be written
 again, not refused.
 
+### Instruction files
+
+A profile's `claudemd` names the files a session reads (`harness::claudemd`).
+Claude's own controls cannot express that, as probed on Claude Code 2.1.351
+with `scripts/claude_claudemd.sh` and one-off variants of it:
+
+- `claudeMdExcludes` (through `--settings`) drops the excluded file, but a
+  file it `@`-imports still loads. Excluding the imported file by path does
+  drop it. Patterns cannot be negated (`!path` changes nothing), and a
+  catch-all such as `**/*` also drops what `--add-dir` adds.
+- `--add-dir DIR` loads `DIR/CLAUDE.md` only with
+  `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`, and an `@` import in it
+  pointing outside the working directory was not followed under `-p`.
+- `--setting-sources` is no file filter: `project` alone still loaded
+  `~/.claude/CLAUDE.md`.
+- `CLAUDE_CODE_DISABLE_CLAUDE_MDS=1` stops every file: the user's, the
+  project's and its parents', their imports, `--add-dir` ones, and the
+  nested CLAUDE.md claude attaches to a Read below it. `0` leaves discovery
+  on. `--append-system-prompt` still reaches the model under `1`.
+
+So hrafnar sets the switch (`1` with a list, `0` without, so a pinned
+session's value never reaches an unpinned launch that inherits its
+environment) and passes the assembled files as `--append-system-prompt` on
+every launch and resume. Claude reuses its recorded system prompt on a
+resume until compaction (`--system-prompt-snapshot`, on by default), so a
+resume's re-read text matters only from then. A row records the resolved
+paths, and `InheritedSettings` hands them back verbatim
+(`ClaudeMd::Recorded`): expanding them again would read a `$` in a path as a
+variable.
+
 ### The launching Claude Code session
 
 Claude Code puts `CLAUDE_CODE_SESSION_ID` in the environment of the commands

@@ -3183,6 +3183,7 @@ fi
                 prompt_cache_ttl: None,
                 context_window: hrafnar::harness::ContextWindow::honoured_by(harness)
                     .then(|| hrafnar::harness::ContextWindow::new(400_000)),
+                claudemd: None,
             },
         ),
         prompt: "prompt with spaces\nand a second line".into(),

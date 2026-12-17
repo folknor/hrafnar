@@ -656,6 +656,7 @@ fn panicked_result(harness: harness::Harness, why: &str) -> harness::HarnessResu
         credential: None,
         prompt_cache_ttl: None,
         context_window: None,
+        claudemd: None,
         run_id: None,
         _reservation: None,
         harness,

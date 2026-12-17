@@ -117,6 +117,7 @@ const ENTRY_KEYS: &[&str] = &[
     "writable_roots",
     "prompt_cache_ttl",
     "context_window",
+    "claudemd",
 ];
 
 /// `[profiles.<name>]` tables: an optional `comment` and one entry per

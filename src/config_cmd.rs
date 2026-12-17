@@ -444,6 +444,14 @@ fn write_profile(
         if let Some(window) = p.context_window {
             writeln!(out, "{pad}context_window: {window}")?;
         }
+        if let Some(files) = &p.claudemd {
+            let files = if files.is_empty() {
+                "none (claude reads no CLAUDE.md)".to_owned()
+            } else {
+                files.join(", ")
+            };
+            writeln!(out, "{pad}claudemd: {files}")?;
+        }
         let keys = env_keys(p);
         if !keys.is_empty() {
             writeln!(out, "{pad}env: {}", keys.join(", "))?;

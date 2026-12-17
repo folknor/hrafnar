@@ -122,6 +122,9 @@ pub struct RunSettings {
     pub(super) prompt_cache_ttl: Option<PromptCacheTtl>,
     /// Claude and codex only: the context window hrafnar sets for the child.
     pub(super) context_window: Option<ContextWindow>,
+    /// Claude only: the instruction files the session reads instead of
+    /// claude's own discovery (`claudemd`).
+    pub(super) claudemd: Option<super::claudemd::ClaudeMd>,
 }
 
 impl RunSettings {
@@ -153,6 +156,11 @@ impl RunSettings {
             context_window: profile
                 .context_window
                 .filter(|_| ContextWindow::honoured_by(harness)),
+            claudemd: profile
+                .claudemd
+                .clone()
+                .filter(|_| harness == Harness::Claude)
+                .map(super::claudemd::ClaudeMd::Written),
         }
     }
 
@@ -188,6 +196,7 @@ impl RunSettings {
             token_command_session: false,
             prompt_cache_ttl: inherited.prompt_cache_ttl,
             context_window: inherited.context_window,
+            claudemd: inherited.claudemd.map(super::claudemd::ClaudeMd::Recorded),
         })
     }
 
@@ -258,6 +267,7 @@ pub struct InheritedSettings {
     pub codex_home: Option<crate::recorded_path::RecordedPath>,
     pub prompt_cache_ttl: Option<PromptCacheTtl>,
     pub context_window: Option<ContextWindow>,
+    pub claudemd: Option<Vec<String>>,
 }
 
 /// The `CODEX_HOME` a continuation passes so codex reopens the store the
@@ -338,6 +348,12 @@ impl InheritedSettings {
             context_window: record
                 .context_window
                 .filter(|_| ContextWindow::honoured_by(harness)),
+            // The files as resolved for the session, so a message reads the
+            // same ones whatever directory it was sent from.
+            claudemd: match harness {
+                Harness::Claude => record.claudemd.clone(),
+                Harness::Codex | Harness::Grok | Harness::Maki | Harness::Agy => None,
+            },
         }
     }
 }
@@ -376,6 +392,7 @@ mod tests {
                 sandbox: Some(config::SandboxLevel::WorkspaceWrite),
                 prompt_cache_ttl: None,
                 context_window: None,
+                claudemd: None,
             },
             layer: config::Layer::Global,
             table: "[profiles.deep.codex]".into(),

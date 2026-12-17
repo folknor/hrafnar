@@ -12,6 +12,7 @@ mod artifacts;
 mod claude_compat;
 mod claude_stream;
 pub mod claude_token;
+pub(crate) mod claudemd;
 pub(crate) mod codex;
 mod grok;
 mod kind;
@@ -320,6 +321,15 @@ pub async fn invoke(
         .settings
         .context_window
         .filter(|_| ContextWindow::honoured_by(harness));
+    // What the run asked claude to read, recorded as the TTL and window are:
+    // resolved here for the row and again by the runner, which fails the
+    // launch on an entry that cannot be resolved. Resolution reads no files.
+    let claudemd = launch
+        .settings
+        .claudemd
+        .as_ref()
+        .filter(|_| harness == Harness::Claude)
+        .and_then(|files| files.resolve(project_root).ok());
     if permissions.harness() != harness || selection_check.is_err() || reservation_error.is_some() {
         if reservation_error.is_none()
             && let Some(owner) = &runtime.launch
@@ -334,6 +344,7 @@ pub async fn invoke(
             // with them, so none is recorded.
             prompt_cache_ttl: None,
             context_window: None,
+            claudemd: None,
             run_id: reservation_error.is_none().then(|| runtime.run_id.clone()),
             _reservation: runtime.reservation.clone(),
             harness,
@@ -461,6 +472,7 @@ pub async fn invoke(
             credential,
             prompt_cache_ttl,
             context_window,
+            claudemd: claudemd.clone(),
             run_id: Some(runtime.run_id.clone()),
             _reservation: runtime.reservation.clone(),
             harness,
@@ -487,6 +499,7 @@ pub async fn invoke(
             credential,
             prompt_cache_ttl,
             context_window,
+            claudemd: claudemd.clone(),
             run_id: Some(runtime.run_id.clone()),
             _reservation: runtime.reservation.clone(),
             harness,

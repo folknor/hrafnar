@@ -272,9 +272,27 @@ pub(super) async fn run_claude_compat(
         .settings
         .context_window
         .filter(|_| dialect == Dialect::Claude);
-    let overlaid = (ttl.is_some() || window.is_some() || launch.settings.claude_token.is_some())
-        .then(|| {
+    // The profile's instruction files, read before anything is spawned so an
+    // unreadable one refuses the launch (`claudemd`).
+    let claudemd = match launch
+        .settings
+        .claudemd
+        .as_ref()
+        .filter(|_| dialect == Dialect::Claude)
+    {
+        Some(files) => Some(super::claudemd::assemble(&files.resolve(&launch.root)?)?),
+        None => None,
+    };
+    let overlaid =
+        (dialect == Dialect::Claude || launch.settings.claude_token.is_some()).then(|| {
             let mut env = launch.settings.env.clone().unwrap_or_default();
+            // Always stated for claude, so a pinned session's `1` does not
+            // reach a session it launches through `hrafnar` without one.
+            let disable = if claudemd.is_some() { "1" } else { "0" };
+            env.insert(
+                super::claudemd::DISABLE_VAR.to_string(),
+                disable.to_string(),
+            );
             if let Some(ttl) = ttl {
                 env.insert(super::PromptCacheTtl::VAR.to_string(), ttl.to_string());
             }
@@ -303,7 +321,14 @@ pub(super) async fn run_claude_compat(
     let hook_settings = (dialect == Dialect::Claude)
         .then(|| worker_hook_settings(runtime))
         .flatten();
-    let args = launch_args(dialect, session, selection, hook_settings.as_deref());
+    let mut args = launch_args(dialect, session, selection, hook_settings.as_deref());
+    // Passed on every launch, a resume included: claude reuses the system
+    // prompt it recorded until the session is compacted, and renders it
+    // afresh, from these arguments, after.
+    if let Some(text) = claudemd.filter(|text| !text.is_empty()) {
+        args.push("--append-system-prompt".to_string());
+        args.push(text);
+    }
     // Open the attempt's span of the session transcript (`span`). Only
     // claude's transcript is located. A fresh session's file must not exist
     // yet; a resume's must be found exactly once. Anything else leaves the

@@ -120,6 +120,8 @@ for it, and `hrafnar` announces each one as it starts:
   message's own environment
 - for claude and codex, the profile's `context_window`, over any value in
   the message's own environment
+- for claude, the `claudemd` files, by the paths the session recorded,
+  read again for each message (`hrafnar man instructions`)
 
 A maki session records no effort. Maki resumes at the thinking level its own
 config sets, else the one it last used anywhere on the host, not necessarily

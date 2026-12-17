@@ -35,6 +35,7 @@ gethostname = "1"
 which = "8.0.4"
 toml_edit = "0.25.12"
 sha2 = "0.11"
+pulldown-cmark = { version = "0.13", default-features = false }
 
 [lints.clippy]
 # Style: modern idiomatic Rust
