@@ -16,6 +16,7 @@ mod hook;
 mod launch;
 mod message;
 mod provision;
+mod ps;
 mod transcript;
 mod usage;
 
@@ -130,9 +131,14 @@ fn admit(cli: &Cli) -> Result<Option<SealOnDrop>> {
                 "--launch-id names a run or a message that is sent; this command launches nothing"
             );
         }
-        // On `hrafnar sessions` a label selects; anywhere else it would tag
-        // nothing.
-        if !cli.labels.is_empty() && !matches!(cli.command, Some(cli::Command::Sessions { .. })) {
+        // On `hrafnar sessions` and `hrafnar ps` a label selects; anywhere
+        // else it would tag nothing.
+        if !cli.labels.is_empty()
+            && !matches!(
+                cli.command,
+                Some(cli::Command::Sessions { .. } | cli::Command::Ps { .. })
+            )
+        {
             bail!("--label tags a run or a message that is sent; this command launches nothing");
         }
         return Ok(None);
@@ -408,6 +414,10 @@ async fn dispatch(
             run_incidents(*limit)?;
             return Ok(CommandExit::Success);
         }
+        Some(cli::Command::Ps { json }) => {
+            ps::run(*json, &crate::launches::parse_labels(&cli.labels)?)?;
+            return Ok(CommandExit::Success);
+        }
         None => {}
     }
 
@@ -494,6 +504,26 @@ async fn dispatch(
         );
     }
 
+    let settings = harness::RunSettings::from_profile(prov_name, Some(&definition));
+    // The project, family and selection are known now and nothing has
+    // launched: journaled before the lock wait, so `hrafnar ps` shows a run
+    // queued behind it with its project, harness and profile. The family is
+    // the project's privacy alone; the audit id fixed under the lock below
+    // plays no part in it.
+    if let Some(launch) = launch {
+        let family = if cfg.audit.private {
+            crate::data::LogFamily::Private
+        } else {
+            crate::data::LogFamily::Public
+        };
+        launch.resolve_selected(
+            family,
+            &project_root,
+            None,
+            Some((prov_name, settings.origin())),
+        )?;
+    }
+
     // Harness execution and recording live in launch; views live in history.
     // The host-wide launch lock spaces out `hrafnar` calls fired together.
     let lock_path = std::env::temp_dir().join("hrafnar.lock");
@@ -513,10 +543,6 @@ async fn dispatch(
     cfg.audit.id = Some(audit_id.clone());
     let scope = crate::data::LogScope::new(audit_id, cfg.audit.private);
     let data = crate::data::DataDir::process().clone();
-    // The project and family are known now; nothing has launched.
-    if let Some(launch) = launch {
-        launch.resolve(scope.family(), &project_root, None)?;
-    }
 
     // Serves the `hrafnar` calls the session makes (`crate::broker`).
     let broker = brokered::start(&data, &lifecycle);
@@ -537,7 +563,6 @@ async fn dispatch(
     harness_runtime.broker = broker.as_ref().map(crate::broker::Broker::handle);
     harness_runtime.launch = launch.cloned();
 
-    let settings = harness::RunSettings::from_profile(prov_name, Some(&definition));
     let ctx = std::sync::Arc::new(RecordCtx {
         project_root: project_root.clone(),
         data: data.clone(),

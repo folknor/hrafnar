@@ -83,7 +83,7 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "sessions",
-        summary: "hrafnar sessions and hrafnar incidents: reading what a run left behind",
+        summary: "hrafnar sessions, ps and incidents: what a run left behind, and what runs now",
         path: "docs/sessions.md",
         content: include_str!("../docs/sessions.md"),
     },

@@ -142,7 +142,7 @@ pub async fn interrupt(session_id: &str, data_root: Option<&Path>) -> Result<Out
             "a message to session {session_id} is waiting to launch, so there is no turn to interrupt yet\n  retry once it has launched, or send your own `hrafnar message`, which waits for it and then interrupts it"
         ),
         query::State::Idle(_) | query::State::Unknown => bail!(
-            "no run of session {session_id} is in flight on this host\n  `hrafnar sessions --all` lists the ones that are"
+            "no run of session {session_id} is in flight on this host\n  `hrafnar ps` lists the ones that are"
         ),
     };
     interrupt_observed(session_id, marker, data_root).await

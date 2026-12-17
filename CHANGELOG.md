@@ -5,6 +5,14 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `hrafnar ps` lists what is running on this host now, across projects:
+  each run or message still going, with its turn state, sessions, project,
+  harness, profile, launch id and labels, including runs queued behind the
+  host launch lock or not yet given a session. `--json` and `--label`
+  select as described in `hrafnar man sessions`. `ps` is now a reserved
+  archetype name: rename an archetype called `ps`.
+- `hrafnar interrupt` on a session with nothing in flight points at
+  `hrafnar ps` instead of `hrafnar sessions --all`.
 - A refused tool call no longer makes a claude run's spend partial:
   claude's `permission_denied` event hides no usage.
 - A partial usage ledger says why: `partial_reasons` in the session row and

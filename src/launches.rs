@@ -237,11 +237,18 @@ pub enum Obligation {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
-    /// The project the launch runs in, and for a message its session.
+    /// The project the launch runs in, and for a message the session it was
+    /// first resolved to. A run also names the harness and profile entry it
+    /// selected, so `hrafnar ps` can show them before any row exists; absent
+    /// on a message, and in journals written before they were recorded.
     Resolved {
         project: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         session: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        harness: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        profile: Option<crate::harness::ProfileOrigin>,
     },
     /// About to interrupt this run's turn; `interrupted` follows.
     Interrupting {
@@ -823,6 +830,20 @@ impl Launch {
         project: &Path,
         session: Option<&str>,
     ) -> anyhow::Result<()> {
+        self.resolve_selected(family, project, session, None)
+    }
+
+    /// `resolve` for a run, naming the harness and profile entry it selected.
+    pub fn resolve_selected(
+        &self,
+        family: LogFamily,
+        project: &Path,
+        session: Option<&str>,
+        selected: Option<(
+            crate::harness::Harness,
+            Option<&crate::harness::ProfileOrigin>,
+        )>,
+    ) -> anyhow::Result<()> {
         {
             let mut current = lock(&self.0.family);
             match *current {
@@ -836,6 +857,8 @@ impl Launch {
         self.append(&Event::Resolved {
             project: project.to_string_lossy().into_owned(),
             session: session.map(str::to_owned),
+            harness: selected.map(|(harness, _)| harness.as_str().to_owned()),
+            profile: selected.and_then(|(_, profile)| profile.cloned()),
         })
         .map_err(|e| anyhow::anyhow!("could not record the launch's target: {e}"))
     }
@@ -1509,6 +1532,214 @@ pub fn tree(data: &DataDir, id: &LaunchId) -> anyhow::Result<LaunchView> {
     Ok(view(data, &snapshot, receipt, 0))
 }
 
+/// Every journal line of `id`, from both families, in order. A file or line
+/// that cannot be read is named in `unreadable` and the rest are kept.
+fn read_events(data: &DataDir, id: &LaunchId, unreadable: &mut Vec<String>) -> Vec<Event> {
+    let mut events = Vec::new();
+    for family in [LogFamily::Public, LogFamily::Private] {
+        let Some(path) = journal_path(data, family, id) else {
+            continue;
+        };
+        match crate::fsutil::read_jsonl(&path) {
+            Ok(bytes) => {
+                for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
+                    match serde_json::from_slice::<Event>(line) {
+                        Ok(event) => events.push(event),
+                        Err(e) => unreadable.push(format!("{}: {e}", path.display())),
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => unreadable.push(format!("{}: {e}", path.display())),
+        }
+    }
+    events
+}
+
+/// A launch whose command has not ended, as its own records show it now
+/// (`open`). What its runs are doing is the inflight markers' to say; this
+/// is the launch's identity and what its journal holds.
+#[derive(Serialize)]
+pub struct Open {
+    pub launch: String,
+    pub verb: Verb,
+    pub started_epoch: u64,
+    pub parent_run: Option<String>,
+    #[serde(flatten)]
+    pub tags: Tags,
+    /// The `hrafnar` that runs it, sampled now: `alive` or `unknown`.
+    pub owner: Liveness,
+    /// Null until the launch has resolved its project.
+    pub project: Option<String>,
+    /// A message's target as first resolved. A `--launch` message can follow
+    /// its receiver onto another session; the journal keeps the first.
+    pub target: Option<String>,
+    /// A run's selected harness and profile entry; null on a message and in
+    /// older journals.
+    pub harness: Option<String>,
+    pub profile: Option<crate::harness::ProfileOrigin>,
+    pub attempts: Vec<OpenAttempt>,
+    /// Journal files or lines that could not be read.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub unreadable: Vec<String>,
+}
+
+/// One invocation an open launch journaled.
+#[derive(Serialize)]
+pub struct OpenAttempt {
+    pub run_id: String,
+    pub predecessor: Option<String>,
+    /// `fresh` or `resume`.
+    pub start: String,
+    pub started_epoch: Option<u64>,
+    /// The session it asked for, or the one its outcome names.
+    pub session: Option<String>,
+    /// Whether its outcome line was journaled. False while it runs, and
+    /// for good if that write failed or the launch died.
+    pub outcome: bool,
+}
+
+/// Every open launch on this host, and what kept any launch from being read.
+pub struct OpenScan {
+    pub launches: Vec<Open>,
+    pub unreadable: Vec<String>,
+}
+
+/// The launches whose command is running now: a receipt of this host with no
+/// seal, whose owner is not known to be gone. A sealed launch has ended,
+/// whatever its seal says: `.end` is published whole (`publish_new`), so its
+/// name alone proves it. An owner that is gone without a seal is a crash; it
+/// steers nothing any more, and every one ever stays in the store, so it is
+/// left out. The seal is looked for again after the journal is read, so a
+/// launch that ended meanwhile is not shown open. Oldest first.
+pub fn open(data: &DataDir) -> OpenScan {
+    let mut scan = OpenScan {
+        launches: Vec::new(),
+        unreadable: Vec::new(),
+    };
+    let Some(dir) = ids_dir(data) else {
+        return scan;
+    };
+    let entries = match std::fs::read_dir(&dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return scan,
+        Err(e) => {
+            scan.unreadable.push(format!("{}: {e}", dir.display()));
+            return scan;
+        }
+    };
+    let mut names = std::collections::HashSet::new();
+    for entry in entries {
+        match entry {
+            Ok(entry) => {
+                if let Ok(name) = entry.file_name().into_string() {
+                    names.insert(name);
+                }
+            }
+            Err(e) => scan.unreadable.push(format!("{}: {e}", dir.display())),
+        }
+    }
+    let host = crate::config::hostname();
+    let sealed = |id: &LaunchId| -> std::io::Result<bool> {
+        dir.join(format!("{}.end", id.as_str())).try_exists()
+    };
+    for name in &names {
+        // `.end`, `.closed` and the publishing temporaries hold a dot, which
+        // no launch id does.
+        let Ok(id) = LaunchId::try_from(name.clone()) else {
+            continue;
+        };
+        if names.contains(&format!("{name}.end")) {
+            continue;
+        }
+        let receipt = match read_receipt(data, &id) {
+            Ok(Some(receipt)) => receipt,
+            Ok(None) => continue,
+            Err(e) => {
+                scan.unreadable
+                    .push(format!("{}: {e}", dir.join(name).display()));
+                continue;
+            }
+        };
+        if receipt.hostname != host {
+            continue;
+        }
+        let owner = match receipt.owner.presence() {
+            crate::process::Presence::Alive => Liveness::Alive,
+            crate::process::Presence::Gone => continue,
+            crate::process::Presence::Unknown => Liveness::Unknown,
+        };
+        let mut unreadable = Vec::new();
+        let events = read_events(data, &id, &mut unreadable);
+        match sealed(&id) {
+            Ok(true) => continue,
+            Ok(false) => {}
+            Err(e) => unreadable.push(format!("{}.end: {e}", dir.join(name).display())),
+        }
+        let mut open = Open {
+            launch: id.as_str().to_owned(),
+            verb: receipt.verb,
+            started_epoch: receipt.started_epoch,
+            parent_run: receipt.parent_run,
+            tags: receipt.tags,
+            owner,
+            project: None,
+            target: None,
+            harness: None,
+            profile: None,
+            attempts: Vec::new(),
+            unreadable,
+        };
+        for event in events {
+            match event {
+                Event::Resolved {
+                    project,
+                    session,
+                    harness,
+                    profile,
+                } => {
+                    // The first stands, as `Launch::resolve` writes it.
+                    if open.project.is_none() {
+                        open.project = Some(project);
+                        open.target = session;
+                        open.harness = harness;
+                        open.profile = profile;
+                    }
+                }
+                Event::Attempt {
+                    run_id,
+                    predecessor,
+                    start,
+                    session,
+                    started_epoch,
+                } => open.attempts.push(OpenAttempt {
+                    run_id,
+                    predecessor,
+                    start,
+                    started_epoch,
+                    session,
+                    outcome: false,
+                }),
+                Event::Outcome { run_id, row, .. } => {
+                    if let Some(a) = open.attempts.iter_mut().find(|a| a.run_id == run_id) {
+                        a.outcome = true;
+                        if !row.session_id.is_empty() {
+                            a.session = Some(row.session_id.clone());
+                        }
+                    }
+                }
+                Event::Interrupting { .. }
+                | Event::Interrupted { .. }
+                | Event::Disposition { .. } => {}
+            }
+        }
+        scan.launches.push(open);
+    }
+    scan.launches
+        .sort_by(|a, b| (a.started_epoch, &a.launch).cmp(&(b.started_epoch, &b.launch)));
+    scan
+}
+
 /// Nesting is bounded by the broker's depth limit; this only guards the
 /// reader against a damaged store that loops.
 const MAX_DEPTH: usize = 32;
@@ -1530,27 +1761,7 @@ fn view(
             None
         }
     };
-    let mut events = Vec::new();
-    let mut found_journal = false;
-    for family in [LogFamily::Public, LogFamily::Private] {
-        let Some(path) = journal_path(data, family, &id) else {
-            continue;
-        };
-        match crate::fsutil::read_jsonl(&path) {
-            Ok(bytes) => {
-                found_journal = true;
-                for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                    match serde_json::from_slice::<Event>(line) {
-                        Ok(event) => events.push(event),
-                        Err(e) => unreadable.push(format!("{}: {e}", path.display())),
-                    }
-                }
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => unreadable.push(format!("{}: {e}", path.display())),
-        }
-    }
-    let _ = found_journal;
+    let events = read_events(data, &id, &mut unreadable);
     let owner = match receipt.owner.presence() {
         crate::process::Presence::Alive => Liveness::Alive,
         crate::process::Presence::Gone => Liveness::Gone,
@@ -1565,6 +1776,7 @@ fn view(
             Event::Resolved {
                 project: p,
                 session: s,
+                ..
             } => {
                 project = Some(p);
                 session = s;

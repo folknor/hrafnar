@@ -1,9 +1,10 @@
 # Sessions and incidents
 
 This page covers what `hrafnar` records about each run, where it keeps those
-records, and the two commands that read them: `hrafnar sessions` lists and
-shows sessions, and `hrafnar incidents` lists the forensic bundles filed for
-suspicious codex runs. The fields of a stored row are in
+records, and the commands that read them: `hrafnar sessions` lists and
+shows sessions, `hrafnar ps` lists what is running now, and
+`hrafnar incidents` lists the forensic bundles filed for suspicious codex
+runs. The fields of a stored row are in
 `hrafnar man session-log`.
 
 ## Where records are stored
@@ -92,6 +93,73 @@ would look like an idle session showing its previous answer. The entries are:
   for the session; retry shortly rather than picking one
 
 How each state affects a new message is in `hrafnar man message`.
+
+## What is running now
+
+`hrafnar ps` lists what is running on this host, across every project: each
+launch (a `hrafnar` run or message, `hrafnar man tree`) whose command has
+not ended, oldest first. It shows every run the live entries above show
+in flight, recording, cleaning up or ambiguous, and also what they cannot:
+a run waiting for the host launch lock, a fresh run whose harness has not
+reported its session yet, and a launch between runs. `-C` is refused. Each
+launch shows:
+
+- its state in brackets, then its id, `run` or `message`, its harness, and
+  the profile entry it runs under, as `[profiles.NAME.HARNESS] (LAYER)`.
+  A message shows the entry its target session was opened under instead
+- one `session:` line for each of its runs observed live, with that run's
+  state and `run_id`, and the last retry notice when there is one
+- with no run observed, what its journal holds: no attempt yet, or its last
+  attempt and whether that attempt's outcome was written. When part of the
+  journal can't be read, it says so and names the latest attempt it could
+  read
+- `target:`, for a message, the session it was first sent to
+- its project, or `not resolved yet`, its labels, and the run it is nested
+  under, if any
+
+A run's state is the one `hrafnar message` and `hrafnar interrupt` classify
+its session by (`hrafnar man message`):
+
+- **`[in flight]`**, **`[recording]`**, **`[cleanup pending]`** and
+  **`[ambiguous]`**: as in the listing above
+- **`[mixed]`**: its runs are in different states; each session line says
+  which
+- **`[no turn]`**: no run of it is observed in flight. It may not have
+  started one yet, be between runs, or be finishing up
+- **`[unknown]`**: a marker that could show its run cannot be read
+
+A run that can't be joined to an open launch is listed on its own: its
+launch has ended, or isn't recorded, or started while `hrafnar ps` was
+reading. One whose `hrafnar` is gone while its processes are torn down is
+listed this way. Records
+that can't be read are listed first as `[unreadable]`.
+
+`--label KEY=VALUE`, repeatable, keeps the launches that were given every
+such label themselves. A nested launch is not matched by its parent's
+labels here, and runs listed on their own are left out. `--json` prints one
+object:
+
+- **`launches`**: each with `launch`, `verb`, `started_epoch`,
+  `parent_run`, `labels`, `claude_code_session`, `caller`, `owner` (`alive`,
+  or `unknown` when whether its `hrafnar` still runs can't be told),
+  `project`, `target`, `harness`, `profile` (`table` and `layer`),
+  `attempts`, `state` (`in_flight`, `recording`, `cleanup_pending`,
+  `ambiguous`, `mixed`, `no_turn` or `unknown`), `runs`, for a message
+  `opener_profile`, the profile entry its `target` was opened under, and
+  `unreadable` when part of its journal could not be read. Each attempt
+  has `run_id`, `predecessor`, `start`, `started_epoch`, `session` and
+  `outcome`, whether its outcome was written. `harness` and `project` come
+  from its runs when its journal doesn't name them
+- **`runs_without_launch`**: runs listed on their own
+- **`unreadable`**: the markers, launch records and session-log rows that
+  could not be read. Empty, with no launch's own `unreadable`, means
+  everything was
+- **`selected`**: the labels selected, when any are
+
+Each run has `session`, `run_id`, `predecessor`, `launch`, `harness`,
+`project`, `state` (`in_flight`, `recording`, `cleanup_pending` or
+`ambiguous`), `started_epoch` (when its session became known) and
+`retry_notice`.
 
 ## Showing one session
 

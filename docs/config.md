@@ -199,6 +199,7 @@ Subcommand names and aliases are reserved as archetype names.
 | `interrupt` | a subcommand |
 | `list` | a subcommand |
 | `ls` | a subcommand (alias of `list`) |
+| `ps` | a subcommand |
 | `sessions` | a subcommand |
 | `transcript` | a subcommand |
 | `incidents` | a subcommand |

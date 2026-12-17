@@ -1,7 +1,7 @@
 //! The command line. `hrafnar` with no subcommand is the run itself (stdin to
 //! the harnesses), with the archetype as `-a`, the profile as `-p` and the
 //! global `-C` selecting the project. The verbs are `message`, `interrupt`,
-//! `list` (`ls`), `sessions`, `transcript`, `incidents`, `init`, `man`, `hook` and `help`.
+//! `list` (`ls`), `ps`, `sessions`, `transcript`, `incidents`, `init`, `man`, `hook` and `help`.
 //!
 //! `Cli::try_parse_checked` rejects run flags beside a subcommand, because
 //! clap would accept them in front of one and silently drop them. Which commands accept
@@ -164,8 +164,9 @@ Examples:
   hrafnar interrupt <ID>                                Stop a {INTERRUPTIBLE} run mid-turn
   hrafnar list                                          Archetypes and profiles
 
-Commands are message, interrupt, list (ls), sessions, transcript,
-incidents, init, man, hook and help.
+Commands are message, interrupt, list (ls), ps, sessions, transcript,
+incidents, init, man, hook and help. `hrafnar ps` lists what is running on
+this host now, across projects.
 
 More depth on any of this: `hrafnar man` lists the bundled topics.";
 
@@ -343,6 +344,23 @@ so a page never shifts under a file that grew or was rewritten in between. A
 refused continuation means start again from --from 0. Without --expect each
 call reads the file as it is now. More in `hrafnar man transcript`.";
 
+const PS_AFTER_HELP: &str = "\
+One entry per launch (a `hrafnar` run or message) whose command has not
+ended, oldest first, with each of its runs in the state `hrafnar message`
+and `hrafnar interrupt` classify it by:
+  [in flight]        a turn is in flight on its session
+  [recording]        the turn ended and is being recorded
+  [cleanup pending]  its hrafnar is gone; processes still being torn down
+  [ambiguous]        more than one live run, or an unreadable marker; retry
+  [mixed]            its runs are in different states, listed per session
+  [no turn]          no run of it observed in flight: it has not started one
+                     yet (it may be queued behind the host launch lock), or
+                     is between runs, or is finishing up
+  [unknown]          a marker that could show its run cannot be read
+A run that cannot be joined to an open launch is listed on its own. --label
+KEY=VALUE (repeatable) keeps the launches given that label themselves; a
+nested launch does not inherit its parent's labels here. -C is refused.";
+
 const LIST_AFTER_HELP: &str = "\
 This is the authoritative view of what a run in this directory can use. It
 merges the project's .hrafnar.toml with the global config, so reading
@@ -383,7 +401,8 @@ pub struct Cli {
     /// Tag this launch (a run or a message): KEY=VALUE, repeatable, e.g.
     /// --label item=BUG-717 --label role=implementer. Recorded on its rows;
     /// `hrafnar sessions --label` and `--usage --by label:KEY` select and
-    /// group by it (`hrafnar man usage`)
+    /// group by it (`hrafnar man usage`), and `hrafnar ps --label` selects
+    /// the live launches given it
     #[arg(long = "label", global = true, value_name = "KEY=VALUE")]
     pub labels: Vec<String>,
 
@@ -632,6 +651,16 @@ pub enum Command {
         agents: bool,
     },
 
+    /// List what is running on this host now, across projects: every run and
+    /// message still going, with its session, turn state, project, harness,
+    /// profile, launch and labels
+    #[command(after_help = PS_AFTER_HELP)]
+    Ps {
+        /// Print one JSON object instead of text (`hrafnar man sessions`)
+        #[arg(long)]
+        json: bool,
+    },
+
     /// List recent forensic bundles written for suspicious codex runs
     Incidents {
         /// Maximum number of incidents to list (most recent first)
@@ -709,6 +738,7 @@ impl Command {
             Self::Transcript { .. } => ProjectScope::Asserted,
             Self::Interrupt { .. } => ProjectScope::Unscoped("hrafnar interrupt"),
             Self::Incidents { .. } => ProjectScope::Unscoped("hrafnar incidents"),
+            Self::Ps { .. } => ProjectScope::Unscoped("hrafnar ps"),
             Self::Man { .. } => ProjectScope::Unscoped("hrafnar man"),
             Self::Hook { .. } => ProjectScope::Unscoped("hrafnar hook"),
         }
@@ -730,6 +760,7 @@ fn project_refusals() -> String {
     [
         Command::Interrupt { id: String::new() },
         Command::Incidents { limit: 20 },
+        Command::Ps { json: false },
         Command::Man { topic: None },
         Command::Hook {
             event: HookEvent::ClaudePretooluse,
@@ -1010,6 +1041,7 @@ mod tests {
                 ProjectScope::Unscoped("hrafnar interrupt"),
             ),
             (&["incidents"], ProjectScope::Unscoped("hrafnar incidents")),
+            (&["ps"], ProjectScope::Unscoped("hrafnar ps")),
             (&["man"], ProjectScope::Unscoped("hrafnar man")),
         ];
         for (args, expected) in cases {

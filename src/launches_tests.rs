@@ -685,3 +685,97 @@ fn a_child_launch_settles_its_parent_only_when_certified_or_empty() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn open_lists_unsealed_launches_of_a_live_owner_with_their_journal() {
+    let (root, data) = scratch();
+    assert!(
+        open(&data).launches.is_empty(),
+        "no store yet: nothing open"
+    );
+    let tags = Tags {
+        labels: parse_labels(&["item=86".into()]).expect("labels"),
+        ..Tags::default()
+    };
+    let running = Launch::admit_tagged(&data, None, Verb::Run, None, tags).expect("admit");
+    let origin = crate::harness::ProfileOrigin {
+        layer: "global".into(),
+        table: "[profiles.review.codex]".into(),
+    };
+    running
+        .resolve_selected(
+            LogFamily::Private,
+            Path::new("/p"),
+            None,
+            Some((crate::harness::Harness::Codex, Some(&origin))),
+        )
+        .expect("resolve");
+    let first = RunId::default();
+    running
+        .attempt(&first, None, &fresh(), None, 7)
+        .expect("attempt");
+    running.outcome(&row(&first, "s1"), &result(&first, "s1"));
+    let second = RunId::default();
+    running
+        .attempt(&second, Some(&first), &fresh(), None, 9)
+        .expect("attempt");
+    let queued = Launch::admit(&data, None, Verb::Message, None).expect("admit");
+    let ended = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    ended.seal(0);
+    // Another host's receipt names a pid that means nothing here.
+    let foreign = LaunchId::mint();
+    let receipt = Receipt {
+        schema: SCHEMA,
+        launch: foreign.clone(),
+        verb: Verb::Run,
+        hostname: format!("not-{}", crate::config::hostname()),
+        owner: crate::process::ProcessIdentity::observe(std::process::id()).expect("me"),
+        started_epoch: 0,
+        parent_run: None,
+        tags: Tags::default(),
+    };
+    publish_new(
+        &ids_dir(&data).expect("dir").join(foreign.as_str()),
+        &serde_json::to_vec(&receipt).expect("encode"),
+    )
+    .expect("receipt");
+
+    let scan = open(&data);
+    assert!(scan.unreadable.is_empty(), "{:?}", scan.unreadable);
+    let ids: std::collections::BTreeSet<&str> =
+        scan.launches.iter().map(|l| l.launch.as_str()).collect();
+    assert_eq!(
+        ids,
+        [running.id().as_str(), queued.id().as_str()]
+            .into_iter()
+            .collect()
+    );
+    let listed = scan
+        .launches
+        .iter()
+        .find(|l| l.launch == running.id().as_str())
+        .expect("running");
+    assert_eq!(listed.project.as_deref(), Some("/p"));
+    assert_eq!(listed.harness.as_deref(), Some("codex"));
+    assert_eq!(listed.profile.as_ref(), Some(&origin));
+    assert_eq!(listed.tags.labels["item"], "86");
+    assert_eq!(listed.owner, Liveness::Alive);
+    assert_eq!(listed.attempts.len(), 2);
+    assert!(listed.attempts[0].outcome);
+    assert_eq!(listed.attempts[0].session.as_deref(), Some("s1"));
+    assert!(!listed.attempts[1].outcome);
+    assert_eq!(
+        listed.attempts[1].predecessor.as_deref(),
+        Some(first.as_str())
+    );
+    let message = scan
+        .launches
+        .iter()
+        .find(|l| l.launch == queued.id().as_str())
+        .expect("queued");
+    assert!(message.project.is_none() && message.attempts.is_empty());
+    running.seal(0);
+    queued.seal(0);
+    assert!(open(&data).launches.is_empty(), "sealed: nothing open");
+    let _ = std::fs::remove_dir_all(root);
+}
