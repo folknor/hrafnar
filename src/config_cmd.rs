@@ -379,7 +379,7 @@ fn write_text(out: &mut String, cfg: &HrafnarConfig, avail: Availability) -> std
     match cfg.claude_token_command {
         Some(ref command) => writeln!(
             out,
-            "claude_token_command: {command}  (global [_defaults]; run after a claude run fails to authenticate, and before continuing a session that used it)"
+            "claude_token_command: {command}  (global [_defaults]; run before a claude run without a token of its own, and before continuing a session that used it)"
         )?,
         None => writeln!(out, "claude_token_command: unset")?,
     }

@@ -179,8 +179,7 @@ starts next is handed the message like any other.
 
 `hrafnar message --launch L` (`app::message_launch`) uses the same mailbox,
 interrupt and settlement, but its destination is the launch, not a session:
-a session can pass to another launch once L's claim lifts, and L can move to
-another session (a claude token retry starts a fresh one). So every step
+a session can pass to another launch once L's claim lifts. So every step
 routes afresh from L's receipt, seal and owner and from the markers naming L,
 with the predecessor rule applied per session, and only then takes that
 session's lock. Session evidence never ends the send: another launch holding

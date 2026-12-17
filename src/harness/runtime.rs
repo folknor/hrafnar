@@ -86,9 +86,6 @@ pub struct HarnessRuntime {
     /// The keeper binary and teardown pacing (see `contained`). Tests point the
     /// keeper at the built `hrafnar` and shorten the graces.
     pub teardown: crate::contained::Settings,
-    /// The global `claude_token_command`, shared by every claude run in this
-    /// process so it is run at most once. `None` when unconfigured.
-    pub claude_token: Option<std::sync::Arc<super::claude_token::TokenSource>>,
     /// The broker this process serves, which a run's harness calls when it
     /// runs `hrafnar` itself (`crate::broker`). `None` serves nothing.
     pub broker: Option<crate::broker::Handle>,
@@ -115,7 +112,6 @@ impl HarnessRuntime {
     pub fn from_config(
         lifecycle: crate::supervisor::Lifecycle,
         stall_timeout: Option<crate::config::StallTimeout>,
-        claude_token_command: Option<&str>,
         data: crate::data::DataDir,
         scope: &crate::data::LogScope,
     ) -> Self {
@@ -123,23 +119,7 @@ impl HarnessRuntime {
         if let Some(timeout) = stall_timeout {
             rt.timings.stall_grace = timeout.grace();
         }
-        rt.claude_token = claude_token_command
-            .map(str::to_string)
-            .map(|command| std::sync::Arc::new(super::claude_token::TokenSource::new(command)));
         rt
-    }
-
-    /// The configured command's token, run off the async workers. `None` when
-    /// no command is configured.
-    pub async fn fetch_claude_token(
-        &self,
-    ) -> Option<Result<super::claude_token::ClaudeToken, String>> {
-        let source = std::sync::Arc::clone(self.claude_token.as_ref()?);
-        Some(
-            tokio::task::spawn_blocking(move || source.fetch())
-                .await
-                .unwrap_or_else(|e| Err(format!("claude_token_command task failed: {e}"))),
-        )
     }
 }
 
@@ -160,7 +140,6 @@ impl HarnessRuntime {
             log_family,
             lifecycle,
             teardown: crate::contained::Settings::default(),
-            claude_token: None,
             broker: None,
             depth: crate::broker::own_depth(),
             settlements: std::sync::Arc::default(),

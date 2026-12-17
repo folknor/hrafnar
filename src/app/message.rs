@@ -214,8 +214,8 @@ struct Prepared {
     token: Option<harness::claude_token::ClaudeToken>,
     /// A claude turn in flight whose marker declares no source cannot be
     /// signalled: an older `hrafnar` wrote it, the session has no row to
-    /// read the source from, and that first turn may be a token retry whose
-    /// source its writer drops when it is interrupted. Only when the token
+    /// read the source from, and that first turn may be that `hrafnar`'s
+    /// retry on the token, whose source it drops when interrupted. Only when the token
     /// could matter: the command is configured and the environment has none.
     refuse_undeclared: bool,
 }
@@ -238,6 +238,7 @@ async fn prepare(
     record: Option<&sessions::SessionRecord>,
     project_root: &std::path::Path,
     cfg: &config::HrafnarConfig,
+    lifecycle: &crate::supervisor::Lifecycle,
 ) -> Result<Prepared> {
     const NOTHING: &str = "Nothing was interrupted or sent.";
     let named = marker
@@ -299,15 +300,8 @@ async fn prepare(
                  the global config does not set\n  {NOTHING}"
             );
         };
-        let source = harness::claude_token::TokenSource::new(command);
-        let fetched = tokio::task::spawn_blocking(move || source.fetch())
-            .await
-            .map_err(|e| anyhow::anyhow!("claude_token_command task failed: {e}"))?;
-        match fetched {
-            Ok(token) => {
-                errln!("credential: claude_token_command (inherited from the session record)");
-                Some(token)
-            }
+        match harness::claude_token::fetch(&command, lifecycle).await {
+            Ok(token) => Some(token),
             Err(why) => bail!(
                 "session {session_id} needs a token from claude_token_command: {why}\n  {NOTHING}"
             ),
@@ -666,6 +660,7 @@ pub(super) async fn run_message(
                 record.as_ref(),
                 expected.root.as_path(),
                 &target.config,
+                lifecycle,
             )
             .await?;
             let checks = (ready.credential(), ready.refuse_undeclared);
@@ -675,9 +670,14 @@ pub(super) async fn run_message(
         // Until this launch holds the session's claim, interrupting at most
         // one turn on the way. Stop-aware: a relayed message whose caller
         // ended unwinds here and seals, rather than waiting on anything.
+        // Biased to the stop: one requested already, such as during the
+        // token fetch above, must not lose the race to a first step of
+        // steering that interrupts or publishes.
         let mut stop = lifecycle.subscribe();
         let mut submission = None;
         let steered = tokio::select! {
+            biased;
+            _ = stop.wait_for(|s| *s) => None,
             steered = steer(
                 session_id,
                 &validated_id,
@@ -690,7 +690,6 @@ pub(super) async fn run_message(
                 &mut submission,
                 &mut acted,
             ) => Some(steered),
-            _ = stop.wait_for(|s| *s) => None,
         };
         // Every failure from here on says what steering did to the turn.
         let note = |e: anyhow::Error| interrupted_note(e, acted);
@@ -897,7 +896,6 @@ pub(super) async fn run_message(
     let mut harness_runtime = harness::HarnessRuntime::from_config(
         lifecycle.clone(),
         cfg.stall_timeout(),
-        cfg.claude_token_command.as_deref(),
         data.clone(),
         &scope,
     );

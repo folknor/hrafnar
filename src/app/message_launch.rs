@@ -3,8 +3,7 @@
 //! the sender.
 //!
 //! A session is not bound to one launch: once a launch's run ends, another
-//! launch may continue its session, and a launch may move to another session
-//! (a claude token retry starts a fresh one). So the launch is the
+//! launch may continue its session. So the launch is the
 //! destination and a session is only how one observation reaches it. Every
 //! step routes afresh from the launch's own records, and the answer that the
 //! launch will never take the message comes only from launch-wide evidence:

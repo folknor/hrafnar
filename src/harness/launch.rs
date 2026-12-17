@@ -215,6 +215,12 @@ impl RunSettings {
         super::claude_token::env_has_token(self.env.as_ref())
     }
 
+    /// The child is given a token, its own or the command's: a login
+    /// failure is then that token being refused.
+    pub fn gives_claude_token(&self) -> bool {
+        self.claude_token.is_some() || self.has_own_claude_token()
+    }
+
     /// The credential source this launch records for its session, on its
     /// marker and rows: `None` for anything but claude.
     pub fn credential_policy(&self, harness: Harness) -> Option<&'static str> {

@@ -115,7 +115,8 @@ for it, and `hrafnar` announces each one as it starts:
 - the writable roots, as `hrafnar man sandbox` describes
 - for codex, the `CODEX_HOME` the session was stored under
 - for claude, the `claude_token_command` credential, when the session was
-  created with one
+  created with one. This one is not announced: a command that gives a token
+  says nothing, and one that gives none refuses the message
 - for claude, the profile's `prompt_cache_ttl`, over any value in the
   message's own environment
 - for claude and codex, the profile's `context_window`, over any value in
