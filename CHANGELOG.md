@@ -5,6 +5,8 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- Session-log rows written before the rename, which carry `review_version`,
+  are read again instead of skipped with a warning on every command.
 - New claude profile setting `claudemd`: a list of instruction files the
   session reads in place of the CLAUDE.md files claude finds itself, with
   their `@` imports; `[]` reads none. Relative paths are relative to the

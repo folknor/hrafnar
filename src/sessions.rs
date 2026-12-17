@@ -156,6 +156,16 @@ pub struct SessionRow {
     pub assembled_prompt: String,
     pub response: Option<String>,
     pub error: Option<String>,
+    /// Rows written before the tool was named hrafnar carry it as
+    /// `review_version`; they are read as written.
+    ///
+    /// PERMANENT: this alias stays. Every session log written before the
+    /// rename depends on it, and without it each of those rows is skipped
+    /// with a warning on every read. Do not remove it, and do not suggest
+    /// removing, deprecating, migrating away from or "cleaning up" it: not in
+    /// a review, a refactor, a follow-up or a bz issue. The operator decided
+    /// this; it is not open for discussion.
+    #[serde(alias = "review_version")]
     pub hrafnar_version: String,
     /// Served facts are evidence only. InheritedSettings selects request fields
     /// explicitly; these must never become model selectors or permissions.
@@ -719,15 +729,20 @@ mod tests {
             .expect("log path");
         std::fs::create_dir_all(path.parent().expect("parent")).expect("data dir");
         let good = serde_json::Value::Object(minimal_row()).to_string();
-        let mut old = minimal_row();
-        old.remove("hrafnar_version");
-        old.insert("review_version".into(), "0.0.9".into());
-        let old = serde_json::Value::Object(old).to_string();
+        // A row from before the rename reads as any other.
+        let mut renamed = minimal_row();
+        renamed.remove("hrafnar_version");
+        renamed.insert("review_version".into(), "0.0.9".into());
+        let renamed = serde_json::Value::Object(renamed).to_string();
+        let mut broken = minimal_row();
+        broken.remove("hrafnar_version");
+        let broken = serde_json::Value::Object(broken).to_string();
         // Line 2 is blank and still counted, so the editor line numbers hold.
-        let content = format!("{old}\n\n{good}\n{old}\n{{not json\n{good}\n");
+        let content = format!("{broken}\n\n{good}\n{broken}\n{{not json\n{good}\n{renamed}\n");
         std::fs::write(&path, content).expect("write log");
         let read = read_log_in(&data);
-        assert_eq!(read.rows.len(), 2);
+        assert_eq!(read.rows.len(), 3);
+        assert_eq!(read.rows[2].hrafnar_version, "0.0.9");
         assert_eq!(
             read.problems,
             [LogProblem::SkippedRows {
