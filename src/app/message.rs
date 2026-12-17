@@ -560,6 +560,73 @@ fn continuation_gate(
     })
 }
 
+/// The broker a message to a `nested = "required"` session holds from the
+/// moment it learns the requirement, before anything is published to or
+/// signalled on the session, so a broker that cannot start costs no turn.
+struct NestedBroker<'a> {
+    lifecycle: &'a crate::supervisor::Lifecycle,
+    broker: Option<crate::broker::Broker>,
+    required: bool,
+}
+
+impl NestedBroker<'_> {
+    /// Hold to the requirement: start the broker now, or say why it cannot.
+    /// Once held, every marker and row this command writes carries it.
+    fn require(&mut self) -> Result<()> {
+        if self.required {
+            return Ok(());
+        }
+        let broker = super::brokered::start(
+            crate::data::DataDir::process(),
+            self.lifecycle,
+            crate::config::Nested::Required,
+        )?;
+        self.broker = broker;
+        self.required = true;
+        crate::broker::require_nested();
+        Ok(())
+    }
+}
+
+/// The session a message was verified against: what a row must match to
+/// speak for it (`nested_seen`).
+struct SessionAnchor<'a> {
+    session_id: &'a str,
+    /// The project's audit id, verified before anything was interrupted.
+    audit: Option<&'a str>,
+    harness: &'a str,
+    project: &'a std::path::Path,
+}
+
+/// Whether the session needs nested calls: its marker in flight says so, or
+/// any row of it does. Never lifted by a later row, which an older hrafnar
+/// can write without the field. Rows are bound to the session the message
+/// was verified against (`anchor`: its audit id, harness, this host and its
+/// project), as `session_uses_token_command` binds them, so a row of another
+/// audit trail sharing the session id and checkout cannot impose it.
+fn nested_seen(
+    snapshot: &sessions::query::Snapshot,
+    marker: Option<&inflight::Marker>,
+    anchor: &SessionAnchor<'_>,
+) -> bool {
+    if marker.is_some_and(|m| m.nested_required) {
+        return true;
+    }
+    let Some(audit) = anchor.audit.filter(|a| !a.is_empty()) else {
+        return false;
+    };
+    let host = crate::config::hostname();
+    snapshot.find(anchor.session_id).is_some_and(|session| {
+        session.rows.iter().any(|row| {
+            row.nested_required
+                && row.audit_id == audit
+                && row.harness == anchor.harness
+                && row.hostname == host
+                && crate::project::same_project(&row.project, anchor.project)
+        })
+    })
+}
+
 /// `hrafnar message <id>`: deliver stdin to a session whatever it is doing. A
 /// turn in flight on an interruptible harness is ended first, exactly as
 /// `hrafnar interrupt` ends it, and the message then continues the session as a
@@ -649,6 +716,11 @@ pub(super) async fn run_message(
     }
     let mut prepared = None;
     let mut acted = Acted::default();
+    let mut nested = NestedBroker {
+        lifecycle,
+        broker: None,
+        required: false,
+    };
     if !dry_run {
         let Some(launch) = launch else {
             bail!("a message that is sent is a launch");
@@ -683,6 +755,25 @@ pub(super) async fn run_message(
                     )
                 })?;
             }
+            // A session that needs nested calls gets its broker before any
+            // turn is interrupted: one that cannot start refuses here.
+            let live = marker.as_ref().map(|live| &live.marker);
+            let harness = record
+                .as_ref()
+                .map(|r| r.harness.as_str())
+                .or(live.map(|m| m.harness.as_str()))
+                .unwrap_or_default();
+            let anchor = SessionAnchor {
+                session_id,
+                audit: expected.audit.as_ref().map(crate::data::AuditId::as_str),
+                harness,
+                project: expected.root.as_path(),
+            };
+            if nested_seen(&snapshot, live, &anchor) {
+                nested.require().map_err(|e| {
+                    anyhow::anyhow!("{e:#}\n  Nothing was sent, and no turn was interrupted.")
+                })?;
+            }
             let checks = (ready.credential(), ready.refuse_undeclared);
             prepared = Some(ready);
             checks
@@ -704,6 +795,8 @@ pub(super) async fn run_message(
                 no_continue,
                 &mut submission,
                 &mut acted,
+                &mut nested,
+                expected.audit.as_ref().map(crate::data::AuditId::as_str),
             ) => Some(steered),
             _ = stop.wait_for(|s| *s) => None,
         };
@@ -800,6 +893,25 @@ pub(super) async fn run_message(
             cfg.audit.id.as_deref().unwrap_or("none"),
             expected.root.as_path().display()
         )));
+    }
+
+    // The rows as they are now, the interrupted turn's included: a session
+    // that needs nested calls is not continued without its broker.
+    if !dry_run
+        && nested_seen(
+            &snapshot,
+            None,
+            &SessionAnchor {
+                session_id,
+                audit: expected.audit.as_ref().map(crate::data::AuditId::as_str),
+                harness: harness_name.as_str(),
+                project: &project_root,
+            },
+        )
+    {
+        nested
+            .require()
+            .map_err(|e| refuse(anyhow::anyhow!("{e:#}\n  Nothing was sent.")))?;
     }
 
     if dry_run {
@@ -903,11 +1015,14 @@ pub(super) async fn run_message(
     let audit_id = config_write::ensure_audit_id(&local_config_path).map_err(refuse)?;
     let scope = crate::data::LogScope::new(audit_id, cfg.audit.private);
     let data = crate::data::DataDir::process().clone();
-    // A resumed session calls `hrafnar` like a fresh one, on every turn.
-    let broker = super::brokered::start(&data, lifecycle);
-    if let (Some(launch), Some(_)) = (launch, &broker) {
-        launch.serving();
-    }
+    // A resumed session calls `hrafnar` like a fresh one, on every turn. A
+    // session that needs it already holds its broker; any other starts one
+    // only now that it resumes, so a message handed to the run in flight
+    // never warns about a broker it had no use for.
+    let broker = match nested.broker.take() {
+        Some(broker) => Some(broker),
+        None => super::brokered::start(&data, lifecycle, crate::config::Nested::Optional)?,
+    };
     // Prompt/profile settings are inherited; the current stall safety setting is honoured.
     let mut harness_runtime = harness::HarnessRuntime::from_config(
         lifecycle.clone(),
@@ -974,6 +1089,11 @@ pub(super) async fn run_message(
     }
     if let Some(token) = prepared.token {
         settings = settings.with_claude_token(token);
+    }
+    // Nothing from here refuses the message, so the broker is now the
+    // launch's to settle; an exit above dropped it, which removed its socket.
+    if let (Some(launch), Some(_)) = (launch, &broker) {
+        launch.serving();
     }
     let spec = harness::LaunchSpec {
         harness: harness_name,
@@ -1433,6 +1553,8 @@ async fn steer(
     no_continue: bool,
     submission: &mut Option<inflight::Submission>,
     turn: &mut Acted,
+    nested: &mut NestedBroker<'_>,
+    audit: Option<&str>,
 ) -> Result<Steered> {
     let data = crate::data::DataDir::process().clone();
     let lineage = crate::broker::relay_context();
@@ -1515,6 +1637,31 @@ async fn steer(
                          token, and interrupting it could lose that\n  \
                          Nothing was interrupted or sent. Send the message once the turn ends."
                     );
+                }
+                // A turn that may end with this command continuing the
+                // session needs the session's broker first: a requirement
+                // seen only now, on a turn that started after the first
+                // look, is held to before anything is published or signalled.
+                // A marker an older hrafnar wrote says nothing, so the
+                // session's rows are read again as they are now: a turn that
+                // ended while this command waited may have recorded it.
+                if !no_continue
+                    && !nested.required
+                    && (marker.nested_required
+                        || nested_seen(
+                            &sessions::query::Snapshot::read(),
+                            None,
+                            &SessionAnchor {
+                                session_id,
+                                audit,
+                                harness: &marker.harness,
+                                project,
+                            },
+                        ))
+                {
+                    nested.require().map_err(|e| {
+                        anyhow::anyhow!("{e:#}\n  Nothing was interrupted or sent.")
+                    })?;
                 }
                 if lineage.cycle(
                     &marker.run_id,

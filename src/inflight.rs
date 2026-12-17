@@ -106,6 +106,12 @@ pub struct Marker {
     /// sender's message while running a withdrawn one.
     #[serde(default)]
     pub mailbox: u32,
+    /// The session's profile has `nested = "required"`
+    /// (`broker::nested_required`), so `hrafnar message` can hold to it
+    /// before it interrupts a first turn that has no row yet. Written only
+    /// when true.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nested_required: bool,
 }
 
 /// The mailbox protocol this build's owners take messages by
@@ -151,6 +157,8 @@ struct MarkerWire {
     home: Option<crate::recorded_path::RecordedPath>,
     #[serde(default)]
     mailbox: u32,
+    #[serde(default)]
+    nested_required: bool,
     #[serde(default)]
     pid: Option<u32>,
     #[serde(default)]
@@ -205,6 +213,7 @@ impl TryFrom<MarkerWire> for Marker {
             retry_notice: w.retry_notice,
             home: w.home,
             mailbox: w.mailbox,
+            nested_required: w.nested_required,
         })
     }
 }
@@ -813,6 +822,7 @@ fn mark_checked(
         retry_notice: None,
         home: home.map(Into::into),
         mailbox: MAILBOX,
+        nested_required: crate::broker::nested_required(),
     };
     use std::io::Write;
     let tmp = path.with_extension("json.tmp");
@@ -1509,6 +1519,7 @@ mod tests {
                 retry_notice: None,
                 home: None,
                 mailbox: MAILBOX,
+                nested_required: false,
             };
             let path = dir(Some(&root)).expect("dir").join(format!("{sid}.json"));
             std::fs::create_dir_all(path.parent().expect("parent")).expect("mkdir");

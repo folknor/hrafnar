@@ -45,7 +45,10 @@ launching hrafnar's socket is run by it outside the session's sandbox, as if
 typed, and its result relayed (`hrafnar man run`). An agy entry without
 `sandbox` runs on agy's own settings, which can hide that socket from agy's
 shell; a nested call then fails `cannot reach the hrafnar that launched this
-session` (`hrafnar man sandbox`).
+session` (`hrafnar man sandbox`). A run whose socket cannot start warns and
+runs without it, unless its profile sets `nested = \"required\"`: then it, and
+any `hrafnar message` that could continue its session itself, fails before
+the harness starts (`hrafnar man profiles`).
 
 Settings resolve from the command line, then the project's .hrafnar.toml, then
 the global config ($XDG_CONFIG_HOME/hrafnar/config.toml, else
@@ -67,7 +70,7 @@ take the project from the session itself, and -C there must agree with it.
 {PROJECT_REFUSALS} refuse -C.
 
 Profiles (-p): a profile is a tier of work, a [profiles.<name>] table holding
-an optional `comment` and one entry per harness that can serve it
+an optional `comment` and `nested`, and one entry per harness that can serve it
 ({HARNESSES}), each with that harness's model, effort, sandbox and env:
   [profiles.review.codex]
   model = \"gpt-5.6-terra\"

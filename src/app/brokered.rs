@@ -34,28 +34,53 @@ use crate::supervisor::Lifecycle;
 /// How long a relayed command gets after each signal before the next.
 const SIGNAL_GRACE: Duration = Duration::from_secs(30);
 
-/// Start the broker for a run, or say why not and run without one: a run
-/// works without it, only nested calls inside it do not.
-pub(super) fn start(data: &crate::data::DataDir, lifecycle: &Lifecycle) -> Option<broker::Broker> {
+/// Start the broker for a run. Without one a run still works, but a nested
+/// `hrafnar` inside it is not relayed: it runs inside the sandbox, as a
+/// top-level call that records no parent. So a session whose profile says
+/// `nested = "required"` refuses here, before its harness starts, and any
+/// other run says why it has none and goes on.
+///
+/// Called before anything this command does that a refusal would have to
+/// undo; the caller marks the launch serving only once nothing else can
+/// refuse, so a broker dropped on an earlier exit leaves no unsettled
+/// launch behind.
+pub(super) fn start(
+    data: &crate::data::DataDir,
+    lifecycle: &Lifecycle,
+    nested: crate::config::Nested,
+) -> anyhow::Result<Option<broker::Broker>> {
+    match try_start(data, lifecycle) {
+        Ok(broker) => Ok(Some(broker)),
+        Err(e) if nested.required() => Err(e.context(
+            "this session's profile has nested = \"required\", and the broker that serves \
+             nested hrafnar calls could not start; nothing was launched",
+        )),
+        Err(e) => {
+            errln!("warning: nested hrafnar calls unavailable for this run: {e:#}");
+            Ok(None)
+        }
+    }
+}
+
+fn try_start(data: &crate::data::DataDir, lifecycle: &Lifecycle) -> anyhow::Result<broker::Broker> {
     // Absolute, because the socket path is handed to a harness whose cwd is
     // the project root, not this process's cwd (`-C`): a relative data base
     // would name a different socket there, and agy's `--add-dir` grant of
     // this directory (`harness::agy`) a different directory.
-    let base = data.absolute_base();
-    let dir = crate::data::DataDir::at(base.clone()?)
-        .root()?
+    let base = data
+        .absolute_base()
+        .ok_or_else(|| anyhow::anyhow!("no absolute data directory to serve it from"))?;
+    let dir = crate::data::DataDir::at(base.clone())
+        .root()
+        .ok_or_else(|| anyhow::anyhow!("no data directory to serve it from"))?
         .join("broker");
+    let base = Some(base);
     let exec: Executor = Arc::new(move |request, caller, scope, signals| {
         let base = base.clone();
         Box::pin(async move { relay(request, &caller, base.as_deref(), scope, signals).await })
     });
-    match broker::Broker::start(&dir, lifecycle, exec) {
-        Ok(broker) => Some(broker),
-        Err(e) => {
-            errln!("warning: nested hrafnar calls unavailable for this run: {e}");
-            None
-        }
-    }
+    broker::Broker::start(&dir, lifecycle, exec)
+        .map_err(|e| e.context(format!("serving from {}", dir.display())))
 }
 
 fn failed(why: impl std::fmt::Display) -> Reply {

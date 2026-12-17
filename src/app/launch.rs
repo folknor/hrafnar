@@ -142,6 +142,7 @@ impl RecordCtx {
             prompt_cache_ttl: result.prompt_cache_ttl,
             context_window: result.context_window,
             claudemd: result.claudemd.clone(),
+            nested_required: crate::broker::nested_required(),
             // The launch's provenance, below, through `Tags::stamp`.
             labels: std::collections::BTreeMap::new(),
             claude_code_session: None,

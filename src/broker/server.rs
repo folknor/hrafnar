@@ -291,6 +291,8 @@ pub struct Broker {
     handle: Handle,
     accept: tokio::task::JoinHandle<()>,
     conns: Arc<tokio::sync::Mutex<tokio::task::JoinSet<()>>>,
+    /// Dropped after `Broker`'s own drop has removed the socket.
+    _claim: Claim,
 }
 
 fn sys(ret: libc::c_int) -> io::Result<libc::c_int> {
@@ -414,6 +416,127 @@ pub(crate) fn send_with_fds(
     }
 }
 
+/// A broker's claim on its socket: `<socket>.lock` beside it, held with
+/// `flock` from before the bind until the broker is gone. The kernel lets
+/// go of it when its process dies, however it dies, so a claim nobody holds
+/// is proof the socket is abandoned, in any pid namespace sharing the
+/// directory, and at any point from the bind on (`sweep_dead`).
+struct Claim {
+    /// Holds the lock; closed when the claim drops.
+    _file: std::fs::File,
+    path: PathBuf,
+    socket: PathBuf,
+    /// Set once this broker has bound `socket`: until then the path is not
+    /// its own, and whatever is there is left alone.
+    bound: bool,
+}
+
+impl Claim {
+    /// Create and lock the claim for `socket`. A sweep can take a claim in
+    /// the moment between its creation and its lock and remove it, which
+    /// would leave this one locking a file no path names; so the lock is
+    /// checked to still be the file at the path, and taken again if not.
+    fn take(socket: &Path) -> io::Result<Self> {
+        let path = socket.with_extension("lock");
+        loop {
+            let file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&path)?;
+            // SAFETY: flock on a descriptor we own.
+            // On failure the claim is left for a later sweep: removing it
+            // unlocked could pull it from under a sweep that holds it.
+            sys(unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) })?;
+            if names(&path, &file) {
+                return Ok(Self {
+                    _file: file,
+                    path,
+                    socket: socket.to_path_buf(),
+                    bound: false,
+                });
+            }
+        }
+    }
+}
+
+impl Drop for Claim {
+    /// The socket first, the claim only once the socket is gone, so no
+    /// socket is ever left without a claim beside it that a sweep can test.
+    fn drop(&mut self) {
+        if !self.bound || unlink_socket(&self.socket) {
+            // Removed while still held, then let go as the descriptor closes.
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Whether `path` still names the file `file` has open.
+fn names(path: &Path, file: &std::fs::File) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().is_ok_and(|held| {
+        std::fs::symlink_metadata(path)
+            .is_ok_and(|m| m.dev() == held.dev() && m.ino() == held.ino())
+    })
+}
+
+/// Remove `socket` if it is there; true once it is gone.
+fn unlink_socket(socket: &Path) -> bool {
+    match std::fs::remove_file(socket) {
+        Ok(()) => true,
+        Err(e) => e.kind() == io::ErrorKind::NotFound,
+    }
+}
+
+/// Remove what brokers in `dir` left behind. A broker removes its socket and
+/// its claim when dropped, but a forced exit (`process::exit` on a second
+/// stop signal) skips that, at any point from taking the claim on.
+///
+/// A claim (`<id>.lock`) is abandoned exactly when its lock can be taken;
+/// then its socket, if any and if a Unix socket, is removed, and the claim
+/// after it, only once the socket is gone, so no socket is ever left
+/// without the claim that lets a later sweep test it. A socket with no
+/// claim beside it is left alone. A claim taken in the moment between its
+/// owner creating and locking it is removed before any socket exists, and
+/// its owner, finding its lock no longer named, takes a new one before it
+/// binds (`Claim::take`).
+fn sweep_dead(dir: &Path) {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let claim = entry.path();
+        if claim.extension().is_none_or(|e| e != "lock")
+            || !entry.file_type().is_ok_and(|t| t.is_file())
+        {
+            continue;
+        }
+        let Ok(file) = std::fs::OpenOptions::new().write(true).open(&claim) else {
+            continue;
+        };
+        // SAFETY: flock on a descriptor we own.
+        if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+            continue;
+        }
+        // The lock is proof only for the file locked: if another sweep
+        // removed it since it was opened, the path may now name a live
+        // broker's new claim, which is not this one's to judge.
+        if !names(&claim, &file) {
+            continue;
+        }
+        let socket = claim.with_extension("sock");
+        let gone = match std::fs::symlink_metadata(&socket) {
+            Err(e) => e.kind() == io::ErrorKind::NotFound,
+            Ok(meta) if meta.file_type().is_socket() => unlink_socket(&socket),
+            // Not ours to remove: keep the claim, so nothing here changes.
+            Ok(_) => false,
+        };
+        if gone {
+            let _ = std::fs::remove_file(&claim);
+        }
+    }
+}
+
 impl Broker {
     /// Listen in `dir`, created private if missing, serving requests through
     /// `exec` in scopes under `lifecycle`.
@@ -423,6 +546,7 @@ impl Broker {
             .recursive(true)
             .mode(0o700)
             .create(dir)?;
+        sweep_dead(dir);
         let own_pid = std::process::id();
         let path = dir.join(format!(
             "{own_pid}-{}.sock",
@@ -430,14 +554,23 @@ impl Broker {
         ));
         let listener = seqpacket(true)?;
         let (addr, len) = sockaddr(&path)?;
+        // Before the bind: from the moment the socket has a name, its claim
+        // tells a sweep it is live.
+        let mut claim = Claim::take(&path)?;
         // SAFETY: addr is a valid sockaddr_un of length len.
         sys(unsafe { libc::bind(listener.as_raw_fd(), (&raw const addr).cast(), len) })?;
-        // Before listen: an accepted socket inherits it, so no packet can be
-        // queued without its sender's pidfd.
-        peer::pass_pidfds(listener.as_raw_fd())?;
-        // SAFETY: listen on a bound socket we own.
-        sys(unsafe { libc::listen(listener.as_raw_fd(), 16) })?;
-        let listener = async_fd(listener)?;
+        // Bound, the socket is this broker's: a failure from here returns no
+        // `Broker`, and the claim's drop removes the socket, then itself.
+        claim.bound = true;
+        let listening = (|| {
+            // Before listen: an accepted socket inherits it, so no packet can
+            // be queued without its sender's pidfd.
+            peer::pass_pidfds(listener.as_raw_fd())?;
+            // SAFETY: listen on a bound socket we own.
+            sys(unsafe { libc::listen(listener.as_raw_fd(), 16) })?;
+            async_fd(listener)
+        })();
+        let listener = listening?;
         let handle = Handle(Arc::new(Inner {
             path,
             own_pid,
@@ -459,6 +592,7 @@ impl Broker {
             handle,
             accept,
             conns,
+            _claim: claim,
         })
     }
 

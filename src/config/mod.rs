@@ -258,11 +258,48 @@ pub struct ProfileDef {
     /// rather than a TOML comment because the parser discards comments, and
     /// `hrafnar list` renders only what the resolver produced.
     pub comment: Option<String>,
+    /// `nested = "required"`: the profile's sessions must be able to run
+    /// nested `hrafnar` calls, so a run or message that cannot start the
+    /// broker serving them refuses before its harness starts
+    /// (`app::brokered`). A property of what the profile is for, not of one
+    /// harness, so it sits beside `comment`.
+    pub nested: Nested,
     /// Never empty: parsing refuses a profile with no harness entry.
     pub entries: BTreeMap<Harness, Profile>,
     pub layer: Layer,
     /// `[profiles.<name>]`, the name quoted as TOML needs it.
     pub table: String,
+}
+
+/// Whether a profile's sessions need the broker that serves nested `hrafnar`
+/// calls. Optional runs without one when it cannot start, warning; nested
+/// calls inside such a run are not relayed and record no parent.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum Nested {
+    #[default]
+    Optional,
+    Required,
+}
+
+impl Nested {
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "optional" => Some(Self::Optional),
+            "required" => Some(Self::Required),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Optional => "optional",
+            Self::Required => "required",
+        }
+    }
+
+    pub fn required(self) -> bool {
+        self == Self::Required
+    }
 }
 
 impl ProfileDef {

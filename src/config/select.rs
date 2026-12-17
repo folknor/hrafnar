@@ -76,6 +76,7 @@ mod tests {
     fn def(harnesses: &[Harness]) -> ProfileDef {
         ProfileDef {
             comment: None,
+            nested: crate::config::Nested::Optional,
             entries: harnesses.iter().map(|h| (*h, Profile::default())).collect(),
             layer: Layer::Global,
             table: "[profiles.review]".into(),

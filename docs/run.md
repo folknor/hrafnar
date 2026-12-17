@@ -194,6 +194,12 @@ started this way is recorded like any other. An agy entry without
 agy's shell; the nested call then fails `cannot reach the hrafnar that
 launched this session` (`hrafnar man sandbox`).
 
+A run whose socket can't start warns and runs on; a nested call in it runs
+inside the sandbox with no parent recorded. A profile with
+`nested = "required"` fails such a run instead, with exit 1, before the
+harness starts, and so does a message that could continue its session,
+before it interrupts or sends anything.
+
 Its environment is the environment of the `hrafnar` that launched the
 session, not the environment of the tool call that ran the nested
 `hrafnar`. A variable set where the outermost `hrafnar` started therefore

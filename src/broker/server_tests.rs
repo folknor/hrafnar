@@ -9,6 +9,83 @@ fn scratch() -> PathBuf {
         .join(format!("broker-{}", &crate::ids::generate_uuid()[..8]))
 }
 
+/// A socket bound at `path`, listening or not.
+fn bound(path: &Path, listening: bool) -> OwnedFd {
+    let fd = seqpacket(true).expect("socket");
+    let (addr, len) = sockaddr(path).expect("addr");
+    // SAFETY: addr is a valid sockaddr_un of length len.
+    sys(unsafe { libc::bind(fd.as_raw_fd(), (&raw const addr).cast(), len) }).expect("bind");
+    if listening {
+        // SAFETY: listen on a bound socket we own.
+        sys(unsafe { libc::listen(fd.as_raw_fd(), 1) }).expect("listen");
+    }
+    fd
+}
+
+/// A socket a forced exit left behind, its claim no longer held, is removed
+/// with its claim by the next broker in the directory. One whose claim is
+/// still held stays, even bound and not yet listening, with a pid that
+/// names no process here (a broker in another pid namespace, between its
+/// bind and its listen); so do a socket with no claim and a file that only
+/// looks like a socket.
+#[test]
+fn a_claim_never_removes_a_socket_it_did_not_bind() {
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let theirs = dir.join("1-taken.sock");
+    std::fs::write(&theirs, "").expect("someone else's file");
+    drop(Claim::take(&theirs).expect("claim"));
+    assert!(theirs.exists(), "an unbound claim leaves the path alone");
+    assert!(
+        !theirs.with_extension("lock").exists(),
+        "and removes itself"
+    );
+    let mut ours = Claim::take(&theirs).expect("claim");
+    ours.bound = true;
+    drop(ours);
+    assert!(!theirs.exists(), "a bound claim removes its socket");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_abandoned_socket_is_swept() {
+    let dir = scratch();
+    std::fs::create_dir_all(&dir).expect("scratch");
+    // Above any pid_max Linux allows, so they name no process.
+    let dead = dir.join("999999999-deadbeef.sock");
+    let held = dir.join("999999998-feedface.sock");
+    let unclaimed = dir.join("999999997-0badf00d.sock");
+    let lookalike = dir.join("999999996-c0ffee00.sock");
+    // What a forced exit leaves: the lock went with the process, the
+    // socket and its claim file stayed.
+    drop(bound(&dead, true));
+    std::fs::write(dead.with_extension("lock"), "").expect("claim file");
+    let held_claim = Claim::take(&held).expect("claim");
+    let _held = bound(&held, false);
+    drop(bound(&unclaimed, false));
+    std::fs::write(&lookalike, "").expect("file");
+    std::fs::write(lookalike.with_extension("lock"), "").expect("file");
+    // A forced exit between taking the claim and binding: a claim alone.
+    let orphan = dir.join("999999995-aaaabbbb.lock");
+    std::fs::write(&orphan, "").expect("orphan claim");
+    sweep_dead(&dir);
+    assert!(!orphan.exists(), "an abandoned claim alone is removed");
+    assert!(
+        lookalike.with_extension("lock").exists(),
+        "a claim beside something that is not a socket is kept"
+    );
+    assert!(!dead.exists(), "an abandoned socket is removed");
+    assert!(
+        !dead.with_extension("lock").exists(),
+        "and its claim with it"
+    );
+    assert!(held.exists(), "a held claim keeps its socket");
+    assert!(unclaimed.exists(), "a socket with no claim is left alone");
+    assert!(lookalike.exists(), "only sockets are swept");
+    drop(held_claim);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 fn hello() -> Hello {
     Hello {
         args: vec!["-p".into(), "review".into()],

@@ -5,6 +5,11 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- New profile setting `nested = "required"`, beside `comment`: a run of
+  the profile whose nested-call socket cannot start fails with the cause
+  and exit 1 before its harness starts, and so does any message that
+  could continue its session itself. Without it a run still warns and runs on,
+  now also when it has no absolute data directory to serve from.
 - Session-log rows written before the rename, which carry `review_version`,
   are read again instead of skipped with a warning on every command.
 - New claude profile setting `claudemd`: a list of instruction files the

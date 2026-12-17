@@ -532,6 +532,16 @@ async fn dispatch(
     let host_lock: launch::HostLockSlot =
         std::sync::Arc::new(std::sync::Mutex::new(Some(lock_file)));
 
+    // Serves the `hrafnar` calls the session makes (`crate::broker`). Not
+    // before the lock: a run queued behind it holds no socket, so a forced
+    // exit while it waits leaves none behind. Before the audit id, which a
+    // refusal does not need.
+    let data = crate::data::DataDir::process().clone();
+    if profile_def.nested.required() {
+        crate::broker::require_nested();
+    }
+    let broker = brokered::start(&data, &lifecycle, profile_def.nested)?;
+
     // Refresh the cached audit id from the project file. ensure_audit_id locks
     // and rereads that file, so concurrent first runs share the persisted id.
     let local_config_path = cfg
@@ -542,10 +552,9 @@ async fn dispatch(
     let audit_id = config_write::ensure_audit_id(local_config_path)?;
     cfg.audit.id = Some(audit_id.clone());
     let scope = crate::data::LogScope::new(audit_id, cfg.audit.private);
-    let data = crate::data::DataDir::process().clone();
 
-    // Serves the `hrafnar` calls the session makes (`crate::broker`).
-    let broker = brokered::start(&data, &lifecycle);
+    // Nothing from here refuses the run, so the broker is now the launch's
+    // to settle; an exit above dropped it, which removed its socket.
     if let (Some(launch), Some(_)) = (launch, &broker) {
         launch.serving();
     }

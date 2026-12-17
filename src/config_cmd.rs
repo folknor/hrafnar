@@ -423,6 +423,9 @@ fn write_profile(
             writeln!(out, "    # {line}")?;
         }
     }
+    if def.nested.required() {
+        writeln!(out, "    nested: required")?;
+    }
     let hw = def.harnesses().map(|h| h.as_str().len()).max().unwrap_or(0);
     for (&harness, p) in &def.entries {
         let missing = if avail(harness) {

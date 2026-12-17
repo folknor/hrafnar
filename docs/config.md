@@ -91,8 +91,9 @@ The sections hold:
 - **`[archetypes]`**: a name mapped to a priming prompt, prepended to stdin
   by `-a NAME`. The prompt decides the session's role and whether it may
   modify files; `hrafnar` adds nothing of its own.
-- **`[profiles.NAME]`**: an optional `comment` and one entry per harness,
-  each with that harness's launch settings (see `hrafnar man profiles`).
+- **`[profiles.NAME]`**: an optional `comment` and `nested`, and one entry
+  per harness, each with that harness's launch settings (see
+  `hrafnar man profiles`).
 - **`[_defaults]`**: the keys listed under "Defaults".
 - **`[_audit]`**: project file only. `id` names the project's audit trail,
   and `private = true` files the project's sessions in a separate private

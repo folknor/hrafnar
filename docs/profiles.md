@@ -91,13 +91,14 @@ nothing is merged: every field of a run comes from the one entry
 
 ## Profile fields
 
-A `[profiles.NAME]` table takes only `comment` and harness names (`claude`,
-`codex`, `grok`, `maki`, `agy`). Any other key is an error, and so is a
-profile with no harness entry:
+A `[profiles.NAME]` table takes only `comment`, `nested` and harness names
+(`claude`, `codex`, `grok`, `maki`, `agy`). Any other key is an error, and so
+is a profile with no harness entry:
 
 - **`comment`**: free text for whoever picks the profile, never sent to a
   harness. `hrafnar list` shows its first line, `hrafnar list --all` all of
   it.
+- **`nested`**: `"required"` or `"optional"` (`hrafnar man run`).
 
 ### Entry fields
 
@@ -188,7 +189,7 @@ Each row below is an error a profile can produce at load or launch:
 | What you see | Why | Fix |
 |---|---|---|
 | `no harness entry` | The profile has only a `comment`, or nothing | Add an entry, `HARNESS = {}` for defaults |
-| `unknown key 'KEY'` in `[profiles.NAME]` | A key that is neither `comment` nor a harness | Move an entry field under `[profiles.NAME.HARNESS]`; fix a typo |
+| `unknown key 'KEY'` in `[profiles.NAME]` | Not `comment`, `nested` or a harness | Move an entry field under `[profiles.NAME.HARNESS]`; fix a typo |
 | `does not honour 'FIELD'` | The entry's harness ignores that field | Remove the field and configure the harness itself |
 | `agy model 'MODEL' is not offered` | An agy model other than the three `hrafnar` offers | Pick one of them, or remove `model` |
 | `writable_roots are not honoured at this sandbox level` | Roots on a level other than `workspace-write` | Remove the roots or set that level |

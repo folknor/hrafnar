@@ -236,6 +236,12 @@ pub struct SessionRow {
     /// the profile named none; absent when the run had no `claudemd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claudemd: Option<Vec<String>>,
+    /// The session's profile has `nested = "required"`: every row of it
+    /// says so, and a message to it holds to it if any row or marker of
+    /// the session does, so a row an older hrafnar wrote cannot lift it.
+    /// Absent (false) otherwise and on older rows.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub nested_required: bool,
     /// The launch's `--label`s, as given (`launches::Tags`). What a query
     /// counts this invocation under is `labels::Index::effective`.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -328,6 +334,7 @@ impl SessionRow {
             prompt_cache_ttl: None,
             context_window: None,
             claudemd: None,
+            nested_required: crate::broker::nested_required(),
             labels: std::collections::BTreeMap::new(),
             claude_code_session: None,
             caller: None,

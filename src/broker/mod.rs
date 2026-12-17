@@ -133,6 +133,21 @@ pub fn lineage_for(caller: &Caller) -> (String, String) {
     (runs.join(","), launches.join(","))
 }
 
+/// Whether the session this process drives was started from a profile with
+/// `nested = "required"`. A `hrafnar` process drives one session (a fresh
+/// run and its retries, or one message), so this is set once by the command
+/// that decided it, and every marker and row the process writes carries it:
+/// a message to the session inherits it from them, not from a profile.
+static NESTED_REQUIRED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub fn require_nested() {
+    NESTED_REQUIRED.store(true, std::sync::atomic::Ordering::SeqCst);
+}
+
+pub fn nested_required() -> bool {
+    NESTED_REQUIRED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 static RELAY: std::sync::OnceLock<RelayContext> = std::sync::OnceLock::new();
 
 /// Read the relay variables and remove them from the environment, so no

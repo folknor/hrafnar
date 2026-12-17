@@ -1,7 +1,7 @@
 //! Parsing one config file. The sections (`[archetypes]`, `[profiles]`,
 //! `[_defaults]`, `[_audit]`, `[_projects]`) are peeled off a `toml::Table`,
 //! and anything left over is an unknown section.
-//! Each `[profiles.<name>]` holds an optional `comment` and one entry per
+//! Each `[profiles.<name>]` holds an optional `comment` and `nested`, and one entry per
 //! harness, each read strictly as a `Profile`, so a misspelled field is still
 //! an error. `[_audit]` in the global file is an error. The format itself is
 //! documented in `docs/config.md` and `docs/profiles.md`.
@@ -120,7 +120,7 @@ const ENTRY_KEYS: &[&str] = &[
     "claudemd",
 ];
 
-/// `[profiles.<name>]` tables: an optional `comment` and one entry per
+/// `[profiles.<name>]` tables: an optional `comment` and `nested`, and one entry per
 /// harness, `[profiles.<name>.<harness>]`, each read strictly as a `Profile`
 /// and validated against its harness. Any other key is an error, and so is a
 /// profile with no harness entry.
@@ -138,6 +138,7 @@ fn parse_profiles(
             bail!("{at}: expected a table");
         };
         let mut comment = None;
+        let mut nested = crate::config::Nested::default();
         let mut entries = BTreeMap::new();
         for (key, value) in fields {
             if key == "comment" {
@@ -145,6 +146,16 @@ fn parse_profiles(
                     bail!("{at}: `comment` must be a string");
                 };
                 comment = Some(c);
+                continue;
+            }
+            if key == "nested" {
+                nested = match &value {
+                    toml::Value::String(s) => crate::config::Nested::parse(s),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    anyhow::anyhow!("{at}: `nested` must be \"required\" or \"optional\"")
+                })?;
                 continue;
             }
             let Ok(harness) = key.parse::<Harness>() else {
@@ -157,7 +168,7 @@ fn parse_profiles(
                     String::new()
                 };
                 bail!(
-                    "{at}: unknown key '{key}'; a profile takes `comment` and one entry \
+                    "{at}: unknown key '{key}'; a profile takes `comment`, `nested` and one entry \
                      per harness ({}){hint}",
                     Harness::supported()
                 );
@@ -188,6 +199,7 @@ fn parse_profiles(
             name,
             ProfileDef {
                 comment,
+                nested,
                 entries,
                 layer,
                 table,
@@ -338,6 +350,33 @@ grok = {}
             .unwrap_err()
             .to_string();
         assert!(err.contains("`comment` must be a string"), "{err}");
+    }
+
+    #[test]
+    fn nested_is_a_profile_setting_with_two_values() {
+        let cfg = local_only(
+            "[profiles.o]\nnested = \"required\"\nclaude = {}\n[profiles.p]\ncodex = {}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.resolve_profile("o").unwrap().nested,
+            crate::config::Nested::Required
+        );
+        assert_eq!(
+            cfg.resolve_profile("p").unwrap().nested,
+            crate::config::Nested::Optional
+        );
+        for bad in ["\"always\"", "true"] {
+            let err = local_only(&format!("[profiles.o]\nnested = {bad}\nclaude = {{}}\n"))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("`nested` must be"), "{err}");
+        }
+        // A profile setting, not a harness one.
+        let err = local_only("[profiles.o.claude]\nnested = \"required\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("nested"), "{err}");
     }
 
     #[test]
