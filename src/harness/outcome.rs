@@ -299,12 +299,6 @@ impl Outcome {
         self.stated.as_deref().filter(|_| !self.has_answer())
     }
 
-    /// No answer and an explanation for it, stated or diagnosed: nothing a
-    /// further turn on the same request would fix.
-    pub fn explained_failure(&self) -> bool {
-        !self.has_answer() && (self.stated.is_some() || self.unverified.is_some())
-    }
-
     pub fn interrupted(&self) -> bool {
         matches!(self.ended_by, EndedBy::Interrupted(_))
     }
@@ -638,7 +632,7 @@ mod tests {
             .stated("cancelled".into())
             .unverified("cannot read log".into());
         assert_eq!(o.stated_failure(), Some("cancelled"));
-        assert!(o.failed() && o.explained_failure());
+        assert!(o.failed());
         let answered = Outcome::answered(Answer::Captured).stated("stream error".into());
         assert_eq!(answered.stated_failure(), None);
         assert!(!answered.failed());

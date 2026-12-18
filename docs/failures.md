@@ -1,8 +1,7 @@
 # Why a run failed
 
-This page explains how to tell why a run produced no usable answer, and what
-to do next. It starts with the exit status and the digest, then gives one
-section per kind of failure, each naming the cause and the fix.
+How to tell why a run produced no usable answer, and what to do next: first
+the exit status and the digest, then one section per kind of failure.
 
 ## Exit status and the digest
 
@@ -103,14 +102,15 @@ processes running.
 
 Claude, grok, maki and agy classify their own turns, so `hrafnar` never
 resumes a death of theirs. A turn of theirs that ends without an answer
-is reported with the reason the harness gave. A claude, maki or
-agy run killed or crashed after it started is a death, and keeps its
-session ID. An agy model or API
-failure is a stated failure whose reason quotes agy's `AGY_ERROR` line.
+is reported with the reason the harness gave. A run of theirs killed or
+crashed after it started is a death, and keeps its session ID. An agy model
+or API failure is a stated failure whose reason quotes agy's `AGY_ERROR`
+line.
 
-A run that never started has no session. Maki saves a session only once it
-holds a message, so a maki killed while still connecting to its model vendor
-can leave an ID that maki then reports as not found.
+A run that never started has no session. A grok turn that died before any
+usage was counted also shows none if grok's event log can't be read. Maki
+saves a session only once it holds a message, so a maki killed while still
+connecting to its model vendor can leave an ID maki reports as not found.
 
 ## A stall
 
@@ -121,22 +121,21 @@ transcript, or reporting on its output that a turn or item started, changed
 or ended. Codex normally does one or the other every few minutes, even while
 it waits on a long command, so `hrafnar` treats a long gap as a run getting
 nowhere. That rule is empirical: a change in how often codex reports could
-make it misfire, and a single command that runs past the timeout without codex
+make it misfire, and a command that outlasts the timeout without codex
 checking on it is stopped too.
 
-What isn't progress: codex retrying a request. When the model is at
-capacity, a rate limit is hit or the connection drops, codex retries, for as
-long as the server keeps saying to wait. Those retries count for nothing, so
-a run stuck retrying is stopped like any other stall rather than holding its
-caller indefinitely. The check needs nothing from the transcript to fire: a
-run whose transcript can't be found or read is bounded by its output alone.
+Codex retrying a request isn't progress. When the model is at capacity, a
+rate limit is hit or the connection drops, codex retries for as long as the
+server keeps saying to wait, so a run stuck retrying is stopped like any
+other stall. The check doesn't need the transcript: a run whose transcript
+can't be found or read is bounded by its output alone.
 
 A stalled run's digest says `terminated by hrafnar`, with how long the run
 went without progress and the transcript's last event. When codex had
 printed a retry notice, `last retry notice:` gives the latest one and how long
-before the end it arrived. A notice means the run may have been waiting on the
-model rather than working, so for a model at capacity try another harness of
-the profile (`--harness`), or message the session later. Codex can recover
+before the end it arrived. The run may then have been waiting on the model, so
+for a model at capacity try another harness of the profile (`--harness`), or
+message the session later. Codex can recover
 after a notice, so it is evidence, not the cause.
 
 After a stall the output ends with the command to continue the session, and
@@ -164,7 +163,7 @@ and couldn't get it. The cases are:
 
 - a claude or maki result object that lacks the fields `hrafnar` uses to tell
   an answer from an error
-- a grok turn that ended with no stop reason
+- a grok turn with no stop reason, or an unrecognised result object
 - an agy result with no status, an unknown status or finish reason, no
   response text beside a success, or more than one result for the prompt;
   an agy process that exited cleanly with no result; or agy lines naming a
@@ -191,7 +190,9 @@ The run fails with `hrafnar failed:` when either of these happens:
 - grok still has unread results after ten wakes
 - grok's own record of the session can't be read or parsed
 
-`hrafnar` doesn't wake grok after a stated failure.
+`hrafnar` doesn't wake grok after a turn without an answer. When a wake turn
+fails under way, its failure is the run's, with the earlier text below it,
+marked `(written before that wake-up)`.
 
 For shell command timeouts and when grok moves a command to the background,
 see `hrafnar man limits`.

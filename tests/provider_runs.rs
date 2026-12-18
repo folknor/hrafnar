@@ -3192,6 +3192,391 @@ printf '%s\n' '{"type":"error","message":"fixture auth failure after trust"}'
     }
 }
 
+/// One grok process that appends `$STUB_EVENTS` to its session's event log,
+/// writes `$STUB_UPDATES` as its update log, waits for the file `$STUB_HOLD`
+/// if named, and prints `$STUB_OUT`. With `$STUB_WAKE` set, the first process
+/// ends with an unread background result and the second, its wake, logs
+/// `$STUB_WAKE_EVENTS` and prints `$STUB_WAKE`.
+fn grok_logging(
+    scratch: &Scratch,
+    start: hrafnar::harness::SessionStart,
+    vars: &[(&str, &str)],
+) -> (LaunchSpec, Rig) {
+    let script = scratch.write_stub(
+        &r#"
+ANSWER_VERSION
+sid= prev=
+for a in "$@"; do
+    case "$prev" in --session-id|--resume) sid=$a ;; esac
+    prev=$a
+done
+dir="$GROK_HOME/sessions/fixture/$sid"
+mkdir -p "$dir"
+if [ -f "$dir/first" ]; then
+    [ -z "$STUB_WAKE_EVENTS" ] || printf '%s\n' "$STUB_WAKE_EVENTS" >> "$dir/events.jsonl"
+    [ "$STUB_WAKE" = silent ] || printf '%s\n' "$STUB_WAKE"
+    exit 1
+fi
+[ -z "$STUB_EVENTS" ] || printf '%s\n' "$STUB_EVENTS" >> "$dir/events.jsonl"
+printf '%s' "$STUB_UPDATES" > "$dir/updates.jsonl"
+[ -z "$STUB_WAKE" ] || : > "$dir/first"
+while [ -n "$STUB_HOLD" ] && [ ! -f "$STUB_HOLD" ]; do sleep 0.01; done
+[ -z "$STUB_OUT" ] || printf '%s\n' "$STUB_OUT"
+exit "$STUB_EXIT"
+"#
+        .replace("ANSWER_VERSION", &version::answer(Harness::Grok)),
+    );
+    let mut runtime = fast_runtime(scratch);
+    runtime.commands.set(
+        Harness::Grok,
+        HarnessCommand {
+            program: "/bin/sh".into(),
+            leading_args: vec![script],
+        },
+    );
+    let home = scratch.root.join("grok-home");
+    let mut env = BTreeMap::from([
+        ("GROK_HOME".to_string(), home.to_string_lossy().into_owned()),
+        ("STUB_EXIT".to_string(), "1".to_string()),
+    ]);
+    for unset in [
+        "STUB_EVENTS",
+        "STUB_UPDATES",
+        "STUB_HOLD",
+        "STUB_OUT",
+        "STUB_WAKE",
+        "STUB_WAKE_EVENTS",
+    ] {
+        env.insert(unset.to_string(), String::new());
+    }
+    env.extend(vars.iter().map(|(k, v)| (k.to_string(), v.to_string())));
+    let launch = LaunchSpec {
+        harness: Harness::Grok,
+        start,
+        settings: fixture_settings(
+            Harness::Grok,
+            hrafnar::config::Profile {
+                env: Some(env),
+                ..Default::default()
+            },
+        ),
+        prompt: "test".into(),
+        root: scratch.project(),
+    };
+    (launch, runtime)
+}
+
+async fn grok_run_logging(
+    scratch: &Scratch,
+    start: hrafnar::harness::SessionStart,
+    vars: &[(&str, &str)],
+) -> hrafnar::harness::HarnessResult {
+    let (launch, runtime) = grok_logging(scratch, start, vars);
+    invoke(launch, None, &runtime, None).await
+}
+
+const GROK_UNREAD: &str = r#"{"params":{"update":{"sessionUpdate":"turn_completed"}}}
+{"params":{"update":{"sessionUpdate":"task_completed","task_snapshot":{"task_id":"t","exit_code":0,"output":"built"}}}}
+"#;
+
+const GROK_TURN_STARTED: &str = r#"{"type":"turn_started","turn_number":0}"#;
+
+/// Grok prints the same typed error for a failure before the turn and one
+/// during it, with no session id either way. The event log tells them apart,
+/// and a turn that ran keeps its session, its spend and grok's reason.
+#[tokio::test]
+async fn a_grok_failure_keeps_its_session_exactly_when_a_turn_ran() {
+    use hrafnar::harness::{SessionId, SessionStart};
+    let sid = "grok-failed-session";
+    let fresh = || SessionStart::Fresh {
+        id: Some(SessionId::parse(sid).expect("id")),
+    };
+    let resume = || SessionStart::Resume(SessionId::parse(sid).expect("id"));
+    let bare = r#"{"type":"error","message":"Rate limited"}"#;
+    let billed = r#"{"type":"error","message":"balance exhausted","num_turns":49,"total_cost_usd":1.5,"usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":2,"output_tokens":3,"reasoning_tokens":1}}"#;
+    let log = |events: &[&str]| events.join("\n");
+    let ended = r#"{"type":"turn_ended","outcome":"error"}"#;
+    let token = r#"{"type":"first_token"}"#;
+
+    // Refused on its first request: a turn, but no model work and no bill.
+    // Its torn update log is not a second diagnosis.
+    let scratch = Scratch::new();
+    let events = log(&[GROK_TURN_STARTED, ended]);
+    let result = grok_run_logging(
+        &scratch,
+        fresh(),
+        &[
+            ("STUB_EVENTS", &events),
+            ("STUB_OUT", bare),
+            ("STUB_UPDATES", "{"),
+        ],
+    )
+    .await;
+    assert_eq!(result.session_id.as_deref(), Some(sid));
+    let turn = result.output.expect("the turn ran");
+    let stated = turn.outcome.stated_failure().expect("grok stated it");
+    assert!(stated.contains("Rate limited"), "{stated}");
+    assert_eq!(turn.outcome.unverified, None, "one diagnosis, grok's");
+    assert_eq!(turn.model_evidence, None);
+    let digest = result.digest.expect("digest");
+    assert_eq!((digest.turns, digest.exit.code()), (None, Some(1)));
+
+    // Died of the same error after 49 model calls.
+    let scratch = Scratch::new();
+    let events = log(&[GROK_TURN_STARTED, token, ended]);
+    let result = grok_run_logging(
+        &scratch,
+        fresh(),
+        &[("STUB_EVENTS", &events), ("STUB_OUT", billed)],
+    )
+    .await;
+    assert_eq!(result.session_id.as_deref(), Some(sid));
+    assert_eq!(result.served.cost_usd, Some(1.5));
+    let digest = result.digest.expect("digest");
+    assert_eq!(digest.turns, Some(49));
+    assert_eq!(digest.usage.expect("usage").total_input, 7);
+    assert!(
+        result
+            .output
+            .expect("the turn ran")
+            .model_evidence
+            .is_some()
+    );
+
+    // The bill alone proves a turn where the log shows none.
+    let scratch = Scratch::new();
+    let result = grok_run_logging(&scratch, fresh(), &[("STUB_OUT", billed)]).await;
+    assert_eq!(result.session_id.as_deref(), Some(sid));
+    assert!(result.output.is_ok());
+
+    // Killed mid-turn: nothing printed, and only the log shows the work. A
+    // death is not woken for the background result it left.
+    let scratch = Scratch::new();
+    let events = log(&[GROK_TURN_STARTED, token]);
+    let result = grok_run_logging(
+        &scratch,
+        fresh(),
+        &[("STUB_EVENTS", &events), ("STUB_UPDATES", GROK_UNREAD)],
+    )
+    .await;
+    assert_eq!(result.session_id.as_deref(), Some(sid));
+    let turn = result.output.expect("the turn ran");
+    assert!(turn.outcome.failed() && turn.outcome.stated.is_none());
+    assert!(turn.model_evidence.is_some());
+    assert!(!turn.text.contains("woken"), "{}", turn.text);
+
+    // A turn whose result object is not one: hrafnar's diagnosis.
+    let scratch = Scratch::new();
+    let result = grok_run_logging(
+        &scratch,
+        fresh(),
+        &[
+            ("STUB_EVENTS", GROK_TURN_STARTED),
+            ("STUB_OUT", r#"{"unexpected":"shape"}"#),
+        ],
+    )
+    .await;
+    assert_eq!(result.session_id.as_deref(), Some(sid));
+    let outcome = result.output.expect("the turn ran").outcome;
+    assert!(outcome.unverified.is_some() && outcome.stated.is_none());
+
+    // Nor is one whose text cannot be read, and naming its session is proof
+    // of the turn with no log at all.
+    let scratch = Scratch::new();
+    let unreadable = format!(r#"{{"text":null,"stopReason":"end_turn","sessionId":"{sid}"}}"#);
+    let result = grok_run_logging(&scratch, fresh(), &[("STUB_OUT", &unreadable)]).await;
+    assert_eq!(result.session_id.as_deref(), Some(sid));
+    let outcome = result.output.expect("the turn ran").outcome;
+    assert!(outcome.unverified.is_some() && !outcome.has_answer());
+
+    // The session opened, and the model could not be set: no turn.
+    let scratch = Scratch::new();
+    let result = grok_run_logging(
+        &scratch,
+        fresh(),
+        &[
+            ("STUB_EVENTS", r#"{"type":"mcp_init_completed"}"#),
+            ("STUB_OUT", bare),
+        ],
+    )
+    .await;
+    assert!(result.session_id.is_none());
+    let error = result.output.expect_err("no turn ran").to_string();
+    assert!(error.contains("Rate limited"), "{error}");
+
+    // A resume whose log already holds a turn, and whose load closes it.
+    let dir = scratch.root.join("grok-home/sessions/fixture").join(sid);
+    std::fs::write(
+        dir.join("events.jsonl"),
+        format!("{GROK_TURN_STARTED}\n{token}\n"),
+    )
+    .expect("an earlier turn");
+    let result = grok_run_logging(
+        &scratch,
+        resume(),
+        &[
+            (
+                "STUB_EVENTS",
+                r#"{"type":"turn_ended","outcome":"interrupted"}"#,
+            ),
+            ("STUB_OUT", bare),
+        ],
+    )
+    .await;
+    assert!(result.output.is_err(), "the earlier turn is not this run's");
+}
+
+/// `--max-turns` reads `cancelled` in the result; the log of this process,
+/// and not of an earlier one, makes it a turn limit.
+#[tokio::test]
+async fn grok_max_turns_is_a_turn_limit_only_for_the_process_that_hit_it() {
+    use hrafnar::harness::{SessionId, SessionStart, StopKind};
+    let scratch = Scratch::new();
+    let sid = "grok-max-turns";
+    let out = format!(r#"{{"text":"so far","stopReason":"cancelled","sessionId":"{sid}"}}"#);
+    let hit = format!(
+        "{GROK_TURN_STARTED}\n{}",
+        r#"{"type":"turn_ended","outcome":"cancelled","cancellation_context":{"reason":"max_turns_reached","limit":1}}"#
+    );
+    for (events, kind, word) in [
+        (hit.as_str(), StopKind::TurnLimit, "max_turns_reached"),
+        // The next process logs nothing that explains its cancellation.
+        ("", StopKind::Cancelled, "cancelled"),
+    ] {
+        let id = SessionId::parse(sid).expect("id");
+        let start = if kind == StopKind::TurnLimit {
+            SessionStart::Fresh { id: Some(id) }
+        } else {
+            SessionStart::Resume(id)
+        };
+        let result = grok_run_logging(
+            &scratch,
+            start,
+            &[("STUB_EVENTS", events), ("STUB_OUT", &out)],
+        )
+        .await;
+        let turn = result.output.expect("a turn");
+        assert_eq!(turn.text, "so far");
+        let stopped = turn.outcome.stopped.expect("stated stop");
+        assert_eq!((stopped.kind, stopped.raw.as_str()), (kind, word));
+    }
+
+    // The log read is the minted session's: a result naming another session
+    // is not explained by it.
+    let result = grok_run_logging(
+        &Scratch::new(),
+        SessionStart::Fresh {
+            id: Some(SessionId::parse("grok-minted").expect("id")),
+        },
+        &[("STUB_EVENTS", &hit), ("STUB_OUT", &out)],
+    )
+    .await;
+    assert_eq!(result.session_id.as_deref(), Some(sid));
+    let outcome = result.output.expect("a turn").outcome;
+    assert_eq!(outcome.stopped.expect("stop").kind, StopKind::Cancelled);
+}
+
+/// A signal to hrafnar ends grok through its keeper, with nothing printed: an
+/// interruption of a turn that ran, and no session where none did.
+#[tokio::test]
+async fn a_signalled_silent_grok_is_interrupted_only_if_its_turn_ran() {
+    use hrafnar::harness::{SessionId, SessionStart};
+    for ran in [true, false] {
+        let scratch = Scratch::new();
+        let hold = scratch.root.join("release");
+        let (launch, runtime) = grok_logging(
+            &scratch,
+            SessionStart::Fresh {
+                id: Some(SessionId::parse("grok-signalled").expect("id")),
+            },
+            &[
+                ("STUB_EVENTS", if ran { GROK_TURN_STARTED } else { "" }),
+                ("STUB_HOLD", hold.to_str().expect("path")),
+            ],
+        );
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let signal = async {
+            rx.await.expect("launched");
+            runtime.lifecycle.request_stop();
+            std::fs::write(&hold, "go").expect("release");
+        };
+        let (result, ()) = tokio::join!(invoke(launch, Some(tx), &runtime, None), signal);
+        assert_eq!(result.session_id.is_some(), ran);
+        match result.output {
+            Ok(turn) => {
+                assert!(ran && turn.outcome.interrupted());
+                assert!(turn.text.contains("interrupted"), "{}", turn.text);
+            }
+            Err(error) => {
+                assert!(!ran);
+                assert!(error.to_string().contains("not started"), "{error}");
+            }
+        }
+    }
+}
+
+/// A wake that fails under way is how the run ended: its reason and exit, the
+/// spend of both turns, and the first turn's text marked as earlier. One that
+/// never started leaves the first turn's answer, unverified.
+#[tokio::test]
+async fn a_failed_grok_wake_is_the_runs_outcome_exactly_when_it_ran() {
+    use hrafnar::harness::{HarnessResult, SessionId, SessionStart};
+    const USAGE: &str = r#""usage":{"input_tokens":5,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":3,"reasoning_tokens":0}"#;
+    const MARK: &str = "(written before that wake-up)";
+    async fn run(wake: &str, wake_events: &str) -> HarnessResult {
+        let first = format!(
+            r#"{{"text":"the report so far","stopReason":"end_turn","sessionId":"grok-wake","num_turns":2,{USAGE}}}"#
+        );
+        let result = grok_run_logging(
+            &Scratch::new(),
+            SessionStart::Fresh {
+                id: Some(SessionId::parse("grok-wake").expect("id")),
+            },
+            &[
+                ("STUB_EVENTS", GROK_TURN_STARTED),
+                ("STUB_UPDATES", GROK_UNREAD),
+                ("STUB_OUT", &first),
+                ("STUB_EXIT", "0"),
+                ("STUB_WAKE", wake),
+                ("STUB_WAKE_EVENTS", wake_events),
+            ],
+        )
+        .await;
+        assert_eq!(result.session_id.as_deref(), Some("grok-wake"));
+        result
+    }
+
+    let billed =
+        format!(r#"{{"type":"error","message":"balance exhausted","num_turns":1,{USAGE}}}"#);
+    let result = run(&billed, GROK_TURN_STARTED).await;
+    let turn = result.output.expect("both turns ran");
+    let stated = turn.outcome.stated_failure().expect("the wake's reason");
+    assert!(stated.contains("balance exhausted"), "{stated}");
+    let (_, before) = turn.text.split_once(MARK).expect("marked");
+    assert!(before.contains("the report so far"), "{}", turn.text);
+    let digest = result.digest.expect("digest");
+    assert_eq!((digest.turns, digest.exit.code()), (Some(3), Some(1)));
+    assert_eq!(digest.usage.expect("both known").total_input, 10);
+
+    // Died printing nothing: its spend, and so the run's, is unknown.
+    let result = run("silent", GROK_TURN_STARTED).await;
+    let turn = result.output.expect("both turns ran");
+    assert!(!turn.outcome.has_answer() && turn.outcome.stated.is_none());
+    assert!(turn.text.contains(MARK), "{}", turn.text);
+    let digest = result.digest.expect("digest");
+    assert_eq!((digest.turns, digest.usage), (None, None));
+
+    let result = run(r#"{"type":"error","message":"Not signed in."}"#, "").await;
+    let turn = result.output.expect("the first turn stands");
+    assert!(turn.outcome.has_answer() && turn.outcome.failed());
+    assert!(
+        turn.outcome
+            .unverified
+            .is_some_and(|why| why.contains("Not signed in"))
+    );
+    assert_eq!(turn.text, "the report so far", "no wake ran to speak of");
+}
+
 #[tokio::test]
 async fn grok_invalid_home_is_refused_before_even_a_read_only_launch() {
     use hrafnar::harness::SessionStart;
@@ -3272,12 +3657,13 @@ printf '{"type":"system","subtype":"init","session_id":"%s","model":"m"}\n' "$si
 printf '{"type":"result","subtype":"success","is_error":false,"result":"fixture answer","stop_reason":"end_turn","session_id":"%s","num_turns":1,"total_cost_usd":0.0}\n' "$sid"
 "#
         }
-        // Grok has a single result, not an init stream. EOF before that object
-        // establishes no turn; this intentionally differs from the other two.
+        // Grok has a single result, not an init stream: what establishes a turn
+        // before that is `turn_started` in its event log.
         Harness::Grok => {
             r#"
-[ "$STUB_MODE" != death ] || exit 7
 mkdir -p "$GROK_HOME/sessions/fixture/$sid"
+printf '%s\n' '{"type":"turn_started"}' >> "$GROK_HOME/sessions/fixture/$sid/events.jsonl"
+[ "$STUB_MODE" != death ] || exit 7
 : > "$GROK_HOME/sessions/fixture/$sid/updates.jsonl"
 printf '{"text":"fixture answer","stopReason":"end_turn","sessionId":"%s","numTurns":1}\n' "$sid"
 "#
@@ -4226,25 +4612,17 @@ async fn every_adapter_shares_launch_stop_pending_and_death_contracts() {
         let scratch = Scratch::new();
         let (launch, runtime) = protocol_fixture(&scratch, *harness, false, level.clone(), "death");
         let result = invoke(launch, None, &runtime, None).await;
-        match harness {
-            Harness::Codex | Harness::Claude | Harness::Maki | Harness::Agy => {
-                let turn = result
-                    .output
-                    .as_ref()
-                    .expect("initial event established the turn");
-                assert!(!turn.outcome.has_answer());
-                assert!(turn.outcome.failed());
-                assert_eq!(
-                    result.digest.as_ref().expect("death digest").exit.code(),
-                    Some(7)
-                );
-                assert!(result.session_id.is_some());
-            }
-            Harness::Grok => assert!(
-                result.output.is_err(),
-                "EOF without its result established no Grok turn"
-            ),
-        }
+        let turn = result
+            .output
+            .as_ref()
+            .expect("initial event established the turn");
+        assert!(!turn.outcome.has_answer());
+        assert!(turn.outcome.failed());
+        assert_eq!(
+            result.digest.as_ref().expect("death digest").exit.code(),
+            Some(7)
+        );
+        assert!(result.session_id.is_some());
         assert!(runtime.lifecycle.unresolved().is_empty());
         drop(result);
         assert!(hrafnar::inflight::read_live(Some(&scratch.data_root())).is_empty());

@@ -11,10 +11,32 @@ in [sandbox.md](sandbox.md).
 Grok's `--output-format json` prints one result object per run, and its
 `stopReason` is the only answer signal: `end_turn` means `text` is an
 answer, while a turn cut off mid-flight comes back `cancelled` with interim
-commentary in `text`. Every field of that object is optional, and a
-pre-turn failure prints a typed `{"type":"error"}` line that parses as an
-empty result. That is why `interpret_grok_output` checks the error type
-first and requires a field grok sets only after running a turn.
+commentary in `text`. Grok maps a stop reason it does not know to
+`end_turn` (`stop_reason_wire` in `headless.rs`), so a new unfinished state
+would reach `hrafnar` as an answer.
+
+Every prompt error prints a typed `{"type":"error","message":...}` line
+instead, with no session ID, whether the turn never started or died under
+way. Usage on it is no test: grok attaches its bill only once there is one,
+so a rate limit on the first request prints the same line as a missing
+login. A grok that is killed prints nothing at all, and neither does one
+that handles a SIGINT or SIGTERM mid-turn (`terminated_by_signal`).
+
+What settles it is the session's `events.jsonl`, which grok only appends to
+and whose `turn_started` is written before the first model request. Three
+things about that log shape `EventScope` and `TurnLog`:
+
+- Every process of a session writes to the same file. On loading a session
+  whose last process died mid-turn, grok first appends that turn's
+  `turn_ended` (`interrupted`), so a process can log an end with no start.
+- Grok logs the turns it starts itself for finished background work like any
+  other, in the same process and milliseconds after the prompt's turn.
+- A cancelled turn can name a `cancellation_category`. One stopped by
+  `--max-turns` never does: it has only `cancellation_context.reason` set to
+  `max_turns_reached`, and its result says `cancelled` like the rest.
+
+The claims about the log were checked against real session logs from 1.0.40
+and earlier, and the rest against the 1.0.45 source.
 
 ## Folder trust
 

@@ -1,6 +1,6 @@
 //! `hrafnar`'s dealings with grok's own state directory (`$GROK_HOME`, else
 //! `~/.grok`): what a `workspace-write` run needs set up there, and the event
-//! log that explains a run grok reports only as `stopReason: cancelled`.
+//! log that tells what a run did where grok's printed result does not.
 //!
 //! **Folder trust** (`trusted_folders.toml`). In a folder grok does not trust,
 //! every file edit raises a permission prompt, and under
@@ -24,9 +24,11 @@
 //! `<file>.lock` across the read-modify-write, `toml_edit` so other content
 //! survives, a 0600 temp file renamed over the original.
 //!
-//! **Why a turn was cancelled** (`sessions/<encoded cwd>/<id>/events.jsonl`):
-//! `cancellation_category` and the tool whose permission was refused. The
-//! result object carries neither.
+//! **Whether a turn ran, and why it was cancelled**
+//! (`sessions/<encoded cwd>/<id>/events.jsonl`): the turns one grok process
+//! started, the category of a cancellation and the tool whose permission was
+//! refused. A typed error says nothing of the first and the result object
+//! nothing of the rest.
 //!
 //! The schema mirrors (`TrustDocument` in `trust`, `SandboxConfig` in `sandbox`)
 //! copy grok's serde definitions field for field, because grok deserializes each
@@ -37,8 +39,8 @@
 //! own table would miss both.
 //!
 //! Submodules: `trust` reads folder trust, `sandbox` owns the
-//! content-addressed profiles, `events` reads session files and cancellation
-//! causes, `background` finds unread background work and builds wake
+//! content-addressed profiles, `events` reads session files: one process's
+//! turns and their cancellation cause, `background` finds unread background work and builds wake
 //! prompts. The generic locked atomic replacement is `fsutil::locked_update`.
 //!
 //! A symlink refusal here is check-then-write. Exploiting that race needs
@@ -54,7 +56,7 @@ mod sandbox;
 mod trust;
 
 pub(super) use background::{Unread, WakeCheck, wake_prompt};
-pub(super) use events::{CancelCause, cancel_cause, session_events};
+pub(super) use events::{CancelCause, EventScope};
 pub(in crate::harness) use sandbox::{ProfileName, RootSet};
 pub(super) use trust::{Trust, trust_failures};
 

@@ -9,10 +9,10 @@
 //!
 //! Grok needs none of codex's death detection, because it classifies its own
 //! turns: the result object's `stopReason` says whether `text` is an answer.
-//! So a turn is a plain spawn and parse, with no watchdog, no transcript
-//! forensics, no incident bundle and no auto-resume. Grok also has no
-//! verified on-disk rollout, so there is nothing to recover from. The wake
-//! loop answers a different question: did the model see its own work.
+//! So there is no watchdog, no answer recovery, no incident bundle and no
+//! auto-resume. What a result cannot say is whether a turn ran when grok
+//! printed none, which is read from grok's event log (`state::EventScope`).
+//! The wake loop answers a different question: did the model see its own work.
 //!
 //! `sandbox` maps honestly to grok's `--sandbox` (unlike claude, where it is
 //! ignored). A fresh run with no level gets `read-only`; a resume with no
@@ -29,49 +29,6 @@ use std::path::{Path, PathBuf};
 mod state;
 
 pub(super) use state::{ProfileName, RootSet};
-
-/// Grok's headless result object (`--output-format json`). One JSON object on
-/// stdout per run, whatever the outcome; the fields we don't use (usage,
-/// requestId, thought) are ignored rather than modelled. The served model and
-/// cost are read separately, by `result_served`.
-#[derive(serde::Deserialize)]
-struct GrokResult {
-    #[serde(default)]
-    text: String,
-    #[serde(rename = "stopReason", default)]
-    stop_reason: Option<String>,
-    #[serde(rename = "sessionId", default)]
-    session_id: Option<String>,
-    /// Grok also prints failures that happen *before* a turn as a typed line on
-    /// stdout (`{"type":"error","message":...}`). Every field above is optional,
-    /// so such a line parses cleanly as an all-default result; these two carry
-    /// the reason that would otherwise be silently discarded.
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
-    #[serde(default)]
-    message: Option<String>,
-    /// Not read for its value, only as evidence that grok got as far as
-    /// running a turn. See `ran_a_turn`. Untyped, so a count of an
-    /// unexpected shape does not reject the whole result.
-    #[serde(rename = "numTurns", alias = "num_turns", default)]
-    num_turns: Option<serde_json::Value>,
-}
-
-impl GrokResult {
-    /// Whether this object is evidence that a turn actually ran.
-    ///
-    /// Every field is optional, so *any* JSON object deserializes into an
-    /// all-default `GrokResult`. Treating that as "a turn ran but did not
-    /// answer" infers the fact from successful parsing rather than from
-    /// evidence, and the inference is load-bearing: `NoAnswer` returns `Ok`,
-    /// which tells `hrafnar message` the prompt cache was warmed and refreshes the
-    /// staleness clock. An unrecognised pre-turn failure would therefore mark a
-    /// cold session warm. Requiring one of grok's own result fields keeps that
-    /// claim tied to something grok actually said.
-    fn ran_a_turn(&self) -> bool {
-        self.stop_reason.is_some() || self.session_id.is_some() || self.num_turns.is_some()
-    }
-}
 
 /// How long `hrafnar` lets a grok shell command run: 20 minutes. Three grok
 /// limits are set from it:
@@ -94,6 +51,8 @@ pub(crate) const GROK_COMMAND_WAIT_SECS: u64 = 20 * 60;
 /// (`cancelled`, `max_tokens`, ...) means `text` is whatever the model happened
 /// to have said when it was cut off: interim commentary, not a result.
 const GROK_OK_STOP: &str = "end_turn";
+
+const GROK_CANCELLED: &str = "cancelled";
 
 /// How many times `run_grok` will wake a model for a background result it did
 /// not read. A model that reads the result and finishes needs one; the cap only
@@ -123,13 +82,15 @@ const GROK_MAX_WAKES: u32 = 10;
 /// for: grok's home or update log cannot be read or parsed (fail closed), or
 /// `GROK_MAX_WAKES` is reached (each wake delivers what it names, so the cap
 /// only stops a model that keeps starting new background work). It does not
-/// wake after a stated failure: grok said why the turn ended, and resending
-/// buys the same answer (`Outcome::stated_failure`); that outcome already
-/// fails the run. A wake turn that fails to launch keeps the first turn's output and
-/// session id rather than dropping both. Verification and wake failures are
-/// recorded as `unverified` (persisted as `hrafnar_error`), apart from grok's
-/// own stated reason (`turn_error`), and never invent an exit code or relabel
-/// a captured answer as interim text.
+/// wake a turn that ended without an answer: grok said why, and resending
+/// buys the same answer (`Outcome::stated_failure`), or it died, and a death
+/// is never resumed; that outcome already fails the run. A wake whose turn
+/// never started keeps the first turn's output and session id rather than
+/// dropping both; one that ran and failed is how the run ended
+/// (`GrokTurn::absorb`). A failed verification and a wake that never started
+/// are recorded as `unverified` (persisted as `hrafnar_error`), apart from
+/// grok's own stated reason (`turn_error`), and never relabel a captured
+/// answer as interim text.
 ///
 /// There is no overall wall-clock cap: each wake is one model turn plus at
 /// most one `GROK_COMMAND_WAIT_SECS` background wait. Each wake is printed,
@@ -196,9 +157,10 @@ pub(super) async fn run_grok(
     let mut run = first;
     let mut wakes = 0;
     // A fresh run's id, minted or echoed, is bound to the launch before a
-    // wake resumes it (`crate::claims`). One that cannot be is never woken.
+    // wake resumes it (`crate::claims`). One that cannot be is never woken,
+    // and neither is a turn without an answer, which `invoke` binds.
     let fresh = sid != session_id || matches!(session, SessionStart::Fresh { .. });
-    let bound = match (&runtime.launch, fresh) {
+    let bound = match (&runtime.launch, fresh && run.out.outcome.has_answer()) {
         (Some(owner), true) => owner.bind_fresh(&sid),
         _ => Ok(()),
     };
@@ -208,7 +170,10 @@ pub(super) async fn run_grok(
         run.out.digest = Some(wake_failure(&mut run.out, reason));
     }
     loop {
-        if unbound {
+        // A turn without an answer already fails the run, and no wake mends
+        // it. Its update log is not checked either: a process that died can
+        // leave it torn, which would add a second diagnosis to the real one.
+        if unbound || !run.out.outcome.has_answer() {
             break;
         }
         // Fail closed: a run whose results cannot be checked is not a run
@@ -223,11 +188,6 @@ pub(super) async fn run_grok(
                 break;
             }
         };
-        // A failed turn is not fixed by waking, whether grok stated a reason or
-        // hrafnar found its stop reason missing. The outcome already fails it.
-        if run.out.outcome.explained_failure() {
-            break;
-        }
         // A signal can arrive after this turn but before we wake it. Do not
         // start another turn just to have the keeper shut it down. Preserve
         // the answer, but fail the run because its background results stayed
@@ -258,11 +218,11 @@ pub(super) async fn run_grok(
             run.out.digest = Some(wake_failure(&mut run.out, reason));
             break;
         }
-        wakes += 1;
         errln!(
             "grok: session {sid} ended its turn with unread background results ({}); \
-             resuming it with them (wake {wakes}/{GROK_MAX_WAKES})",
-            names.join(", ")
+             resuming it with them (wake {}/{GROK_MAX_WAKES})",
+            names.join(", "),
+            wakes + 1
         );
         // Same sandbox (grok refuses a different one on resume) and model; no
         // `--trust` (granted on the first turn if it was needed); no launch
@@ -297,19 +257,21 @@ pub(super) async fn run_grok(
         {
             Ok(next) => next,
             Err(e) => {
-                // Keep what the run already has: `invoke` drops the session id
-                // on `Err`, which would cost the sidecar row and any resume.
+                // Nothing shows this wake's turn ran, so what the run already
+                // has stands: `invoke` drops the session id on `Err`, which
+                // would cost the sidecar row and any resume.
                 let reason = format!("wake-up turn for session {sid} failed: {e:#}");
                 errln!("grok: {reason}");
-                // The wake may have run and spent before it failed, and
-                // nothing it printed was read: the run's counts are
-                // unknown, not the earlier turns' subtotal.
+                // That is no proof it did not run: the event log can have
+                // been unreadable. The run's counts are unknown, not the
+                // earlier turns' subtotal.
                 run.turns = None;
                 run.usage = None;
                 run.out.digest = Some(wake_failure(&mut run.out, reason));
                 break;
             }
         };
+        wakes += 1;
         run.absorb(next);
     }
     let mut out = run.finish();
@@ -348,7 +310,9 @@ impl GrokTurn {
     /// rules, which is why this is grok's and not a general `RunOutput`
     /// operation (an automatic recovery has other identity and
     /// outcome rules): the wake's text, outcome and digest replace the
-    /// earlier turn's whole (an outcome is never assembled from two turns);
+    /// earlier turn's whole (an outcome is never assembled from two turns),
+    /// but a wake without an answer does not cost what was written before it:
+    /// that text follows its own, marked as the earlier turn's;
     /// the session id stays the first turn's (a wake resumes that session),
     /// counts and usage sum, served models union, costs sum where known, and
     /// every turn's leftovers stay on the run.
@@ -370,6 +334,15 @@ impl GrokTurn {
         // A wake that shows no model work neither erases an earlier one's
         // evidence nor moves it.
         let model_evidence = self.out.model_evidence.max(next_out.model_evidence);
+        if !next_out.outcome.has_answer() && !self.out.text.trim().is_empty() {
+            if next_out.text.trim().is_empty() {
+                next_out.text = next_out.outcome.placeholder(Harness::Grok);
+            }
+            next_out.text.push_str(&format!(
+                "\n\n(written before that wake-up)\n{}",
+                self.out.text
+            ));
+        }
         self.out = RunOutput {
             session_id: self.out.session_id.take(),
             served,
@@ -385,6 +358,9 @@ impl GrokTurn {
         if let Some(d) = self.out.digest.as_mut() {
             d.turns = self.turns;
             d.usage = self.usage;
+        }
+        if !self.out.outcome.has_answer() && self.out.text.trim().is_empty() {
+            self.out.text = self.out.outcome.placeholder(Harness::Grok);
         }
         self.out
     }
@@ -425,10 +401,8 @@ async fn run_grok_turn(
         .with_context(|| format!("failed to write grok prompt file {prompt_path}"))?;
     let _prompt_file = RemoveOnDrop(prompt_path.clone());
 
-    let session_id = session
-        .id()
-        .expect("validated caller-minted identity")
-        .as_str();
+    let known_id = session.id().expect("validated caller-minted identity");
+    let session_id = known_id.as_str();
     let fresh_id = match session {
         SessionStart::Fresh { id } => id.as_ref().map(|id| id.as_str().to_string()),
         SessionStart::Resume(_) => None,
@@ -520,6 +494,9 @@ async fn run_grok_turn(
     if trust {
         prepared.check_grant_target(project_root)?;
     }
+    // Measured before grok can write: what its log holds beyond this is what
+    // this process did.
+    let events = state::EventScope::open(&grok.home, known_id);
     // The lifecycle checks the stop channel immediately before launch, and
     // records this turn's keeper on the run's lease (every marker it holds)
     // before grok starts. Grok is not interruptible, so the run has no stop
@@ -583,75 +560,97 @@ async fn run_grok_turn(
     // future grok that reassigns it cannot orphan the session. A resume reports
     // the requested ID too, so output can name the session while resume
     // recording continues to use that same caller-known ID.
-    // Where to look for the event log if grok does not echo an id.
-    let lookup_id = fresh_id.clone().unwrap_or_else(|| session_id.to_string());
     let keep_id = |echoed: Option<String>| session.result_id(echoed);
     let served = result_served(&stdout);
     let counts = grok_counts(&stdout);
+    let log = events.turns(&grok.home);
+    let ran = log.ran() || counts.show_a_turn();
+    // The model generated in this process, by grok's bill or, where a turn
+    // died unbilled, by its event log. Input tokens alone could be counted
+    // for a request that failed before the model answered.
+    let model_evidence = (counts.generated || log.generated()).then_some(started_epoch);
     let (turns, usage) = (counts.turns, counts.usage);
     let with_usage = |digest: Digest| Digest {
         turns,
         usage: usage.clone(),
         ..digest
     };
-    // Tokens the model generated in this process; input tokens alone could
-    // be counted for a request that failed before the model answered.
-    let model_evidence = counts.generated.then_some(started_epoch);
 
-    let run = match interpret_grok_output(&stdout, &stderr)? {
-        GrokOutcome::Answered(answer) => RunOutput {
-            text: answer.text,
-            outcome: Outcome::answered(Answer::Captured),
-            model_evidence,
-            session_id: keep_id(answer.session_id),
-            harness_home: None,
-            transcript_span: None,
-            served,
-            leftovers,
-            // A real answer from a process that nonetheless exited non-zero is
-            // still a real answer, but the status is worth surfacing rather
-            // than discarding: it is the only sign that something went wrong
-            // after the turn finished.
-            digest: answered_status_digest(status).map(with_usage),
-        },
+    let (text, outcome, echoed) = match interpret_grok_output(&stdout, &stderr) {
+        GrokOutcome::Answered { text, session_id } => {
+            (text, Outcome::answered(Answer::Captured), session_id)
+        }
         GrokOutcome::NoAnswer {
-            reason,
-            hrafnar_error,
-            stopped,
+            stop_reason,
             text,
             session_id,
         } => {
             // The result object says only `cancelled`; grok's own event log
-            // says why, and folder trust is the cause worth naming outright.
-            let cause = {
-                let sid = session_id.as_deref().unwrap_or(&lookup_id);
-                state::session_events(&grok.home, sid)
-                    .as_deref()
-                    .and_then(state::cancel_cause)
-            };
-            let untrusted = grok.untrusted_hint(project_root);
-            let reason = explain_grok_no_answer(reason, cause.as_ref(), untrusted.as_deref());
-            let outcome = if hrafnar_error {
-                Outcome::no_answer().unverified(reason)
-            } else {
-                Outcome::no_answer().stated(reason)
-            };
-            let outcome = match stopped {
-                Some(stop) => outcome.stop(stop),
-                None => outcome,
-            };
-            RunOutput {
-                text,
-                outcome,
-                model_evidence,
-                session_id: keep_id(session_id),
-                harness_home: None,
-                transcript_span: None,
-                digest: Some(with_usage(status_digest(status))),
-                served,
-                leftovers,
+            // says why, if the result is of the session that log is of.
+            let cause = session_id
+                .as_deref()
+                .is_none_or(|sid| events.covers(sid))
+                .then(|| log.cancel_cause())
+                .flatten();
+            let outcome = no_answer(stop_reason.as_deref(), cause.as_ref(), || {
+                grok.untrusted_hint(project_root)
+            });
+            (text, outcome, session_id)
+        }
+        // Grok prints the same typed error whether the turn never started or
+        // died under way, and nothing at all when it is killed. Only a turn
+        // that ran is an `Ok`: that is what keeps its session id and spend,
+        // and a run that never started has no session to name. An object that
+        // names its session is proof by itself, as for any other result.
+        GrokOutcome::NoResult(no_result) if ran || no_result.names_a_session() => {
+            match no_result {
+                NoResult::Stated(reason) => {
+                    (String::new(), Outcome::no_answer().stated(reason), None)
+                }
+                NoResult::Unrecognised {
+                    reason,
+                    text,
+                    session_id,
+                } => (text, Outcome::no_answer().unverified(reason), session_id),
+                // Grok has no interrupt arm (`Run::wait`), so the stop is read
+                // here: the supervisor ended this run's keeper for it.
+                NoResult::Silent(_) if runtime.lifecycle.stop_requested() => (
+                    String::new(),
+                    Outcome::no_answer().ended(true, true, None),
+                    None,
+                ),
+                // A death: grok stated nothing, so neither does the outcome.
+                NoResult::Silent(detail) => (
+                    format!("(grok ended without a result: {detail})"),
+                    Outcome::no_answer(),
+                    None,
+                ),
             }
         }
+        GrokOutcome::NoResult(NoResult::Silent(_)) if runtime.lifecycle.stop_requested() => {
+            anyhow::bail!("not started: hrafnar was signalled to stop before grok's turn began")
+        }
+        GrokOutcome::NoResult(no_result) => return Err(no_result.into_error()),
+    };
+    let digest = if outcome.has_answer() {
+        // A real answer from a process that nonetheless exited non-zero is
+        // still a real answer, but the status is worth surfacing rather than
+        // discarding: it is the only sign that something went wrong after
+        // the turn finished.
+        answered_status_digest(status)
+    } else {
+        Some(status_digest(status))
+    };
+    let run = RunOutput {
+        text,
+        outcome,
+        model_evidence,
+        session_id: keep_id(echoed),
+        harness_home: None,
+        transcript_span: None,
+        digest: digest.map(with_usage),
+        served,
+        leftovers,
     };
     // Turn and token counts go back separately: a clean answer carries no
     // digest, and `run_grok` needs every turn's counts to describe the run.
@@ -662,21 +661,45 @@ async fn run_grok_turn(
     })
 }
 
-/// Extend grok's bare stop reason with what its event log and folder trust
-/// say. Pure so the wording is tested without a grok home.
-fn explain_grok_no_answer(
-    reason: String,
+/// The outcome of a turn whose result is not an answer: grok's stop reason,
+/// with what its event log and folder trust say of a cancellation.
+///
+/// `cancelled` is also what grok prints for `--max-turns`, which only the log
+/// tells apart. A missing stop reason is hrafnar's own diagnosis; every other
+/// is grok's account. Folder trust is named only where it can be the cause:
+/// an untrusted folder is the normal state of a read-only run's.
+fn no_answer(
+    stop_reason: Option<&str>,
     cause: Option<&state::CancelCause>,
-    untrusted: Option<&str>,
-) -> String {
-    let mut out = reason;
+    untrusted: impl FnOnce() -> Option<String>,
+) -> Outcome {
+    let mut reason = format!(
+        "grok ended the turn without an answer (stopReason: {})",
+        stop_reason.unwrap_or("missing")
+    );
+    let Some(raw) = stop_reason else {
+        return Outcome::no_answer().unverified(reason);
+    };
+    let cause = cause.filter(|_| raw == GROK_CANCELLED);
     if let Some(cause) = cause {
-        out.push_str(&format!("; {cause}"));
+        reason.push_str(&format!("; {cause}"));
     }
-    if let Some(untrusted) = untrusted {
-        out.push_str(&format!("; {untrusted}"));
+    if raw == GROK_CANCELLED
+        && cause.is_none_or(state::CancelCause::is_permission)
+        && let Some(untrusted) = untrusted()
+    {
+        reason.push_str(&format!("; {untrusted}"));
     }
-    out
+    let stop = match (raw, cause) {
+        (_, Some(cause)) if cause.is_turn_limit() => {
+            Stop::new(StopKind::TurnLimit, cause.category.as_str())
+        }
+        (GROK_CANCELLED, _) => Stop::new(StopKind::Cancelled, raw),
+        ("max_tokens", _) => Stop::new(StopKind::OutputLimit, raw),
+        ("max_turn_requests", _) => Stop::new(StopKind::TurnLimit, raw),
+        _ => Stop::new(StopKind::Other, raw),
+    };
+    Outcome::no_answer().stated(reason).stop(stop)
 }
 
 /// One grok process's counts, each read on its own from the result object
@@ -704,6 +727,13 @@ struct GrokCounts {
     /// The model generated tokens: positive output or reasoning, read even
     /// when the rest of the usage is not.
     generated: bool,
+}
+
+impl GrokCounts {
+    /// The bill shows a model call was made, which a count of zero does not.
+    fn show_a_turn(&self) -> bool {
+        self.generated || self.turns.is_some_and(|n| n > 0)
+    }
 }
 
 fn grok_counts(stdout: &str) -> GrokCounts {
@@ -746,113 +776,118 @@ fn grok_counts(stdout: &str) -> GrokCounts {
     }
 }
 
-/// A grok run that produced a real answer.
-#[derive(Debug)]
-struct GrokAnswer {
-    text: String,
-    session_id: Option<String>,
-}
-
-/// Decide whether a finished grok run produced an answer, from its streams
-/// alone.
-///
-/// Two distinct failures have to stay distinguishable, because the operator's
-/// next move differs. A run that never reached a turn at all (unknown model,
-/// missing session, auth failure) prints a bare message and no result object:
-/// nothing ran, so nothing was spent. A run that reached a turn and was cut off
-/// emits a full result object whose `text` is whatever the model had said at
-/// that moment: interim commentary, not a result. That second shape is exactly
-/// the one that cost so much effort on codex, where it is indistinguishable
-/// from a real answer without going to the rollout; grok labels it itself via
-/// `stopReason`, so this takes it at face value rather than re-deriving it. The
-/// commentary is carried in the error text (it is often the only clue about
-/// what the run was doing), but it never becomes the response.
-fn interpret_grok_output(stdout: &str, stderr: &str) -> Result<GrokOutcome> {
-    let Ok(result) = serde_json::from_str::<GrokResult>(stdout.trim()) else {
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        anyhow::bail!("grok produced no result object: {detail}");
-    };
-
-    // A typed error line is well-formed JSON, so it survives the parse above as
-    // an empty result. Check it before `stopReason`, or the reason grok gave is
-    // replaced by the generic "no stop reason" complaint.
-    if result.kind.as_deref() == Some("error") {
-        let detail = result.message.as_deref().unwrap_or(stdout.trim());
-        anyhow::bail!("grok reported an error: {detail}");
-    }
-
-    // Nothing here identifies this as a result object, so it is not evidence a
-    // turn ran; treat it like any other pre-turn failure.
-    if !result.ran_a_turn() {
-        let detail = if stderr.trim().is_empty() {
-            stdout.trim()
-        } else {
-            stderr.trim()
-        };
-        anyhow::bail!("grok produced no recognisable result: {detail}");
-    }
-
-    let stop = result.stop_reason.as_deref().unwrap_or("missing");
-    if stop != GROK_OK_STOP {
-        return Ok(GrokOutcome::NoAnswer {
-            reason: format!("grok ended the turn without an answer (stopReason: {stop})"),
-            hrafnar_error: result.stop_reason.is_none(),
-            stopped: result.stop_reason.as_deref().map(|raw| {
-                let kind = if raw == "cancelled" {
-                    StopKind::Cancelled
-                } else {
-                    StopKind::Other
-                };
-                Stop::new(kind, raw)
-            }),
-            // Whatever the model had said when it was cut off. Kept because it
-            // is all there is and often the only clue about what the run was
-            // doing; the digest, not this text, is what says it is not an
-            // answer.
-            text: result.text,
-            session_id: result.session_id,
-        });
-    }
-
-    Ok(GrokOutcome::Answered(GrokAnswer {
-        text: result.text,
-        session_id: result.session_id,
-    }))
-}
-
-/// What a finished grok run amounts to. An `Err` alongside these two means the
-/// run never got as far as a turn at all.
-///
-/// `NoAnswer` is `Ok`, not `Err`, for the same reason codex returns a death
-/// outcome as `Ok`. `invoke` forces `session_id: None` on every error path,
-/// which would drop the id of the cut-off turn, the one most worth resuming.
-/// And only an `Ok` turn writes the row whose model evidence moves
-/// `hrafnar message`'s cold-cache clock, so a turn that ran and warmed the
-/// cache would leave the clock stale and get the next message refused. The
-/// run still fails: an outcome with no answer
-/// makes `Outcome::failed` true, so the process exits 1 whatever grok's exit
-/// code, and the digest's `turn_error` or `hrafnar_error` keeps the reason.
+/// What a finished grok process printed, from its streams alone.
 #[derive(Debug)]
 enum GrokOutcome {
-    Answered(GrokAnswer),
-    /// A turn ran and either grok stated a non-answer or omitted its stop reason.
-    NoAnswer {
-        reason: String,
-        /// `true` when hrafnar inferred a failure because grok omitted the
-        /// field that says how its turn ended.
-        hrafnar_error: bool,
-        /// The stated `stopReason`, classified. `cancelled` stays a plain
-        /// cancellation even when grok's event log names `max_turns`: that
-        /// lookup scans the whole session log, so it can return an earlier
-        /// turn's cause, good enough for prose and not for a verdict.
-        stopped: Option<Stop>,
+    Answered {
         text: String,
         session_id: Option<String>,
     },
+    /// A turn's result that is not an answer. `text` is whatever the model
+    /// had said when it was cut off: often the only clue about what the run
+    /// was doing, and never the response.
+    NoAnswer {
+        stop_reason: Option<String>,
+        text: String,
+        session_id: Option<String>,
+    },
+    NoResult(NoResult),
+}
+
+/// Why there is no result of a turn. None of these says whether one ran: an
+/// unknown model and a rate limit under way print the same typed error. The
+/// caller decides that from the event log and the bill.
+#[derive(Debug)]
+enum NoResult {
+    /// Grok's typed error.
+    Stated(String),
+    /// A JSON object that is neither an error nor a turn's result.
+    Unrecognised {
+        reason: String,
+        text: String,
+        session_id: Option<String>,
+    },
+    /// No object at all, and what grok printed instead.
+    Silent(String),
+}
+
+impl NoResult {
+    fn names_a_session(&self) -> bool {
+        matches!(
+            self,
+            Self::Unrecognised {
+                session_id: Some(_),
+                ..
+            }
+        )
+    }
+
+    /// The error of a run whose turn never started.
+    fn into_error(self) -> anyhow::Error {
+        match self {
+            Self::Stated(reason) | Self::Unrecognised { reason, .. } => anyhow::anyhow!(reason),
+            Self::Silent(detail) => anyhow::anyhow!("grok produced no result object: {detail}"),
+        }
+    }
+}
+
+/// Classify what grok printed under `--output-format json`: one object, a
+/// turn's result or a typed error. Usage, the served model and cost are read
+/// from either, by `grok_counts` and `result_served`.
+///
+/// A result labels itself through `stopReason`, which is taken at face value.
+/// One without it still counts as a turn's result when it names its session:
+/// nothing else prints that. Fields are read one by one, so one of an
+/// unexpected shape cannot make an object look like no output at all.
+fn interpret_grok_output(stdout: &str, stderr: &str) -> GrokOutcome {
+    let detail = || {
+        let said = if stderr.trim().is_empty() {
+            stdout.trim()
+        } else {
+            stderr.trim()
+        };
+        if said.is_empty() {
+            "it printed nothing".to_string()
+        } else {
+            said.to_string()
+        }
+    };
+    let Ok(serde_json::Value::Object(raw)) = serde_json::from_str(stdout.trim()) else {
+        return GrokOutcome::NoResult(NoResult::Silent(detail()));
+    };
+    let field = |key: &str| {
+        raw.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+    };
+    if field("type").as_deref() == Some("error") {
+        let message = field("message")
+            .filter(|message| !message.trim().is_empty())
+            .unwrap_or_else(|| stdout.trim().to_string());
+        return GrokOutcome::NoResult(NoResult::Stated(format!(
+            "grok reported an error: {message}"
+        )));
+    }
+    let text = field("text");
+    let unreadable = text.is_none() && raw.contains_key("text");
+    let text = text.unwrap_or_default();
+    let (stop_reason, session_id) = (field("stopReason"), field("sessionId"));
+    let answered = stop_reason.as_deref() == Some(GROK_OK_STOP);
+    if (stop_reason.is_none() && session_id.is_none()) || (answered && unreadable) {
+        return GrokOutcome::NoResult(NoResult::Unrecognised {
+            reason: format!("grok produced no recognisable result: {}", detail()),
+            text,
+            session_id,
+        });
+    }
+    if answered {
+        return GrokOutcome::Answered { text, session_id };
+    }
+    GrokOutcome::NoAnswer {
+        stop_reason,
+        text,
+        session_id,
+    }
 }
 
 /// How a grok run that may write is launched.

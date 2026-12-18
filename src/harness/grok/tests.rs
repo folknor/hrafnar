@@ -23,14 +23,14 @@ const GROK_OK: &str = r#"{
 
 #[test]
 fn grok_end_turn_is_an_answer() {
-    let super::GrokOutcome::Answered(answer) =
-        super::interpret_grok_output(GROK_OK, "").expect("end_turn is an answer")
+    let super::GrokOutcome::Answered { text, session_id } =
+        super::interpret_grok_output(GROK_OK, "")
     else {
         panic!("end_turn must classify as an answer");
     };
-    assert_eq!(answer.text, "OK");
+    assert_eq!(text, "OK");
     assert_eq!(
-        answer.session_id.as_deref(),
+        session_id.as_deref(),
         Some("3f1c9a2e-7b40-4d51-9c68-2a5e10d3b7f4"),
         "the echoed session id is what we record, not the one we asked for"
     );
@@ -69,30 +69,20 @@ fn grok_cancelled_turn_is_not_an_answer() {
       "sessionId": "019ffbc5-2b48-7611-a7f2-48db1fa2b0ed",
       "num_turns": 1
     }"#;
-    let outcome = super::interpret_grok_output(cut_off, "Error: max turns reached")
-        .expect("a cancelled turn still ran; it is not a launch failure");
     let super::GrokOutcome::NoAnswer {
-        reason,
-        hrafnar_error,
-        stopped,
+        stop_reason,
         text,
         session_id,
-    } = outcome
+    } = super::interpret_grok_output(cut_off, "Error: max turns reached")
     else {
         panic!("a cancelled turn is not an answer");
     };
-    assert!(!hrafnar_error, "grok stated the stop reason");
+    // Without the event log, a cancellation: the stderr line is text, and a
+    // stop is never inferred from text.
+    let outcome = super::no_answer(stop_reason.as_deref(), None, || None);
     assert_eq!(
-        stopped,
-        Some(crate::harness::Stop::new(
-            crate::harness::StopKind::Cancelled,
-            "cancelled"
-        )),
-        "a cancellation, even under --max-turns: the event log is not scoped to this turn"
-    );
-    assert!(
-        reason.contains("cancelled"),
-        "names the stop reason: {reason}"
+        outcome.stopped,
+        Some(super::Stop::new(super::StopKind::Cancelled, "cancelled"))
     );
     assert!(
         text.contains("list everything"),
@@ -115,7 +105,6 @@ fn grok_cancelled_turn_is_not_an_answer() {
         Some(1),
         "the digest reports the status we observed"
     );
-    let outcome = super::Outcome::no_answer().stated(reason);
     assert!(outcome.failed() && outcome.stated_failure().is_some());
     let summary = digest.summary(&outcome);
     assert!(!summary.captured, "nothing was captured");
@@ -179,8 +168,8 @@ fn grok_counts_it_cannot_read_are_unknown_not_zero() {
     assert_eq!((counts.turns, counts.usage), (None, None));
     assert!(counts.generated, "positive output is model work");
     // A mistyped count does not reject the result itself.
-    let outcome = super::interpret_grok_output(partial, "").expect("a result");
-    assert!(matches!(outcome, super::GrokOutcome::Answered(_)));
+    let outcome = super::interpret_grok_output(partial, "");
+    assert!(matches!(outcome, super::GrokOutcome::Answered { .. }));
     // Four of five counters: the cache writes are unknown, so the usage is.
     let no_writes = r#"{"numTurns":1,"usage":{"input_tokens":5,"cache_read_input_tokens":0,"output_tokens":3,"reasoning_tokens":0}}"#;
     assert_eq!(super::grok_counts(no_writes).usage, None);
@@ -192,24 +181,57 @@ fn grok_counts_it_cannot_read_are_unknown_not_zero() {
     assert!(counts.generated);
 }
 
+/// Only a permission, or a cancellation nobody explained, can be the work of
+/// folder trust; every other stop leaves the hint out.
 #[test]
-fn grok_no_answer_reason_carries_the_cause_and_the_trust_hint() {
-    let base = "grok ended the turn without an answer (stopReason: cancelled)".to_string();
-    assert_eq!(
-        super::explain_grok_no_answer(base.clone(), None, None),
-        base
-    );
-    let full = super::explain_grok_no_answer(
-        base,
-        Some(&super::state::CancelCause {
-            category: "permission_cancelled".into(),
-            refused_tool: Some("search_replace".into()),
-        }),
-        Some("/p is not in grok's trusted folders"),
-    );
-    assert!(full.contains("stopReason: cancelled"), "{full}");
-    assert!(full.contains("search_replace"), "{full}");
-    assert!(full.contains("trusted folders"), "{full}");
+fn a_stop_is_classified_and_explained_by_its_cause() {
+    use super::StopKind::{Cancelled, Other, OutputLimit, TurnLimit};
+    let cause = |category: &str, tool: Option<&str>| super::state::CancelCause {
+        category: category.into(),
+        refused_tool: tool.map(Into::into),
+    };
+    let refused = cause("permission_cancelled", Some("search_replace"));
+    let max_turns = cause("max_turns_reached", None);
+    let abort = cause("mid_turn_abort", None);
+    for (raw, cause, kind, word, hinted) in [
+        ("cancelled", None, Cancelled, "cancelled", true),
+        ("cancelled", Some(&refused), Cancelled, "cancelled", true),
+        (
+            "cancelled",
+            Some(&max_turns),
+            TurnLimit,
+            "max_turns_reached",
+            false,
+        ),
+        ("cancelled", Some(&abort), Cancelled, "cancelled", false),
+        ("max_tokens", None, OutputLimit, "max_tokens", false),
+        (
+            "max_turn_requests",
+            None,
+            TurnLimit,
+            "max_turn_requests",
+            false,
+        ),
+        ("refusal", None, Other, "refusal", false),
+        // A cause belongs to a cancellation alone.
+        ("refusal", Some(&max_turns), Other, "refusal", false),
+    ] {
+        let outcome = super::no_answer(Some(raw), cause, || Some("HINT".into()));
+        assert_eq!(
+            outcome.stopped,
+            Some(super::Stop::new(kind, word)),
+            "{raw} {cause:?}"
+        );
+        assert!(outcome.failed() && outcome.unverified.is_none());
+        let reason = outcome.stated.expect("grok stated it");
+        assert!(reason.contains(&format!("stopReason: {raw}")), "{reason}");
+        assert_eq!(reason.contains("HINT"), hinted, "{reason}");
+        if raw == "cancelled"
+            && let Some(cause) = cause
+        {
+            assert!(reason.contains(&cause.to_string()), "{reason}");
+        }
+    }
 }
 
 #[test]
@@ -218,79 +240,75 @@ fn grok_missing_stop_reason_is_not_an_answer() {
     // success: the whole gate rests on that field being present and known.
     // This object still identifies itself as a result (it carries a session
     // id), so the turn demonstrably ran; it just did not say how it ended.
-    let outcome = super::interpret_grok_output(
+    let super::GrokOutcome::NoAnswer { stop_reason, .. } = super::interpret_grok_output(
         r#"{"text": "half a thought", "sessionId": "019ffbc5-2b48-7611-a7f2-48db1fa2b0ed"}"#,
         "",
-    )
-    .expect("an unlabelled turn still ran");
-    let super::GrokOutcome::NoAnswer {
-        reason,
-        hrafnar_error,
-        ..
-    } = outcome
-    else {
+    ) else {
         panic!("an unlabelled turn is not a proven answer");
     };
-    assert!(
-        reason.contains("missing"),
-        "says the reason was absent: {reason}"
-    );
-    assert!(
-        hrafnar_error,
+    let outcome = super::no_answer(stop_reason.as_deref(), None, || Some("HINT".into()));
+    assert!(outcome.failed() && outcome.stated.is_none() && outcome.stopped.is_none());
+    assert_eq!(
+        outcome.unverified.as_deref(),
+        Some("grok ended the turn without an answer (stopReason: missing)"),
         "the missing stop reason is hrafnar's diagnosis"
     );
-    let outcome = super::Outcome::no_answer().unverified(reason);
-    assert!(outcome.stated.is_none());
-    assert!(
-        outcome
-            .unverified
-            .as_deref()
-            .is_some_and(|message| message.contains("stopReason: missing"))
-    );
-    assert!(outcome.failed());
 }
 
+/// Every field of a result object is optional, so any JSON object parses as
+/// one. None of these is a turn's result, and each keeps what grok said.
 #[test]
-fn json_that_is_not_a_result_object_is_a_launch_failure() {
-    // Every field of a result object is optional, so *any* JSON object
-    // deserializes into an all-default `GrokResult`. Reading that as "a turn
-    // ran but did not answer" would infer the fact from successful parsing
-    // rather than from evidence, and `NoAnswer` returns `Ok`, which tells
-    // `hrafnar message` the prompt cache was warmed. An unrecognised pre-turn failure
-    // would then mark a cold session warm and get the *next* resume refused.
-    let err = super::interpret_grok_output(r#"{"unexpected": "shape"}"#, "Error: something else")
-        .expect_err("nothing here says a turn ran");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("no recognisable result"),
-        "distinct from a labelled non-answer: {msg}"
-    );
-    assert!(msg.contains("something else"), "quotes the reason: {msg}");
+fn what_is_not_a_result_says_what_grok_printed() {
+    let no_result = |stdout: &str, stderr: &str| {
+        let super::GrokOutcome::NoResult(why) = super::interpret_grok_output(stdout, stderr) else {
+            panic!("no turn's result: {stdout}");
+        };
+        why
+    };
+    let why = no_result(r#"{"unexpected": "shape"}"#, "Error: something else");
+    assert!(matches!(why, super::NoResult::Unrecognised { .. }));
+    let error = why.into_error().to_string();
+    assert!(error.contains("no recognisable result"), "{error}");
+    assert!(error.contains("something else"), "{error}");
+
+    let why = no_result("", "Error: Couldn't set model 'nope-9000'");
+    assert!(matches!(why, super::NoResult::Silent(_)));
+    let error = why.into_error().to_string();
+    assert!(error.contains("no result object"), "{error}");
+    assert!(error.contains("nope-9000"), "{error}");
+
+    let why = no_result(r#"{"type":"error","message":"boom"}"#, "noise");
+    assert!(matches!(&why, super::NoResult::Stated(m) if m == "grok reported an error: boom"));
+
+    // A field of an unexpected shape is not silence, and loses nothing said.
+    for line in [
+        r#"{"type":"error","message":{"code":500}}"#,
+        r#"{"type":"error","message":" "}"#,
+    ] {
+        let why = no_result(line, "");
+        assert!(matches!(&why, super::NoResult::Stated(m) if m.contains(line)));
+    }
+    for line in [
+        r#"{"type":1}"#,
+        r#"{"text":null,"stopReason":"end_turn","sessionId":"s"}"#,
+    ] {
+        assert!(matches!(
+            no_result(line, ""),
+            super::NoResult::Unrecognised { .. }
+        ));
+    }
 }
 
+/// A bill proves a turn only with a model call on it.
 #[test]
-fn grok_without_a_result_object_reports_the_failure() {
-    // Unknown model / unknown session / auth failure: grok never reaches a
-    // turn, so there is no object to parse and the message is all we have.
-    let err = super::interpret_grok_output("", "Error: Couldn't set model 'nope-9000'")
-        .expect_err("no result object is a failure");
-    let msg = err.to_string();
-    assert!(msg.contains("no result object"), "distinct class: {msg}");
-    assert!(msg.contains("nope-9000"), "quotes grok's reason: {msg}");
-}
-
-#[test]
-fn grok_typed_error_line_keeps_its_message() {
-    // Every field of a result object is optional, so this line parses as a
-    // perfectly valid empty result. Read as one it reports only "no stop
-    // reason" and throws away the sentence that says what went wrong, which is
-    // the whole content of a pre-turn failure.
-    let err = super::interpret_grok_output(r#"{"type":"error","message":"boom"}"#, "")
-        .expect_err("a typed error line is not an answer");
-    assert!(
-        err.to_string().contains("boom"),
-        "an error printed only on stdout keeps its message: {err}"
-    );
+fn a_bill_shows_a_turn_only_with_a_model_call() {
+    let shows = |line: &str| super::grok_counts(line).show_a_turn();
+    assert!(shows(r#"{"type":"error","num_turns":49}"#));
+    assert!(shows(r#"{"type":"error","usage":{"output_tokens":3}}"#));
+    assert!(!shows(
+        r#"{"type":"error","num_turns":0,"usage":{"input_tokens":0,"output_tokens":0}}"#
+    ));
+    assert!(!shows(r#"{"type":"error","message":"Not signed in."}"#));
 }
 
 /// A grok run as `run_grok_turn` returns it, for the wake-failure tests.
@@ -347,6 +365,39 @@ fn wake_turns_fold_into_one_run_and_a_final_wake_failure_carries_the_totals() {
     let usage = digest.usage.expect("both turns' usage known");
     assert_eq!(usage.total_input, 10 + 1 + 5 + 1);
     assert_eq!(usage.cached_input, 2);
+}
+
+/// A wake that ran and failed is the run's outcome, whole. What was written
+/// before it is kept, marked, since the outcome calls none of it an answer.
+#[test]
+fn a_failed_wake_replaces_the_outcome_and_keeps_the_earlier_text() {
+    let known = super::Usage::from_parts(1, 0, 0, 1, 0);
+    let mut first = grok_run(super::Outcome::answered(super::Answer::Captured), None);
+    first.text = "the report so far".into();
+    let mut run = super::GrokTurn {
+        out: first,
+        turns: Some(2),
+        usage: known.clone(),
+    };
+    run.absorb(super::GrokTurn {
+        out: grok_run(
+            super::Outcome::no_answer().stated("balance exhausted".into()),
+            Some(super::status_digest(Exit::Code(1))),
+        ),
+        turns: Some(3),
+        usage: known,
+    });
+    let out = run.finish();
+    assert!(!out.outcome.has_answer());
+    assert_eq!(out.outcome.stated.as_deref(), Some("balance exhausted"));
+    let digest = out.digest.expect("digest");
+    assert_eq!((digest.exit.code(), digest.turns), (Some(1), Some(5)));
+    let (wake, before) = out
+        .text
+        .split_once("(written before that wake-up)")
+        .expect("marked");
+    assert!(wake.contains("balance exhausted"), "{wake}");
+    assert_eq!(before.trim(), "the report so far");
 }
 
 /// One wake whose count or usage is unknown makes the run's unknown, not

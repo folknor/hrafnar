@@ -68,8 +68,8 @@ pub struct Digest {
     /// one). Not comparable across harnesses, and not normalised: no
     /// harness reports the other's unit. `None` when the count is unknown:
     /// claude or maki printed no `result`, or one without a readable
-    /// `num_turns`, or their stream was not read whole; grok printed a
-    /// result without a readable `numTurns`, or a wake-up failed. Known
+    /// `num_turns`, or their stream was not read whole; a grok process of the
+    /// run printed no readable `num_turns`, or a wake-up failed. Known
     /// independently of `usage`.
     pub turns: Option<u32>,
     /// The token usage the harness reported, exact or `None`: never a
@@ -84,9 +84,10 @@ pub struct Digest {
     /// exec's stdout was not read whole (a line skipped or unparseable, or
     /// exec saying it lost an event), codex did not exit 0, it completed no
     /// turn or more than one, the completion's counters were missing or
-    /// unreadable, or turn work followed it; grok's result had no readable usage, or a wake-up failed;
-    /// agy had a process whose own spend it cannot state, such as a resumed
-    /// turn cut short. `Default` is unknown, so a digest built without
+    /// unreadable, or turn work followed it; a grok process of the run
+    /// printed no readable usage, or a wake-up failed; agy had a process
+    /// whose own spend it cannot state, such as a resumed turn cut short.
+    /// `Default` is unknown, so a digest built without
     /// counts never claims zero spend. A counter sum that overflows also
     /// makes usage unknown.
     pub usage: Option<Usage>,
