@@ -209,6 +209,14 @@ fn a_terminate_ahead_of_go_launches_nothing() {
 }
 
 fn run_launch(launch: keeper::Launch) -> (std::process::Output, Vec<Event>) {
+    run_launch_under(launch, |_| {})
+}
+
+/// `run_launch`, with the keeper's command changed by `prepare` first.
+fn run_launch_under(
+    launch: keeper::Launch,
+    prepare: impl FnOnce(&mut std::process::Command),
+) -> (std::process::Output, Vec<Event>) {
     let keeper::Launcher {
         mut command,
         control,
@@ -235,6 +243,7 @@ fn run_launch(launch: keeper::Launch) -> (std::process::Output, Vec<Event>) {
             .parse::<i32>()
             .is_ok()
     );
+    prepare(&mut command);
     let child = command.spawn().expect("keeper");
     drop(inherited);
     let mut control = std::fs::File::from(control);
@@ -246,6 +255,48 @@ fn run_launch(launch: keeper::Launch) -> (std::process::Output, Vec<Event>) {
         .collect();
     assert!(output.status.success(), "{output:?}");
     (output, events)
+}
+
+/// A harness starts with no signal ignored or blocked, whatever `hrafnar` was
+/// started under, and the keeper still learns how it ended.
+#[test]
+fn a_harness_inherits_no_ignored_or_blocked_signal() {
+    use std::os::unix::process::CommandExt;
+    let launch = keeper::Launch::new(
+        std::ffi::OsStr::new("grep"),
+        [
+            "-E".into(),
+            "^Sig(Ign|Blk)".into(),
+            "/proc/self/status".into(),
+        ],
+        &std::env::current_dir().expect("cwd"),
+        keeper::Environment::Inherit(Vec::new()),
+    )
+    .expect("launch");
+    let (out, events) = run_launch_under(launch, |command| {
+        // SAFETY: only async-signal-safe calls.
+        unsafe {
+            command.pre_exec(|| {
+                for signal in 1..=31 {
+                    libc::signal(signal, libc::SIG_IGN);
+                }
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigaddset(&mut set, libc::SIGUSR1);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+    });
+    let masks = String::from_utf8(out.stdout).expect("text");
+    assert_eq!(masks.lines().count(), 2, "{masks}");
+    for line in masks.lines() {
+        let mask = line.split_whitespace().nth(1).expect("a mask");
+        assert_eq!(u64::from_str_radix(mask, 16).expect("hex"), 0, "{masks}");
+    }
+    assert!(
+        matches!(events.last(), Some(Event::Done(o)) if o.status == Some(0)),
+        "{events:?}"
+    );
 }
 
 #[test]

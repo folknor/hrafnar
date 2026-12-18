@@ -12,7 +12,11 @@
 //! for its status. A second one is passed on too, forcing the command's
 //! exit, and this process waits only as long as a forced exit can take
 //! (`force_wait`); a third, or that wait running out, ends it at once with
-//! the status the first signal stands for. SIGKILL cannot be passed on: the
+//! the status the first signal stands for. What the broker says goes to
+//! stderr unwaited (`out::post`), so a stderr nobody reads holds up neither a
+//! signal nor that deadline; once the command's status is in, that text is
+//! waited for, only briefly if a signal came, and no longer at the next one.
+//! SIGKILL cannot be passed on: the
 //! client dies, its socket closes, and the broker stops the command, which
 //! ends its turn and records it.
 
@@ -104,19 +108,20 @@ async fn connect_to(
 /// Run `hello` through the broker at `path` with `stdio` (stdin, stdout,
 /// stderr) as the command's own, passing on each signal `signals` yields.
 /// `sent` runs once the broker holds its own copies of `stdio`. Returns the
-/// exit status to end with.
+/// exit status to end with, at once: whatever stderr was owed has been waited
+/// for here.
 pub async fn run(
     path: &Path,
     hello: &Hello,
     stdio: [BorrowedFd<'_>; wire::STDIO],
-    mut signals: tokio::sync::mpsc::UnboundedReceiver<i32>,
+    signals: &mut tokio::sync::mpsc::UnboundedReceiver<i32>,
     sent: impl FnOnce(),
     force_wait: Duration,
 ) -> anyhow::Result<i32> {
     let signalled = |sig| CommandExit::Signalled(sig).code();
     // Signalled before the request is in: nothing was started, and this
     // ends as a direct call signalled during its startup would.
-    let conn = match connect_to(path, &mut signals).await? {
+    let conn = match connect_to(path, signals).await? {
         Ok(conn) => conn,
         Err(sig) => return Ok(signalled(sig)),
     };
@@ -132,9 +137,9 @@ pub async fn run(
     let mut first = None;
     let mut seen = 0u32;
     let mut outbox = std::collections::VecDeque::new();
+    // For a forced exit, then for a stderr still unwritten after the status.
     let mut deadline = None;
     let mut exit = None;
-    let diagnostics = Diagnostics::default();
     loop {
         let signal_packet = outbox
             .front()
@@ -143,26 +148,27 @@ pub async fn run(
             biased;
             // A reply already in wins over the deadline.
             packet = next_packet(&conn), if exit.is_none() => match packet {
-                Ok(Some(ServerPacket::Stderr(text))) => diagnostics.write(text),
-                // Forced, the command's status is taken as it is; otherwise
-                // what the broker said is written out first.
-                Ok(Some(ServerPacket::Exit(code))) if deadline.is_some() => return Ok(code),
-                Ok(Some(ServerPacket::Exit(code))) => exit = Some(code),
-                // Said through the same writer, behind what the broker said,
-                // rather than returned for a caller to print: a stderr nobody
-                // drains must not hold this process past a signal.
-                Ok(None) | Err(_) => {
-                    let why = match packet {
-                        Err(e) => e.to_string(),
-                        Ok(_) => "the hrafnar that launched this session closed the \
-                                  connection without a result"
-                            .to_string(),
+                Ok(Some(ServerPacket::Stderr(text))) => crate::out::post(&text),
+                Ok(Some(ServerPacket::Exit(_))) | Ok(None) | Err(_) => {
+                    let code = match packet {
+                        Ok(Some(ServerPacket::Exit(code))) => code,
+                        ended => {
+                            let why = match ended {
+                                Err(e) => e.to_string(),
+                                Ok(_) => "the hrafnar that launched this session closed the \
+                                          connection without a result"
+                                    .to_string(),
+                            };
+                            crate::out::post(&format!("error: {why}\n"));
+                            CommandExit::Failed.code()
+                        }
                     };
-                    diagnostics.write(format!("error: {why}\n"));
-                    exit = Some(CommandExit::Failed.code());
+                    deadline = (seen > 0)
+                        .then(|| tokio::time::Instant::now() + crate::timings::STDERR_WAIT);
+                    exit = Some(code);
                 }
             },
-            () = diagnostics.drained(), if exit.is_some() => {
+            () = crate::out::drained(), if exit.is_some() => {
                 return Ok(exit.unwrap_or_default());
             }
             // Queued signals go out whenever the socket takes them, ahead of
@@ -192,54 +198,9 @@ pub async fn run(
                     _ => return Ok(signalled(first)),
                 }
             }
-            () = sleep_until(deadline), if deadline.is_some() && exit.is_none() => {
-                return Ok(signalled(first.unwrap_or(libc::SIGTERM)));
+            () = sleep_until(deadline), if deadline.is_some() => {
+                return Ok(exit.unwrap_or_else(|| signalled(first.unwrap_or(libc::SIGTERM))));
             }
-        }
-    }
-}
-
-/// What the broker itself says, written to stderr in order on a thread of
-/// its own: a stderr nobody drains holds that thread, never a signal or the
-/// forced exit's deadline, and does not keep the process from exiting.
-#[derive(Default)]
-struct Diagnostics {
-    queue: std::sync::OnceLock<std::sync::mpsc::Sender<String>>,
-    pending: std::sync::Arc<(std::sync::atomic::AtomicUsize, tokio::sync::Notify)>,
-}
-
-impl Diagnostics {
-    fn write(&self, text: String) {
-        use std::sync::atomic::Ordering;
-        let queue = self.queue.get_or_init(|| {
-            let (tx, rx) = std::sync::mpsc::channel::<String>();
-            let pending = std::sync::Arc::clone(&self.pending);
-            std::thread::spawn(move || {
-                while let Ok(text) = rx.recv() {
-                    crate::out::stderr(&text);
-                    pending.0.fetch_sub(1, Ordering::SeqCst);
-                    pending.1.notify_waiters();
-                }
-            });
-            tx
-        });
-        self.pending.0.fetch_add(1, Ordering::SeqCst);
-        if queue.send(text).is_err() {
-            self.pending.0.fetch_sub(1, Ordering::SeqCst);
-        }
-    }
-
-    /// Resolves once everything queued has been written.
-    async fn drained(&self) {
-        use std::sync::atomic::Ordering;
-        loop {
-            let notified = self.pending.1.notified();
-            tokio::pin!(notified);
-            notified.as_mut().enable();
-            if self.pending.0.load(Ordering::SeqCst) == 0 {
-                return;
-            }
-            notified.await;
         }
     }
 }

@@ -155,6 +155,10 @@ struct Keeper {
 impl Keeper {
     fn new(spec: Spec) -> std::io::Result<Self> {
         block_handled_signals()?;
+        // Blocked, so none of these acts; ignored, SIGCHLD would have the
+        // kernel reap the tree and leave no status to wait for. SIGHUP stays
+        // as `hrafnar` got it, so a `nohup` covers the keeper.
+        crate::process::default_actions([libc::SIGINT, libc::SIGTERM, libc::SIGCHLD]);
         let set = handled_signals();
         // SAFETY: creates a descriptor for the blocked set; we own it.
         let sfd =

@@ -160,6 +160,12 @@ pub const CLAIM_WAIT: Duration = Duration::from_secs(150);
 /// file, so this only guards against a stuck filesystem.
 pub const SEAL_WRITE: Duration = Duration::from_secs(5);
 
+/// How long a message on stderr is waited for (`crate::out`), and how long a
+/// signalled exit waits for what is still queued there. A reader that reads
+/// takes it in microseconds; one that stopped costs this once while the
+/// command works and once as it exits.
+pub const STDERR_WAIT: Duration = Duration::from_secs(1);
+
 /// How often `hrafnar interrupt` looks for that pid.
 pub const INTERRUPT_PID_POLL: Duration = Duration::from_millis(100);
 

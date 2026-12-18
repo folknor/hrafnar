@@ -52,14 +52,39 @@ fn run_failed(r: &harness::HarnessResult) -> bool {
 /// A `hrafnar` started inside a session hrafnar launched, which cannot run a
 /// harness itself (`crate::broker` says why). The whole command goes to the
 /// hrafnar that launched the session, which runs it exactly as typed and
-/// relays the result. `None` outside such a session.
-async fn nested() -> Result<Option<CommandExit>> {
-    let Some(path) = std::env::var_os(crate::broker::client::ENV).filter(|p| !p.is_empty()) else {
-        return Ok(None);
-    };
+/// relays the result. `None` outside such a session. Whatever it returns has
+/// been said: the caller exits with it at once.
+async fn nested() -> Option<CommandExit> {
+    let path = std::env::var_os(crate::broker::client::ENV).filter(|p| !p.is_empty())?;
     // First, so from here on a SIGINT or SIGTERM is passed on rather than
     // killing this process.
-    let signals = crate::broker::client::signals()?;
+    let mut signals = match crate::broker::client::signals() {
+        Ok(signals) => signals,
+        Err(e) => {
+            errln!("{}", crate::exit::error_text(&e.into()));
+            return Some(CommandExit::Failed);
+        }
+    };
+    Some(
+        match relay(std::path::Path::new(&path), &mut signals).await {
+            Ok(code) => CommandExit::from_code(code),
+            Err(e) => {
+                crate::out::post(&format!("{}\n", crate::exit::error_text(&e)));
+                tokio::select! {
+                    () = crate::out::drained() => {}
+                    Some(_) = signals.recv() => {}
+                }
+                CommandExit::Failed
+            }
+        },
+    )
+}
+
+/// Hand this command to the broker at `path` and see it through.
+async fn relay(
+    path: &std::path::Path,
+    signals: &mut tokio::sync::mpsc::UnboundedReceiver<i32>,
+) -> Result<i32> {
     let hello = crate::broker::wire::Hello {
         args: std::env::args_os()
             .skip(1)
@@ -73,11 +98,12 @@ async fn nested() -> Result<Option<CommandExit>> {
     // SAFETY: fds 0, 1 and 2 stay open for the life of the process.
     let stdio = unsafe { [0, 1, 2].map(|fd| std::os::fd::BorrowedFd::borrow_raw(fd)) };
     // After a second signal, wait as long as the command's forced exit can
-    // take: its teardown allowance, then its seal.
-    let force_wait =
-        crate::contained::Settings::default().terminate_bound() + crate::timings::SEAL_WRITE;
-    let code = crate::broker::client::run(
-        std::path::Path::new(&path),
+    // take: its teardown allowance, then its seal, then what it has to say.
+    let force_wait = crate::contained::Settings::default().terminate_bound()
+        + crate::timings::SEAL_WRITE
+        + crate::timings::STDERR_WAIT;
+    crate::broker::client::run(
+        path,
         &hello,
         stdio,
         signals,
@@ -87,8 +113,7 @@ async fn nested() -> Result<Option<CommandExit>> {
         release_stdin,
         force_wait,
     )
-    .await?;
-    Ok(Some(CommandExit::from_code(code)))
+    .await
 }
 
 /// Close this process's copy of its stdin: point fd 0 at /dev/null, or,
@@ -162,7 +187,9 @@ fn admit(cli: &Cli) -> Result<Option<SealOnDrop>> {
     Ok(Some(seal))
 }
 
-pub async fn run() -> Result<CommandExit> {
+/// Run the command this process was started as, and return the status to exit
+/// with once everything it had to say has been said.
+pub async fn run() -> CommandExit {
     // Total wall clock, started before anything else runs. This deliberately
     // includes the stdin read and the global-lock wait: it is what the operator
     // waited, not just what the harnesses spent.
@@ -174,22 +201,47 @@ pub async fn run() -> Result<CommandExit> {
     // its observation itself, into the store `--data` names, and is quiet.
     if let Some(cli::Command::Hook { event, run, data }) = &cli.command {
         hook::run(*event, run.as_deref(), data.as_deref());
-        return Ok(CommandExit::Success);
+        return CommandExit::Success;
     }
     // Inside a session hrafnar launched: launches go through the hrafnar
     // that launched it (`crate::broker`). Instead of the signal supervisor:
     // the client passes its signals on to the command, which has its own.
-    if let Some(exit) = nested().await? {
-        // No seal here: the launch belongs to the hrafnar that relayed this.
-        let (result, undelivered) = crate::out::settle(Ok(exit));
-        report_undelivered(undelivered);
-        return result;
+    // Nor is anything sealed here: the launch belongs to the hrafnar that
+    // relays this.
+    if let Some(exit) = nested().await {
+        return exit;
     }
+    let lifecycle = crate::supervisor::Lifecycle::default();
+    let exit = match supervised(&cli, started, &lifecycle).await {
+        Ok(exit) => exit,
+        Err(e) => {
+            crate::out::post(&format!("{}\n", crate::exit::error_text(&e)));
+            CommandExit::Failed
+        }
+    };
+    // All of stderr, however slow its reader (a pager, say), or until a
+    // signal. Here, not in `main`: once the runtime is gone nobody acts on a
+    // signal, and tokio's handlers stay installed, so it would be swallowed.
+    let mut stop = lifecycle.subscribe();
+    tokio::select! {
+        () = crate::out::drained() => {}
+        _ = stop.wait_for(|stopped| *stopped) => {}
+    }
+    exit
+}
+
+/// The command as a direct call runs it, sealed if it is a launch. Never
+/// returns once a signal has stopped it: the supervisor ends the process.
+async fn supervised(
+    cli: &Cli,
+    started: std::time::Instant,
+    lifecycle: &crate::supervisor::Lifecycle,
+) -> Result<CommandExit> {
     if !matches!(cli.command, Some(cli::Command::Man { .. })) {
         // Resolve once before any command work; no filesystem effects.
         let _ = crate::data::DataDir::process();
     }
-    let seal = admit(&cli)?;
+    let seal = admit(cli)?;
     // A launch from a Claude Code session the operator started (not one
     // hrafnar started, whose hook is on its command line): make sure that
     // session runs the caller hook from now on. After admission, so a
@@ -207,26 +259,30 @@ pub async fn run() -> Result<CommandExit> {
     // without this, killing `hrafnar` would leave codex running detached.
     // Installed once, process-wide, and before any harness can be spawned; see
     // `supervisor::install_signal_supervisor` for why it cannot be per-run.
-    let lifecycle = crate::supervisor::Lifecycle::default();
     crate::supervisor::install_signal_supervisor(
         lifecycle.clone(),
         seal.as_ref().map(|s| s.0.clone()),
     );
-    let result = dispatch(&cli, started, seal.as_ref().map(|s| &s.0), &lifecycle).await;
+    let result = dispatch(cli, started, seal.as_ref().map(|s| &s.0), lifecycle).await;
     // What reached stdout is part of the status the launch is sealed with: a
     // success whose output was lost seals as the failure it exits with.
     let (result, undelivered) = crate::out::settle(result);
     // Every way out but a forced exit decides the launch's claims and seals
     // it: a refusal, an error and a finished run here, a panic in the guard's
     // drop. A claim decided already (a finished run) stays decided.
-    if let Some(seal) = seal {
+    if let Some(seal) = &seal {
         seal.0.release_claims();
-        let launch = seal.0.clone();
+    }
+    // From here the status is fixed, so the seal and the exit agree.
+    let signalled = lifecycle.settle(match &result {
+        Ok(exit) => *exit,
+        Err(_) => CommandExit::Failed,
+    });
+    if let Some(seal) = seal {
         // A refusal is read from the error the command ends on, never from
         // one it superseded, so the seal says what this command ended on.
         // A signalled command exits with the signal's status, whatever it
         // ended on, so that is what its seal says.
-        let signalled = lifecycle.signalled();
         let (code, refusal) = match (&signalled, &result) {
             (Some(exit), _) | (None, Ok(exit)) => (exit.code(), None),
             (None, Err(e)) => (
@@ -235,31 +291,28 @@ pub async fn run() -> Result<CommandExit> {
                     .map(|r| r.refusal.clone()),
             ),
         };
+        // A forced exit may have sealed it already; that one stands.
         seal.finish(code, refusal);
-        // Read once the seal's winner is fixed: a forced exit that took it
-        // decides this command's status, never what it finished with.
-        if let Some(code) = launch.forced_exit() {
-            return Ok(CommandExit::from_code(code));
+    }
+    if signalled.is_some() {
+        // The supervisor ends the process. For a launch it waits for this to
+        // be said, forced exits aside; an error returned from here would
+        // race that exit to be printed.
+        report_undelivered(undelivered);
+        if let Err(e) = result {
+            crate::out::post(&format!("{}\n", crate::exit::error_text(&e)));
         }
-        if signalled.is_some() {
-            // The supervisor ends the process, once this has been said: an
-            // error returned from here would race that exit to be printed.
-            report_undelivered(undelivered);
-            if let Err(e) = result {
-                errln!("{}", crate::exit::error_text(&e));
-            }
-            lifecycle.reported();
-            return std::future::pending().await;
-        }
+        lifecycle.reported();
+        return std::future::pending().await;
     }
     report_undelivered(undelivered);
     result
 }
 
-/// After the seal, so a stderr nobody drains cannot hold up the record.
+/// After the seal, so a stderr nobody drains does not delay the record.
 fn report_undelivered(error: Option<std::io::Error>) {
     if let Some(e) = error {
-        errln!("error: writing to stdout failed: {e}");
+        crate::out::post(&format!("error: writing to stdout failed: {e}\n"));
     }
 }
 

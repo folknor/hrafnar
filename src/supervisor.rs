@@ -83,11 +83,19 @@ struct State {
 /// Between the signal supervisor and the command it is ending.
 #[derive(Default)]
 struct Signal {
-    /// The status the process will exit with. Only the supervisor sets it,
-    /// so a stop from anywhere else never has a command wait for its exit.
-    exit: std::sync::OnceLock<crate::exit::CommandExit>,
+    /// What decides the status the process exits with, set once: whichever
+    /// of the two comes first has it, and the other goes by that.
+    end: std::sync::OnceLock<End>,
     /// The command has printed all it will.
     reported: tokio::sync::watch::Sender<bool>,
+}
+
+#[derive(Clone, Copy)]
+enum End {
+    /// A signal, taken by the supervisor, which then ends the process.
+    Signal(crate::exit::CommandExit),
+    /// The command finished by itself and exits with this.
+    Command(crate::exit::CommandExit),
 }
 
 impl Default for Lifecycle {
@@ -214,10 +222,21 @@ impl Lifecycle {
     /// The status a signal is ending this process with, if one is. Set before
     /// the stop is, so whoever saw the stop of a signal sees it.
     pub fn signalled(&self) -> Option<crate::exit::CommandExit> {
-        self.0.signal.exit.get().copied()
+        match self.0.signal.end.get() {
+            Some(End::Signal(exit)) => Some(*exit),
+            Some(End::Command(_)) | None => None,
+        }
     }
 
-    /// The command has printed all it will: the supervisor may exit.
+    /// The command is finished and would exit with `own`: fix that as the
+    /// process's status, unless a signal came first. Then its status is
+    /// returned, and the supervisor ends the process.
+    pub fn settle(&self, own: crate::exit::CommandExit) -> Option<crate::exit::CommandExit> {
+        let _ = self.0.signal.end.set(End::Command(own));
+        self.signalled()
+    }
+
+    /// The command has said all it will: the supervisor may exit.
     pub fn reported(&self) {
         self.0.signal.reported.send_replace(true);
     }
@@ -420,23 +439,35 @@ impl Drop for Unrecorded {
 /// its seal missing, which refuses its sessions and leaves the launch that
 /// relayed it unsettled, for nothing more than an ordinary stop. A further
 /// signal forces the exit: the seal, if nobody has begun it, says unsettled.
+///
+/// It prints through `out::post` alone: a stderr whose reader stopped reading
+/// must delay neither the teardown nor the exit.
+///
+/// Once the command has settled (`Lifecycle::settle`) there is nothing left
+/// to stop. A signal then tells it to stop waiting for its stderr, and a
+/// further one exits for it, in case it is stuck writing its seal; both with
+/// the status it settled on, which is what that seal says.
 pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::launches::Launch>) {
-    let mut sigterm =
-        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
-    tokio::spawn(async move {
-        let mut next_signal = async || match sigterm.as_mut() {
-            Some(term) => {
-                tokio::select! {
-                    _ = tokio::signal::ctrl_c() => "SIGINT",
-                    _ = term.recv() => "SIGTERM",
-                }
+    use tokio::signal::unix::{Signal, SignalKind, signal};
+    // Both registered here and kept, so a signal that arrives while nothing
+    // waits for one is still there for the next wait. One whose handler is
+    // unavailable stays on its OS default (losing graceful recording; keepers
+    // still observe control-pipe closure and attempt teardown).
+    let mut sigint = signal(SignalKind::interrupt()).ok();
+    let mut sigterm = signal(SignalKind::terminate()).ok();
+    async fn received(signal: &mut Option<Signal>) {
+        match signal {
+            Some(signal) => {
+                signal.recv().await;
             }
-            // SIGTERM handler unavailable: still forward Ctrl-C, and leave
-            // SIGTERM on its OS default (losing graceful recording; keepers
-            // still observe control-pipe closure and attempt teardown).
-            None => {
-                let _ = tokio::signal::ctrl_c().await;
-                "SIGINT"
+            None => std::future::pending().await,
+        }
+    }
+    tokio::spawn(async move {
+        let mut next_signal = async || {
+            tokio::select! {
+                () = received(&mut sigint) => "SIGINT",
+                () = received(&mut sigterm) => "SIGTERM",
             }
         };
         let name = next_signal().await;
@@ -445,16 +476,20 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
         } else {
             libc::SIGTERM
         });
-        let _ = lifecycle.0.signal.exit.set(exit);
+        let end = *lifecycle.0.signal.end.get_or_init(|| End::Signal(exit));
         lifecycle.request_stop();
+        if let End::Command(own) = end {
+            next_signal().await;
+            std::process::exit(own.code());
+        }
         let mut forced = false;
         let unrecorded = || lifecycle.unrecorded();
         if unrecorded() > 0 {
-            errln!(
+            crate::out::post(&format!(
                 "\n{name}: ending {} turn(s) so their sessions stay resumable \
-                 (signal again to kill instead)",
+                 (signal again to kill instead)\n",
                 unrecorded()
-            );
+            ));
             let graceful = async {
                 while unrecorded() > 0 {
                     tokio::time::sleep(crate::timings::GRACEFUL_STOP_POLL).await;
@@ -463,7 +498,7 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
             tokio::select! {
                 () = graceful => {}
                 () = tokio::time::sleep(crate::timings::GRACEFUL_STOP) => {
-                    errln!("a turn did not end in time; tearing down what is left");
+                    crate::out::post("a turn did not end in time; tearing down what is left\n");
                 }
                 _ = next_signal() => forced = true,
             }
@@ -473,7 +508,9 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
         // completion or report unresolved teardown.
         let told = lifecycle.terminate_all();
         if told > 0 {
-            errln!("\n{name}: tearing down {told} running harness(es)");
+            crate::out::post(&format!(
+                "\n{name}: tearing down {told} running harness(es)\n"
+            ));
         }
         let bound = lifecycle
             .0
@@ -507,7 +544,7 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
                 // hold the exit it was meant to bound.
                 // Reserved here, synchronously, so the main flow can release
                 // nothing from this moment; only the write is detached.
-                let reserved = launch.reserve_forced(exit.code());
+                let reserved = launch.reserve_forced();
                 let forced = launch.clone();
                 let code = exit.code();
                 let (tx, rx) = tokio::sync::oneshot::channel();
@@ -536,8 +573,7 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
                     }
                 };
                 // Then what the command ended on, which it prints after the
-                // seal. Bounded: its stderr may have a reader that stopped
-                // draining.
+                // seal.
                 if sealed {
                     let mut reported = lifecycle.0.signal.reported.subscribe();
                     tokio::select! {
@@ -549,15 +585,20 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
             }
         }
         for line in crate::report::report_lines(&lifecycle.unresolved()) {
-            errln!("{line}");
+            crate::out::post(&format!("{line}\n"));
         }
         for pid in lifecycle.live_keepers() {
-            errln!(
+            crate::out::post(&format!(
                 "teardown still in progress under keeper pid {pid}; its outcome is unknown, \
-                 and processes it started may still be running"
-            );
+                 and processes it started may still be running\n"
+            ));
         }
-        // The one exit outside `main`; see `CommandExit` for why.
+        tokio::select! {
+            () = crate::out::drained() => {}
+            () = tokio::time::sleep(crate::timings::STDERR_WAIT) => {}
+            _ = next_signal() => {}
+        }
+        // Not through `main`; see `CommandExit` for why.
         std::process::exit(exit.code());
     });
 }

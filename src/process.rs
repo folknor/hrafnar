@@ -59,6 +59,38 @@ impl Exit {
     }
 }
 
+/// Set each of `signals` back to its default action. `exec` keeps a signal
+/// ignored, so one the process that started `hrafnar` ignored stays ignored
+/// in everything below it until someone does this. One that cannot be set
+/// (SIGKILL, SIGSTOP, the two glibc reserves) is skipped.
+///
+/// Async-signal-safe: a forked child may call it before its exec.
+pub fn default_actions(signals: impl IntoIterator<Item = libc::c_int>) {
+    for signal in signals {
+        // SAFETY: installs no handler; only the action changes.
+        unsafe { libc::signal(signal, libc::SIG_DFL) };
+    }
+}
+
+/// Undo what whoever started this `hrafnar` left set that it cannot work
+/// under. With SIGCHLD ignored the kernel reaps children itself, so no exit
+/// status could be read; a blocked SIGINT or SIGTERM would never reach the
+/// signal supervisor, which installs handlers but unblocks nothing. Any other
+/// ignored signal is kept: `nohup hrafnar` means it. Called before there is a
+/// second thread, so every thread inherits the mask.
+pub fn own_signals() {
+    default_actions([libc::SIGCHLD]);
+    // SAFETY: fills a set we own, then changes this thread's mask.
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGCHLD] {
+            libc::sigaddset(&mut set, signal);
+        }
+        libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
+}
+
 fn last_error() -> std::io::Error {
     std::io::Error::last_os_error()
 }

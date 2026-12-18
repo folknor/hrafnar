@@ -6,17 +6,19 @@ fn main() -> std::process::ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(hrafnar::keeper::ARG.as_ref()) {
         std::process::exit(hrafnar::keeper::main());
     }
-    // Before the runtime exists: it removes variables from the environment.
+    // Both before any other thread exists: one changes the environment, the
+    // other the signal mask threads inherit.
     hrafnar::broker::capture_relay_context();
-    let result = tokio::runtime::Builder::new_multi_thread()
+    hrafnar::process::own_signals();
+    hrafnar::out::init();
+    let _flush = hrafnar::out::FlushOnPanic;
+    let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
-        .build()
-        .map_err(anyhow::Error::from)
-        .and_then(|runtime| runtime.block_on(hrafnar::app::run()));
-    match result {
-        Ok(exit) => exit.into(),
+        .build();
+    match runtime {
+        Ok(runtime) => runtime.block_on(hrafnar::app::run()).into(),
         Err(e) => {
-            hrafnar::errln!("{}", hrafnar::exit::error_text(&e));
+            hrafnar::errln!("{}", hrafnar::exit::error_text(&e.into()));
             hrafnar::exit::CommandExit::Failed.into()
         }
     }

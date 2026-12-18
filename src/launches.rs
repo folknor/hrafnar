@@ -566,8 +566,6 @@ struct Inner {
     blocked: Mutex<Option<Option<String>>>,
     /// The launch's task panicked (`reconcile_panic`).
     panicked: std::sync::atomic::AtomicBool,
-    /// The status a forced exit reserved (`reserve_forced`).
-    forced_exit: std::sync::atomic::AtomicI32,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -716,7 +714,6 @@ impl Launch {
             sealed: tokio::sync::watch::channel(false).0,
             blocked: Mutex::new(None),
             panicked: std::sync::atomic::AtomicBool::new(false),
-            forced_exit: std::sync::atomic::AtomicI32::new(0),
         })))
     }
 
@@ -1272,7 +1269,7 @@ impl Launch {
     /// A forced exit: seal as unsettled if nobody has begun to, and report
     /// whether this call did. Never waits on a seal in progress.
     pub fn seal_forced(&self, exit_code: i32) -> bool {
-        if !self.reserve_forced(exit_code) {
+        if !self.reserve_forced() {
             return false;
         }
         self.write_forced_seal(exit_code);
@@ -1284,7 +1281,7 @@ impl Launch {
     /// while the main flow decides its claims, which does file I/O, and a
     /// forced exit must not wait on a stuck filesystem. Held, or taken,
     /// means the main flow owns the outcome.
-    pub fn reserve_forced(&self, exit_code: i32) -> bool {
+    pub fn reserve_forced(&self) -> bool {
         let mut terminal = match self.0.terminal.try_lock() {
             Ok(terminal) => terminal,
             Err(std::sync::TryLockError::Poisoned(p)) => p.into_inner(),
@@ -1294,17 +1291,7 @@ impl Launch {
             return false;
         }
         *terminal = Terminal::Forced;
-        self.0
-            .forced_exit
-            .store(exit_code, std::sync::atomic::Ordering::SeqCst);
         true
-    }
-
-    /// The exit status a forced exit reserved, which the command must exit
-    /// with rather than its own: its claims and seal say it was forced.
-    pub fn forced_exit(&self) -> Option<i32> {
-        (*lock(&self.0.terminal) == Terminal::Forced)
-            .then(|| self.0.forced_exit.load(std::sync::atomic::Ordering::SeqCst))
     }
 
     /// Write the unsettled seal a successful `reserve_forced` owes.

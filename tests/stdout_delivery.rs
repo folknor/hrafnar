@@ -1,7 +1,8 @@
 //! What reaches stdout is part of a command's status (`hrafnar::out`): a
 //! reader that closed its pipe changes nothing and panics nothing, and a
 //! stdout that fails outright fails a command that otherwise succeeded, with
-//! the launch sealed at that same status. Run as child processes, the real
+//! the launch sealed at that same status. A stderr whose reader stopped
+//! reading holds up neither the record nor a signal. Run as child processes, the real
 //! command end to end, in a home, config, data and temp directory of its own.
 
 #[path = "support/version.rs"]
@@ -25,7 +26,7 @@ fn scratch() -> std::path::PathBuf {
     }
 }
 
-/// A claude that answers.
+/// A claude that answers, or with `hang` in its home runs until SIGINT.
 const STUB: &str = r#"#!/bin/sh
 cat > /dev/null
 SID=""
@@ -35,6 +36,11 @@ for a in "$@"; do
   prev="$a"
 done
 printf '%s\n' "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$SID\"}"
+if [ -e "$HOME/hang" ]; then
+  trap 'exit 130' INT
+  echo > "$HOME/hanging"
+  while :; do sleep 0.05; done
+fi
 printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"$SID\",\"num_turns\":1,\"result\":\"DONE\"}"
 "#;
 
@@ -224,4 +230,134 @@ fn a_closed_stderr_leaves_a_run_alone() {
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{:?}\n{stdout}", out.status);
     assert!(stdout.contains("DONE"), "{stdout}");
+}
+
+/// A pipe with no room left whose reader is open and never reads.
+fn stalled_pipe() -> (std::io::PipeReader, Stdio) {
+    use std::io::Write;
+    use std::os::fd::AsRawFd;
+    let (reader, writer) = std::io::pipe().expect("pipe");
+    let set = |flags: libc::c_int| {
+        // SAFETY: fcntl on a descriptor this test owns.
+        assert!(unsafe { libc::fcntl(writer.as_raw_fd(), libc::F_SETFL, flags) } >= 0);
+    };
+    set(libc::O_NONBLOCK);
+    for chunk in [4096, 1] {
+        while (&writer).write(&vec![b'x'; chunk]).is_ok() {}
+    }
+    set(0);
+    (reader, writer.into())
+}
+
+/// Start `command` and give it "go on" as its stdin.
+fn start(command: &mut Command) -> std::process::Child {
+    use std::io::Write;
+    let mut child = command
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("hrafnar runs");
+    let mut stdin = child.stdin.take().expect("stdin");
+    let _ = stdin.write_all(b"go on");
+    child
+}
+
+fn eventually(what: &str, mut done: impl FnMut() -> bool) {
+    let started = std::time::Instant::now();
+    while !done() {
+        assert!(started.elapsed().as_secs() < 12, "{what}");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// The status `child` exits with after SIGTERM.
+fn terminated(child: &mut std::process::Child) -> Option<i32> {
+    let pid = libc::pid_t::try_from(child.id()).expect("pid");
+    // SAFETY: signalling a child this test started and has not reaped.
+    unsafe { libc::kill(pid, libc::SIGTERM) };
+    let mut status = None;
+    eventually("the signal ends it", || {
+        status = child.try_wait().expect("wait");
+        status.is_some()
+    });
+    status.and_then(|s| s.code())
+}
+
+/// Whether some file under `dir` is a launch's end record.
+fn sealed(dir: &std::path::Path) -> bool {
+    std::fs::read_dir(dir).is_ok_and(|entries| {
+        entries.flatten().any(|e| {
+            let path = e.path();
+            path.extension().is_some_and(|x| x == "end") || (path.is_dir() && sealed(&path))
+        })
+    })
+}
+
+/// The run answers and seals although its first line on stderr never goes
+/// out. It then waits for that line, and a signal ends the wait with the
+/// status it sealed.
+#[test]
+fn a_stalled_stderr_holds_up_neither_the_seal_nor_a_signal_after_it() {
+    let env = Env::new();
+    let (_reader, stderr) = stalled_pipe();
+    // No --launch-id, so it prints the one it minted.
+    let mut child = start(env.command(&["--harness", "claude"]).stderr(stderr));
+    eventually("the launch is sealed", || sealed(&env.root.join("data")));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert!(
+        child.try_wait().expect("wait").is_none(),
+        "unsignalled, it waits for a slow reader"
+    );
+    assert_eq!(terminated(&mut child), Some(0));
+}
+
+/// A signal mid-turn ends the turn, records it and exits, with nothing it
+/// says on the way able to go out.
+#[test]
+fn a_stalled_stderr_does_not_hold_up_a_signalled_teardown() {
+    let env = Env::new();
+    std::fs::write(env.root.join("home/hang"), "").expect("hang");
+    let (_reader, stderr) = stalled_pipe();
+    let args = ["--harness", "claude", "--launch-id", "stopped"];
+    let mut child = start(env.command(&args).stderr(stderr));
+    let hanging = env.root.join("home/hanging");
+    eventually("the turn is running", || hanging.exists());
+    assert_eq!(terminated(&mut child), Some(143));
+    let view = env.run(&["sessions", "--launch", "stopped"], Stdio::piped());
+    let shown = String::from_utf8_lossy(&view.stdout);
+    assert!(shown.contains("exit: 143"), "{shown}\n{}", stderr_of(&view));
+}
+
+/// Started by something that ignores SIGCHLD and blocks SIGTERM, `hrafnar`
+/// still sees its harness end, and still hears the signal.
+#[test]
+fn inherited_signal_settings_do_not_break_a_run() {
+    use std::os::unix::process::CommandExt;
+    let env = Env::new();
+    let run = || {
+        let mut command = env.command(&["--harness", "claude"]);
+        // SAFETY: only async-signal-safe calls.
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGCHLD, libc::SIG_IGN);
+                let mut set: libc::sigset_t = std::mem::zeroed();
+                libc::sigaddset(&mut set, libc::SIGTERM);
+                libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+                Ok(())
+            });
+        }
+        start(&mut command)
+    };
+    let out = run().wait_with_output().expect("exits");
+    assert!(
+        out.status.success(),
+        "{:?}\n{}",
+        out.status,
+        stderr_of(&out)
+    );
+
+    std::fs::write(env.root.join("home/hang"), "").expect("hang");
+    let mut child = run();
+    let hanging = env.root.join("home/hanging");
+    eventually("the turn is running", || hanging.exists());
+    assert_eq!(terminated(&mut child), Some(143));
 }

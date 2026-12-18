@@ -52,6 +52,7 @@ impl Keeper {
         let mut argv: Vec<*const libc::c_char> = argv_c.iter().map(|c| c.as_ptr()).collect();
         argv.push(std::ptr::null());
         let hold = launch.hold_before_exec;
+        let last_signal = libc::SIGRTMAX();
         let mut status_fds = [0 as RawFd; 2];
         // SAFETY: fills two descriptors we then own.
         check(unsafe { libc::pipe2(status_fds.as_mut_ptr(), libc::O_CLOEXEC) })
@@ -73,12 +74,20 @@ impl Keeper {
             // SAFETY: the child, about to exec or exit.
             unsafe {
                 libc::setpgid(0, 0);
+                // A harness starts with every signal at its default action
+                // and none blocked, whatever `hrafnar` was started under. An
+                // ignored signal would survive the exec: a shell without job
+                // control ignores SIGINT in what it backgrounds, and a
+                // harness that keeps that runs its turn through an interrupt.
+                // SIGHUP too, though `nohup hrafnar` asks to ignore it: a
+                // hangup of the terminal does not reach the harness, in a
+                // group of its own, while the commands it runs on a pty of
+                // theirs must end when that pty closes. SIGPIPE the Rust
+                // runtime ignores.
+                crate::process::default_actions(1..=last_signal);
                 let mut empty: libc::sigset_t = std::mem::zeroed();
                 libc::sigemptyset(&mut empty);
                 libc::pthread_sigmask(libc::SIG_SETMASK, &empty, std::ptr::null_mut());
-                // The Rust runtime ignores SIGPIPE; a harness gets the
-                // default, as it would from `std::process::Command`.
-                libc::signal(libc::SIGPIPE, libc::SIG_DFL);
                 if hold {
                     // Test seam (`Launch::hold_before_exec`): announce, then
                     // wait to be killed with `status_w` still open, so its

@@ -2,10 +2,10 @@
 //! the scripts and agents that launch it (see `hrafnar --help`). One type, so
 //! the codes are stated once and a whole command's status can be asserted on.
 
-/// How a `hrafnar` command ended. `app::run` returns it and `main` exits with
-/// it; an `Err` from `app::run` is reported and exits `Failed`, as it always
-/// has. The signal supervisor is the one other exit site, and the only one a
-/// signalled launch has: it ends the process from its own task once every turn
+/// How a `hrafnar` command ended. `app::run` returns it, having reported any
+/// error the command ended on, and `main` exits with it. The signal
+/// supervisor is the one other exit site, and the only one a signalled
+/// launch has: it ends the process from its own task once every turn
 /// it could end has been recorded and the command has had its say, because
 /// routing it through `main` would mean dropping the run's future, running
 /// the in-flight leases' and keepers' destructors in the middle of a teardown.

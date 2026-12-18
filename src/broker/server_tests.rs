@@ -124,7 +124,7 @@ fn drain(fd: OwnedFd) -> String {
 async fn ask_full(
     path: PathBuf,
     stdio: [OwnedFd; wire::STDIO],
-    signals: Signals,
+    mut signals: Signals,
     force_wait: Duration,
     sent: impl FnOnce() + Send + 'static,
 ) -> anyhow::Result<i32> {
@@ -137,7 +137,7 @@ async fn ask_full(
         &path,
         &hello(),
         borrowed,
-        signals,
+        &mut signals,
         move || {
             drop(held.take());
             sent();

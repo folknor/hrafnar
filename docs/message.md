@@ -98,6 +98,9 @@ stages:
    nothing about its message: the run in flight may already have taken it,
    or may still take it. Check `hrafnar sessions ID` before sending it again.
 
+Neither stage waits for a stderr that nobody reads: what it can't take within
+a moment is lost.
+
 SIGKILL loses the record and leaves the sessions refused, though what the
 runs started is still torn down. Grok turns aren't ended gracefully at any
 stage. A session without a record can't be continued at all.
