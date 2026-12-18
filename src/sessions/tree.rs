@@ -49,6 +49,8 @@ pub struct Node {
     pub digest: Option<DigestSummary>,
     /// What the invocation spent, per model (claude and codex rows).
     pub usage_ledger: Option<crate::harness::UsageLedger>,
+    /// `SessionRow::claudemd`; the audit log does not hold it.
+    pub claudemd: Option<Vec<String>>,
     /// Which Claude Code agent sent the invocation's launch, when known.
     pub caller: Option<crate::callers::Caller>,
     /// When the invocation began; `timestamp` is when it ended.
@@ -101,6 +103,7 @@ impl Index {
                 served_model: row.served_model.clone(),
                 digest: row.digest.clone(),
                 usage_ledger: row.usage_ledger.clone(),
+                claudemd: row.claudemd.clone(),
                 caller: row.caller.clone(),
                 started_epoch: row.started_epoch,
                 response: row.response.clone(),
@@ -126,6 +129,7 @@ impl Index {
                 served_model: entry.served_model,
                 digest: entry.digest,
                 usage_ledger: None,
+                claudemd: None,
                 caller: entry.caller,
                 started_epoch: entry.started_epoch,
                 response: entry.response,
@@ -228,6 +232,7 @@ mod tests {
             served_model: None,
             digest: None,
             usage_ledger: None,
+            claudemd: None,
             caller: None,
             started_epoch: None,
             response: None,

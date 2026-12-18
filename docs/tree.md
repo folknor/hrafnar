@@ -44,12 +44,13 @@ text:
   `parent`, `transcript`, and the latest row's `digest`, `response` and
   `error` as recorded. `invocations` lists each invocation with its
   `run_id`, `parent_run`, `kind`, `timestamp`, `started_epoch`, `source`,
-  `launch`, `served_model`, `digest`, `caller`, `operator_prompt` and
-  `assembled_prompt`, and its `children`
+  `launch`, `served_model`, `digest`, `claudemd`, `caller`,
+  `operator_prompt` and `assembled_prompt`, and its `children`
 - **a run**: the invocation's `run_id`, `parent_run`, `session`, `harness`,
   `project`, `kind`, `timestamp`, `started_epoch`, `source`, `launch`,
-  `served_model`, `digest`, `usage_ledger`, `caller`, `response`, `error`,
-  `operator_prompt` and `assembled_prompt`, with its `parent` and `children`
+  `served_model`, `digest`, `usage_ledger`, `claudemd`, `caller`,
+  `response`, `error`, `operator_prompt` and `assembled_prompt`, with its
+  `parent` and `children`
 - **the invocations a listing selects**: under "Listing invocations" below
 - **a launch**: `hrafnar man launches`
 
@@ -66,6 +67,15 @@ spent, per model (`hrafnar man usage`). `timestamp` is when an invocation
 ended; `started_epoch` is when it began, in seconds: after any wait for the
 launch lock, so a recovery or a retry has its own. It is null on records
 older than it, and on an invocation refused before it began.
+
+`claudemd`, in every view that has it, is the recorded setting
+(`hrafnar man instructions`): the absolute paths of the files the invocation
+was to have claude read, never what they held. It is recorded before the
+files are opened, so a failed invocation can name files claude never got. It
+is `[]` when the profile named none, and null when the run had no
+`claudemd` or its paths did not resolve. These views also show null for an
+invocation only the audit log holds, where `--launch`, which reads the
+launch's own record, can still have the paths.
 
 `parent` has the parent's `run_id`, its `session`, and `resolved`, which is
 false when that run was not recorded. Each child has its `run_id`, `session`
@@ -92,8 +102,8 @@ empty list.
 
 Each has `run_id` (null on rows recorded before run ids were), `session`,
 `harness`, `kind`, `timestamp`, `epoch_secs`, `started_epoch`, `project`,
-`launch`, `parent_run`, `labels`, `claude_code_session`, `usage_ledger` and
-`caller`.
+`launch`, `parent_run`, `labels`, `claude_code_session`, `usage_ledger`,
+`claudemd` and `caller`.
 `labels` are those a query counts the invocation under, inherited ones
 included; `caller` is always the row's own, never its session opener's.
 `usage_ledger` is that row's own spend, null where none was recorded, so

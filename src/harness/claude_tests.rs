@@ -1,7 +1,32 @@
 //! Unit tests of claude harness behavior.
 
 use super::*;
+use crate::harness::claude_token::Redactor;
 use std::path::Path;
+
+/// Two refused calls whose ids differ only by the token stay two, and
+/// neither description shows it.
+#[test]
+fn redacting_a_denial_does_not_change_the_count() {
+    let token = "sk-ant-oat01-0123456789abcdefghijklmnop";
+    let env = std::collections::BTreeMap::from([(
+        crate::harness::claude_token::TOKEN_VAR.to_owned(),
+        token.to_owned(),
+    )]);
+    let denied = |id: &str| serde_json::json!({"tool_name":"Bash","tool_use_id":id,"tool_input":{"command":token}});
+    let line = serde_json::json!({"type":"result","is_error":false,
+        "permission_denials":[denied(token), denied("<redacted claude token>")]})
+    .to_string();
+    let mut metrics =
+        ClaudeMetrics::new(Dialect::Claude).redacting(Redactor::for_child(Some(&env)));
+    metrics.record_line(line.as_bytes());
+    assert_eq!(metrics.denials.count, 2);
+    assert!(
+        metrics.denials.shown.iter().all(|d| !d.contains(token)),
+        "{:?}",
+        metrics.denials.shown
+    );
+}
 
 #[test]
 fn a_profile_moving_the_claude_config_directory_is_refused() {
@@ -74,7 +99,8 @@ async fn claude_output_past_the_cap_keeps_its_final_result_and_middle_metrics() 
         "the head-tail capture trims the middle event"
     );
     let outcome =
-        super::interpret_claude_output(Dialect::Claude, &joined, "").expect("the result survived");
+        super::interpret_claude_output(&Redactor::default(), Dialect::Claude, &joined, "")
+            .expect("the result survived");
     assert!(matches!(outcome, super::ClaudeOutcome::Answered { .. }));
     let metrics = metrics.lock().expect("metrics").clone();
     assert_eq!(metrics.turns, 5);
@@ -101,7 +127,8 @@ fn a_missing_claude_result_does_not_dump_the_stream_into_the_error() {
         CLAUDE_INIT,
         &format!(r#"{{"type":"user","tool_result":"{big}"}}"#),
     ]);
-    let err = super::interpret_claude_output(Dialect::Claude, &stdout, "").expect_err("no result");
+    let err = super::interpret_claude_output(&Redactor::default(), Dialect::Claude, &stdout, "")
+        .expect_err("no result");
     assert!(
         err.to_string().len() < 2000 + 200,
         "error is {} chars",
@@ -124,7 +151,8 @@ fn claude_stream(events: &[&str]) -> String {
 fn claude_clean_result_is_an_answer() {
     let stdout = claude_stream(&[CLAUDE_INIT, CLAUDE_OK]);
     let outcome =
-        super::interpret_claude_output(Dialect::Claude, &stdout, "").expect("a result object");
+        super::interpret_claude_output(&Redactor::default(), Dialect::Claude, &stdout, "")
+            .expect("a result object");
     let super::ClaudeOutcome::Answered { text, session_id } = outcome else {
         panic!("is_error false is an answer");
     };
@@ -145,6 +173,7 @@ fn claude_api_error_is_a_stated_failure_that_keeps_its_session() {
         r#"{"type":"result","subtype":"success","is_error":true,"result":"There's an issue with the selected model (no-such-model-xyz). It may not exist or you may not have access to it. Run --model to pick a different model.","session_id":"ff2d6c14-1b45-481f-85a2-24e367d9e6ad","num_turns":1,"terminal_reason":"api_error","api_error_status":404,"total_cost_usd":0}"#,
     ]);
     let outcome = super::interpret_claude_output(
+        &Redactor::default(),
         Dialect::Claude,
         &unknown_model,
         r#"[claude-code:unrecognized_model] {"model":"no-such-model-xyz"}"#,
@@ -177,7 +206,8 @@ fn claude_result_without_is_error_fails_closed() {
     // answered.
     let unflagged = r#"{"type": "result", "result": "maybe", "session_id": "s"}"#;
     let outcome =
-        super::interpret_claude_output(Dialect::Claude, unflagged, "").expect("a result object");
+        super::interpret_claude_output(&Redactor::default(), Dialect::Claude, unflagged, "")
+            .expect("a result object");
     let super::ClaudeOutcome::NoAnswer {
         stated: None,
         unverified: Some(reason),
@@ -194,14 +224,24 @@ fn claude_result_without_is_error_fails_closed() {
 
 #[test]
 fn claude_output_without_a_result_object_is_a_launch_failure() {
-    let err = super::interpret_claude_output(Dialect::Claude, "", "Error: not logged in")
-        .expect_err("no result object: nothing ran");
+    let err = super::interpret_claude_output(
+        &Redactor::default(),
+        Dialect::Claude,
+        "",
+        "Error: not logged in",
+    )
+    .expect_err("no result object: nothing ran");
     assert!(err.to_string().contains("not logged in"), "{err}");
     // A stream cut off after its first event is not a result either: the
     // shape a claude killed mid-turn leaves. (`run_claude_compat` still keeps that
     // run's session: see `a_claude_compatible_run_that_dies_after_starting_keeps_its_session`.)
-    let err = super::interpret_claude_output(Dialect::Claude, &claude_stream(&[CLAUDE_INIT]), "")
-        .expect_err("a system event is not a result");
+    let err = super::interpret_claude_output(
+        &Redactor::default(),
+        Dialect::Claude,
+        &claude_stream(&[CLAUDE_INIT]),
+        "",
+    )
+    .expect_err("a system event is not a result");
     assert!(err.to_string().contains("no result object"), "{err}");
 }
 
@@ -215,7 +255,8 @@ fn claude_interrupted_turn_is_not_an_answer() {
         r#"{"type":"result","subtype":"error_during_execution","is_error":true,"session_id":"4397a6d5-4943-4b52-a0b6-d20c75078bd9","num_turns":3,"terminal_reason":"aborted_tools","stop_reason":"tool_use"}"#,
     ]);
     let outcome =
-        super::interpret_claude_output(Dialect::Claude, &stdout, "").expect("a result object");
+        super::interpret_claude_output(&Redactor::default(), Dialect::Claude, &stdout, "")
+            .expect("a result object");
     let super::ClaudeOutcome::NoAnswer {
         stated: Some(reason),
         session_id,
@@ -240,7 +281,8 @@ fn claude_last_result_in_the_stream_is_the_answer() {
     let last = r#"{"type":"result","subtype":"success","is_error":false,"result":"PROBE-B-DONE","session_id":"2f8b2c2f-d939-4823-a615-7ebd6637f958","num_turns":1}"#;
     let stdout = claude_stream(&[CLAUDE_INIT, first, CLAUDE_INIT, last]);
     let outcome =
-        super::interpret_claude_output(Dialect::Claude, &stdout, "").expect("a result object");
+        super::interpret_claude_output(&Redactor::default(), Dialect::Claude, &stdout, "")
+            .expect("a result object");
     let super::ClaudeOutcome::Answered { text, .. } = outcome else {
         panic!("the last result is an answer");
     };
@@ -682,8 +724,13 @@ fn maki_result(is_error: &str, stop_reason: Option<&str>, text: &str) -> String 
 }
 
 fn maki_verdict(result: &str) -> super::ClaudeOutcome {
-    super::interpret_claude_output(Dialect::Maki, &claude_stream(&[MAKI_INIT, result]), "")
-        .expect("a result object")
+    super::interpret_claude_output(
+        &Redactor::default(),
+        Dialect::Maki,
+        &claude_stream(&[MAKI_INIT, result]),
+        "",
+    )
+    .expect("a result object")
 }
 
 #[test]
@@ -808,7 +855,8 @@ fn a_claude_turn_limit_is_never_an_answer_whatever_is_error_says() {
     ] {
         let line = claude_result(is_error, subtype, terminal);
         let outcome =
-            super::interpret_claude_output(Dialect::Claude, &line, "").expect("a result object");
+            super::interpret_claude_output(&Redactor::default(), Dialect::Claude, &line, "")
+                .expect("a result object");
         let super::ClaudeOutcome::NoAnswer {
             stated: Some(_),
             unverified: None,
@@ -828,7 +876,8 @@ fn a_claude_turn_limit_is_never_an_answer_whatever_is_error_says() {
 fn claude_classifies_only_the_stops_it_knows() {
     use super::{Stop, StopKind};
     let verdict = |line: String| {
-        super::interpret_claude_output(Dialect::Claude, &line, "").expect("a result object")
+        super::interpret_claude_output(&Redactor::default(), Dialect::Claude, &line, "")
+            .expect("a result object")
     };
     // terminal_reason decides; a disagreeing subtype is not a turn limit.
     let super::ClaudeOutcome::NoAnswer { stopped, .. } = verdict(claude_result(
@@ -952,6 +1001,7 @@ fn maki_setup_failure_detail_is_free_of_terminal_escapes() {
     // Probed: an unknown --resume id exits 1 with nothing on stdout and a
     // coloured banner on stderr.
     let err = super::interpret_claude_output(
+        &Redactor::default(),
         Dialect::Maki,
         "",
         "\n\u{1b}[1;31m\u{2716} not found: 1111114bZ6BZRUqUqZeo\u{1b}[0m\n",
@@ -1187,7 +1237,11 @@ const MAKI_DENIED_USER: &str = r#"{"type":"user","message":{"role":"user","conte
 #[test]
 fn claude_permission_denials_are_decoded_from_the_result() {
     assert_eq!(
-        denials_in(Dialect::Claude, CLAUDE_DENIED_RESULT.as_bytes()),
+        denials_in(
+            &Redactor::default(),
+            Dialect::Claude,
+            CLAUDE_DENIED_RESULT.as_bytes()
+        ),
         vec![
             denial("toolu_1", "Bash (rm -rf build)"),
             denial("toolu_2", "Write (/etc/x)"),
@@ -1197,7 +1251,7 @@ fn claude_permission_denials_are_decoded_from_the_result() {
     // An entry in an unknown shape still counts.
     let odd = r#"{"type":"result","permission_denials":["Bash"]}"#;
     assert_eq!(
-        denials_in(Dialect::Claude, odd.as_bytes()),
+        denials_in(&Redactor::default(), Dialect::Claude, odd.as_bytes()),
         vec![Denial {
             id: None,
             description: "Bash".into()
@@ -1208,18 +1262,29 @@ fn claude_permission_denials_are_decoded_from_the_result() {
     let elsewhere = r#"{"type":"assistant","permission_denials":[{"tool_name":"Bash"}]}"#;
     for line in [empty, elsewhere, CLAUDE_OK] {
         assert!(
-            denials_in(Dialect::Claude, line.as_bytes()).is_empty(),
+            denials_in(&Redactor::default(), Dialect::Claude, line.as_bytes()).is_empty(),
             "{line}"
         );
     }
     // maki's marker means nothing to claude.
-    assert!(denials_in(Dialect::Claude, MAKI_DENIED_USER.as_bytes()).is_empty());
+    assert!(
+        denials_in(
+            &Redactor::default(),
+            Dialect::Claude,
+            MAKI_DENIED_USER.as_bytes()
+        )
+        .is_empty()
+    );
 }
 
 #[test]
 fn maki_permission_denials_are_decoded_from_tool_results() {
     assert_eq!(
-        denials_in(Dialect::Maki, MAKI_DENIED_USER.as_bytes()),
+        denials_in(
+            &Redactor::default(),
+            Dialect::Maki,
+            MAKI_DENIED_USER.as_bytes()
+        ),
         vec![denial("t1", "bash (head -3)")]
     );
     // The marker in a result that is not an error, or in model text, is not
@@ -1228,17 +1293,24 @@ fn maki_permission_denials_are_decoded_from_tool_results() {
     let text = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Permission denied for `bash` (ls): x."}]}}"#;
     for line in [not_error, text] {
         assert!(
-            denials_in(Dialect::Maki, line.as_bytes()).is_empty(),
+            denials_in(&Redactor::default(), Dialect::Maki, line.as_bytes()).is_empty(),
             "{line}"
         );
     }
     // A message after the prefix in another shape is shown as it reads.
     let other = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t9","content":"Permission denied for plugin call\nsecond line","is_error":true}]}}"#;
     assert_eq!(
-        denials_in(Dialect::Maki, other.as_bytes()),
+        denials_in(&Redactor::default(), Dialect::Maki, other.as_bytes()),
         vec![denial("t9", "plugin call second line")]
     );
-    assert!(denials_in(Dialect::Maki, CLAUDE_DENIED_RESULT.as_bytes()).is_empty());
+    assert!(
+        denials_in(
+            &Redactor::default(),
+            Dialect::Maki,
+            CLAUDE_DENIED_RESULT.as_bytes()
+        )
+        .is_empty()
+    );
 }
 
 /// Denials are counted once per call across every result, bounded in what
@@ -1279,8 +1351,13 @@ fn denials_are_counted_once_and_bounded_beside_an_answer() {
     );
 
     // The outcome is decided by the result alone.
-    let outcome =
-        interpret_claude_output(Dialect::Claude, CLAUDE_DENIED_RESULT, "").expect("result");
+    let outcome = interpret_claude_output(
+        &Redactor::default(),
+        Dialect::Claude,
+        CLAUDE_DENIED_RESULT,
+        "",
+    )
+    .expect("result");
     assert!(
         matches!(outcome, ClaudeOutcome::Answered { .. }),
         "{outcome:?}"

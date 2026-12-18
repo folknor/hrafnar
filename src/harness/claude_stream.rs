@@ -31,6 +31,7 @@
 //! (`denials_in`) and reported in the digest beside the outcome. They never
 //! decide it: a run that hit a closed gate and still answered keeps its
 //! answer, since discarding it would throw away real work.
+use super::claude_token::Redactor;
 use super::*;
 
 const CLAUDE_DETAIL_MAX: usize = 2000;
@@ -69,6 +70,9 @@ impl Dialect {
 #[derive(Default, Clone)]
 pub(super) struct ClaudeMetrics {
     dialect: Dialect,
+    /// Denials quote tool input, cut short, so the run's token has to leave
+    /// them before they are described.
+    redactor: Redactor,
     /// The `num_turns` of every `result` seen, summed; `turn_count` says
     /// whether the sum is the whole count.
     pub(super) turns: u32,
@@ -119,7 +123,7 @@ pub(super) struct Denial {
 /// - maki: a `user` event's `tool_result` block with `is_error: true` whose
 ///   text starts with `MAKI_DENIED_PREFIX`. maki's `result` carries no
 ///   denial list, so the tool results are the only record.
-pub(super) fn denials_in(dialect: Dialect, line: &[u8]) -> Vec<Denial> {
+pub(super) fn denials_in(redactor: &Redactor, dialect: Dialect, line: &[u8]) -> Vec<Denial> {
     // Cheap rejection first: almost no line mentions a denial, and every
     // line of the run passes through here.
     let marker: &[u8] = match dialect {
@@ -137,7 +141,7 @@ pub(super) fn denials_in(dialect: Dialect, line: &[u8]) -> Vec<Denial> {
         Dialect::Claude if kind == Some("result") => event
             .get("permission_denials")
             .and_then(|d| d.as_array())
-            .map(|entries| entries.iter().map(claude_denial).collect())
+            .map(|entries| entries.iter().map(|e| claude_denial(redactor, e)).collect())
             .unwrap_or_default(),
         Dialect::Maki if kind == Some("user") => event
             .pointer("/message/content")
@@ -152,11 +156,15 @@ pub(super) fn denials_in(dialect: Dialect, line: &[u8]) -> Vec<Denial> {
 /// order a reader most wants it.
 const DENIAL_SUBJECT_KEYS: [&str; 5] = ["command", "file_path", "path", "url", "pattern"];
 
-fn claude_denial(entry: &serde_json::Value) -> Denial {
+fn claude_denial(redactor: &Redactor, entry: &serde_json::Value) -> Denial {
+    // The id as claude gave it: calls are told apart by it, and it is never
+    // shown. Everything after describes the call.
     let id = entry
         .get("tool_use_id")
         .and_then(|i| i.as_str())
         .map(str::to_string);
+    let mut entry = entry.clone();
+    redactor.redact_json(&mut entry);
     let Some(tool) = entry.get("tool_name").and_then(|t| t.as_str()) else {
         // An entry in a shape this does not know is still a denial: count
         // it, and show what it said.
@@ -478,6 +486,11 @@ impl ClaudeMetrics {
         }
     }
 
+    pub(super) fn redacting(mut self, redactor: Redactor) -> Self {
+        self.redactor = redactor;
+        self
+    }
+
     pub(super) fn skipped(&mut self) {
         self.auth.skipped = true;
         self.results_read.unread = true;
@@ -738,7 +751,7 @@ impl ClaudeMetrics {
     /// Count each refused call once, by `tool_use_id` where the stream gave
     /// one. Denials never touch the outcome: they are reported beside it.
     fn record_denials(&mut self, line: &[u8]) {
-        for denial in denials_in(self.dialect, line) {
+        for denial in denials_in(&self.redactor, self.dialect, line) {
             if let Some(id) = denial.id
                 && !self.denied_ids.insert(id)
             {
@@ -874,6 +887,7 @@ const MAKI_UNFINISHED: [&str; 5] = ["max_tokens", "max_turns", "cancelled", "com
 /// reporting it should fail loudly, not pass every run off as answered. maki
 /// additionally needs `stop_reason: "end_turn"`, for the same reason.
 pub(super) fn interpret_claude_output(
+    redactor: &Redactor,
     dialect: Dialect,
     stdout: &str,
     stderr: &str,
@@ -884,20 +898,28 @@ pub(super) fn interpret_claude_output(
     // escapes (maki colours its error banner unconditionally). stderr is the
     // harness's own account when it gives one. Otherwise only the last line
     // of the stream: the whole stream is every event of the run, tool output
-    // included, up to `STDOUT_CAPTURE_CAP`.
+    // included, up to `STDOUT_CAPTURE_CAP`. The run's token leaves it last
+    // of all but the cut: an escape inside the token, terminal or JSON,
+    // would otherwise hide it from the search.
     let detail = || {
         let stderr = strip_ansi(stderr);
         let source = if stderr.trim().is_empty() {
-            stdout
+            let line = stdout
                 .lines()
                 .rev()
                 .find(|l| !l.trim().is_empty())
-                .unwrap_or("(no output)")
-                .to_string()
+                .unwrap_or("(no output)");
+            match serde_json::from_str::<serde_json::Value>(line) {
+                Ok(mut event) => {
+                    redactor.redact_json(&mut event);
+                    event.to_string()
+                }
+                Err(_) => line.to_string(),
+            }
         } else {
             stderr.trim().to_string()
         };
-        truncate(&source, CLAUDE_DETAIL_MAX)
+        truncate(&redactor.redact_cut(&source), CLAUDE_DETAIL_MAX)
     };
     let Some(result) =
         last_claude_result(stdout).and_then(|line| serde_json::from_str::<ClaudeResult>(line).ok())

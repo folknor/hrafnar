@@ -96,9 +96,10 @@ inside a session may report to its own caller differently, whether it
 when you ask), `caller` (when known), `interrupted` and `attempts`. Each
 attempt has `run_id`, `predecessor`, `start` (`fresh` or `resume`),
 `started_epoch`, `session`, `harness`, `kind`, `model`, `effort`,
-`served_model`, `cost_usd`, `digest`, `usage_ledger`, `error`, `panicked`,
-`recorded`, `audit`, `sidecar`, `handoff`, `transcript` and `children`, the
-launches it ran.
+`served_model`, `cost_usd`, `digest`, `usage_ledger`, `claudemd` (the
+instruction files set for it, see `hrafnar man tree`), `error`,
+`panicked`, `recorded`, `audit`, `sidecar`, `handoff`, `transcript` and
+`children`, the launches it ran.
 
 An attempt's `usage_ledger` is what that attempt alone spent, per model
 (`hrafnar man usage`), and null when none was recorded. A codex digest's

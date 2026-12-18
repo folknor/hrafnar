@@ -311,6 +311,10 @@ pub(super) async fn run_claude_compat(
             env
         });
     let env = overlaid.as_ref().or(launch.settings.env.as_ref());
+    let redactor = match dialect {
+        Dialect::Claude => super::claude_token::Redactor::for_child(env),
+        Dialect::Maki => super::claude_token::Redactor::default(),
+    };
     let prompt = launch.prompt.as_str();
     let project_root = launch.root.as_path();
 
@@ -406,7 +410,9 @@ pub(super) async fn run_claude_compat(
         STDOUT_CAPTURE_CAP,
         CLAUDE_TAIL_KEEP,
     );
-    let claude_metrics = std::sync::Arc::new(std::sync::Mutex::new(ClaudeMetrics::new(dialect)));
+    let claude_metrics = std::sync::Arc::new(std::sync::Mutex::new(
+        ClaudeMetrics::new(dialect).redacting(redactor.clone()),
+    ));
     let stderr_shared = new_shared_buf();
     let stdout_task = tokio::spawn(read_stream(
         pipes.stdout,
@@ -460,15 +466,10 @@ pub(super) async fn run_claude_compat(
     )
     .await;
     let write_res = ended.stdin;
-    let mut stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
-    let mut stderr = String::from_utf8_lossy(&stderr_buf).into_owned();
-    // Everything below prints or records text derived from these. A claude, or
-    // a wrapper around it, that echoes its environment in an error must not
-    // carry the injected token into the answer, the digest or the audit log.
-    if let Some(token) = &launch.settings.claude_token {
-        stdout = stdout.replace(token.value(), "<redacted claude token>");
-        stderr = stderr.replace(token.value(), "<redacted claude token>");
-    }
+    // Read as claude wrote them. Text derived from them is printed and
+    // recorded, so it passes `redactor` first (`claude_token`).
+    let stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
+    let stderr = String::from_utf8_lossy(&stderr_buf).into_owned();
 
     // The echoed ID wins on a fresh run in case claude reassigned the requested
     // UUID; on resume, retain the ID the caller asked us to continue.
@@ -481,20 +482,7 @@ pub(super) async fn run_claude_compat(
     let auth_failure = metrics.auth_failure();
     let turns = metrics.turn_count();
     let usage = metrics.whole_usage();
-    let denials = match &launch.settings.claude_token {
-        // The descriptions quote tool input from the stream, which was read
-        // before it was scrubbed.
-        Some(token) => Denials {
-            shown: metrics
-                .denials
-                .shown
-                .iter()
-                .map(|d| d.replace(token.value(), "<redacted claude token>"))
-                .collect(),
-            ..metrics.denials
-        },
-        None => metrics.denials,
-    };
+    let denials = metrics.denials;
     // Every established turn records its digest, a clean answer included:
     // exit, capture, turns and usage are what an orchestrator accounts a run
     // by, whatever became of it, as codex's always are.
@@ -530,60 +518,63 @@ pub(super) async fn run_claude_compat(
     // refuses a resume of such an id cleanly ("not found", exit 1).
     let started = lease.is_ready();
 
-    let (text, outcome, session_id) = match interpret_claude_output(dialect, &stdout, &stderr) {
-        Ok(ClaudeOutcome::Answered { text, session_id }) => {
-            (text, Outcome::answered(Answer::Captured), session_id)
-        }
-        Ok(ClaudeOutcome::NoAnswer {
-            stated,
-            unverified,
-            stopped,
-            text,
-            session_id,
-        }) => {
-            let mut outcome = Outcome::no_answer();
-            if let Some(stop) = stopped {
-                outcome = outcome.stop(stop);
+    let (text, outcome, session_id) =
+        match interpret_claude_output(&redactor, dialect, &stdout, &stderr) {
+            Ok(ClaudeOutcome::Answered { text, session_id }) => {
+                (text, Outcome::answered(Answer::Captured), session_id)
             }
-            if let Some(reason) = stated {
-                outcome = outcome.stated(reason);
+            Ok(ClaudeOutcome::NoAnswer {
+                stated,
+                unverified,
+                stopped,
+                text,
+                session_id,
+            }) => {
+                let mut outcome = Outcome::no_answer();
+                if let Some(stop) = stopped {
+                    outcome = outcome.stop(stop);
+                }
+                if let Some(reason) = stated {
+                    outcome = outcome.stated(reason);
+                }
+                if let Some(reason) = unverified {
+                    outcome = outcome.unverified(reason);
+                }
+                (text, outcome, session_id)
             }
-            if let Some(reason) = unverified {
-                outcome = outcome.unverified(reason);
+            // No result, but the harness had started: interrupted before it
+            // could answer for itself, or died (killed from outside, crashed)
+            // after starting. Dropping its id (as an `Err` would, `invoke`
+            // setting none) makes the one turn most worth resuming unresumable.
+            // A death is `Ok` with no stated reason, as for codex, because the
+            // harness stated none. An interrupted one shows the interrupt text
+            // instead of the error.
+            Err(e) if started => (
+                if interrupt_requested {
+                    String::new()
+                } else {
+                    format!("({harness} ended without a result: {e})")
+                },
+                Outcome::no_answer(),
+                None,
+            ),
+            // Stopped before the first event: the group was killed before the
+            // harness could have written anything, so there is no session to
+            // name. Recording one would print a resume command that fails.
+            Err(_) if stopped_by_signal => {
+                anyhow::bail!(
+                    "not started: hrafnar was signalled to stop before {harness}'s first event"
+                );
             }
-            (text, outcome, session_id)
-        }
-        // No result, but the harness had started: interrupted before it
-        // could answer for itself, or died (killed from outside, crashed)
-        // after starting. Dropping its id (as an `Err` would, `invoke`
-        // setting none) makes the one turn most worth resuming unresumable.
-        // A death is `Ok` with no stated reason, as for codex, because the
-        // harness stated none. An interrupted one shows the interrupt text
-        // instead of the error.
-        Err(e) if started => (
-            if interrupt_requested {
-                String::new()
-            } else {
-                format!("({harness} ended without a result: {e})")
+            // No result object and claude never started: the prompt may never
+            // have arrived, which is the more useful thing to say when it didn't.
+            Err(e) => match write_res {
+                Err(write_err) => {
+                    return Err(redactor.redact_error(write_err.context(e.to_string())));
+                }
+                Ok(()) => return Err(redactor.redact_error(e)),
             },
-            Outcome::no_answer(),
-            None,
-        ),
-        // Stopped before the first event: the group was killed before the
-        // harness could have written anything, so there is no session to
-        // name. Recording one would print a resume command that fails.
-        Err(_) if stopped_by_signal => {
-            anyhow::bail!(
-                "not started: hrafnar was signalled to stop before {harness}'s first event"
-            );
-        }
-        // No result object and claude never started: the prompt may never
-        // have arrived, which is the more useful thing to say when it didn't.
-        Err(e) => match write_res {
-            Err(write_err) => return Err(write_err.context(e.to_string())),
-            Ok(()) => return Err(e),
-        },
-    };
+        };
     // A failure claude reported, not a run that ended without saying why.
     let auth = if outcome.stated.is_some() && !outcome.has_answer() {
         auth_failure
@@ -607,41 +598,29 @@ pub(super) async fn run_claude_compat(
     } else {
         text
     };
-    // And again on what was parsed: the raw replacement above misses a token
-    // that a JSON escape spelled differently, and metrics read the stream
-    // before it was scrubbed (a model name is printed and recorded).
-    const REDACTED: &str = "<redacted claude token>";
-    // Command lines in the teardown evidence too: a hook or wrapper can pass
-    // the token to a process as an argument.
-    let (text, outcome, served, session_id, leftovers) = match &launch.settings.claude_token {
-        Some(token) => {
-            let scrub = |s: String| s.replace(token.value(), REDACTED);
-            let mut leftovers = leftovers;
-            for proc in leftovers
-                .killed
-                .iter_mut()
-                .chain(leftovers.survivors.iter_mut())
-            {
-                proc.cmdline = scrub(std::mem::take(&mut proc.cmdline));
-            }
-            (
-                scrub(text),
-                Outcome {
-                    stated: outcome.stated.map(scrub),
-                    unverified: outcome.unverified.map(scrub),
-                    stopped: outcome.stopped.map(|stop| Stop {
-                        raw: scrub(stop.raw),
-                        ..stop
-                    }),
-                    ..outcome
-                },
-                served.scrubbed(token.value(), REDACTED),
-                session_id.map(scrub),
-                leftovers,
-            )
-        }
-        None => (text, outcome, served, session_id, leftovers),
+    // What the run printed and recorded, without its token. Command lines in
+    // the teardown evidence too: a hook or wrapper can pass the token to a
+    // process as an argument. The session id is left as claude gave it: a
+    // changed one could not be resumed.
+    let text = redactor.redact(text);
+    let outcome = Outcome {
+        stated: outcome.stated.map(|s| redactor.redact(s)),
+        unverified: outcome.unverified.map(|s| redactor.redact(s)),
+        stopped: outcome.stopped.map(|stop| Stop {
+            raw: redactor.redact(stop.raw),
+            ..stop
+        }),
+        ..outcome
     };
+    let served = served.redacted(&redactor);
+    let mut leftovers = leftovers;
+    for proc in leftovers
+        .killed
+        .iter_mut()
+        .chain(leftovers.survivors.iter_mut())
+    {
+        proc.cmdline = redactor.redact_cut(&proc.cmdline);
+    }
     // Sealed after teardown: nothing of this attempt writes to it any more.
     let transcript_span = match (&opening, session.id()) {
         (Some(opening), Some(id)) => {

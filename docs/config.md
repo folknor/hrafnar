@@ -141,12 +141,12 @@ Each section combines by its own rule:
 
 ## Claude credentials
 
-Claude Code doesn't pass `CLAUDE_CODE_OAUTH_TOKEN` to the commands it runs.
-If you export that token from a login shell, a `hrafnar` started inside a
-Claude Code session launches claude without it. That claude falls back to its
-own saved login and, if the login has expired, fails after about 30s with
-"OAuth session expired and could not be refreshed". `hrafnar` says when this
-happens.
+Claude Code doesn't pass `CLAUDE_CODE_OAUTH_TOKEN` to the commands, hooks
+and MCP servers it starts. If you export that token from a login shell, a
+`hrafnar` started inside a Claude Code session you opened yourself launches
+claude without it. That claude falls back to its own saved login and, if the
+login has expired, fails after about 30s with "OAuth session expired and
+could not be refreshed". `hrafnar` says when this happens.
 
 `claude_token_command` fixes this. `hrafnar` runs it through `/bin/sh -c`,
 from `$HOME`, with stdin closed and 60s to finish, at most once per `hrafnar`
@@ -183,13 +183,38 @@ ways.
 Once `hrafnar` decides to retry, `hrafnar interrupt` no longer targets the
 failed attempt; stopping `hrafnar` itself still prevents the retry.
 
-`hrafnar` passes the token only to that claude process. It removes the token
-from everything it reads back from the run before printing or recording it:
-claude's output, and the command lines of processes left at teardown. The
-teardown keeper scrubs those command lines too, including in the log it
-writes if `hrafnar` itself has died. The session records only that the
-command was used, and only when claude accepted the token. The command's own
-stderr goes to your terminal unfiltered.
+`hrafnar` passes the command's token only to that claude process. The session
+records only that the command was used, and only when claude accepted the
+token. The command's own stderr goes to your terminal unfiltered.
+
+### Who can see the token
+
+Claude not passing the token on is no isolation: a command it runs may still
+be able to read the claude process's environment, as the sandbox and the
+system's permissions allow. A nested `hrafnar` runs with the outermost
+`hrafnar`'s environment, so a claude it starts gets a token set there.
+
+Whatever gave a claude run its token, the command, the profile's `env` or
+`hrafnar`'s own environment, `hrafnar` puts a `<redacted ...>` mark in its
+place in what it takes from the run to print and record: the answer, the
+errors and diagnostics claude gave, the refused tool calls, the model names
+and the command lines of processes left at teardown. A value shorter than 16
+bytes, padding aside, is not looked for. The token is not looked for in:
+
+- your prompts, and the session id claude reports
+- the transcript claude keeps, and so `hrafnar transcript`
+- what `hrafnar` finds itself, such as a changed git hook's path
+- records already on disk: nothing is rewritten
+
+Runs on other harnesses are not searched, only the command lines of processes
+they left. Codex passes `CLAUDE_CODE_OAUTH_TOKEN` on to its commands, so a
+codex session can print it. To keep it from them, add this to the codex
+entry's `config`; a claude the session starts through `hrafnar` still gets
+the token:
+
+```toml
+config = ['shell_environment_policy.exclude=["CLAUDE_CODE_OAUTH_TOKEN"]']
+```
 
 ## Names an archetype can't use
 

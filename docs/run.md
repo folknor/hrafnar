@@ -78,12 +78,12 @@ with these on top, each over the one before:
   `hrafnar` to this one
 
 What the harness passes on to the commands its tools run is up to the
-harness. Claude and codex pass on their whole environment and add a few
-variables of their own, such as the session ID. Codex leaves out only
-its own credentials, unless a profile `config` entry sets a
-`shell_environment_policy`. Neither sandbox clears the environment. So on
-claude and codex a variable set where you start `hrafnar` reaches the
-session's tool calls, those exceptions aside.
+harness. Claude passes its environment on without `CLAUDE_CODE_OAUTH_TOKEN`
+(`hrafnar man config`); codex without its own credentials, unless a profile
+`config` entry sets a `shell_environment_policy`. Both add variables of their
+own, such as the session ID, and neither sandbox clears the environment. So
+on both, an ordinary variable set where you start `hrafnar` reaches the
+session's tool calls.
 
 agy's shell, under `workspace-write`'s sandbox too, receives what a nested
 `hrafnar` needs: `HRAFNAR_BROKER`, the launching `hrafnar`'s socket, when

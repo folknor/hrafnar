@@ -6,26 +6,6 @@ use std::time::Instant;
 use super::super::protocol::{Event, Outcome, Proc};
 use super::{Keeper, last_error};
 
-/// Shorter trailing fragments are left alone: they could be any text.
-const SECRET_FRAGMENT_MIN: usize = 8;
-
-/// `cmdline` with every occurrence of `secret` replaced, and with a trailing
-/// partial occurrence replaced too: a command line cut at its length limit
-/// can end part-way through a secret, which a whole-value match misses.
-fn redact(cmdline: &str, secret: &str) -> String {
-    let mut out = cmdline.replace(secret, "<redacted>");
-    let mut cut = secret.len().saturating_sub(1);
-    while cut >= SECRET_FRAGMENT_MIN {
-        if secret.is_char_boundary(cut) && out.ends_with(&secret[..cut]) {
-            out.truncate(out.len() - cut);
-            out.push_str("<redacted>");
-            break;
-        }
-        cut -= 1;
-    }
-    out
-}
-
 impl Keeper {
     /// One process record with the child's secret environment values removed
     /// from its command line: those whose names look secret
@@ -33,8 +13,14 @@ impl Keeper {
     /// record leaving the keeper goes through this.
     pub(super) fn scrub_proc(&self, mut proc_: Proc) -> Proc {
         for (key, value) in &self.spec.launch.env {
-            if value.len() >= 16 && crate::incident::looks_secret(&String::from_utf8_lossy(key)) {
-                proc_.cmdline = redact(&proc_.cmdline, &String::from_utf8_lossy(value));
+            if value.len() >= crate::incident::SECRET_MIN
+                && crate::incident::looks_secret(&String::from_utf8_lossy(key))
+            {
+                proc_.cmdline = crate::incident::redact_cut(
+                    &proc_.cmdline,
+                    &String::from_utf8_lossy(value),
+                    "<redacted>",
+                );
             }
         }
         proc_
@@ -150,26 +136,5 @@ impl Keeper {
             use std::io::Write;
             let _ = (&file).write(&bytes);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::redact;
-
-    #[test]
-    fn a_whole_or_cut_off_secret_is_redacted() {
-        let secret = "sk-ant-oat01-0123456789abcdefghij";
-        assert_eq!(
-            redact(&format!("x --t {secret} y"), secret),
-            "x --t <redacted> y"
-        );
-        // Cut at the command-line limit part-way through the secret.
-        assert_eq!(
-            redact("x --t sk-ant-oat01-0123", secret),
-            "x --t <redacted>"
-        );
-        // A short coincidental tail is not taken for one.
-        assert_eq!(redact("x sk-an", secret), "x sk-an");
     }
 }

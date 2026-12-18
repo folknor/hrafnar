@@ -147,6 +147,32 @@ pub(crate) fn looks_secret(name: &str) -> bool {
     .any(|needle| n.contains(needle))
 }
 
+/// A secret value shorter than this is never searched for: replacing it could
+/// hit ordinary text.
+pub(crate) const SECRET_MIN: usize = 16;
+
+/// Shorter trailing fragments of a secret are left alone: they could be any
+/// text.
+const SECRET_FRAGMENT_MIN: usize = 8;
+
+/// `text`, which may have been cut at a length limit, with every occurrence
+/// of `secret` replaced, and a trailing partial one too: the cut can fall
+/// part-way through a secret, which a whole-value match misses. Only for text
+/// that can be cut: a whole text may rightly end in a secret's common prefix.
+pub(crate) fn redact_cut(text: &str, secret: &str, with: &str) -> String {
+    let mut out = text.replace(secret, with);
+    let mut cut = secret.len().saturating_sub(1);
+    while cut >= SECRET_FRAGMENT_MIN {
+        if secret.is_char_boundary(cut) && out.ends_with(&secret[..cut]) {
+            out.truncate(out.len() - cut);
+            out.push_str(with);
+            break;
+        }
+        cut -= 1;
+    }
+    out
+}
+
 #[derive(Debug)]
 pub struct IncidentFailure {
     pub path: Option<PathBuf>,
@@ -595,6 +621,17 @@ mod tests {
         let dir = base.join(name);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(dir.join("meta.json"), content).unwrap();
+    }
+
+    #[test]
+    fn a_whole_or_cut_off_secret_is_redacted() {
+        let secret = "sk-ant-oat01-0123456789abcdefghij";
+        let redact = |text: &str| redact_cut(text, secret, "<redacted>");
+        assert_eq!(redact(&format!("x --t {secret} y")), "x --t <redacted> y");
+        // Cut at the command-line limit part-way through the secret.
+        assert_eq!(redact("x --t sk-ant-oat01-0123"), "x --t <redacted>");
+        // A short coincidental tail is not taken for one.
+        assert_eq!(redact("x sk-an"), "x sk-an");
     }
 
     #[test]

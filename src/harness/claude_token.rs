@@ -16,10 +16,16 @@
 //! command would run code from any checkout.
 //!
 //! The token goes only into the environment of that claude process, after
-//! the profile's `env`, and is never printed, recorded, or kept past the
-//! `hrafnar` process: the adapter replaces it in claude's stdout and stderr
-//! before either is interpreted. The helper's own stderr reaches the terminal
-//! unfiltered, so the helper can explain a failure to the operator.
+//! the profile's `env`, and is not kept past the `hrafnar` process. The
+//! helper's own stderr reaches the terminal unfiltered, so the helper can
+//! explain a failure to the operator.
+//!
+//! A claude, or a wrapper around it, can echo its environment, and that risk
+//! does not depend on where its token came from. So `Redactor` removes
+//! whichever token the child was given, from the command, the profile or
+//! `hrafnar`'s own environment, from what the adapter takes out of the run.
+//! It works on decoded values, never on the raw stream: replacing text in
+//! JSON can break an escape and lose a valid result.
 
 use std::io::Read;
 use std::process::{Command, Stdio};
@@ -183,9 +189,115 @@ pub fn env_has_token(profile_env: Option<&std::collections::BTreeMap<String, Str
     }
 }
 
+const REDACTED: &str = "<redacted claude token>";
+
+/// Removes the token one claude child was given from text about its run; does
+/// nothing when it had none, or one shorter than `incident::SECRET_MIN`.
+#[derive(Clone, Default)]
+pub(super) struct Redactor(Option<String>);
+
+impl Redactor {
+    /// For a child launched with `env` over this process's environment, as
+    /// the child sees it: a value in `env`, an empty one too, shadows the
+    /// inherited one.
+    pub(super) fn for_child(env: Option<&std::collections::BTreeMap<String, String>>) -> Self {
+        let value = match env.and_then(|env| env.get(TOKEN_VAR)) {
+            Some(value) => Some(value.clone()),
+            None => std::env::var_os(TOKEN_VAR).map(|v| v.to_string_lossy().into_owned()),
+        };
+        Self::of(value.as_deref().unwrap_or_default())
+    }
+
+    /// Padding is left out of the search and of the length, so a copy without
+    /// it is found too.
+    fn of(value: &str) -> Self {
+        let value = value.trim();
+        Self((value.len() >= crate::incident::SECRET_MIN).then(|| value.to_owned()))
+    }
+
+    /// A whole text.
+    pub(super) fn redact(&self, text: String) -> String {
+        match &self.0 {
+            Some(token) => text.replace(token.as_str(), REDACTED),
+            None => text,
+        }
+    }
+
+    /// A text that may have been cut part-way through the token.
+    pub(super) fn redact_cut(&self, text: &str) -> String {
+        match &self.0 {
+            Some(token) => crate::incident::redact_cut(text, token, REDACTED),
+            None => text.to_owned(),
+        }
+    }
+
+    /// Every string and object key in a decoded JSON value.
+    pub(super) fn redact_json(&self, value: &mut serde_json::Value) {
+        use serde_json::Value;
+        if self.0.is_none() {
+            return;
+        }
+        match value {
+            Value::String(text) => *text = self.redact(std::mem::take(text)),
+            Value::Array(items) => items.iter_mut().for_each(|v| self.redact_json(v)),
+            Value::Object(map) => {
+                *map = std::mem::take(map)
+                    .into_iter()
+                    .map(|(key, mut v)| {
+                        self.redact_json(&mut v);
+                        (self.redact(key), v)
+                    })
+                    .collect();
+            }
+            Value::Null | Value::Bool(_) | Value::Number(_) => {}
+        }
+    }
+
+    /// An error whose chain shows the token, as redacted text; any other is
+    /// returned as it is, type and causes kept.
+    pub(super) fn redact_error(&self, error: anyhow::Error) -> anyhow::Error {
+        let shown = format!("{error:#}");
+        match &self.0 {
+            Some(token) if shown.contains(token.as_str()) => anyhow::anyhow!(self.redact(shown)),
+            _ => error,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_redactor_takes_the_childs_token_whatever_its_source() {
+        let token = "sk-ant-oat01-0123456789abcdefghijklmnop";
+        let env = |v: &str| std::collections::BTreeMap::from([(TOKEN_VAR.into(), v.into())]);
+        let redactor = Redactor::for_child(Some(&env(&format!(" {token} "))));
+        assert_eq!(
+            redactor.redact(format!("a {token} b")),
+            "a <redacted claude token> b"
+        );
+        // An answer may end in the prefix every token shares; a cut text
+        // ending in a piece of it is taken for the token.
+        assert_eq!(redactor.redact("sk-ant-oat01-".into()), "sk-ant-oat01-");
+        assert_eq!(
+            redactor.redact_cut("x sk-ant-oat01-01"),
+            "x <redacted claude token>"
+        );
+        let mut value = serde_json::json!({"a":[token, 1], "b":{(token):token}});
+        redactor.redact_json(&mut value);
+        assert!(!value.to_string().contains(token), "{value}");
+        // A cause deeper in the chain counts; an unrelated error keeps its type.
+        let shown = redactor.redact_error(anyhow::anyhow!("{token}").context("outer"));
+        assert!(!format!("{shown:#}").contains(token), "{shown:#}");
+        let typed = redactor.redact_error(std::io::Error::other("x").into());
+        assert!(typed.downcast_ref::<std::io::Error>().is_some());
+        // Too short to search for, and an empty value shadows the inherited one.
+        for value in ["short", "", "   "] {
+            let none = Redactor::for_child(Some(&env(value)));
+            assert!(none.0.is_none(), "{value:?}");
+        }
+    }
 
     #[test]
     fn a_token_is_trimmed_and_never_debug_printed() {

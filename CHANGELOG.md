@@ -5,6 +5,13 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A claude run's `CLAUDE_CODE_OAUTH_TOKEN` is removed from its answer,
+  errors, refused calls and records wherever it came from: before, only a
+  `claude_token_command` token was, not an inherited one or one from the
+  profile's `env`. `hrafnar man config` says what is not searched, and how
+  to keep the token from codex's commands.
+- `claudemd`, the recorded instruction file paths, is in the JSON of
+  `hrafnar sessions` (a listing, a session, `--run` and `--launch`).
 - `hrafnar transcript` reads agy sessions, and `hrafnar sessions ID` and the
   launch views show where their transcript is. agy records no call ids, so
   an agy `call_id` is inferred from position and marked `call_id_inferred`;

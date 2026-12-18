@@ -139,6 +139,7 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
                     launch: node.launch.as_deref(),
                     served_model: node.served_model.as_deref(),
                     digest: node.digest.as_ref(),
+                    claudemd: node.claudemd.as_deref(),
                     caller: node.caller.as_ref(),
                     started_epoch: node.started_epoch,
                     operator_prompt: Preview::of(node.operator_prompt.as_deref()),
@@ -561,6 +562,8 @@ struct InvocationView<'a> {
     launch: Option<&'a str>,
     served_model: Option<&'a str>,
     digest: Option<&'a harness::DigestSummary>,
+    /// The instruction files this invocation asked claude to read, by path.
+    claudemd: Option<&'a [String]>,
     /// Which Claude Code agent sent this invocation's launch; null when not
     /// known.
     caller: Option<&'a crate::callers::Caller>,
@@ -919,6 +922,8 @@ struct Listed<'a> {
     /// row, as `--usage` sums it: rows sharing a run id each keep theirs,
     /// where `--run` resolves the id to its first row only.
     usage_ledger: Option<&'a harness::UsageLedger>,
+    /// The instruction files this row's invocation asked claude to read.
+    claudemd: Option<&'a [String]>,
     /// Which Claude Code agent sent this row's launch (`crate::callers`):
     /// this row's own, never inherited from its session's opener. Null when
     /// not known.
@@ -942,6 +947,7 @@ impl<'a> Listed<'a> {
             labels: index.effective(row),
             claude_code_session: row.claude_code_session.as_deref(),
             usage_ledger: row.usage_ledger.as_ref(),
+            claudemd: row.claudemd.as_deref(),
             caller: row.caller.as_ref(),
             started_epoch: row.started_epoch,
         }

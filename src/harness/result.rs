@@ -709,24 +709,30 @@ impl Served {
         }
     }
 
-    /// The same facts with `secret` replaced wherever it appears in a model
-    /// name, for a run whose child held a credential hrafnar supplied.
-    pub(super) fn scrubbed(self, secret: &str, with: &str) -> Self {
+    /// The same facts with the run's claude token removed from the model
+    /// names. Names that then read alike have their usage added, so no spend
+    /// is lost.
+    pub(super) fn redacted(self, redactor: &super::claude_token::Redactor) -> Self {
         Self {
             models: self
                 .models
                 .into_iter()
-                .map(|m| m.replace(secret, with))
+                .map(|m| redactor.redact(m))
                 .collect(),
             cost_usd: self.cost_usd,
-            ledger: self.ledger.map(|ledger| UsageLedger {
-                complete: ledger.complete,
-                partial_reasons: ledger.partial_reasons,
-                models: ledger
-                    .models
-                    .into_iter()
-                    .map(|(m, usage)| (m.replace(secret, with), usage))
-                    .collect(),
+            ledger: self.ledger.map(|ledger| {
+                let mut models = std::collections::BTreeMap::<String, ModelUsage>::new();
+                for (model, usage) in ledger.models {
+                    match models.entry(redactor.redact(model)) {
+                        std::collections::btree_map::Entry::Vacant(slot) => {
+                            slot.insert(usage);
+                        }
+                        std::collections::btree_map::Entry::Occupied(mut slot) => {
+                            slot.get_mut().add(&usage);
+                        }
+                    }
+                }
+                UsageLedger { models, ..ledger }
             }),
         }
     }

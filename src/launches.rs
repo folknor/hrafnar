@@ -1552,6 +1552,8 @@ pub struct AttemptView {
     /// digest's tokens are the session's running total, so this is the only
     /// per-attempt figure for codex.
     pub usage_ledger: Option<crate::harness::UsageLedger>,
+    /// `SessionRow::claudemd` of this attempt.
+    pub claudemd: Option<Vec<String>>,
     pub error: Option<String>,
     /// The launch died before this attempt ended.
     pub panicked: bool,
@@ -1863,6 +1865,7 @@ fn view(
                 cost_usd: None,
                 digest: None,
                 usage_ledger: None,
+                claudemd: None,
                 error: None,
                 panicked: false,
                 recorded: false,
@@ -1889,6 +1892,7 @@ fn view(
                     a.cost_usd = row.cost_usd;
                     a.digest = row.digest.clone();
                     a.usage_ledger = row.usage_ledger.clone();
+                    a.claudemd = row.claudemd.clone();
                     a.error = row.error.clone();
                     a.panicked = panicked;
                     a.recorded = true;

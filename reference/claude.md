@@ -86,8 +86,11 @@ Verified end to end through `hrafnar`:
 ## Credentials from a Claude Code session
 
 A claude launched from inside a Claude Code session can lack the operator's
-credential. Claude Code doesn't pass `CLAUDE_CODE_OAUTH_TOKEN` to the shells
-it runs, so a claude started from one falls back to its saved login in
+credential. Claude Code doesn't pass `CLAUDE_CODE_OAUTH_TOKEN` on: on
+2.1.352 a Bash call, a `SessionStart` hook and a stdio MCP server all got an
+ordinary variable and one named `PROBE_SECRET_TOKEN` unchanged, and not that
+one (`scripts/claude_token_env_probe.py`, which spends no turn). So a claude
+started from such a shell falls back to its saved login in
 `~/.claude/.credentials.json`. With that file stale (`expiresAt: 0`, refresh
 token expired), every such run and a plain `claude -p` failed after 30.0s
 with "OAuth session expired and could not be refreshed" (bz hrafnar#10).
