@@ -3,7 +3,10 @@
 //! Codex writes a rollout transcript per session under `$CODEX_HOME/sessions`
 //! (default `~/.codex/sessions`), named `rollout-<ts>-<session_id>.jsonl`. It
 //! carries the same turn events as the `--json` stream plus tool calls, and it
-//! survives a frozen/halted stream. When a fresh codex run ends without a clean
+//! survives a frozen/halted stream. `codex archive` moves it, flat, to
+//! `$CODEX_HOME/archived_sessions`, and codex can compress one it has not
+//! touched for a while to `.jsonl.zst`, back to the plain file before it next
+//! appends. When a fresh codex run ends without a clean
 //! capture, we read this to say how far it got: whether the turn completed, its
 //! last event, and a terminal `function_call` with no matching output (the tool
 //! that was running when it died).
@@ -13,7 +16,11 @@
 //! new file, `rollout-<ts>-<session_id>_<rollout_id>.jsonl`, that holds only
 //! what follows the point reverted to, and leaves the old file as it was. Which
 //! one is current is in codex's state database, which hrafnar does not read, so
-//! the search reports them all (`find_codex_rollout`).
+//! the search reports them all (`find_codex_transcript`).
+//!
+//! A rollout is one file whichever of its two forms is on disk: both are found
+//! under one name, read as the same bytes (`read_transcript`), and have one
+//! `identity`, so offsets and digests taken on one hold on the other.
 //!
 //! Discovery accepts a file only when its first record, capped at 1 MiB, is
 //! `session_meta` whose `payload.id` or legacy `payload.session_id` matches the
@@ -209,26 +216,21 @@ fn normalize_lexically(path: &Path) -> PathBuf {
     out
 }
 
-/// The claude config directory as the child sees it: `CLAUDE_CONFIG_DIR`,
-/// else `HOME/.claude`, each taken from the profile's env before the inherited
-/// one, a relative result based on the harness working directory. Claude
-/// keeps its session transcripts under `projects/` there.
-pub(crate) fn claude_config_dir(
-    profile_env: Option<&std::collections::BTreeMap<String, String>>,
-    working_dir: &Path,
-) -> Option<PathBuf> {
+/// The claude config directory of a claude run from this process:
+/// `CLAUDE_CONFIG_DIR`, else `HOME/.claude`, a relative result based on the
+/// harness working directory. No profile env reaches either variable
+/// (`harness::home`). Claude keeps its session transcripts under `projects/`
+/// there.
+pub(crate) fn claude_config_dir(working_dir: &Path) -> Option<PathBuf> {
     // Claude is Node, which decodes its environment as UTF-8: a set value
     // that is not UTF-8 reaches it altered, so where it wrote is not known
     // and the directory is unresolved. Never treated as unset, which would
     // send the search to the passwd home instead. (Launching such a claude
     // is refused: `harness::claude_compat::refuse_config_dir_in`.)
     let var = |name: &str| -> Result<Option<String>, ()> {
-        let value = match profile_env.and_then(|env| env.get(name)) {
-            Some(value) => value.clone(),
-            None => match std::env::var_os(name) {
-                None => return Ok(None),
-                Some(value) => value.into_string().map_err(|_| ())?,
-            },
+        let value = match std::env::var_os(name) {
+            None => return Ok(None),
+            Some(value) => value.into_string().map_err(|_| ())?,
         };
         Ok(Some(value).filter(|v| !v.is_empty()))
     };
@@ -250,8 +252,9 @@ pub(crate) fn claude_config_dir(
 }
 
 /// agy's data directory as the child sees it: `.gemini/antigravity-cli` under
-/// `HOME`, taken from the profile's env before the inherited one, a relative
-/// one based on the harness working directory. No other variable moves it
+/// `HOME`, taken from the run's env before the inherited one, a relative
+/// one based on the harness working directory. (A profile cannot set it:
+/// `harness::home`.) No other variable moves it
 /// (`reference/agy.md`, "Transcript"). What agy does without a `HOME` is not
 /// known, so an unset or empty one leaves the directory unresolved, never
 /// guessed from the user database.
@@ -299,6 +302,21 @@ pub(crate) fn find_agy_transcript(dir: Option<&Path>, session_id: &str) -> Locat
             failures: vec![format!("{}: {e}", path.display())],
         },
     }
+}
+
+/// Whether agy's data directory holds the conversation: its database, which a
+/// resume reads, or its transcript.
+pub(crate) fn agy_conversation_exists(dir: &Path, session_id: &str) -> bool {
+    let Ok(id) = crate::harness::SessionId::parse(session_id) else {
+        return false;
+    };
+    dir.join("conversations")
+        .join(format!("{}.db", id.as_str()))
+        .is_file()
+        || matches!(
+            find_agy_transcript(Some(dir), session_id),
+            Located::Found(_)
+        )
 }
 
 /// Where a session's transcript is, as far as a search can say. Whether the
@@ -526,10 +544,10 @@ pub(crate) fn claude_subagent_ids(dir: &Path) -> (Vec<String>, Option<io::Error>
     (ids, error)
 }
 
-/// Read a file only if it is a regular one: opened without blocking, so a
-/// FIFO in its place is refused rather than waited on.
-pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
-    let mut file = std::fs::OpenOptions::new()
+/// Open a file only if it is a regular one, without blocking, so a FIFO in its
+/// place is refused rather than waited on.
+fn open_regular(path: &Path) -> io::Result<std::fs::File> {
+    let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
@@ -539,9 +557,92 @@ pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
             "not a regular file",
         ));
     }
+    Ok(file)
+}
+
+/// Read a file only if it is a regular one (`open_regular`).
+pub(crate) fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
+    open_regular(path)?.read_to_end(&mut bytes)?;
     Ok(bytes)
+}
+
+const COMPRESSED: &[u8] = b".jsonl.zst";
+
+/// Whether `path` names a rollout in codex's compressed form.
+pub(crate) fn is_compressed(path: &Path) -> bool {
+    path.file_name()
+        .is_some_and(|name| name.as_bytes().ends_with(COMPRESSED))
+}
+
+/// The plain `.jsonl` path of a rollout, whichever form `path` names; any
+/// other path as it is.
+pub(crate) fn plain_path(path: &Path) -> PathBuf {
+    if is_compressed(path) {
+        path.with_extension("")
+    } else {
+        path.to_path_buf()
+    }
+}
+
+/// The compressed form of the rollout at `plain`.
+fn compressed_path(plain: &Path) -> PathBuf {
+    let mut name = plain.as_os_str().to_owned();
+    name.push(".zst");
+    PathBuf::from(name)
+}
+
+/// Open the transcript at `path` in the form it has now, and say which path
+/// that is. Codex publishes one form before it removes the other, so the
+/// plain file, the compressed one and the plain one again find it at any
+/// point of a conversion in either direction, also one that finished since
+/// `path` was found.
+fn open_transcript(path: &Path) -> io::Result<(std::fs::File, PathBuf)> {
+    let plain = plain_path(path);
+    let compressed = compressed_path(&plain);
+    for candidate in [&plain, &compressed] {
+        match open_regular(candidate) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            opened => return Ok((opened?, candidate.clone())),
+        }
+    }
+    Ok((open_regular(&plain)?, plain))
+}
+
+/// The decoded bytes of an open transcript. The decoder goes on over
+/// concatenated frames and checks their checksums, so a cut or damaged file
+/// is an error, never a shorter transcript.
+fn decoded(file: std::fs::File, path: &Path) -> io::Result<Box<dyn Read>> {
+    Ok(if is_compressed(path) {
+        Box::new(zstd::stream::read::Decoder::new(file)?)
+    } else {
+        Box::new(file)
+    })
+}
+
+/// Read a transcript whole, as the harness wrote it: every offset and digest
+/// hrafnar keeps is of these bytes, whichever form they were read from.
+pub(crate) fn read_transcript(path: &Path) -> io::Result<Vec<u8>> {
+    let (file, path) = open_transcript(path)?;
+    let mut bytes = Vec::new();
+    decoded(file, &path)?.read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// What says two paths name the same transcript. For codex the plain file
+/// name: it holds the timestamp, thread id and rollout id, and is all that
+/// stays when codex archives or compresses a rollout. For the others, whose
+/// files never move, the whole path.
+pub(crate) fn identity(format: crate::entries::Format, path: &Path) -> Vec<u8> {
+    match format {
+        crate::entries::Format::Codex => plain_path(path)
+            .file_name()
+            .map(|name| name.as_bytes().to_vec())
+            .unwrap_or_default(),
+        crate::entries::Format::Claude | crate::entries::Format::Agy => {
+            path.as_os_str().as_bytes().to_vec()
+        }
+    }
 }
 
 fn home_directory_from_passwd() -> Option<PathBuf> {
@@ -579,17 +680,46 @@ fn home_directory_from_passwd() -> Option<PathBuf> {
     }
 }
 
-/// The rollout of a codex session under `home`: every file in the date-nested
-/// `sessions/` tree whose name ends in the session id, or in the id and the
-/// rollout id of a reverted thread, and whose first record names the session.
-/// A candidate whose first record cannot be read is a failure of the search,
-/// since it may be a copy.
+/// Where codex keeps the rollouts of sessions it can resume, and those of
+/// archived ones, under its home.
+const SESSIONS: &str = "sessions";
+const ARCHIVED: &str = "archived_sessions";
+
+/// The rollout a run of the session writes to: codex neither resumes an
+/// archived session nor archives a running one, so the archive is not
+/// searched, and cannot fail the search.
+pub(crate) fn find_codex_rollout(home: Option<&Path>, session_id: &str) -> Located {
+    search_rollouts(home, session_id, &[SESSIONS])
+}
+
+/// The rollout of a session for a reader, archived or not.
+pub(crate) fn find_codex_transcript(home: Option<&Path>, session_id: &str) -> Located {
+    search_rollouts(home, session_id, &[SESSIONS, ARCHIVED])
+}
+
+/// Whether the session is archived: its rollouts, of which a reverted one has
+/// several, are in the archive and nowhere else. One seen there is enough,
+/// whatever else of the archive could not be read.
+pub(crate) fn codex_session_is_archived(home: Option<&Path>, session_id: &str) -> bool {
+    matches!(find_codex_rollout(home, session_id), Located::Absent)
+        && matches!(
+            search_rollouts(home, session_id, &[ARCHIVED]),
+            Located::Found(_) | Located::Ambiguous(_) | Located::Incomplete { seen: Some(_), .. }
+        )
+}
+
+/// The rollouts of a codex session in the `roots` under `home`: every file
+/// there whose name ends in the session id, or in the id and the rollout id of
+/// a reverted thread, and whose first record names the session. A candidate
+/// whose first record cannot be read is a failure of the search, since it may
+/// be a copy.
 ///
-/// One file reached by several names counts once, under a path that does not
+/// A rollout being compressed or restored, with both forms on disk, counts
+/// once. So does one file reached by several names, under a path that does not
 /// depend on directory order: one reached through no symlink if there is one,
 /// then the first by name. Metadata supplies identity at discovery time; a
 /// later path read is not pinned against replacement.
-pub(crate) fn find_codex_rollout(home: Option<&Path>, session_id: &str) -> Located {
+fn search_rollouts(home: Option<&Path>, session_id: &str, roots: &[&str]) -> Located {
     let Ok(id) = crate::harness::SessionId::parse(session_id) else {
         return Located::Absent;
     };
@@ -597,10 +727,14 @@ pub(crate) fn find_codex_rollout(home: Option<&Path>, session_id: &str) -> Locat
         return Located::UnknownHome;
     };
     let id = id.as_str();
-    // (reached through a symlink, path, device and inode)
-    let mut hits: Vec<(bool, PathBuf, (u64, u64))> = Vec::new();
+    // The plain path of each rollout named for the session, and whether its
+    // directory was reached through a symlink.
+    let mut named = std::collections::BTreeMap::new();
     let mut failures = Vec::new();
-    let mut stack = vec![(home.join("sessions"), 0u32, false)];
+    let mut stack: Vec<_> = roots
+        .iter()
+        .map(|root| (home.join(root), 0u32, false))
+        .collect();
     while let Some((dir, depth, linked)) = stack.pop() {
         let mut failed =
             |path: &Path, e: &io::Error| failures.push(format!("{}: {e}", path.display()));
@@ -632,7 +766,7 @@ pub(crate) fn find_codex_rollout(home: Option<&Path>, session_id: &str) -> Locat
                 Ok(kind) => Ok((kind.is_dir(), kind.is_file(), linked)),
                 Err(e) => Err(e),
             };
-            let (is_dir, is_file, linked) = match kind {
+            let (is_dir, is_file, through) = match kind {
                 Ok(kind) => kind,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
                 Err(e) => {
@@ -643,15 +777,32 @@ pub(crate) fn find_codex_rollout(home: Option<&Path>, session_id: &str) -> Locat
             if is_dir {
                 // sessions/YYYY/MM/DD/file.jsonl -> cap the descent.
                 if depth < 5 {
-                    stack.push((path, depth + 1, linked));
+                    stack.push((path, depth + 1, through));
                 }
             } else if is_file && names_session(&path, id) {
-                match identifies_session(&path, id) {
-                    Ok(Some(file)) => hits.push((linked, path, file)),
-                    Ok(None) => {}
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => failed(&path, &e),
-                }
+                named.insert(plain_path(&path), linked);
+            }
+        }
+    }
+    // (reached through a symlink, path, device and inode)
+    let mut hits: Vec<(bool, PathBuf, (u64, u64))> = Vec::new();
+    for (plain, linked) in named {
+        match identifies_session(&plain, id) {
+            Ok(Some((path, file))) => {
+                let linked =
+                    linked || std::fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_symlink());
+                hits.push((linked, path, file));
+            }
+            Ok(None) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                // Named as it is on disk.
+                let path = if plain.symlink_metadata().is_ok() {
+                    plain
+                } else {
+                    compressed_path(&plain)
+                };
+                failures.push(format!("{}: {e}", path.display()));
             }
         }
     }
@@ -666,11 +817,12 @@ pub(crate) fn find_codex_rollout(home: Option<&Path>, session_id: &str) -> Locat
 
 /// Whether a file name is one a rollout of session `id` has: `...-ID.jsonl`,
 /// or `...-ID_ROLLOUT.jsonl` with the uuid codex gives a reverted thread's
-/// new rollout. A candidate only: its metadata decides.
+/// new rollout, or either compressed. A candidate only: its metadata decides.
 fn names_session(path: &Path, id: &str) -> bool {
-    let Some(stem) = path
+    let Some(stem) = plain_path(path)
         .file_name()
         .and_then(|name| name.as_bytes().strip_suffix(b".jsonl"))
+        .map(<[u8]>::to_vec)
     else {
         return false;
     };
@@ -685,7 +837,7 @@ fn names_session(path: &Path, id: &str) -> bool {
                 _ => b.is_ascii_hexdigit(),
             })
     };
-    ends_in_id(stem)
+    ends_in_id(&stem)
         || stem
             .iter()
             .rposition(|b| *b == b'_')
@@ -696,29 +848,22 @@ fn names_session(path: &Path, id: &str) -> bool {
 // A complete JSON record at EOF is valid. Never scan ahead or decode lossily.
 const HEADER_LIMIT: u64 = 1 << 20;
 
-/// The device and inode of the rollout at `path` if it names `requested`.
-fn identifies_session(path: &Path, requested: &str) -> io::Result<Option<(u64, u64)>> {
+/// The path, device and inode of the rollout at `path`, in the form it has
+/// now, if it names `requested`.
+fn identifies_session(path: &Path, requested: &str) -> io::Result<Option<(PathBuf, (u64, u64))>> {
     use std::os::unix::fs::MetadataExt;
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NONBLOCK)
-        .open(path)?;
+    let (file, path) = open_transcript(path)?;
     let meta = file.metadata()?;
-    if !meta.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "rollout is not a regular file",
-        ));
-    }
     let mut header = Vec::new();
-    io::BufReader::new(file.take(HEADER_LIMIT + 1)).read_until(b'\n', &mut header)?;
+    io::BufReader::new(decoded(file, &path)?.take(HEADER_LIMIT + 1))
+        .read_until(b'\n', &mut header)?;
     if header.len() as u64 > HEADER_LIMIT {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "rollout metadata header is oversized",
         ));
     }
-    Ok(metadata_identifies(&header, requested)?.then(|| (meta.dev(), meta.ino())))
+    Ok(metadata_identifies(&header, requested)?.then(|| (path, (meta.dev(), meta.ino()))))
 }
 
 fn metadata_identifies(header: &[u8], requested: &str) -> io::Result<bool> {
@@ -753,7 +898,7 @@ fn metadata_identifies(header: &[u8], requested: &str) -> io::Result<bool> {
 
 /// Read the rollout at `path` as far as `scope` allows.
 pub(crate) fn summarize(path: &Path, scope: Scope) -> io::Result<TranscriptSummary> {
-    let bytes = std::fs::read(path)?;
+    let bytes = read_transcript(path)?;
     // Lossy is safe: an offset landing mid-line leaves one unparseable fragment,
     // which is skipped like any other malformed line.
     let content = String::from_utf8_lossy(scope.bytes(&bytes));
@@ -1421,6 +1566,80 @@ mod scope_and_metadata_tests {
         let summary = summarize(&path, Scope::WholeFile).expect("native path summary");
         assert_eq!(summary.path, path);
         assert_eq!(summary.final_answer.as_deref(), Some("native answer"));
+    }
+
+    fn compress(bytes: &[u8]) -> Vec<u8> {
+        zstd::stream::encode_all(bytes, 3).expect("zstd")
+    }
+
+    #[test]
+    fn an_archived_rollout_is_a_readers_and_not_a_runs() {
+        let scratch = Scratch::new();
+        let archive = scratch.0.join("archived_sessions");
+        std::fs::create_dir(&archive).expect("archive");
+        let path = archive.join("rollout-1-foo.jsonl");
+        std::fs::write(&path, fixtures::metadata("foo")).expect("rollout");
+        assert!(matches!(scratch.find("foo"), Located::Absent));
+        let read = || find_codex_transcript(Some(&scratch.0), "foo");
+        assert!(matches!(read(), Located::Found(p) if p == path));
+        assert!(codex_session_is_archived(Some(&scratch.0), "foo"));
+        // Also beside one that cannot be read, which leaves a reader unsure.
+        std::fs::write(archive.join("broken-foo.jsonl"), "not json").expect("broken");
+        assert!(matches!(read(), Located::Incomplete { .. }));
+        assert!(codex_session_is_archived(Some(&scratch.0), "foo"));
+        std::fs::remove_file(archive.join("broken-foo.jsonl")).expect("remove");
+        // A copy on either side is two, and the session is not archived.
+        scratch.put("rollout-1-foo.jsonl", fixtures::metadata("foo").as_bytes());
+        assert!(matches!(read(), Located::Ambiguous(paths) if paths.len() == 2));
+        assert!(!codex_session_is_archived(Some(&scratch.0), "foo"));
+    }
+
+    #[test]
+    fn a_compressed_rollout_is_found_and_read_as_the_plain_one() {
+        let scratch = Scratch::new();
+        let head = format!("{}\n", fixtures::metadata("foo"));
+        let tail = format!("{}\n", fixtures::assistant_message("done", "final_answer"));
+        // Two frames, which codex reads as one rollout.
+        let mut frames = compress(head.as_bytes());
+        frames.extend(compress(tail.as_bytes()));
+        let path = scratch.put("rollout-1-foo.jsonl.zst", &frames);
+        assert!(matches!(scratch.find("foo"), Located::Found(p) if p == path));
+        let whole = format!("{head}{tail}");
+        assert_eq!(read_transcript(&path).expect("decoded"), whole.as_bytes());
+        let summary = summarize(&path, Scope::WholeFile).expect("summary");
+        assert_eq!(summary.final_answer.as_deref(), Some("done"));
+        // Both forms on disk, as while codex converts one: one rollout, the
+        // plain one, also for a reader that found the other first.
+        let plain = scratch.put("rollout-1-foo.jsonl", whole.as_bytes());
+        assert!(matches!(scratch.find("foo"), Located::Found(p) if p == plain));
+        std::fs::remove_file(&path).expect("converted");
+        assert_eq!(read_transcript(&path).expect("restored"), whole.as_bytes());
+        std::fs::rename(&plain, scratch.0.join("gone")).expect("gone");
+        assert_eq!(
+            read_transcript(&path).expect_err("neither").kind(),
+            io::ErrorKind::NotFound
+        );
+        // A cut file is an error, not a short transcript.
+        scratch.put("rollout-1-foo.jsonl.zst", &frames[..frames.len() - 3]);
+        assert!(read_transcript(&path).is_err());
+        scratch.put("rollout-1-foo.jsonl.zst", b"not zstd");
+        assert!(matches!(
+            scratch.find("foo"),
+            Located::Incomplete { seen: None, failures } if failures[0].contains(".jsonl.zst: ")
+        ));
+    }
+
+    #[test]
+    fn a_codex_rollout_keeps_its_identity_when_archived_or_compressed() {
+        use crate::entries::Format;
+        let at = |path: &str| identity(Format::Codex, Path::new(path));
+        let plain = at("/c/sessions/2026/01/02/rollout-1-foo.jsonl");
+        assert_eq!(plain, at("/c/archived_sessions/rollout-1-foo.jsonl.zst"));
+        assert_ne!(plain, at("/c/sessions/2026/01/02/rollout-2-foo.jsonl"));
+        assert_ne!(
+            identity(Format::Claude, Path::new("/a/s.jsonl")),
+            identity(Format::Claude, Path::new("/b/s.jsonl"))
+        );
     }
 
     #[test]

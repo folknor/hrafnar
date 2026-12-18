@@ -106,7 +106,10 @@ OpenAI-compatible provider never reads the response's `model`, so
 maki saves a session once it holds a message, after it has connected to
 the model provider: a first turn that failed on an API error is saved and
 resumes (probed). maki also holds its own per-session lock for the whole
-run (`SessionClaim`).
+run (`SessionClaim`). Sessions are under `maki/sessions/` in
+`XDG_STATE_HOME`, ignored when not absolute, else in `$HOME/.local/state`
+(`maki-storage/src/paths.rs`, not probed). No variable of maki's own moves
+them alone, so a profile may set neither.
 
 The first SIGINT or SIGTERM cancels the turn, tears down what its tools
 started, prints a `cancelled` result (`is_error: true`) with the text so

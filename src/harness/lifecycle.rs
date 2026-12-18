@@ -240,8 +240,8 @@ impl Lease {
         }))
     }
 
-    /// A run whose session id is known before launch: every claude and grok
-    /// run, every resume. The marker goes up now, before the spawn.
+    /// `known_as` with neither a credential source nor a home.
+    #[cfg(test)]
     pub fn known(
         session_id: &crate::harness::SessionId,
         harness: Harness,
@@ -264,8 +264,10 @@ impl Lease {
         )
     }
 
-    /// `known`, for a run whose markers declare the session's credential
-    /// source (a claude run) and where its transcript is kept.
+    /// A run whose session id is known before launch: every claude and grok
+    /// run, every resume. The marker goes up now, before the spawn, and
+    /// declares the session's credential source (a claude run) and where the
+    /// session is kept.
     #[allow(clippy::too_many_arguments)]
     pub fn known_as(
         session_id: &crate::harness::SessionId,

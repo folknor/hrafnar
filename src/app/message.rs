@@ -265,11 +265,12 @@ async fn prepare(
              {NOTHING}"
         );
     };
-    harness::refuse_continuation(harness_name, project_root)
+    let home = session_home(harness_name, marker, record);
+    harness::refuse_continuation(harness_name, project_root, session_id, home)
         .map_err(|e| anyhow::anyhow!("{e}\n  {NOTHING}"))?;
-    // The saved codex home must be selectable before the turn is signalled;
+    // The saved home must be selectable before the turn is signalled;
     // `RunSettings::from_inherited` checks again on the row as it is then.
-    let env = codex_env(harness_name, marker, record, project_root)
+    let env = harness::home_selector(harness_name, home, project_root)
         .map_err(|e| anyhow::anyhow!("{e}\n  {NOTHING}"))?;
     let claude = harness_name == harness::Harness::Claude;
     // The marker decides, but a run row already on record can contradict a
@@ -349,38 +350,25 @@ async fn prepare(
     })
 }
 
-/// The variables a continuation of the session adds to this process's: for
-/// codex, the `CODEX_HOME` it is stored under, from its row or, while its
-/// first turn is in flight and has none, from that turn's marker, which the
-/// row will repeat. A home that cannot be selected is an error, as it is once
-/// the row exists (`RunSettings::from_inherited`).
-fn codex_env(
+/// The directory the session is kept under: from its row or, when that
+/// recorded none (a first turn in flight has no row yet, an older row may not
+/// say), from the marker of the turn in flight, which its row will repeat.
+fn session_home<'a>(
     harness: harness::Harness,
-    marker: Option<&inflight::Marker>,
-    record: Option<&sessions::SessionRecord>,
-    project: &std::path::Path,
-) -> Result<std::collections::BTreeMap<String, String>> {
-    let mut env = std::collections::BTreeMap::new();
-    let home = match record {
-        Some(record) => record.codex_home.as_deref(),
-        None => marker.and_then(|m| m.home.as_deref()),
-    };
-    if harness == harness::Harness::Codex
-        && let Some(home) = home
-    {
-        env.insert(
-            "CODEX_HOME".to_owned(),
-            harness::codex_home_selector(home, project)?,
-        );
-    }
-    Ok(env)
+    marker: Option<&'a inflight::Marker>,
+    record: Option<&'a sessions::SessionRecord>,
+) -> Option<&'a std::path::Path> {
+    record
+        .and_then(|record| record.harness_home(harness))
+        .or_else(|| marker.and_then(|m| m.home.as_deref()))
 }
 
 /// A dry run's warning that the message it previews would be refused on the
-/// harness's version, or on a codex home it cannot select, when this command
+/// harness's version, or because the session would not be found, when this command
 /// had to start the turn itself. A harness that is not installed is left to
 /// the real message.
 async fn warn_unsupported(
+    session_id: &str,
     marker: Option<&inflight::Marker>,
     record: Option<&sessions::SessionRecord>,
     project: &std::path::Path,
@@ -392,7 +380,10 @@ async fn warn_unsupported(
     let Some(Ok(harness)) = named.map(str::parse::<harness::Harness>) else {
         return;
     };
-    let env = match codex_env(harness, marker, record, project) {
+    let home = session_home(harness, marker, record);
+    let env = match harness::refuse_lost(harness, home, session_id, project)
+        .and_then(|()| harness::home_selector(harness, home, project))
+    {
         Ok(env) => env,
         Err(e) => {
             errln!("warning: {e}\n  The real command would be refused.");
@@ -804,6 +795,7 @@ pub(super) async fn run_message(
         );
         if !no_continue {
             warn_unsupported(
+                session_id,
                 marker.as_ref().map(|live| &live.marker),
                 None,
                 target.config.require_project_root()?.as_path(),
@@ -1036,7 +1028,14 @@ pub(super) async fn run_message(
         errln!("session: {session_id}");
         errln!("archetype: {archetype}");
         if !no_continue {
-            warn_unsupported(None, Some(&record), &project_root, lifecycle).await;
+            warn_unsupported(
+                session_id,
+                marker.as_ref().map(|live| &live.marker),
+                Some(&record),
+                &project_root,
+                lifecycle,
+            )
+            .await;
         }
         outln!("{stdin_instructions}");
         return Ok(crate::exit::CommandExit::Success);
@@ -1200,9 +1199,9 @@ pub(super) async fn run_message(
         }
     }
 
-    // A session created under a profile CODEX_HOME must resume against that
-    // same storage directory. Older rows have no saved path and keep using the
-    // current process environment/default.
+    // A codex or grok session must resume against the home it was created
+    // under. Older rows have no saved path and keep using the current process
+    // environment/default.
     // A token-command session continues as one, on the fetched token or on
     // the one the environment supplies.
     let mut settings = harness::RunSettings::from_inherited(harness_name, inherited, &project_root)
@@ -2037,20 +2036,30 @@ mod tests {
         .expect("marker");
         let codex = harness::Harness::Codex;
         let home = |marker, record| {
-            codex_env(codex, marker, record, project)
+            harness::home_selector(codex, session_home(codex, marker, record), project)
                 .expect("selectable")
                 .remove("CODEX_HOME")
         };
         assert_eq!(home(Some(&marker), None).as_deref(), Some("/from/marker"));
-        let mut row = minimal_row("codex");
+        let older = minimal_row("codex");
+        let mut row = older.clone();
         row.codex_home = Some(std::path::Path::new("/from/row").into());
+        assert_eq!(
+            home(Some(&marker), Some(&older)).as_deref(),
+            Some("/from/marker"),
+            "a row that recorded none does not hide the turn in flight's"
+        );
         assert_eq!(
             home(Some(&marker), Some(&row)).as_deref(),
             Some("/from/row")
         );
         assert_eq!(home(None, None), None);
         // Another harness's home is not codex's to select.
-        let claude = codex_env(harness::Harness::Claude, Some(&marker), None, project);
+        let claude = harness::home_selector(
+            harness::Harness::Claude,
+            session_home(harness::Harness::Claude, Some(&marker), None),
+            project,
+        );
         assert!(claude.expect("nothing to select").is_empty());
     }
 

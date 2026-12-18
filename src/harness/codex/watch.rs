@@ -279,6 +279,10 @@ impl CodexRollout {
                 // A copy is not going to go away: stop walking the tree.
                 let ambiguous = matches!(located, crate::transcript::Located::Ambiguous(_));
                 match located.for_run() {
+                    // Codex restores the plain file before it appends, so a
+                    // compressed one holds nothing of this run, and its size
+                    // is no offset into the rollout.
+                    Ok(path) if crate::transcript::is_compressed(&path) => return None,
                     Ok(path) => (path, false),
                     Err(why) => {
                         // Without a baseline the runner has already said so.
@@ -609,6 +613,35 @@ mod tests {
         let path = dir.join(name);
         std::fs::write(&path, content).expect("write rollout");
         path
+    }
+
+    // A cold rollout is compressed until codex restores it for the resume.
+    #[tokio::test]
+    async fn a_compressed_rollout_is_not_watched_until_it_is_restored() {
+        let home = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        std::fs::create_dir_all(home.join("sessions")).expect("home");
+        let plain = home.join("sessions/rollout-1-foo.jsonl");
+        let compressed = home.join("sessions/rollout-1-foo.jsonl.zst");
+        let before = format!("{}\n", fixtures::metadata("foo"));
+        let cold = zstd::stream::encode_all(before.as_bytes(), 3).expect("zstd");
+        std::fs::write(&compressed, cold).expect("cold");
+        let (_tx, rx) = tokio::sync::watch::channel(Some("foo".to_owned()));
+        let baseline = u64::try_from(before.len()).expect("fits");
+        let mut source = CodexRollout {
+            session_rx: rx,
+            home: Some(home.clone()),
+            ..rollout_source(Some(baseline))
+        };
+        assert!(source.observe().await.raw.is_none());
+        assert!(source.cached_transcript.is_none() && !source.warned);
+        std::fs::write(&plain, format!("{before}{}\n", answer_record())).expect("restored");
+        std::fs::remove_file(&compressed).expect("removed");
+        let seen = source.observe().await;
+        assert!(seen.raw.is_some_and(|len| len > baseline));
+        assert_eq!(seen.progress, 1);
+        std::fs::remove_dir_all(&home).expect("cleanup");
     }
 
     fn refresh(tokens: u64) -> String {

@@ -5,6 +5,9 @@ use anyhow::{Result, bail};
 
 impl Profile {
     pub(super) fn validate(&self, harness: Harness) -> Result<()> {
+        if let Some(env) = &self.env {
+            crate::harness::refuse_moved(harness, env)?;
+        }
         match harness {
             Harness::Claude => {
                 if self.sandbox.is_some() {
@@ -13,7 +16,6 @@ impl Profile {
                     );
                 }
                 if let Some(env) = &self.env {
-                    crate::harness::refuse_moved_home(env)?;
                     if env.contains_key(crate::harness::FORCE_5M_VAR) {
                         bail!(
                             "{} in env would not reach a message to the session; remove it and \
@@ -261,16 +263,41 @@ mod tests {
     }
 
     #[test]
-    fn a_claude_entry_cannot_move_where_its_sessions_are_kept() {
-        for var in ["HOME", "CLAUDE_CONFIG_DIR"] {
-            let entry =
-                |harness: &str| format!("[profiles.t.{harness}]\nenv = {{ {var} = '/elsewhere' }}");
-            let error = parse_file(&entry("claude"), "s.toml", Layer::Global)
+    fn an_entry_cannot_move_sessions_where_a_message_could_not_find_them() {
+        let parse = |harness: &str, var: &str| {
+            parse_file(
+                &format!("[profiles.t.{harness}]\nenv = {{ {var} = '/elsewhere' }}"),
+                "s.toml",
+                Layer::Global,
+            )
+        };
+        for (harness, var) in [
+            ("claude", "HOME"),
+            ("claude", "CLAUDE_CONFIG_DIR"),
+            ("maki", "HOME"),
+            ("maki", "XDG_STATE_HOME"),
+            ("agy", "HOME"),
+        ] {
+            let error = parse(harness, var)
                 .expect_err("a message could not find the session")
                 .to_string();
             assert!(error.contains(var), "{error}");
-            assert!(error.contains("[profiles.t.claude]"), "{error}");
-            parse_file(&entry("codex"), "s.toml", Layer::Global).expect("claude's alone");
+            assert!(
+                error.contains(&format!("[profiles.t.{harness}]")),
+                "{error}"
+            );
+        }
+        for (harness, var) in [
+            // Recorded, and selected again by a message.
+            ("codex", "CODEX_HOME"),
+            ("codex", "HOME"),
+            ("grok", "GROK_HOME"),
+            ("grok", "HOME"),
+            // Moves nothing of the harness's.
+            ("agy", "XDG_STATE_HOME"),
+            ("maki", "CLAUDE_CONFIG_DIR"),
+        ] {
+            parse(harness, var).expect("loads");
         }
     }
 

@@ -355,7 +355,7 @@ pub(super) async fn run_claude_compat(
     // yet; a resume's must be found exactly once. Anything else leaves the
     // attempt's bytes unattributed rather than guessed.
     let transcript_dir = (dialect == Dialect::Claude)
-        .then(|| crate::transcript::claude_config_dir(launch.settings.env.as_ref(), &launch.root))
+        .then(|| crate::transcript::claude_config_dir(&launch.root))
         .flatten();
     let opening = match (dialect, session.id()) {
         (Dialect::Claude, Some(id)) => {
@@ -708,40 +708,9 @@ mod tests;
 /// on its own permission configuration.
 pub(super) fn prepare(_launch: &super::LaunchSpec) {}
 
-/// The variables that decide where claude keeps its sessions.
-const HOME_VARS: [&str; 2] = ["CLAUDE_CONFIG_DIR", "HOME"];
-
-/// Refuse a claude launch that would keep its session where a later message
-/// could not find it: `refuse_moved_home` for the profile's env,
-/// `refuse_config_dir_in` for the environment it inherits.
-pub(super) fn refuse_config_dir(launch: &super::LaunchSpec) -> anyhow::Result<()> {
-    if let Some(env) = &launch.settings.env {
-        refuse_moved_home(env)?;
-    }
-    refuse_config_dir_in(|name| std::env::var_os(name))
-}
-
-/// Refuse a profile env that moves where claude keeps its sessions. A
-/// `hrafnar message` carries no profile env, so the session would be launched
-/// in one directory and resumed against another. Neither variable is saved
-/// and replayed instead: setting `CLAUDE_CONFIG_DIR` at all also moves where
-/// claude reads `.claude.json`, and `HOME` moves the state of every other
-/// program the session runs.
-pub(crate) fn refuse_moved_home(
-    env: &std::collections::BTreeMap<String, String>,
-) -> anyhow::Result<()> {
-    if let Some(var) = HOME_VARS.iter().find(|var| env.contains_key(**var)) {
-        anyhow::bail!(
-            "{var} is set in a claude entry's env, which moves where claude keeps its \
-             sessions: a later `hrafnar message` carries no profile env and could not find \
-             the session. Remove it from env."
-        );
-    }
-    Ok(())
-}
-
 /// Refuse an environment claude would inherit, at a launch or a message
-/// alike, that hides its sessions. `var` reads that environment.
+/// alike, that hides its sessions. `var` reads that environment. (A profile's
+/// env is refused when the config is read: `harness::home`.)
 pub(super) fn refuse_config_dir_in(
     var: impl Fn(&str) -> Option<std::ffi::OsString>,
 ) -> anyhow::Result<()> {

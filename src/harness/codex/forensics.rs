@@ -96,7 +96,7 @@ impl CodexIncident<'_> {
         // This excerpt and metadata are scoped to exactly the recovery baseline.
         let mut rate_limits = None;
         if let Some(path) = self.transcript_path {
-            match std::fs::read(path) {
+            match crate::transcript::read_transcript(path) {
                 Ok(bytes) => {
                     let scoped = self.scope.bytes(&bytes);
                     let content = String::from_utf8_lossy(scoped);

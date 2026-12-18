@@ -17,6 +17,7 @@ pub mod claude_token;
 pub(crate) mod claudemd;
 pub(crate) mod codex;
 mod grok;
+mod home;
 mod kind;
 mod launch;
 mod lifecycle;
@@ -39,13 +40,15 @@ pub(crate) use artifacts::{
     SessionArtifacts, TranscriptView, claude_session_streams, locate_in_home, locate_recorded,
     session_artifacts, transcript_format, transcript_home_name, transcript_served_names,
 };
+pub(crate) use claude_compat::FORCE_5M_VAR;
 use claude_compat::{Dialect, run_claude_compat};
-pub(crate) use claude_compat::{FORCE_5M_VAR, refuse_moved_home};
+pub use home::selector as home_selector;
+pub(crate) use home::{refuse_lost, refuse_moved};
 pub use kind::{Harness, UnknownHarness};
 pub(crate) use kind::{and_names, or_names};
 pub use launch::{
     ContextWindow, InheritedSettings, LaunchSpec, ProfileOrigin, Prompt, PromptCacheTtl,
-    RunSettings, Sent, codex_home_selector,
+    RunSettings, Sent,
 };
 use lifecycle::{Lease, LeaseUse, Run};
 pub use lifecycle::{ProcessSpec, Stdin};
@@ -100,12 +103,18 @@ pub fn is_available_to(
     .is_ok()
 }
 
-/// The vetoes `invoke` would raise against continuing a session of `harness`
-/// in `project` from this process's environment, for `hrafnar message` to
+/// The vetoes against continuing `session_id` of `harness` in `project` from
+/// this process's environment, `home` being the directory its run recorded,
+/// for `hrafnar message` to
 /// check before it ends a turn in flight: a refusal found only after the
 /// interrupt would cost the turn and deliver nothing. The binary is looked up
 /// as the keeper will look it up, from the project directory.
-pub fn refuse_continuation(harness: Harness, project: &std::path::Path) -> Result<()> {
+pub fn refuse_continuation(
+    harness: Harness,
+    project: &std::path::Path,
+    session_id: &str,
+    home: Option<&std::path::Path>,
+) -> Result<()> {
     let program = HarnessCommands::default().get(harness).program.clone();
     if let Err(why) = crate::process::resolve_program(
         std::ffi::OsStr::new(&program),
@@ -117,10 +126,7 @@ pub fn refuse_continuation(harness: Harness, project: &std::path::Path) -> Resul
             project.display()
         );
     }
-    match harness {
-        Harness::Claude => claude_compat::refuse_config_dir_in(|name| std::env::var_os(name)),
-        Harness::Codex | Harness::Grok | Harness::Maki | Harness::Agy => Ok(()),
-    }
+    refuse_lost(harness, home, session_id, project)
 }
 
 /// The continuation to send when a fresh run of `r`'s harness ended in a way
@@ -422,10 +428,11 @@ pub async fn invoke(
     let setup = match launch.start.prepare(harness) {
         Err(e) => Err(e),
         Ok(()) => match harness {
-            Harness::Claude => claude_compat::refuse_config_dir(&launch).map(|()| {
-                claude_compat::prepare(&launch);
-                prepare::Prepared::ClaudeCompat(Dialect::Claude)
-            }),
+            Harness::Claude => claude_compat::refuse_config_dir_in(|name| std::env::var_os(name))
+                .map(|()| {
+                    claude_compat::prepare(&launch);
+                    prepare::Prepared::ClaudeCompat(Dialect::Claude)
+                }),
             Harness::Maki => {
                 claude_compat::prepare(&launch);
                 Ok(prepare::Prepared::ClaudeCompat(Dialect::Maki))

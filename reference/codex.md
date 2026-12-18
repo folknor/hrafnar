@@ -40,6 +40,29 @@ clear the rollout's current-turn answer after the watchdog killed on it, so
 the runner prefers the exact answer the watchdog saw, and the bundle's
 answer flag follows the same evidence.
 
+## Where a rollout is
+
+From codex's source (`rollout/src/compression.rs`,
+`thread-store/src/local/archive_thread.rs`), the archive steps also run on
+0.179.0:
+
+- `codex archive` moves every rollout of a session, flat, from
+  `$CODEX_HOME/sessions/YYYY/MM/DD/` to `$CODEX_HOME/archived_sessions/`,
+  keeping the file names. It needs the session's writer lock, so a running
+  turn's rollout is never moved. `codex unarchive` moves them back.
+- Codex does not resume an archived session: its error names
+  `codex unarchive`. So a run searches `sessions/` only, a reader both, and
+  `hrafnar message` refuses an archived session before it launches anything
+  (`harness::home`).
+- Under the feature `local_thread_store_compression`, off by default, codex
+  compresses rollouts untouched for a week to `.jsonl.zst`. It publishes the
+  compressed file, then removes the plain one. Before it appends again, it
+  publishes the plain file, then removes the compressed one. With both on
+  disk, the plain one counts. Its readers accept several zstd frames.
+- The file name holds the timestamp, the thread id and, after a revert, the
+  rollout id, and survives all of these. A recorded span is matched to a
+  rollout by that name and then by digest (`transcript::identity`).
+
 ## Two ways a run fails
 
 A failed `codex exec --json` run looks the same on stdout either way:

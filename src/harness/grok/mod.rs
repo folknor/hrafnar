@@ -30,6 +30,14 @@ mod state;
 
 pub(super) use state::{ProfileName, RootSet};
 
+/// The grok home a child of this process opens with no env of its own, and
+/// the one it opens with `GROK_HOME` empty, which grok reads as unset.
+pub(super) fn homes() -> (Option<PathBuf>, Option<PathBuf>) {
+    let home = |env| state::Grok::resolve(env).ok().map(|grok| grok.home);
+    let unset = std::collections::BTreeMap::from([("GROK_HOME".to_owned(), String::new())]);
+    (home(None), home(Some(&unset)))
+}
+
 /// How long `hrafnar` lets a grok shell command run: 20 minutes. Three grok
 /// limits are set from it:
 /// - the auto-background budget (`GROK_FOREGROUND_BLOCK_BUDGET_MS`, default
@@ -123,7 +131,7 @@ pub(super) async fn run_grok(
     // harness echoes a different identity, the lease holds a marker for both
     // through the wakes, each kept current with the turn's keeper. One lease
     // for the whole run, closed when this function returns however it does.
-    let lease = Lease::known(
+    let lease = Lease::known_as(
         session.id().expect("validated grok identity"),
         Harness::Grok,
         project_root,
@@ -131,6 +139,8 @@ pub(super) async fn run_grok(
         &runtime.run_id,
         runtime.reservation.clone(),
         runtime.predecessor.as_ref(),
+        None,
+        Some(&prepared.grok.home),
     );
     let first = run_grok_turn(
         launch,
@@ -649,7 +659,7 @@ async fn run_grok_turn(
         outcome,
         model_evidence,
         session_id: keep_id(echoed),
-        harness_home: None,
+        harness_home: Some(grok.home.clone()),
         transcript_span: None,
         digest: digest.map(with_usage),
         served,

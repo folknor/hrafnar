@@ -113,6 +113,11 @@ impl RecordCtx {
                 .clone()
                 .filter(|_| result.harness == harness::Harness::Agy)
                 .map(Into::into),
+            grok_home: result
+                .harness_home
+                .clone()
+                .filter(|_| result.harness == harness::Harness::Grok)
+                .map(Into::into),
             run_id: result.run_id.as_ref().map(|id| id.as_str().to_owned()),
             parent_run: self.parent_run.as_ref().map(|id| id.as_str().to_owned()),
             launch: self.launch.as_ref().map(|l| l.id().as_str().to_owned()),

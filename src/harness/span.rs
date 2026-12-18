@@ -1,7 +1,7 @@
 //! Which bytes of a session transcript one invocation appended.
 //!
 //! A session transcript (a codex rollout, a claude session file) is one
-//! append-only JSONL file that every invocation of the session writes to, so
+//! append-only JSONL file (of a compressed rollout, its decoded bytes) that every invocation of the session writes to, so
 //! attributing a record to an invocation needs the interval that invocation
 //! appended. The interval is measured by the harness adapter around the
 //! attempt itself: opened before the harness is spawned and sealed after its
@@ -31,7 +31,8 @@ use sha2::{Digest, Sha256};
 #[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TranscriptSpan {
     /// The transcript file the attempt appended to, exactly: a reader
-    /// attributes only against the very file it was sealed against.
+    /// attributes only against the very file it was sealed against
+    /// (`transcript::identity`).
     pub path: crate::recorded_path::RecordedPath,
     /// Byte offset where the attempt's first record begins.
     pub start: u64,
@@ -80,7 +81,7 @@ impl Opening {
     /// A resume of the transcript at `path`: the attempt's bytes begin at its
     /// current end.
     pub(crate) fn existing(path: &Path) -> std::io::Result<Self> {
-        let bytes = std::fs::read(path)?;
+        let bytes = crate::transcript::read_transcript(path)?;
         Ok(Self {
             path: Some(path.to_path_buf()),
             start: bytes.len() as u64,
@@ -123,8 +124,9 @@ impl Sealed {
 /// Seal the attempt `opening` began, against the transcript now at `path`.
 /// An `Err` says why no span can be attributed; it is never a partial span.
 pub(crate) fn seal(opening: &Opening, path: &Path) -> Result<Sealed, String> {
+    // Codex restores a compressed rollout to the plain file before appending.
     if let Some(opened) = &opening.path
-        && opened != path
+        && crate::transcript::plain_path(opened) != crate::transcript::plain_path(path)
     {
         return Err(format!(
             "the transcript moved from {} to {} during the run",
@@ -132,7 +134,7 @@ pub(crate) fn seal(opening: &Opening, path: &Path) -> Result<Sealed, String> {
             path.display()
         ));
     }
-    let bytes = std::fs::read(path)
+    let bytes = crate::transcript::read_transcript(path)
         .map_err(|e| format!("the transcript {} could not be read: {e}", path.display()))?;
     let Ok(start) = usize::try_from(opening.start) else {
         return Err("the transcript start offset does not fit in memory".to_owned());
@@ -219,6 +221,22 @@ mod tests {
             sealed.span.verifies(b"old\nnew\nlater\n"),
             "appends keep it"
         );
+    }
+
+    #[test]
+    fn a_resume_of_a_compressed_rollout_seals_on_the_restored_file() {
+        let scratch = Scratch::new("compressed");
+        let path = scratch.0.join("rollout-1.jsonl");
+        let compressed = scratch.0.join("rollout-1.jsonl.zst");
+        let cold = zstd::stream::encode_all(&b"old\n"[..], 3).expect("zstd");
+        std::fs::write(&compressed, cold).expect("write");
+        let opening = Opening::existing(&compressed).expect("open");
+        assert_eq!(opening.start(), 4, "of the decoded bytes");
+        std::fs::remove_file(&compressed).expect("restored");
+        std::fs::write(&path, "old\nnew\n").expect("append");
+        let sealed = seal(&opening, &path).expect("seal");
+        assert_eq!(sealed.own(), b"new\n");
+        assert_eq!(sealed.span.path.as_path(), path);
     }
 
     #[test]

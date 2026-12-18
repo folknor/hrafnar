@@ -29,28 +29,6 @@ fn redacting_a_denial_does_not_change_the_count() {
 }
 
 #[test]
-fn a_profile_moving_the_claude_config_directory_is_refused() {
-    let mut settings = super::super::RunSettings::from_profile(Harness::Claude, None);
-    let spec = |settings: super::super::RunSettings| super::super::LaunchSpec {
-        harness: Harness::Claude,
-        start: SessionStart::Fresh { id: None },
-        settings,
-        prompt: "p".into(),
-        root: "/project".into(),
-    };
-    // Through the launch guard too, for a spec no config file was read for.
-    for var in ["CLAUDE_CONFIG_DIR", "HOME"] {
-        settings.env = Some(std::collections::BTreeMap::from([(
-            var.to_owned(),
-            "/elsewhere".to_owned(),
-        )]));
-        let err = refuse_config_dir(&spec(settings.clone())).expect_err("refused");
-        let err = err.to_string();
-        assert!(err.contains(var) && err.contains("entry's env"), "{err}");
-    }
-}
-
-#[test]
 fn an_inherited_environment_that_hides_claudes_sessions_is_refused() {
     use std::os::unix::ffi::OsStringExt;
     let check = |name: &'static str, value: &[u8]| {

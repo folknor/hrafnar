@@ -60,13 +60,14 @@ pub(super) use events::{CancelCause, EventScope};
 pub(in crate::harness) use sandbox::{ProfileName, RootSet};
 pub(super) use trust::{Trust, trust_failures};
 
-/// Grok's environment as the *child* will see it. A profile `env` redirects
+/// Grok's environment as the *child* will see it. A run's `env` redirects
 /// only the child, so reading `hrafnar`'s own environment would set up (and
 /// judge trust against) the wrong home: the `CODEX_HOME`/`data_root` trap.
 #[derive(Debug, Clone)]
 pub(super) struct Grok {
-    /// `GROK_HOME` (profile env, then process), else `<HOME>/.grok`, grok's own
-    /// resolution order (`xai-dirs`).
+    /// `GROK_HOME` as given (the run's env, then the process's), else `.grok`
+    /// under the canonical `HOME`: grok's own resolution (`xai-dirs`),
+    /// except that an unset `HOME` is refused, never looked up.
     pub(super) home: PathBuf,
     /// The user's home directory the child sees, canonical; grok never trusts it
     /// (`is_unsafe_trust_root`), and falls back from a git root equal to it.
@@ -86,7 +87,12 @@ impl Grok {
                 .or_else(|| std::env::var_os(name).map(PathBuf::from))
                 .filter(|p| !p.as_os_str().is_empty())
         };
-        let user_home = var("HOME");
+        // Only an absolute one: a relative `HOME` means another directory to
+        // the child, which starts in the project, and is refused below.
+        let user_home = var("HOME").map(|h| match h.is_absolute() {
+            true => std::fs::canonicalize(&h).unwrap_or(h),
+            false => h,
+        });
         let home = match var("GROK_HOME") {
             Some(p) => p,
             None => user_home.as_ref().map(|h| h.join(".grok")).ok_or_else(|| {
@@ -99,7 +105,6 @@ impl Grok {
                 home.display()
             );
         }
-        let user_home = user_home.map(|h| std::fs::canonicalize(&h).unwrap_or(h));
         Ok(Self { home, user_home })
     }
 }
@@ -154,5 +159,29 @@ mod tests {
         assert_eq!(grok.user_home, Some(PathBuf::from("/srv/someone")));
         let relative = BTreeMap::from([("GROK_HOME".to_string(), "grok".to_string())]);
         assert!(Grok::resolve(Some(&relative)).is_err());
+        let relative = BTreeMap::from([
+            ("GROK_HOME".to_string(), String::new()),
+            ("HOME".to_string(), "someone".to_string()),
+        ]);
+        assert!(Grok::resolve(Some(&relative)).is_err());
+    }
+
+    // Grok resolves HOME through symlinks before it joins `.grok`. A home
+    // recorded otherwise would come back as a `GROK_HOME` with a symlink in
+    // it, through which grok refuses its trust files.
+    #[test]
+    fn the_default_home_is_under_the_canonical_user_home() {
+        let dir = test_support::scratch();
+        let (real, link) = (dir.join("real"), dir.join("link"));
+        std::fs::create_dir(&real).expect("real");
+        std::os::unix::fs::symlink(&real, &link).expect("link");
+        let env = BTreeMap::from([
+            ("GROK_HOME".to_string(), String::new()),
+            ("HOME".to_string(), link.to_string_lossy().into_owned()),
+        ]);
+        let grok = Grok::resolve(Some(&env)).expect("resolved");
+        assert_eq!(grok.home, real.join(".grok"));
+        assert_eq!(grok.user_home, Some(real));
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

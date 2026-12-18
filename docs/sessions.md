@@ -183,18 +183,18 @@ output has:
 `hrafnar transcript ID` reads that transcript itself, entry by entry
 (`hrafnar man transcript`).
 
-For a codex session, the transcript comes from the codex home saved with the
-row. A row with no saved `codex_home` uses the current environment's
-`CODEX_HOME`, or codex's default. The transcript section shows its path,
-whether the turn completed, the last event, and any tool call still in
-flight. For a claude session, it is the path of the session's transcript
+For a codex session, archived or not, the transcript comes from the codex home
+saved with the row. A row with no saved `codex_home` uses the current
+environment's `CODEX_HOME`, or codex's default. The transcript section shows
+its path, whether the turn completed, the last event, and any tool call still
+in flight. For a claude session, it is the path of the session's transcript
 under the claude config directory saved with each row, or under the current
 environment's for rows without one; for an agy session, the same with agy's
 data directory. When the transcript can't be found, the section says whether
 it was not found, unreadable, matched more than once, or the directory
-couldn't be resolved. A transcript is found only when every place it could
-be was searched: one seen while another could not be searched or resolved
-is unreadable, with the path it was seen at.
+couldn't be resolved. A transcript is found only when every place it could be
+was searched: one seen while another could not be searched or resolved is
+unreadable, with the path it was seen at.
 
 A codex transcript's final answer, when it has one, is shown in place of the
 recorded response. It is marked `(recovered final answer from transcript)`

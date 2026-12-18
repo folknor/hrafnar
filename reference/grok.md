@@ -80,6 +80,16 @@ and `Prepared::verify_trust` re-reads the store after the run. Only a
 trusted entry on the announced key reaches the sidecar as `grok_trust`, so
 `jq 'select(.grok_trust)'` lists every grant `hrafnar` made.
 
+## Where sessions are kept
+
+Grok keeps sessions, auth, config and folder trust under one home:
+`$GROK_HOME` as given when it is not empty, else `.grok` under the canonical
+`HOME` (`xai-dirs`). Setting the variable to the default path changes
+nothing else, unlike claude's `CLAUDE_CONFIG_DIR`, so `hrafnar` records the
+home of each run and a message selects it again. Probed on 1.0.116: a message
+sent with `GROK_HOME` naming an empty directory continued the session, and
+grok wrote nothing there.
+
 ## Writable roots
 
 Grok's built-in `workspace` profile writes only to the workspace, the grok

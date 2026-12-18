@@ -5,6 +5,18 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `HOME` in a maki or agy entry's `env`, and `XDG_STATE_HOME` in a maki one,
+  is an error, as `HOME` is for claude: a message could not find the session.
+  Remove it, or run `hrafnar` with it.
+- A message to a grok session uses the grok home the session was started
+  with, as for codex. Before, one from a profile's `GROK_HOME` was lost.
+  Sessions recorded before this still use the sender's.
+- A message to a claude or agy session that the sender's `HOME` does not hold
+  is refused, naming both directories, before anything is interrupted.
+- A codex session you archived, or whose transcript codex compressed, is
+  found and read by `hrafnar transcript` and `hrafnar sessions ID`; before,
+  it was not found. A message to an archived one is refused with the
+  `codex unarchive` command to run.
 - A claude run that ends, or is interrupted, while background work it started
   is unfinished or unread has no answer. Its last reply, often "I'll report
   when it's done", is still printed; before, it passed for the answer. This

@@ -48,6 +48,7 @@ its access restored. A damaged line that names no session refuses nothing.
 - **`codex_home`**: the codex home the run used, codex rows only
 - **`claude_config_dir`**: the claude config directory the run used, claude
   rows only
+- **`grok_home`**: the grok home the run used, grok rows only
 - **`run_id`**: the invocation, the node a nested run's parent names
 - **`parent_run`**: the invocation that ran this command from inside its
   session, absent for a command you typed

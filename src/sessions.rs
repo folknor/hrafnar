@@ -194,6 +194,10 @@ pub struct SessionRow {
     /// its transcript is found where it was written. Exact, as `codex_home`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_dir: Option<crate::recorded_path::RecordedPath>,
+    /// The grok home the run used, resolved at launch (grok rows), which a
+    /// message selects again (`harness::home`). Exact, as `codex_home`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grok_home: Option<crate::recorded_path::RecordedPath>,
     /// The bytes of the session transcript this invocation appended
     /// (`harness::span`). Codex, claude and agy; absent on older rows and
     /// when the interval could not be established.
@@ -308,6 +312,19 @@ pub struct Warmth {
 pub type SessionRecord = SessionRow;
 
 impl SessionRow {
+    /// The directory the run recorded its session under, when the row is one
+    /// of `harness` and recorded it.
+    pub fn harness_home(&self, harness: crate::harness::Harness) -> Option<&std::path::Path> {
+        use crate::harness::Harness;
+        match harness {
+            Harness::Codex => self.codex_home.as_deref(),
+            Harness::Claude => self.claude_config_dir.as_deref(),
+            Harness::Agy => self.agy_dir.as_deref(),
+            Harness::Grok => self.grok_home.as_deref(),
+            Harness::Maki => None,
+        }
+    }
+
     /// A row with every fact empty, for a record built from what little a
     /// panicked launch knew (`crate::launches`).
     pub fn blank() -> Self {
@@ -341,6 +358,7 @@ impl SessionRow {
             codex_home: None,
             claude_config_dir: None,
             agy_dir: None,
+            grok_home: None,
             transcript_span: None,
             run_id: None,
             parent_run: None,

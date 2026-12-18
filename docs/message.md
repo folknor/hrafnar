@@ -107,14 +107,14 @@ stage. A session without a record can't be continued at all.
 
 `hrafnar message` sends stdin as-is: no archetype prime and no profile, so it
 takes no `-a`, `-p` or `--harness`. The session keeps the settings recorded
-for it, and `hrafnar` announces each one as it starts:
+for it, and `hrafnar` announces most of them as it starts:
 
 - the harness
 - the sandbox level, for example
   `sandbox: workspace-write (inherited from the session record)`
 - the model and effort
 - the writable roots, as `hrafnar man sandbox` describes
-- for codex, the `CODEX_HOME` the session was stored under
+- for codex and grok, the `CODEX_HOME` or `GROK_HOME` it was stored under
 - for claude, the `claude_token_command` credential, when the session was
   created with one
 - for claude, the profile's `prompt_cache_ttl`, over any value in the
@@ -131,8 +131,8 @@ effort is part of the model, which the session keeps.
 
 The session record has env names but no values, and no codex `config`
 overrides. So a follow-up runs without the profile's `env` and `config`
-entries, apart from the `CODEX_HOME` above. A session that relied on one, such
-as a custom endpoint, `GROK_HOME` or a model provider override, loses it.
+entries, apart from the home above. A session that relied on one, such as a
+custom endpoint, loses it.
 
 A message taken by the run in flight runs in that run's environment. A
 message `hrafnar message` continues itself gets the environment of the
@@ -156,8 +156,9 @@ interrupts anything, `hrafnar` checks that:
 - the session's harness is on `PATH` and its launch isn't vetoed, such as
   claude with `CLAUDE_CONFIG_DIR` set or a `HOME` that is not UTF-8
 - the harness's version is supported (`hrafnar man versions`)
-- for a codex session saved under a codex home that is not UTF-8, that home
-  is codex's default, since `CODEX_HOME` cannot name it
+- a codex or grok home that is not UTF-8 can still be selected
+- a codex session isn't archived: `codex unarchive` it first
+- a claude or agy session is one of the `HOME` you send with
 - for a claude session created with a `claude_token_command` token, the
   command gives a token (`hrafnar man claude-token`)
 

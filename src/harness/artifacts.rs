@@ -58,7 +58,7 @@ pub(crate) fn locate_in_home(
     Some(match transcript_format(harness)? {
         Format::Claude => transcript::find_claude_transcript(home, session_id),
         Format::Agy => transcript::find_agy_transcript(home, session_id),
-        Format::Codex => transcript::find_codex_rollout(home, session_id),
+        Format::Codex => transcript::find_codex_transcript(home, session_id),
     })
 }
 
@@ -75,24 +75,14 @@ fn session_homes(
 ) -> Vec<Option<PathBuf>> {
     let home = |row: &SessionRecord| {
         let project = Path::new(&row.project);
-        match harness {
-            Harness::Codex => row
-                .codex_home
-                .as_ref()
-                .map(|home| home.to_path_buf())
-                .or_else(|| transcript::codex_home(None, None, project)),
-            Harness::Claude => row
-                .claude_config_dir
-                .as_ref()
-                .map(|dir| dir.to_path_buf())
-                .or_else(|| transcript::claude_config_dir(None, project)),
-            Harness::Agy => row
-                .agy_dir
-                .as_ref()
-                .map(|dir| dir.to_path_buf())
-                .or_else(|| transcript::agy_dir(None, project)),
-            Harness::Grok | Harness::Maki => None,
-        }
+        row.harness_home(harness)
+            .map(Path::to_path_buf)
+            .or_else(|| match harness {
+                Harness::Codex => transcript::codex_home(None, None, project),
+                Harness::Claude => transcript::claude_config_dir(project),
+                Harness::Agy => transcript::agy_dir(None, project),
+                Harness::Grok | Harness::Maki => None,
+            })
     };
     if harness == Harness::Codex {
         return vec![home(latest)];

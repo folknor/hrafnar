@@ -207,6 +207,6 @@ Each row below is an error a profile can produce at load or launch:
 | `has no HARNESS entry` | `--harness` names a harness the profile lacks | Pick one of the listed harnesses |
 | `several installed harnesses` | Nothing orders the installed entries | Pass `--harness` or set `[_defaults].prefer` |
 | `none of its harnesses ... is installed` | No entry's harness is on this host | Install one, or pick another profile with `-p` |
-| `is set in a claude entry's env` | `HOME` or `CLAUDE_CONFIG_DIR` there; a message could not find the session | Remove it, or run `hrafnar` with that `HOME` |
+| `is set in this HARNESS entry's env` | It moves claude, maki or agy sessions where no message finds them | Remove it, or set `HOME` for `hrafnar` itself |
 | `CLAUDE_CONFIG_DIR is set` | `hrafnar`'s own environment has it; a message could not find the session | Unset it |
 | `HOME ... is not valid UTF-8` | Claude cannot represent it; its session could not be found | Run `hrafnar` with a UTF-8 `HOME` |

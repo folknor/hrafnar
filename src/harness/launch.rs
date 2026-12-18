@@ -166,18 +166,15 @@ impl RunSettings {
 
     /// Restores only recorded launch policy. Profile env values and arbitrary
     /// raw config were never saved and must not be reconstructed from today's
-    /// profile. CODEX_HOME is a saved storage location, not profile env replay.
-    /// `project` is where the continuation runs (`codex_home_selector`).
+    /// profile. The home a codex or grok session is kept under is a saved
+    /// storage location, not profile env replay (`harness::home`). `project`
+    /// is where the continuation runs.
     pub fn from_inherited(
         harness: Harness,
         inherited: InheritedSettings,
         project: &std::path::Path,
     ) -> anyhow::Result<Self> {
-        let codex_home = inherited
-            .codex_home
-            .as_deref()
-            .map(|saved| codex_home_selector(saved, project))
-            .transpose()?;
+        let env = super::home_selector(harness, inherited.home.as_deref(), project)?;
         Ok(Self {
             selection: ModelSpec::new(
                 harness,
@@ -189,7 +186,7 @@ impl RunSettings {
                 .sandbox
                 .unwrap_or_else(|| Permissions::restore(harness, None, None, &[])),
             writable_roots: inherited.writable_roots,
-            env: codex_home.map(|home| BTreeMap::from([("CODEX_HOME".to_owned(), home)])),
+            env: (!env.is_empty()).then_some(env),
             config: Vec::new(),
             origin: None,
             claude_token: None,
@@ -340,46 +337,11 @@ pub struct InheritedSettings {
     pub writable_roots: Vec<String>,
     pub model: Option<String>,
     pub effort: Option<String>,
-    pub codex_home: Option<crate::recorded_path::RecordedPath>,
+    /// The directory the session is kept under, as its row recorded it.
+    pub home: Option<PathBuf>,
     pub prompt_cache_ttl: Option<PromptCacheTtl>,
     pub context_window: Option<ContextWindow>,
     pub claudemd: Option<Vec<String>>,
-}
-
-/// The `CODEX_HOME` a continuation passes so codex reopens the store the
-/// session was saved under. Codex reads `CODEX_HOME` as UTF-8 only, so a
-/// saved home that is not cannot be selected through it; it is still reached
-/// when it is codex's default home, and then `CODEX_HOME` is passed empty,
-/// which codex treats as unset, so one in hrafnar's own environment cannot
-/// redirect the resume. Otherwise the session cannot be continued, which is
-/// said before anything is interrupted. The default is resolved as the child
-/// resolves it, from `project`, where codex starts.
-pub fn codex_home_selector(
-    saved: &std::path::Path,
-    project: &std::path::Path,
-) -> anyhow::Result<String> {
-    select_codex_home(
-        saved,
-        crate::transcript::codex_home(Some(""), None, project).as_deref(),
-    )
-}
-
-/// `codex_home_selector` against codex's default home as resolved.
-fn select_codex_home(
-    saved: &std::path::Path,
-    default: Option<&std::path::Path>,
-) -> anyhow::Result<String> {
-    if let Some(text) = saved.to_str() {
-        return Ok(text.to_owned());
-    }
-    if default == Some(saved) {
-        return Ok(String::new());
-    }
-    anyhow::bail!(
-        "the session's codex home {} is not valid UTF-8, so CODEX_HOME cannot select it, and \
-         it is not codex's default home",
-        saved.display()
-    )
 }
 
 impl InheritedSettings {
@@ -414,10 +376,7 @@ impl InheritedSettings {
             writable_roots: record.writable_roots.clone(),
             model: record.model.clone(),
             effort: record.effort.clone(),
-            codex_home: match harness {
-                Harness::Codex => record.codex_home.clone(),
-                Harness::Claude | Harness::Grok | Harness::Maki | Harness::Agy => None,
-            },
+            home: record.harness_home(harness).map(Into::into),
             prompt_cache_ttl: match harness {
                 Harness::Claude => record.prompt_cache_ttl,
                 Harness::Codex | Harness::Grok | Harness::Maki | Harness::Agy => None,
@@ -534,21 +493,28 @@ mod tests {
     }
 
     #[test]
-    fn a_non_utf8_saved_codex_home_resumes_only_as_codexs_default() {
-        use std::os::unix::ffi::OsStringExt;
-        let odd =
-            std::path::PathBuf::from(std::ffi::OsString::from_vec(b"/h/\xff/.codex".to_vec()));
-        let other = std::path::Path::new("/h/other/.codex");
-        let err = select_codex_home(&odd, Some(other)).expect_err("not selectable");
-        assert!(err.to_string().contains("not valid UTF-8"), "{err}");
-        assert!(select_codex_home(&odd, None).is_err());
-        // Codex's own default is reached with CODEX_HOME empty, so one in
-        // the environment cannot redirect the resume.
-        assert_eq!(select_codex_home(&odd, Some(&odd)).expect("default"), "");
+    fn a_grok_session_is_continued_in_the_home_it_was_kept_under() {
+        let mut record = row();
+        record.harness = "grok".into();
+        record.sandbox = None;
+        record.grok_home = Some(std::path::Path::new("/saved/grok").into());
+        let settings = |record: &sessions::SessionRecord| {
+            RunSettings::from_inherited(
+                Harness::Grok,
+                InheritedSettings::from_record(Some(record), Harness::Grok),
+                std::path::Path::new("/p"),
+            )
+            .expect("settings")
+        };
         assert_eq!(
-            select_codex_home(std::path::Path::new("/saved/codex"), Some(other)).expect("utf8"),
-            "/saved/codex"
+            settings(&record).env,
+            Some(BTreeMap::from([(
+                "GROK_HOME".to_owned(),
+                "/saved/grok".to_owned()
+            )]))
         );
+        record.grok_home = None;
+        assert!(settings(&record).env.is_none(), "an older row says nothing");
     }
 
     #[test]

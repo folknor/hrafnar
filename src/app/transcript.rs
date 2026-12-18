@@ -16,14 +16,13 @@
 //!
 //! A claude session is several streams: the main file, and one file per
 //! subagent (`crate::transcript::claude_subagents_dir`). A page reads exactly
-//! one stream, and its digest covers which stream that is (the main path's
-//! native bytes and a typed stream key) before the prefix, so a continuation
+//! one stream, and its digest covers which stream that is (the main
+//! transcript's `identity` and a typed stream key) before the prefix, so a continuation
 //! from another session or stream never matches, even over an identical or
 //! empty prefix. `--agents` is a separate, live inventory: it is not pinned by
 //! any continuation, because it spans files a page does not hold.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
@@ -39,10 +38,10 @@ enum Stream {
 }
 
 /// The bytes that bind a digest to one stream of one resolved session:
-/// main path, NUL, stream key, NUL. A stream key is `main`, or `agent`, NUL
+/// the main transcript's identity, NUL, stream key, NUL. A stream key is `main`, or `agent`, NUL
 /// and the agent id; the NULs keep any two keys from running together.
-fn source_key(main: &Path, stream: &Stream) -> Vec<u8> {
-    let mut key = main.as_os_str().as_bytes().to_vec();
+fn source_key(format: entries::Format, main: &Path, stream: &Stream) -> Vec<u8> {
+    let mut key = crate::transcript::identity(format, main);
     key.push(0);
     match stream {
         Stream::Main => key.extend_from_slice(b"main"),
@@ -271,7 +270,7 @@ fn locate_in(
             return Err(sessions::query::not_found(id));
         }
         let cwd = std::env::current_dir()?;
-        let Some(config) = crate::transcript::claude_config_dir(None, &cwd) else {
+        let Some(config) = crate::transcript::claude_config_dir(&cwd) else {
             return Err(sessions::query::not_found(id));
         };
         let located = if streams {
@@ -325,11 +324,18 @@ fn locate_in(
 }
 
 /// Whether `span` attributes bytes of the file at `path`, read as `bytes`:
-/// sealed against this very file, compared natively, since distinct files
-/// whose names decode alike lossily must not lend each other their spans,
-/// and still holding the sealed bytes.
-fn span_holds(span: &harness::TranscriptSpan, path: &Path, bytes: &[u8]) -> bool {
-    span.path.as_path() == path && span.verifies(bytes)
+/// sealed against this very transcript, compared natively, since distinct
+/// files whose names decode alike lossily must not lend each other their
+/// spans, and still holding the sealed bytes. A codex rollout stays the same
+/// one when codex archives or compresses it (`transcript::identity`).
+fn span_holds(
+    format: entries::Format,
+    span: &harness::TranscriptSpan,
+    path: &Path,
+    bytes: &[u8],
+) -> bool {
+    let identity = |path| crate::transcript::identity(format, path);
+    identity(span.path.as_path()) == identity(path) && span.verifies(bytes)
 }
 
 /// The spans recorded for a session's invocations, with their run ids.
@@ -527,7 +533,12 @@ pub(super) fn run(req: &Request) -> Result<()> {
             )
         }
     };
-    let bytes = match crate::transcript::read_regular(&path) {
+    // Only codex keeps a transcript in another form than it wrote.
+    let read = match source.format {
+        entries::Format::Codex => crate::transcript::read_transcript(&path),
+        entries::Format::Claude | entries::Format::Agy => crate::transcript::read_regular(&path),
+    };
+    let bytes = match read {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && agent.is_some() => bail!(
             "session {} has no subagent file for {}: {} (`--agents` lists them)",
@@ -537,7 +548,7 @@ pub(super) fn run(req: &Request) -> Result<()> {
         ),
         Err(e) => bail!("{} could not be read: {e}", path.display()),
     };
-    let key = source_key(&source.path, &stream);
+    let key = source_key(source.format, &source.path, &stream);
     let view = match req.expect.map(Continuation::parse).transpose()? {
         Some(expected) => {
             let held = bytes
@@ -568,7 +579,7 @@ pub(super) fn run(req: &Request) -> Result<()> {
             run_id,
             start: span.start,
             end: span.end,
-            verified: span_holds(span, &path, &bytes),
+            verified: span_holds(source.format, span, &path, &bytes),
         })
         .collect();
     // Exactly one verified span must hold the entry: a file rewritten back
@@ -943,13 +954,18 @@ mod tests {
         std::fs::write(&ff, bytes).expect("ff");
         std::fs::write(&fe, bytes).expect("fe");
         let sealed = harness::span::seal(&harness::span::Opening::fresh(), &ff).expect("seal");
-        assert!(span_holds(&sealed.span, &ff, bytes));
-        assert!(!span_holds(&sealed.span, &fe, bytes));
+        assert!(span_holds(entries::Format::Codex, &sealed.span, &ff, bytes));
+        assert!(!span_holds(
+            entries::Format::Codex,
+            &sealed.span,
+            &fe,
+            bytes
+        ));
         // And the record keeps it apart through the session log.
         let json = serde_json::to_string(&sealed.span).expect("json");
         let back: harness::TranscriptSpan = serde_json::from_str(&json).expect("back");
-        assert!(!span_holds(&back, &fe, bytes));
-        assert!(span_holds(&back, &ff, bytes));
+        assert!(!span_holds(entries::Format::Codex, &back, &fe, bytes));
+        assert!(span_holds(entries::Format::Codex, &back, &ff, bytes));
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -1138,8 +1154,8 @@ mod tests {
         let source = locate_in(&snapshot, sid, None, false).expect("located");
         assert_eq!(source.path, file);
         assert_eq!(
-            source_key(&source.path, &Stream::Main),
-            source_key(&file, &Stream::Main)
+            source_key(source.format, &source.path, &Stream::Main),
+            source_key(source.format, &file, &Stream::Main)
         );
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
@@ -1196,14 +1212,23 @@ mod tests {
     fn a_digest_is_bound_to_session_and_stream() {
         let a = Path::new("/p/a.jsonl");
         let b = Path::new("/p/b.jsonl");
-        let main = digest(&source_key(a, &Stream::Main), b"");
-        let agent = digest(&source_key(a, &Stream::Agent("x".into())), b"");
-        let other = digest(&source_key(b, &Stream::Main), b"");
-        let named_main = digest(&source_key(a, &Stream::Agent("main".into())), b"");
+        let main = digest(&source_key(entries::Format::Claude, a, &Stream::Main), b"");
+        let agent = digest(
+            &source_key(entries::Format::Claude, a, &Stream::Agent("x".into())),
+            b"",
+        );
+        let other = digest(&source_key(entries::Format::Claude, b, &Stream::Main), b"");
+        let named_main = digest(
+            &source_key(entries::Format::Claude, a, &Stream::Agent("main".into())),
+            b"",
+        );
         assert_ne!(main, agent);
         assert_ne!(main, other);
         assert_ne!(main, named_main);
-        assert_eq!(main, digest(&source_key(a, &Stream::Main), b""));
+        assert_eq!(
+            main,
+            digest(&source_key(entries::Format::Claude, a, &Stream::Main), b"")
+        );
     }
 
     #[test]

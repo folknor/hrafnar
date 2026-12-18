@@ -26,7 +26,9 @@ A transcript that is missing or unreadable, or found in more than one place,
 or in one while another could not be searched, is an error that says which.
 A codex session is in more than one place when its transcript was copied or
 restored beside the original, and when the session was reverted to an earlier
-turn in codex, which goes on in a new file and leaves the old one. For a
+turn in codex, which goes on in a new file and leaves the old one. One you
+archived in codex, or whose transcript codex compressed (`.jsonl.zst`), reads
+as before, its entries still attributed to their runs. For a
 session with no record yet, a transcript not found says where it was looked
 for. A fresh codex or agy run cannot be found until the harness has named
 its session to `hrafnar`, which `hrafnar sessions` then lists it under. An
