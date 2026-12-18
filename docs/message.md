@@ -59,7 +59,7 @@ and sends nothing.
 
 A message is a launch, like a run: `--launch-id ID` names it, and
 `hrafnar sessions --launch ID` shows what it did, including the turn it
-interrupted (`hrafnar man tree`).
+interrupted (`hrafnar man launches`).
 
 ## Interrupting without a message
 

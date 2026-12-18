@@ -311,6 +311,33 @@ pub(super) fn async_fd(fd: OwnedFd) -> io::Result<AsyncFd<OwnedFd>> {
     unsafe { AsyncFd::register(fd) }.map_err(|e| io::Error::other(e.to_string()))
 }
 
+/// A socket path longer than `sun_path` holds. Typed, inside the
+/// `io::Error` it travels in, so a broker that cannot start can say why
+/// (`launches::RefusalDetail::SocketPathTooLong`).
+#[derive(Debug)]
+pub struct SocketPathTooLong(PathBuf);
+
+impl std::fmt::Display for SocketPathTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "socket path too long: {}", self.0.display())
+    }
+}
+
+impl std::error::Error for SocketPathTooLong {}
+
+impl SocketPathTooLong {
+    /// Whether `error`, anywhere in its chain, is this one.
+    pub fn in_chain(error: &anyhow::Error) -> bool {
+        error.chain().any(|cause| {
+            cause.is::<Self>()
+                || cause
+                    .downcast_ref::<io::Error>()
+                    .and_then(io::Error::get_ref)
+                    .is_some_and(<dyn std::error::Error + Send + Sync>::is::<Self>)
+        })
+    }
+}
+
 fn sockaddr(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
     use std::os::unix::ffi::OsStrExt;
     // SAFETY: zeroed sockaddr_un is valid; the path is copied in below.
@@ -318,10 +345,7 @@ fn sockaddr(path: &Path) -> io::Result<(libc::sockaddr_un, libc::socklen_t)> {
     addr.sun_family = libc::sa_family_t::try_from(libc::AF_UNIX).map_err(io::Error::other)?;
     let bytes = path.as_os_str().as_bytes();
     if bytes.len() >= addr.sun_path.len() {
-        return Err(io::Error::other(format!(
-            "socket path too long: {}",
-            path.display()
-        )));
+        return Err(io::Error::other(SocketPathTooLong(path.to_path_buf())));
     }
     for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
         *dst = libc::c_char::from_ne_bytes([*src]);

@@ -198,7 +198,7 @@ A run whose socket can't start warns and runs on; a nested call in it runs
 inside the sandbox with no parent recorded. A profile with
 `nested = "required"` fails such a run instead, with exit 1, before the
 harness starts, and so does a message that could continue its session,
-before it interrupts or sends anything.
+which delivers nothing. Its launch records why (`hrafnar man launches`).
 
 Its environment is the environment of the `hrafnar` that launched the
 session, not the environment of the tool call that ran the nested

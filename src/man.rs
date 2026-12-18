@@ -113,9 +113,15 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "tree",
-        summary: "nested runs: which run started which, and --json for a job's tree",
+        summary: "nested runs: which run started which, and --json for sessions and runs",
         path: "docs/tree.md",
         content: include_str!("../docs/tree.md"),
+    },
+    Topic {
+        name: "launches",
+        summary: "--launch-id, who sent a launch, sessions --launch for a job, refusals",
+        path: "docs/launches.md",
+        content: include_str!("../docs/launches.md"),
     },
     Topic {
         name: "projects",

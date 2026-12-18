@@ -10,6 +10,10 @@ output. Each entry says what to do if you relied on the old behaviour.
   and exit 1 before its harness starts, and so does any message that
   could continue its session itself. Without it a run still warns and runs on,
   now also when it has no absolute data directory to serve from.
+  Such a refusal is typed in its launch's end: `hrafnar sessions --launch
+  ID --json` shows `end.refusal.reason` as
+  `required_nested_broker_unavailable`, with `detail`
+  `socket_path_too_long` when that is the cause. The exit status stays 1.
 - Session-log rows written before the rename, which carry `review_version`,
   are read again instead of skipped with a warning on every command.
 - New claude profile setting `claudemd`: a list of instruction files the

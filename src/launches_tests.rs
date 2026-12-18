@@ -605,6 +605,66 @@ fn a_launch_closes_to_messages_once_and_keeps_its_first_reason() {
 }
 
 #[test]
+fn a_refusal_is_recorded_on_the_seal() {
+    let (root, data) = scratch();
+    let launch = Launch::admit(&data, None, Verb::Run, None).expect("launch");
+    let refusal = Refusal {
+        reason: RefusalReason::RequiredNestedBrokerUnavailable,
+        detail: Some(RefusalDetail::SocketPathTooLong),
+    };
+    launch.seal_with(1, Some(refusal));
+    let seal = read_seal(&data, launch.id())
+        .expect("read")
+        .expect("sealed");
+    assert_eq!(seal.refusal, Some(refusal));
+    assert!(seal.certifies(), "a refusal settles like any other end");
+    let json = serde_json::to_value(&seal).expect("encode");
+    assert_eq!(
+        json["refusal"],
+        serde_json::json!({
+            "reason": "required_nested_broker_unavailable",
+            "detail": "socket_path_too_long",
+        })
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A seal a newer hrafnar wrote, with a refusal this one does not know,
+/// still reads and still certifies its launch: an unreadable seal would
+/// keep its parent from ever settling.
+#[test]
+fn a_seal_with_an_unknown_refusal_still_certifies() {
+    let (root, data) = scratch();
+    let parent = RunId::default();
+    let child = Launch::admit(&data, None, Verb::Run, Some(&parent)).expect("child");
+    let bytes = serde_json::to_vec(&serde_json::json!({
+        "schema": SEAL_SCHEMA,
+        "exit_code": 1,
+        "settled": true,
+        "ended_epoch": 0,
+        "refusal": {"reason": "some_future_reason", "detail": "some_future_detail"},
+    }))
+    .expect("encode");
+    publish_new(
+        &ids_dir(&data)
+            .expect("dir")
+            .join(format!("{}.end", child.id().as_str())),
+        &bytes,
+    )
+    .expect("seal");
+    let seal = read_seal(&data, child.id()).expect("read").expect("sealed");
+    assert_eq!(
+        seal.refusal,
+        Some(Refusal {
+            reason: RefusalReason::Unknown,
+            detail: Some(RefusalDetail::Unknown),
+        })
+    );
+    assert!(children_settled(&data, std::slice::from_ref(&parent)));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
 fn a_child_launch_settles_its_parent_only_when_certified_or_empty() {
     let (root, data) = scratch();
     let parent = RunId::default();
@@ -624,6 +684,7 @@ fn a_child_launch_settles_its_parent_only_when_certified_or_empty() {
         exit_code: 0,
         settled: true,
         ended_epoch: 0,
+        refusal: None,
     };
     publish_new(
         &ids_dir(&data)

@@ -23,8 +23,8 @@ this one, so it can't move `hrafnar`'s storage. The directory holds:
 - **`incidents/`**: the forensic bundles `hrafnar incidents` lists
 - **`inflight/`**: markers for runs happening right now
 - **`launches/`**: each launch's receipt, end and journal, which
-  `hrafnar sessions --launch` reads (`hrafnar man tree`); `journal-private/`
-  for private projects
+  `hrafnar sessions --launch` reads (`hrafnar man launches`);
+  `journal-private/` for private projects
 - **`fences/`**: each session's claims: which `hrafnar` holds it, and the
   sessions `hrafnar message` refuses until you check them
   (`hrafnar man message`)
@@ -97,7 +97,7 @@ How each state affects a new message is in `hrafnar man message`.
 ## What is running now
 
 `hrafnar ps` lists what is running on this host, across every project: each
-launch (a `hrafnar` run or message, `hrafnar man tree`) whose command has
+launch (a `hrafnar` run or message, `hrafnar man launches`) whose command has
 not ended, oldest first. It shows every run the live entries above show
 in flight, recording, cleaning up or ambiguous, and also what they cannot:
 a run waiting for the host launch lock, a fresh run whose harness has not
@@ -201,10 +201,10 @@ that the turn produced no conclusion, and the recorded response follows it.
 
 `--json` prints the session as one JSON object instead, `--run RUN_ID`
 shows one invocation, and `--launch LAUNCH_ID` one launch; without an ID,
-`--json` lists invocations. All of these, and how nested runs are linked, are
-in `hrafnar man tree`. What sessions spent, `hrafnar sessions --usage`, and
-selecting sessions by `--label` or `--claude-session`, are in
-`hrafnar man usage`.
+`--json` lists invocations. Those views, and how nested runs are linked, are
+in `hrafnar man tree`; `--launch` is in `hrafnar man launches`. What
+sessions spent, `hrafnar sessions --usage`, and selecting sessions by
+`--label` or `--claude-session`, are in `hrafnar man usage`.
 
 ## Listing incidents
 

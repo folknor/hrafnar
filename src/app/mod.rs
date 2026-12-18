@@ -210,10 +210,16 @@ pub async fn run() -> Result<CommandExit> {
     if let Some(seal) = seal {
         seal.0.release_claims();
         let launch = seal.0.clone();
-        seal.finish(match &result {
-            Ok(exit) => exit.code(),
-            Err(_) => CommandExit::Failed.code(),
-        });
+        // A refusal is read from the error the command ends on, never from
+        // one it superseded, so the seal says what this command ended on.
+        let (code, refusal) = match &result {
+            Ok(exit) => (exit.code(), None),
+            Err(e) => (
+                CommandExit::Failed.code(),
+                e.downcast_ref::<brokered::Refused>().map(|r| r.refusal),
+            ),
+        };
+        seal.finish(code, refusal);
         // Read once the seal's winner is fixed: a forced exit that took it
         // decides this command's status, never what it finished with.
         if let Some(code) = launch.forced_exit() {
@@ -239,9 +245,9 @@ struct SealOnDrop(crate::launches::Launch, bool);
 const PANIC_EXIT: i32 = 101;
 
 impl SealOnDrop {
-    fn finish(mut self, code: i32) {
+    fn finish(mut self, code: i32, refusal: Option<crate::launches::Refusal>) {
         self.1 = true;
-        self.0.seal(code);
+        self.0.seal_with(code, refusal);
     }
 }
 

@@ -153,7 +153,8 @@ before on this host), or read the id hrafnar picks from the first stderr
 line, `launch: <ID>`. `hrafnar sessions --launch <ID>` (--json for one
 object) shows every invocation that launch made, retries included, what
 became of each, and the launches they ran, recursively; `complete` says
-nothing more can join (`hrafnar man tree`).
+nothing more can join, and `end.refusal` types a refusal before the harness
+started (`hrafnar man launches`).
 
 When a run ends, whatever its agent left running (background commands, daemons,
 shells in sessions of their own) is ended before `hrafnar` reports. That is
@@ -693,7 +694,7 @@ pub enum Command {
 
     /// Run as a Claude Code hook, reading its event from stdin: records which
     /// agent sent each launch a Bash call names by --launch-id. Prints
-    /// nothing and never blocks the call (`hrafnar man tree`)
+    /// nothing and never blocks the call (`hrafnar man launches`)
     Hook {
         #[arg(value_enum, value_name = "EVENT")]
         event: HookEvent,

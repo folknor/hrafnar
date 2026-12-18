@@ -444,7 +444,7 @@ fn interrupted_note(why: anyhow::Error, acted: Acted) -> anyhow::Error {
     } else {
         " Nothing was sent."
     };
-    anyhow::anyhow!("{text}\n  {turn}{sent}")
+    super::brokered::reword(&why, format!("{text}\n  {turn}{sent}"))
 }
 
 /// Why the launch whose run `marker` names takes no new message, when it has
@@ -771,7 +771,8 @@ pub(super) async fn run_message(
             };
             if nested_seen(&snapshot, live, &anchor) {
                 nested.require().map_err(|e| {
-                    anyhow::anyhow!("{e:#}\n  Nothing was sent, and no turn was interrupted.")
+                    let text = format!("{e:#}\n  Nothing was sent, and no turn was interrupted.");
+                    super::brokered::reword(&e, text)
                 })?;
             }
             let checks = (ready.credential(), ready.refuse_undeclared);
@@ -909,9 +910,10 @@ pub(super) async fn run_message(
             },
         )
     {
-        nested
-            .require()
-            .map_err(|e| refuse(anyhow::anyhow!("{e:#}\n  Nothing was sent.")))?;
+        nested.require().map_err(|e| {
+            let text = format!("{e:#}\n  Nothing was sent.");
+            refuse(super::brokered::reword(&e, text))
+        })?;
     }
 
     if dry_run {
@@ -1660,7 +1662,8 @@ async fn steer(
                         ))
                 {
                     nested.require().map_err(|e| {
-                        anyhow::anyhow!("{e:#}\n  Nothing was interrupted or sent.")
+                        let text = format!("{e:#}\n  Nothing was interrupted or sent.");
+                        super::brokered::reword(&e, text)
                     })?;
                 }
                 if lineage.cycle(

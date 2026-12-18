@@ -51,14 +51,57 @@ pub(super) fn start(
 ) -> anyhow::Result<Option<broker::Broker>> {
     match try_start(data, lifecycle) {
         Ok(broker) => Ok(Some(broker)),
-        Err(e) if nested.required() => Err(e.context(
-            "this session's profile has nested = \"required\", and the broker that serves \
-             nested hrafnar calls could not start; nothing was launched",
-        )),
+        Err(e) if nested.required() => {
+            let detail = broker::server::SocketPathTooLong::in_chain(&e)
+                .then_some(crate::launches::RefusalDetail::SocketPathTooLong);
+            // As context, so the cause chain stays as it was printed.
+            Err(e.context(Refused {
+                refusal: crate::launches::Refusal {
+                    reason: crate::launches::RefusalReason::RequiredNestedBrokerUnavailable,
+                    detail,
+                },
+                message: "this session's profile has nested = \"required\", and the broker \
+                          that serves nested hrafnar calls could not start; nothing was \
+                          launched"
+                    .into(),
+            }))
+        }
         Err(e) => {
             errln!("warning: nested hrafnar calls unavailable for this run: {e:#}");
             Ok(None)
         }
+    }
+}
+
+/// A command that refused before its harness started, for a reason its
+/// launch records (`launches::Refusal`). The error a command ends on is
+/// what its seal is read from (`app::run`), so the type must reach it:
+/// anything that rebuilds an error from its text goes through `reword`.
+#[derive(Debug)]
+pub(super) struct Refused {
+    pub refusal: crate::launches::Refusal,
+    /// Its own line: the headline when it is context over the cause, the
+    /// whole report once `reword` has flattened one.
+    message: String,
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Refused {}
+
+/// `text` as the error, keeping the refusal `why` carries, if it does.
+pub(super) fn reword(why: &anyhow::Error, text: String) -> anyhow::Error {
+    match why.downcast_ref::<Refused>() {
+        Some(refused) => Refused {
+            refusal: refused.refusal,
+            message: text,
+        }
+        .into(),
+        None => anyhow::anyhow!(text),
     }
 }
 
@@ -368,6 +411,57 @@ mod tests {
             .parse()
             .expect("pid");
         (child, helper)
+    }
+
+    /// A refusal reworded with a note keeps its type and its kind; any
+    /// other error reworded stays untyped.
+    #[test]
+    fn reword_keeps_a_refusal_and_nothing_else() {
+        let refusal = crate::launches::Refusal {
+            reason: crate::launches::RefusalReason::RequiredNestedBrokerUnavailable,
+            detail: None,
+        };
+        let refused: anyhow::Error = Refused {
+            refusal,
+            message: "no broker".into(),
+        }
+        .into();
+        let noted = reword(&refused, format!("{refused:#}\n  Nothing was sent."));
+        assert_eq!(format!("{noted:#}"), "no broker\n  Nothing was sent.");
+        assert_eq!(
+            noted.downcast_ref::<Refused>().map(|r| r.refusal),
+            Some(refusal)
+        );
+        let plain = reword(&anyhow::anyhow!("other"), "other, noted".into());
+        assert!(plain.downcast_ref::<Refused>().is_none());
+    }
+
+    /// A broker that cannot start because its socket path is too long says
+    /// so in the refusal, through the io error and the context around it.
+    #[test]
+    fn a_socket_path_too_long_is_classified() {
+        let lifecycle = Lifecycle::default();
+        let long = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join("d".repeat(120));
+        let data = crate::data::DataDir::at(long.clone());
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let err = runtime
+            .block_on(async { start(&data, &lifecycle, crate::config::Nested::Required) })
+            .err()
+            .expect("refused");
+        let refused = err.downcast_ref::<Refused>().expect("typed");
+        assert_eq!(
+            refused.refusal.detail,
+            Some(crate::launches::RefusalDetail::SocketPathTooLong)
+        );
+        assert!(format!("{err:#}").contains("socket path too long"));
+        // `main` prints `{:?}`: the cause chain must reach it unflattened.
+        assert!(format!("{err:?}").contains("Caused by:"), "{err:?}");
+        let _ = std::fs::remove_dir_all(long);
     }
 
     fn no_signals() -> broker::Signals {

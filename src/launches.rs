@@ -199,6 +199,45 @@ pub struct Seal {
     /// meaning anything is still running.
     pub settled: bool,
     pub ended_epoch: u64,
+    /// The typed reason the command refused before its harness started,
+    /// when it ended on one. Only a seal the command's own normal exit
+    /// publishes carries it; a forced or panic seal never does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<Refusal>,
+}
+
+/// Why a launch refused before its harness started: part of the contract
+/// `sessions --launch --json` exposes, so readers can classify a refusal
+/// without its prose. Additive within `SEAL_SCHEMA`: an older reader that
+/// meets a value it does not know decodes it as `Unknown`, so a newer reason
+/// never makes a seal unreadable or stops it certifying its launch.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct Refusal {
+    pub reason: RefusalReason,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<RefusalDetail>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalReason {
+    /// The profile has `nested = "required"` and the broker that relays the
+    /// session's nested `hrafnar` calls could not start.
+    RequiredNestedBrokerUnavailable,
+    /// Read only: a value written by a newer hrafnar. Never written.
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RefusalDetail {
+    /// The broker's socket path exceeds the kernel's limit: the data
+    /// directory's path is too long.
+    SocketPathTooLong,
+    /// Read only: a value written by a newer hrafnar. Never written.
+    #[serde(other)]
+    Unknown,
 }
 
 impl Seal {
@@ -1087,6 +1126,11 @@ impl Launch {
     /// never shut down cannot say; and either way every keeper and nested run
     /// it started must be confirmed over.
     pub fn seal(&self, exit_code: i32) {
+        self.seal_with(exit_code, None);
+    }
+
+    /// `seal`, recording the refusal the command ended on, if any.
+    pub fn seal_with(&self, exit_code: i32, refusal: Option<Refusal>) {
         if !self.take_terminal(false) {
             return;
         }
@@ -1095,7 +1139,7 @@ impl Launch {
             Settlement::Serving => false,
             Settlement::Shutdown(settled) => settled,
         };
-        self.publish_seal(exit_code, broker && self.processes_over().is_ok());
+        self.publish_seal(exit_code, broker && self.processes_over().is_ok(), refusal);
         self.end_terminal();
     }
 
@@ -1139,7 +1183,7 @@ impl Launch {
 
     /// Write the unsettled seal a successful `reserve_forced` owes.
     pub fn write_forced_seal(&self, exit_code: i32) {
-        self.publish_seal(exit_code, false);
+        self.publish_seal(exit_code, false, None);
         self.end_terminal();
     }
 
@@ -1149,12 +1193,13 @@ impl Launch {
         let _ = sealed.wait_for(|s| *s).await;
     }
 
-    fn publish_seal(&self, exit_code: i32, settled: bool) {
+    fn publish_seal(&self, exit_code: i32, settled: bool, refusal: Option<Refusal>) {
         let seal = Seal {
             schema: SEAL_SCHEMA,
             exit_code,
             settled,
             ended_epoch: crate::harness::now_epoch_secs(),
+            refusal,
         };
         let result = ids_dir(&self.0.data)
             .ok_or_else(|| std::io::Error::other("no data directory"))

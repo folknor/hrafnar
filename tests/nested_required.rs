@@ -127,6 +127,14 @@ impl Env {
         child.wait_with_output().expect("hrafnar exits")
     }
 
+    /// The `end` of launch `id`, as `sessions --launch --json` reports it.
+    fn end_of(&self, id: &str) -> serde_json::Value {
+        let out = self.hrafnar(&["sessions", "--launch", id, "--json"]);
+        assert!(out.status.success(), "{}", text(&out));
+        let view: serde_json::Value = serde_json::from_slice(&out.stdout).expect("launch json");
+        view["end"].clone()
+    }
+
     /// What the stub saw, one line per time it ran.
     fn seen(&self) -> Vec<String> {
         std::fs::read_to_string(&self.seen)
@@ -185,12 +193,30 @@ fn overlong() -> String {
 #[test]
 fn a_required_run_whose_broker_cannot_start_never_starts_its_harness() {
     let env = Env::new(&overlong());
-    let out = env.hrafnar(&["-p", "req", "--harness", "claude"]);
+    let out = env.hrafnar(&[
+        "-p",
+        "req",
+        "--harness",
+        "claude",
+        "--launch-id",
+        "refused-run",
+    ]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(stderr.contains("nested = \"required\""), "{}", text(&out));
     assert!(stderr.contains("socket path too long"), "{}", text(&out));
     assert!(env.seen().is_empty(), "the harness never started");
+    // The reason a caller can read without the prose.
+    let end = env.end_of("refused-run");
+    assert_eq!(end["exit_code"], 1, "{end}");
+    assert_eq!(
+        end["refusal"],
+        serde_json::json!({
+            "reason": "required_nested_broker_unavailable",
+            "detail": "socket_path_too_long",
+        }),
+        "{end}"
+    );
 }
 
 #[test]
@@ -234,8 +260,14 @@ fn a_required_session_keeps_its_broker_on_every_message_or_refuses() {
     let broker = env.data.join("hrafnar/broker");
     std::fs::remove_dir_all(&broker).expect("broker dir from the runs");
     std::fs::write(&broker, "").expect("a file in its place");
-    let refused = env.hrafnar(&["message", &session]);
+    let refused = env.hrafnar(&["message", "--launch-id", "refused-message", &session]);
     assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
+    // Typed through the message path's rewording, with no detail: this
+    // failure is not one the refusal classifies.
+    assert_eq!(
+        env.end_of("refused-message")["refusal"],
+        serde_json::json!({"reason": "required_nested_broker_unavailable"}),
+    );
     let stderr = String::from_utf8_lossy(&refused.stderr);
     assert!(
         stderr.contains("nested = \"required\""),

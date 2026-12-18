@@ -72,7 +72,7 @@ a run's check, at the end of its turn, for a message waiting to continue it.
 - **`claude_code_session`**: the Claude Code session that started this
   `hrafnar` tree (`hrafnar man usage`)
 - **`caller`**: which agent of a Claude Code session sent the launch, when
-  known (`hrafnar man tree`)
+  known (`hrafnar man launches`)
 - **`usage_ledger`**: claude and codex. What the invocation spent, per model:
   `input` (uncached only), `cache_read`, `cache_write`, `cache_write_5m`,
   `cache_write_1h`, `output`, `reasoning_output` (part of `output`) and

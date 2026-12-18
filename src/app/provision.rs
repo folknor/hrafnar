@@ -39,7 +39,7 @@ pub(super) fn ensure_hook() {
     if let Outcome::Added(target) = ensure_at(&path) {
         errln!(
             "hrafnar: added its PreToolUse hook to {}; once Claude Code reloads it, launches \
-             with a fresh --launch-id can record which agent sent them (`hrafnar man tree`)",
+             with a fresh --launch-id can record which agent sent them (`hrafnar man launches`)",
             target.display()
         );
     }
