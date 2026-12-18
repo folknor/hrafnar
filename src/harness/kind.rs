@@ -67,6 +67,27 @@ impl Harness {
         }
     }
 
+    /// Variables of `hrafnar`'s own environment this harness is not given,
+    /// each mapped to `None`: what every environment built for it starts
+    /// from, so whatever is layered on top, a profile's `env` above all, can
+    /// give one back by inserting it.
+    ///
+    /// The operator's Claude token goes to claude alone. The others have no
+    /// use for it and would pass it to every command the model runs, whose
+    /// output lands in a transcript; claude keeps it from its own commands.
+    /// This contains that accident and isolates nothing: the processes above
+    /// the harness still hold the token, and have to, since a nested
+    /// `hrafnar` is relayed to the outer one and its claude needs it.
+    pub(crate) fn withheld_env(self) -> std::collections::BTreeMap<String, Option<String>> {
+        let names: &[&str] = match self {
+            Harness::Claude => &[],
+            Harness::Codex | Harness::Grok | Harness::Maki | Harness::Agy => {
+                &[super::claude_token::TOKEN_VAR]
+            }
+        };
+        names.iter().map(|name| (name.to_string(), None)).collect()
+    }
+
     /// Whether a turn in flight can be ended with `SIGINT` and leave a session
     /// that resumes. codex, claude, maki and agy all close the turn on
     /// `SIGINT` (see `reference/codex.md`, `reference/claude.md`,

@@ -118,6 +118,49 @@ fn a_keeper_whose_owner_vanishes_tears_down_and_logs_the_outcome() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A secret the child was not given can still reach a process it starts, from
+/// a login shell's startup file say, and is redacted from what is reported of
+/// that process all the same.
+#[test]
+fn a_withheld_secret_is_redacted_from_a_leftovers_command_line() {
+    // What is withheld is what this process inherited, so it runs itself
+    // again with the variable set rather than change its own environment.
+    const NAME: &str = "HRAFNAR_TEST_WITHHELD_TOKEN";
+    const VALUE: &str = "made-up-0123456789abcdef";
+    if std::env::var(NAME).is_err() {
+        let again = std::process::Command::new(std::env::current_exe().expect("test binary"))
+            .args([
+                "--exact",
+                "a_withheld_secret_is_redacted_from_a_leftovers_command_line",
+                "--nocapture",
+            ])
+            .env(NAME, VALUE)
+            .output()
+            .expect("the test again, with the variable");
+        assert!(again.status.success(), "{again:?}");
+        return;
+    }
+    let launch = keeper::Launch::new(
+        std::ffi::OsStr::new("/bin/sh"),
+        [
+            "-c".into(),
+            format!(
+                "echo \"${{{NAME}-unset}}\"; \
+                 setsid sh -c 'sleep 300; :' {VALUE} >/dev/null 2>&1 & sleep 0.2"
+            )
+            .into(),
+        ],
+        &std::env::current_dir().expect("cwd"),
+        keeper::Environment::Inherit(vec![(NAME.into(), None)]),
+    )
+    .expect("launch");
+    let (out, events) = run_launch(launch);
+    assert_eq!(out.stdout, b"unset\n", "the child was not given it");
+    let events = serde_json::to_string(&events).expect("json");
+    assert!(events.contains("<redacted>"), "{events}");
+    assert!(!events.contains(VALUE), "{events}");
+}
+
 /// Start a keeper for `sh -c <script>` and hand `control` to it; return once it
 /// has exited.
 fn keeper_given(script: &str, control: &[Control]) -> std::process::ExitStatus {

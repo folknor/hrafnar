@@ -137,9 +137,11 @@ A message taken by the run in flight runs in that run's environment. A
 message `hrafnar message` continues itself gets the environment of the
 `hrafnar message` that sends it, built as `hrafnar man run` describes, not
 the environment the session was started with. To give that turn the same
-variables, send the message from an environment that has them. A message
-sent from inside a session is relayed, and runs with the environment of the
-`hrafnar` that launched that session.
+variables, send the message from an environment that has them. That doesn't
+work for `CLAUDE_CODE_OAUTH_TOKEN`, which only claude gets from there
+(`hrafnar man claude-token`). A message sent from inside a session is
+relayed, and runs with the environment of the `hrafnar` that launched that
+session.
 
 ## Where a message runs
 
@@ -156,7 +158,7 @@ interrupts anything, `hrafnar` checks that:
 - for a codex session saved under a codex home that is not UTF-8, that home
   is codex's default, since `CODEX_HOME` cannot name it
 - for a claude session created with a `claude_token_command` token, the
-  command gives a token (`hrafnar man config`)
+  command gives a token (`hrafnar man claude-token`)
 
 If any check fails, nothing is interrupted and nothing is sent.
 

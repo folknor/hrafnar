@@ -247,6 +247,7 @@ from a terminal records none, even below a claude worker.
 
 The token is redacted by name in incident bundles like any `*TOKEN*`
 variable. The keeper redacts it from every process record it emits, using
-the child's own secret-named environment values, so its orphan log is
+the secret-named environment values the child was given or had withheld
+(`Harness::withheld_env`), so its orphan log is
 covered when `hrafnar` has died. A command line cut part-way through a token
 has the trailing fragment redacted when it is at least 8 characters.

@@ -25,8 +25,8 @@ use std::path::{Path, PathBuf};
 pub struct Incident<'a> {
     pub harness: crate::harness::Harness,
     /// The process as it was spawned: argv[0] and the args, the working
-    /// directory and the env overrides (adapter defaults, profile, forced,
-    /// `PWD`). The replay command and the env list are rendered from it, so
+    /// directory and the env overrides (what the harness is not given,
+    /// adapter defaults, profile, forced, `PWD`). The replay command and the env list are rendered from it, so
     /// nothing a runner injects can be missing from them. What it cannot
     /// carry: the environment the child inherited from `hrafnar` (only the
     /// overrides are recorded), and the contents of runner-created temp files
@@ -85,8 +85,9 @@ pub struct Meta {
     pub codex_version: Option<String>,
     /// Full argv including argv[0] (the binary).
     pub argv: Vec<String>,
-    /// A copy-pasteable shell command that reproduces the run: the injected env
-    /// prefix, the quoted argv, and `< prompt.txt` (the prompt is piped on
+    /// A copy-pasteable shell command that reproduces the run: `unset` for the
+    /// env the harness was not given, the injected env prefix, the quoted
+    /// argv, and `< prompt.txt` (the prompt is piped on
     /// stdin, so it's written alongside as `prompt.txt`). Secret env values are
     /// shown as `<redacted>`; fill them back in to actually run it.
     pub command: String,
@@ -116,6 +117,10 @@ pub struct Meta {
     pub rate_limits: Option<serde_json::Value>,
     /// Env var names configured for the run; values only when non-secret.
     pub env: Vec<EnvVar>,
+    /// Env vars kept from the harness even if `hrafnar` had them. Apart from
+    /// `env`, where a null value means redacted.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed_env: Vec<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -264,11 +269,15 @@ pub fn write_bundle(inc: &Incident) -> BundleWriteOutcome {
         .process
         .env
         .iter()
-        .map(|(k, v)| EnvVar {
-            name: k.clone(),
-            value: (!looks_secret(k)).then(|| v.clone()),
+        .filter_map(|(k, v)| {
+            let value = v.as_ref()?;
+            Some(EnvVar {
+                name: k.clone(),
+                value: (!looks_secret(k)).then(|| value.clone()),
+            })
         })
         .collect();
+    let removed_env = removed(&inc.process.env).cloned().collect();
 
     let meta = Meta {
         schema: INCIDENT_SCHEMA,
@@ -303,6 +312,7 @@ pub fn write_bundle(inc: &Incident) -> BundleWriteOutcome {
         final_answer_present,
         rate_limits,
         env,
+        removed_env,
     };
     // meta.json is the index `hrafnar incidents` reads and the file that makes
     // the bundle self-describing. If it can't be written (quota, unwritable
@@ -357,21 +367,31 @@ pub(crate) fn tail_lines(content: &str, max: usize) -> String {
     lines[start..].join("\n")
 }
 
+/// The variables `env` removes rather than sets.
+fn removed(
+    env: &std::collections::BTreeMap<String, Option<String>>,
+) -> impl Iterator<Item = &String> {
+    env.iter().filter(|(_, v)| v.is_none()).map(|(k, _)| k)
+}
+
 /// Build a copy-pasteable shell command that reproduces the run: `cd` to the
-/// recorded cwd (codex resolves rules/sandbox root from it), every env
+/// recorded cwd (codex resolves rules/sandbox root from it), `unset` for what
+/// the spawn removed, since the shell it is pasted into may export it, every env
 /// override the spawn applied (the runner's own and the profile's alike), the
 /// quoted argv, and stdin redirected from the bundle's absolute `prompt.txt`.
 /// Secret env values become `<redacted>` so the string is safe to keep.
 /// Self-contained: runnable from anywhere, and it can't pick up the wrong repo
-/// or the wrong prompt.
+/// or the wrong prompt. A subshell, so it leaves the pasting shell's directory
+/// and variables alone.
 fn replay_command(
     full_argv: &[String],
-    env: &std::collections::BTreeMap<String, String>,
+    env: &std::collections::BTreeMap<String, Option<String>>,
     cwd: &Path,
     prompt_path: &Path,
 ) -> String {
     let mut parts = Vec::new();
     for (k, v) in env {
+        let Some(v) = v else { continue };
         let val = if looks_secret(k) {
             "<redacted>"
         } else {
@@ -380,8 +400,11 @@ fn replay_command(
         parts.push(format!("{k}={}", shell_quote(val)));
     }
     parts.extend(full_argv.iter().map(|a| shell_quote(a)));
+    let unset: String = removed(env)
+        .map(|name| format!("unset -v {} && ", shell_quote(name)))
+        .collect();
     format!(
-        "cd {} && {} < {}",
+        "(cd {} && {unset}{} < {})",
         shell_quote(&cwd.to_string_lossy()),
         parts.join(" "),
         shell_quote(&prompt_path.to_string_lossy()),
@@ -648,11 +671,12 @@ mod tests {
             "read-only".to_string(),
         ];
         let mut env = std::collections::BTreeMap::new();
-        env.insert("RUST_BACKTRACE".to_string(), "1".to_string());
-        env.insert("CODEX_HOME".to_string(), "/home/x/.codex".to_string());
+        env.insert("RUST_BACKTRACE".to_string(), Some("1".to_string()));
+        env.insert("CODEX_HOME".to_string(), Some("/home/x/.codex".to_string()));
+        env.insert("NOT_GIVEN".to_string(), None);
         env.insert(
             "ANTHROPIC_API_KEY".to_string(),
-            "sk-super-secret".to_string(),
+            Some("sk-super-secret".to_string()),
         );
         let cmd = replay_command(
             &argv,
@@ -660,13 +684,13 @@ mod tests {
             Path::new("/home/x/proj"),
             Path::new("/data/incidents/x/prompt.txt"),
         );
-        assert!(cmd.starts_with("cd /home/x/proj && "));
+        assert!(cmd.starts_with("(cd /home/x/proj && unset -v NOT_GIVEN && "));
         assert!(cmd.contains("RUST_BACKTRACE=1"), "cmd was: {cmd}");
         assert!(cmd.contains("CODEX_HOME=/home/x/.codex"));
         assert!(cmd.contains("ANTHROPIC_API_KEY='<redacted>'"));
         assert!(!cmd.contains("sk-super-secret"), "secret leaked: {cmd}");
         assert!(
-            cmd.ends_with("codex exec --sandbox read-only < /data/incidents/x/prompt.txt"),
+            cmd.ends_with("codex exec --sandbox read-only < /data/incidents/x/prompt.txt)"),
             "cmd was: {cmd}"
         );
     }
@@ -748,6 +772,7 @@ mod tests {
         assert_eq!(meta.codex_version.as_deref(), Some("codex 0.146.0"));
         assert_eq!(meta.verdict(), "no final answer (died)");
         assert!(meta.command.is_empty() && meta.quiet_secs.is_none());
+        assert!(meta.removed_env.is_empty());
         let value = serde_json::to_value(&meta).expect("same DTO writes");
         assert_eq!(value["codex_version"], "codex 0.146.0");
         assert!(value.get("forensics").is_none());
@@ -763,7 +788,12 @@ mod tests {
             program: "stub".into(),
             args: vec!["arg with space".into()],
             cwd: base.clone(),
-            env: [("PWD".into(), base.to_string_lossy().into_owned())].into(),
+            env: [
+                ("PWD".into(), Some(base.to_string_lossy().into_owned())),
+                ("SECRET_GIVEN".into(), Some("made-up".into())),
+                ("SECRET_WITHHELD".into(), None),
+            ]
+            .into(),
             stdin: Stdin::Pipe(Vec::new()),
         };
         let outcome = Outcome::no_answer().stated("refused".into());
@@ -820,6 +850,10 @@ mod tests {
             let meta = read_incident_summary(&directory).expect("written schema reads");
             assert_eq!(meta.verdict(), "turn failed: refused");
             assert_eq!(meta.codex_version.as_deref(), Some("stub version"));
+            let env: Vec<_> = meta.env.iter().map(|v| (&*v.name, &v.value)).collect();
+            assert_eq!(env[1], ("SECRET_GIVEN", &None), "redacted, not removed");
+            assert_eq!(env.len(), 2);
+            assert_eq!(meta.removed_env, ["SECRET_WITHHELD"]);
             assert_eq!(
                 meta.command,
                 replay_command(

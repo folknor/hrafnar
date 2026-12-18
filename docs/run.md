@@ -64,8 +64,9 @@ plain `-p NAME` would pick on this host.
 
 ## The harness's environment
 
-The harness process gets `hrafnar`'s own environment, nothing stripped,
-with these on top, each over the one before:
+The harness process gets `hrafnar`'s own environment, but only claude gets
+`CLAUDE_CODE_OAUTH_TOKEN` from it (`hrafnar man claude-token`). These go on
+top, each over the one before:
 
 - a few variables `hrafnar` sets to steer the harness, such as claude's
   shell command limit (`hrafnar man limits`)
@@ -77,13 +78,13 @@ with these on top, each over the one before:
 - `PWD`, always the project root, and the variable that relays a nested
   `hrafnar` to this one
 
-What the harness passes on to the commands its tools run is up to the
-harness. Claude passes its environment on without `CLAUDE_CODE_OAUTH_TOKEN`
-(`hrafnar man config`); codex without its own credentials, unless a profile
-`config` entry sets a `shell_environment_policy`. Both add variables of their
-own, such as the session ID, and neither sandbox clears the environment. So
-on both, an ordinary variable set where you start `hrafnar` reaches the
-session's tool calls.
+The harness decides what the commands its tools run get. Claude passes on
+everything but `CLAUDE_CODE_OAUTH_TOKEN`; codex everything but a few
+variables of its sign-in machinery, so an `OPENAI_API_KEY`, `CODEX_API_KEY`
+or `CODEX_ACCESS_TOKEN` does reach its commands. A
+`shell_environment_policy` in a codex entry's `config` can leave out more.
+Both add their own, such as the session ID, and neither sandbox clears the
+environment.
 
 agy's shell, under `workspace-write`'s sandbox too, receives what a nested
 `hrafnar` needs: `HRAFNAR_BROKER`, the launching `hrafnar`'s socket, when
@@ -96,11 +97,12 @@ maki pass on.
 One run is one session. For several archetypes or profiles, start several
 `hrafnar` calls side by side, each with the same stdin.
 
-Runs on one host share a launch lock, so calls you start together reach
-their harnesses 30s apart. Each run holds the lock for 30s after it
-launches, or until it ends if that comes sooner. A long run delays no other
-`hrafnar` call by more than that spacing. A run that waits prints
-`Waiting for the hrafnar launch lock` and then how long it waited.
+Runs on one host share a launch lock, `/tmp/hrafnar.lock` whatever `TMPDIR`
+says, so calls you start together reach their harnesses 30s apart. Each run
+holds it for 30s after it launches, or until it ends if that comes sooner,
+so a long run delays no other by more than that. A run that waits prints
+`Waiting for the hrafnar launch lock` and then how long it waited. SIGINT
+or SIGTERM ends the wait at once and launches nothing.
 
 ## Previewing with a dry run
 
@@ -200,14 +202,13 @@ inside the sandbox with no parent recorded. A profile with
 harness starts, and so does a message that could continue its session,
 which delivers nothing. Its launch records why (`hrafnar man launches`).
 
-Its environment is the environment of the `hrafnar` that launched the
-session, not the environment of the tool call that ran the nested
-`hrafnar`. A variable set where the outermost `hrafnar` started therefore
-reaches every run in the tree; which of their tool calls see it is up to
-each harness ("The harness's environment" above). A variable
-that only a tool call set, or that only a profile's `env` gave a session,
-does not reach the nested command. Pass it in the instructions or set it
-in the nested run's own profile instead.
+It gets the environment of the `hrafnar` that launched the session, not that
+of the tool call that ran it. A variable set where the outermost `hrafnar`
+started therefore reaches every `hrafnar` in the tree, and their harnesses
+as "The harness's environment" above says. One that only a tool call set, or
+only a profile's `env` gave a session, does not reach the nested command.
+Pass it in the instructions or set it in the nested run's own profile
+instead.
 
 The command runs as a job of its own, outside the call's process group,
 with the process settings of the `hrafnar` that launched the session

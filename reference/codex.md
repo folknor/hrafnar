@@ -154,6 +154,35 @@ named permissions profile, which `--sandbox` would make inert; the measured
 table is on `codex_sandbox_args`, produced by
 `scripts/readonly_network_check.py` on 0.151.0.
 
+## What codex passes on of its environment
+
+`scripts/codex_env_probe.py` measures the first three with `codex sandbox`,
+which builds a command's environment under the same policy and spends no turn
+(0.179.0). The rest, and the order of loading in the third, is read from
+source at e9cc1a7d7f.
+
+- A command gets every variable codex has, `CLAUDE_CODE_OAUTH_TOKEN`,
+  `OPENAI_API_KEY`, `CODEX_API_KEY` and `CODEX_ACCESS_TOKEN` included. The
+  default excludes of `*KEY*`, `*SECRET*` and `*TOKEN*` are off unless
+  `shell_environment_policy.ignore_default_excludes=false`.
+- `shell_environment_policy.exclude`, or `filters` with the value `exclude`,
+  keeps a variable from commands. All `-c` arguments form one config layer,
+  and one that holds both forms is a startup error.
+- `$CODEX_HOME/.env` is loaded into codex's own environment at startup, so it
+  restores what the launcher left out. `--ignore-user-config` is parsed
+  later and doesn't stop it.
+- A short fixed list, workload identity and internal tokens, is removed
+  whatever the policy says (`protocol/src/shell_environment.rs`).
+- The policy doesn't cover hooks and `notify`: they get the session's
+  environment less that fixed list (`hooks/src/`).
+- The shell tool starts a login shell unless the model asks otherwise or
+  `allow_login_shell=false`, so a startup file can export a variable again
+  after any policy (`core/src/tools/handlers/unified_exec.rs`).
+
+So a variable is kept from a codex session at the launch, not by a `-c`
+policy, which would miss hooks and break a profile that uses the other form
+(`Harness::withheld_env`).
+
 ## Model selection
 
 Codex resolves model and effort as `hrafnar` mirrors them in
@@ -189,6 +218,7 @@ does, against whatever codex is installed:
 - `rules_survey.py`: which command prefixes `~/.codex/rules` exempts
 - `rollout_commands.py`: a rollout's commands and outputs, the only
   readable record of a run with reasoning summaries off
+- `codex_env_probe.py`: which variables codex hands to a command
 - `readonly_network_check.py`: what a `read-only` run can do with sockets
   across three ways of selecting the level; it drives `sandbox_probe.py`,
   the witness that runs inside the sandbox

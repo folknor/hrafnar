@@ -46,6 +46,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/config.md"),
     },
     Topic {
+        name: "claude-token",
+        summary: "claude_token_command, which sessions get CLAUDE_CODE_OAUTH_TOKEN, who sees it",
+        path: "docs/claude-token.md",
+        content: include_str!("../docs/claude-token.md"),
+    },
+    Topic {
         name: "profiles",
         summary: "[profiles.<name>], -p and --harness: entries per harness, every field",
         path: "docs/profiles.md",

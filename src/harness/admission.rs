@@ -76,7 +76,8 @@ pub struct Candidate<'a> {
     /// Where the run will start the harness: a wrapper can pick a version by
     /// directory.
     pub cwd: &'a Path,
-    /// The profile's variables over this process's environment.
+    /// The profile's variables, over what the harness gets of this
+    /// process's environment (`Harness::withheld_env`).
     pub env: Option<&'a BTreeMap<String, String>>,
     pub lifecycle: &'a Lifecycle,
     pub teardown: &'a Settings,
@@ -225,12 +226,14 @@ async fn examine(
 /// `<command> --version`, where and with what the run would start it.
 fn process(candidate: &Candidate<'_>) -> std::io::Result<crate::keeper::Launch> {
     let command = candidate.command;
-    let env: Vec<(OsString, Option<OsString>)> = candidate
-        .env
-        .into_iter()
-        .flatten()
-        .map(|(k, v)| (k.into(), Some(v.into())))
-        .collect();
+    let mut env = candidate.harness.withheld_env();
+    env.extend(
+        candidate
+            .env
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| (k.clone(), Some(v.clone()))),
+    );
     crate::keeper::Launch::new(
         OsStr::new(&command.program),
         command
@@ -239,7 +242,11 @@ fn process(candidate: &Candidate<'_>) -> std::io::Result<crate::keeper::Launch> 
             .map(OsString::from)
             .chain([OsString::from("--version")]),
         candidate.cwd,
-        crate::keeper::Environment::Inherit(env),
+        crate::keeper::Environment::Inherit(
+            env.into_iter()
+                .map(|(k, v)| (k.into(), v.map(Into::into)))
+                .collect(),
+        ),
     )
 }
 

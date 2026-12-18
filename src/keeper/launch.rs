@@ -23,6 +23,11 @@ pub struct Launch {
     /// Exact environment, resolved once in the parent. The keeper itself never
     /// receives this through its own environment.
     pub(super) env: Vec<(Vec<u8>, Vec<u8>)>,
+    /// Inherited variables the child was not given, with their values. Never
+    /// in its environment: here so the keeper still redacts a secret one from
+    /// the command lines it reports (`Keeper::scrub_proc`), since a login
+    /// shell the child starts can export it again.
+    pub(super) withheld: Vec<(Vec<u8>, Vec<u8>)>,
     /// Test seam, never set in production: the forked child writes its pid and
     /// a newline to its stdout, then blocks before `execve`, still holding the
     /// exec-status pipe's write end. A test kills it there to prove what a
@@ -45,6 +50,7 @@ impl Launch {
         } else {
             std::env::current_dir()?.join(cwd)
         };
+        let mut withheld = Vec::new();
         let mut env: BTreeMap<OsString, OsString> = match environment {
             Environment::Inherit(overrides) => {
                 let mut env: BTreeMap<_, _> = std::env::vars_os().collect();
@@ -52,8 +58,8 @@ impl Launch {
                     validate_entry(&key, value.as_deref())?;
                     if let Some(value) = value {
                         env.insert(key, value);
-                    } else {
-                        env.remove(&key);
+                    } else if let Some(value) = env.remove(&key) {
+                        withheld.push((key.into_vec(), value.into_vec()));
                     }
                 }
                 env
@@ -81,6 +87,7 @@ impl Launch {
                 .into_iter()
                 .map(|(k, v)| (k.into_vec(), v.into_vec()))
                 .collect(),
+            withheld,
             hold_before_exec: false,
         };
         launch.validate()?;

@@ -5,6 +5,24 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A grok turn that fails or is killed under way keeps its session ID, usage
+  and cost, prints a digest on stdout, and can be messaged. Before, such a
+  run printed only an error on stderr and its session was lost. A failure
+  before the turn started still prints only the error.
+- A grok run that hits `--max-turns` says `stopped: turn_limit`, and one cut
+  at the model's output cap `stopped: output_limit`; before, `cancelled` and
+  `other`. The folder trust hint appears only where trust can be the cause.
+- A grok wake turn that fails under way now decides the run: its reason and
+  exit status are reported, and `captured` is false. The text of the turn
+  before it is printed below, marked.
+- SIGINT or SIGTERM while a run or message waits for the host launch lock
+  ends it at once; before, it waited for its turn first. A signalled run or
+  message now always prints the error it ended on and exits 128 plus the
+  signal number, and `end.exit_code` of its launch says the same instead
+  of 1.
+- The host launch lock is `/tmp/hrafnar.lock` whatever `TMPDIR` is, so
+  launches with different values are spaced too, and one user's lock file no
+  longer refuses another's launches.
 - The `permission denied` line and `permission_denials` of a maki run count
   calls refused inside maki's `batch`, and the one that ended a
   `code_execution` script; before, only direct calls were. A command that
@@ -32,8 +50,16 @@ output. Each entry says what to do if you relied on the old behaviour.
 - A claude run's `CLAUDE_CODE_OAUTH_TOKEN` is removed from its answer,
   errors, refused calls and records wherever it came from: before, only a
   `claude_token_command` token was, not an inherited one or one from the
-  profile's `env`. `hrafnar man config` says what is not searched, and how
-  to keep the token from codex's commands.
+  profile's `env`. `hrafnar man claude-token` says what is not searched.
+- A `CLAUDE_CODE_OAUTH_TOKEN` in `hrafnar`'s own environment goes to claude
+  alone: codex, grok, maki and agy sessions, and so their commands, no longer
+  get it. A claude started through a nested `hrafnar` that reaches the
+  launching one still does. If an agent on another harness runs `claude`
+  itself on that token, set it in that profile entry's `env`; messages to the
+  session then run without it. The new topic `hrafnar man claude-token` says
+  what can still bring the token in.
+- An incident bundle's replay command also unsets what `hrafnar` withheld,
+  listed as `removed_env` in its `meta.json`, and runs in a subshell.
 - `claudemd`, the recorded instruction file paths, is in the JSON of
   `hrafnar sessions` (a listing, a session, `--run` and `--launch`).
 - `hrafnar transcript` reads agy sessions, and `hrafnar sessions ID` and the

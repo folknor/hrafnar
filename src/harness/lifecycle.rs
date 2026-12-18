@@ -44,7 +44,8 @@ pub enum Stdin {
 /// overrides applied on top of `hrafnar`'s own environment.
 ///
 /// The overrides are layered in one fixed order, because the order is policy:
-/// adapter defaults first, so a profile can restate them (`RUST_BACKTRACE`,
+/// what `Harness::withheld_env` removes first, so anything after it can give
+/// the variable back; then adapter defaults, so a profile can restate them (`RUST_BACKTRACE`,
 /// claude's and grok's command budgets); then the profile; then adapter-forced
 /// values a profile must not undo (isolation a harness needs, which no current
 /// adapter has); and `PWD` last, set to the working directory for every
@@ -52,12 +53,13 @@ pub enum Stdin {
 /// from its cwd would otherwise run wherever `hrafnar` was started.
 ///
 /// `env` is the effective overrides, not the complete environment: the child
-/// also inherits whatever `hrafnar` inherited.
+/// also inherits whatever `hrafnar` inherited. `None` removes an inherited
+/// variable, as in `keeper::Environment::Inherit`; an empty string is a value.
 pub struct ProcessSpec {
     pub program: String,
     pub args: Vec<String>,
     pub cwd: PathBuf,
-    pub env: BTreeMap<String, String>,
+    pub env: BTreeMap<String, Option<String>>,
     pub stdin: Stdin,
 }
 
@@ -74,17 +76,17 @@ impl ProcessSpec {
         stdin: Stdin,
     ) -> Self {
         let command = admission.command();
-        let mut env = BTreeMap::new();
+        let mut env = admission.harness().withheld_env();
         for (key, value) in defaults {
-            env.insert((*key).to_string(), value.clone());
+            env.insert((*key).to_string(), Some(value.clone()));
         }
         if let Some(profile) = profile {
-            env.extend(profile.iter().map(|(k, v)| (k.clone(), v.clone())));
+            env.extend(profile.iter().map(|(k, v)| (k.clone(), Some(v.clone()))));
         }
         for (key, value) in forced {
-            env.insert((*key).to_string(), value.clone());
+            env.insert((*key).to_string(), Some(value.clone()));
         }
-        env.insert("PWD".to_string(), cwd.to_string_lossy().into_owned());
+        env.insert("PWD".to_string(), Some(cwd.to_string_lossy().into_owned()));
         Self {
             program: command.program.clone(),
             args: command.leading_args.iter().cloned().chain(args).collect(),
@@ -108,7 +110,7 @@ impl ProcessSpec {
             crate::keeper::Environment::Inherit(
                 self.env
                     .iter()
-                    .map(|(k, v)| (k.into(), Some(v.into())))
+                    .map(|(k, v)| (k.into(), v.as_ref().map(Into::into)))
                     .chain(broker)
                     .collect(),
             ),
@@ -1205,9 +1207,54 @@ mod tests {
             Stdin::Null,
         );
         assert_eq!(spec.args, ["lead", "x"]);
-        assert_eq!(spec.env["A"], "profile", "a profile overrides a default");
-        assert_eq!(spec.env["B"], "default");
-        assert_eq!(spec.env["F"], "forced", "a forced value beats the profile");
-        assert_eq!(spec.env["PWD"], "/proj", "PWD names the working directory");
+        let value = |name: &str| spec.env[name].as_deref();
+        assert_eq!(value("A"), Some("profile"), "a profile overrides a default");
+        assert_eq!(value("B"), Some("default"));
+        assert_eq!(
+            value("F"),
+            Some("forced"),
+            "a forced value beats the profile"
+        );
+        assert_eq!(
+            value("PWD"),
+            Some("/proj"),
+            "PWD names the working directory"
+        );
+    }
+
+    #[test]
+    fn only_claude_is_left_an_inherited_claude_token() {
+        use crate::harness::claude_token::TOKEN_VAR;
+        for &harness in Harness::all() {
+            let admission = Admission::unchecked(
+                harness,
+                crate::harness::HarnessCommand {
+                    program: "prog".into(),
+                    leading_args: Vec::new(),
+                },
+            );
+            let env = |profile: Option<&BTreeMap<String, String>>| {
+                let spec = ProcessSpec::new(
+                    &admission,
+                    [],
+                    Path::new("/proj"),
+                    &[],
+                    profile,
+                    &[],
+                    Stdin::Null,
+                );
+                spec.env.get(TOKEN_VAR).cloned()
+            };
+            let inherited = (harness != Harness::Claude).then_some(None);
+            assert_eq!(env(None), inherited, "{harness}");
+            for value in ["made-up", ""] {
+                let profile = BTreeMap::from([(TOKEN_VAR.to_string(), value.to_string())]);
+                assert_eq!(
+                    env(Some(&profile)),
+                    Some(Some(value.to_string())),
+                    "{harness}: a profile's value is given, an empty one too"
+                );
+            }
+        }
     }
 }

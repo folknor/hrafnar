@@ -104,7 +104,7 @@ codex config override of sandbox_workspace_write.writable_roots replaces it);
 any run that changes git hooks or config is warned about at exit, by path
 (`hrafnar man sandbox`). A claude run started from inside a Claude Code session
 may fail to authenticate, since Claude Code does not pass CLAUDE_CODE_OAUTH_TOKEN
-on; a global [_defaults].claude_token_command fixes that (`hrafnar man config`).
+on; a global [_defaults].claude_token_command fixes that (`hrafnar man claude-token`).
 A claude entry's `claudemd = [\"AGENTS.md\", ...]` gives the session exactly
 those instruction files and what they @-import, in place of the CLAUDE.md files
 claude would find; `claudemd = []` gives it none, and unset leaves claude to find
