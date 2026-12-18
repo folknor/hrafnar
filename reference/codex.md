@@ -23,14 +23,22 @@ which every reader then uses:
 A byte offset, not a timestamp, because `hrafnar`'s own clock string is
 second-resolution and an answer written in the launch second would pass a
 time filter. A fresh run's scope starts at 0, exactly. A resume whose
-rollout can't be measured gets `Scope::Untrusted`, which disables both the
-watchdog and recovery: scoping it to 0 would admit the whole history, and no
-recovery beats a wrong one.
+rollout can't be measured gets `Scope::Untrusted`, which withholds every
+answer in it, so nothing is recovered and only the stall timeout ends the
+run: scoping it to 0 would admit the whole history, and no recovery beats a
+wrong one.
 
-The watchdog's answer is a separate input to recovery. A trailing real or
-phantom turn can clear the rollout's current-turn answer after the watchdog
-killed on it, so the runner prefers the exact answer the watchdog saw, and
-the bundle's answer flag follows the same evidence.
+The same scope is why a run can work with less than a reader of the whole
+transcript needs. Where part of the search for the rollout failed, a reader
+is refused, since the file found may be a stale copy. A run takes it: a
+stale copy does not grow, so it yields no answer, and is given no span
+(`Located::for_run`, `seal_rollout`). Where there are several files, neither
+picks one.
+
+The watchdog's answer is a separate input to recovery. A trailing turn can
+clear the rollout's current-turn answer after the watchdog killed on it, so
+the runner prefers the exact answer the watchdog saw, and the bundle's
+answer flag follows the same evidence.
 
 ## Two ways a run fails
 
@@ -45,9 +53,9 @@ A failed `codex exec --json` run looks the same on stdout either way:
 
 `task_complete` fires on aborted turns too, so it can't tell them apart; the
 rollout's phase-tagged final answer can. Codex records no reason for either
-in the rollout: no `stream_error`, abort or limit event. Recovery salvages
-the output; it doesn't explain the death, which is why suspicious runs get
-an incident bundle with stderr and `RUST_BACKTRACE=1`.
+in the rollout, and never writes its `stream_error` event there. Recovery
+salvages the output; it doesn't explain the death, which is why suspicious
+runs get an incident bundle with stderr and `RUST_BACKTRACE=1`.
 
 One observed cause of a mid-turn death is auth: codex streams each turn over
 a WebSocket, and a `401` on it is a hard error with no HTTP fallback (only a
@@ -87,10 +95,6 @@ secondary candidate is the synchronous `Drop` of `OtelProvider`, bounded
 only for the TUI by openai/codex#37109, with a Statsig metrics exporter on by
 default in release builds. Neither is proven. `hrafnar` catches the hang with
 the watchdog rather than explaining it.
-
-Codex 0.147.0 also opens a phantom turn during `codex exec` teardown and
-aborts it within 46 ms; its shape and the rollback are on the fold in
-`harness/codex/rollout.rs`.
 
 ## The stall timeout
 
@@ -135,9 +139,12 @@ because ambient operator config could void `--sandbox` twice over. Each
 flag's mechanism and measurement is on the line in `run_codex` that passes
 it; the facts in short:
 
-- **`approval_policy="never"`**: from 0.150.x, `approvals_reviewer =
-  "auto_review"` in the operator's config drops exec's headless `never`,
-  and codex's guardian grants write escalations. Measured on 0.150.1.
+- **`approval_policy="never"`**: exec has no policy of its own since 0.174.0
+  (openai/codex#63515). A new thread takes the configured one and a resumed
+  thread its saved one, so this flag is the only thing that holds `never`.
+  Under another policy, codex's `auto_review` reviewer grants write
+  escalations: measured on 0.150.1, where exec still defaulted to `never`
+  but dropped it for that reviewer, as it did from 0.137.0.
 - **`--ignore-rules`**: an execpolicy `allow` rule matching every segment
   of a command runs it with no sandbox at all, at every level, regardless
   of approval policy. Measured on 0.151.0.
@@ -198,6 +205,28 @@ Codex resolves model and effort as `hrafnar` mirrors them in
   and parses a TOML value. Only on parse failure does it fall back to the
   literal text with quote characters trimmed.
 
+## What a resume keeps
+
+`codex exec resume` takes what its command line doesn't state from the
+session. `scripts/codex_resume_check.py` measures this (0.179.0):
+
+- **Directory and workspace roots**, since 0.172.0: the ones the session last
+  had, whatever directory exec is started in, unless `-C` or
+  `sandbox_workspace_write.writable_roots` is given. `hrafnar` states both, so
+  that a message runs in the recorded project with the roots its row names.
+- **Model and effort**, since 0.178.0: the session's, but only when neither is
+  stated. An effort alone runs codex's default model, and a model alone its
+  default effort.
+- **Approval policy**: the session's; see `approval_policy` above.
+
+## Config overrides
+
+`-c` is deprecated since 0.175.0. It still works, for a fixed list of keys
+(`utils/cli/src/legacy_fields.rs`): any other is an `unknown configuration
+field` error before codex starts. Every key `hrafnar` passes is on the list.
+At 0.179.0 there is no flag for the approval policy, a named permissions
+profile, workspace network access or the context window.
+
 ## Source checkout and diagnostics
 
 `research/codex` is a gitignored checkout of the codex source. When it's
@@ -219,6 +248,7 @@ does, against whatever codex is installed:
 - `rollout_commands.py`: a rollout's commands and outputs, the only
   readable record of a run with reasoning summaries off
 - `codex_env_probe.py`: which variables codex hands to a command
+- `codex_resume_check.py`: what a resume takes from the session
 - `readonly_network_check.py`: what a `read-only` run can do with sockets
   across three ways of selecting the level; it drives `sandbox_probe.py`,
   the witness that runs inside the sandbox

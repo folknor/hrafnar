@@ -75,16 +75,16 @@ pub struct Digest {
     /// The token usage the harness reported, exact or `None`: never a
     /// partial sum passed off as the whole, and never zeros standing in for
     /// a figure nobody reported. For most harnesses that is the invocation's
-    /// own; for codex it is the counters `codex exec` emitted on its sole
-    /// `turn.completed`, normally the session's running total with earlier
-    /// invocations included (`Harness::digest_usage_is_session_total`, and
-    /// `codex::rollout::ExecUsage` for why only one completion is trusted).
+    /// own; for codex it is what `codex exec` emitted on its
+    /// `turn.completed` events, added up, normally the session's running total
+    /// with earlier invocations included
+    /// (`Harness::digest_usage_is_session_total`, `codex::rollout::ExecUsage`).
     /// `None` when it could not be established: claude or maki saw a
     /// `result` without readable usage, or did not read every result; codex
     /// exec's stdout was not read whole (a line skipped or unparseable, or
     /// exec saying it lost an event), codex did not exit 0, it completed no
-    /// turn or more than one, the completion's counters were missing or
-    /// unreadable, or turn work followed it; a grok process of the run
+    /// turn, a completion's counters were missing or unreadable, or turn work
+    /// followed the last one; a grok process of the run
     /// printed no readable usage, or a wake-up failed; agy had a process
     /// whose own spend it cannot state, such as a resumed turn cut short.
     /// `Default` is unknown, so a digest built without
@@ -204,9 +204,6 @@ pub struct DigestSummary {
     /// From the rollout transcript (codex): the turn reached `task_complete`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_complete: Option<bool>,
-    /// From the rollout transcript (codex): a `stream_error` froze the stream.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stream_error: Option<bool>,
     pub input_tokens: u64,
     pub cached_input_tokens: u64,
     pub output_tokens: u64,
@@ -290,10 +287,6 @@ impl Digest {
                 .codex()
                 .and_then(|c| c.transcript.as_ref())
                 .map(|t| t.task_complete),
-            stream_error: self
-                .codex()
-                .and_then(|c| c.transcript.as_ref())
-                .map(|t| t.stream_error),
             input_tokens: usage.total_input,
             cached_input_tokens: usage.cached_input,
             output_tokens: usage.output,

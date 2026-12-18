@@ -800,7 +800,7 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         let rollout = base.join(std::ffi::OsStr::from_bytes(b"rollout-\xff.jsonl"));
         std::fs::write(&rollout, concat!(
-            "{\"payload\":{\"type\":\"agent_message\",\"phase\":\"final_answer\",\"message\":\"old\"}}\n",
+            "{\"payload\":{\"type\":\"message\",\"role\":\"assistant\",\"phase\":\"final_answer\",\"content\":[{\"type\":\"output_text\",\"text\":\"old\"}]}}\n",
             "{\"payload\":{\"type\":\"token_count\",\"rate_limits\":{\"limit\":5}}}\n"
         )).unwrap();
         let baseline = std::fs::metadata(&rollout).unwrap().len();

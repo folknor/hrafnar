@@ -323,9 +323,10 @@ impl InheritedSettings {
     /// profile asked for). Roots go back as profile roots, not a verbatim list,
     /// so they pass the same filters and are re-derived on this host.
     ///
-    /// Model and effort are inherited because codex resolves the model again on
-    /// every invocation and would otherwise switch to its built-in default mid
-    /// session. Env values and raw `config` are not recorded, so they are not
+    /// Model and effort are inherited because codex keeps its session's own
+    /// only when a resume states neither: given one, it takes its default for
+    /// the other. A turn taken outside hrafnar can also have changed both.
+    /// Env values and raw `config` are not recorded, so they are not
     /// inherited. A row for another harness inherits nothing.
     /// [`Permissions::restore`] decides what a row without a selector means
     /// (the native one is stored under the `provider_sandbox` key).

@@ -264,10 +264,6 @@ const CODEX_READ_ONLY_PROFILE: &str = "hrafnar-read-only";
 /// *not* configuring a proxy also keeps us out of `NetworkSeccompMode::
 /// ProxyRouted`, which would be worse than the status quo: it denies AF_UNIX
 /// `socket()` entirely.
-///
-/// An older codex without the permissions pipeline fails soft rather than
-/// silently wide: it ignores `default_permissions` and falls through to
-/// `SandboxMode::default()`, which is `ReadOnly`.
 fn codex_sandbox_args(level: &str) -> Vec<String> {
     if level != "read-only" {
         return vec!["--sandbox".to_string(), level.to_string()];
@@ -313,21 +309,18 @@ pub(super) async fn run_codex(
         // sandbox selection, which this flag does not touch: it only waives
         // codex's own "am I in a repo?" precondition.
         "--skip-git-repo-check".to_string(),
-        // `--sandbox` alone is not a filesystem guarantee (codex 0.150.x and
-        // later). `codex exec` sets `approval_policy = "never"` for headless
-        // runs, which is what makes a read-only sandbox absolute: the model's
-        // `request_permissions` escalation is auto-denied under `never`. But
-        // `build_exec_config` drops that headless default whenever the
-        // resolved `approvals_reviewer` is `auto_review` (settable globally in
-        // `~/.codex/config.toml`), falling back to `on-request`. Escalations
-        // then go to codex's own auto-approving guardian, which grants them,
-        // and additional write permissions are layered onto the read-only
-        // profile for the turn. Verified on 0.150.1: a bare
-        // `codex exec --sandbox read-only` wrote a file; with this override the
-        // same prompt is rejected ("writing is blocked by read-only sandbox").
-        // The `-c` survives because `build_exec_config` rewrites only the
-        // harness overrides, never the CLI ones. Pinning the policy keeps the
-        // invariant independent of the operator's global codex config.
+        // `--sandbox` alone is not a filesystem guarantee. The model can ask
+        // to leave the sandbox, and only `approval_policy = "never"` has that
+        // refused outright. Exec does not default to it: a new thread takes
+        // the configured policy, a resumed one the policy it was saved with.
+        // Under any other, a request goes to the configured reviewer, and
+        // codex's own `auto_review` one grants them, layering write access
+        // onto the read-only profile for the turn: a bare
+        // `codex exec --sandbox read-only` was seen to write a file that way,
+        // with `auto_review` set in the operator's config. An explicit `-c`
+        // outranks the configured and the saved policy alike, so this holds
+        // the guarantee whatever the operator's config or an interactive turn
+        // left behind.
         "-c".to_string(),
         "approval_policy=\"never\"".to_string(),
         // The second, independent hole in the same guarantee, and the one that
@@ -354,9 +347,7 @@ pub(super) async fn run_codex(
         // this invocation only, leaving interactive codex untouched; the
         // root-owned `/etc/codex/rules/` layer still loads, correctly.
         // Redirecting `CODEX_HOME` would also kill the bypass but would move
-        // auth, sessions and rollout discovery with it. An older codex
-        // without the flag fails loudly on an unknown argument rather than
-        // silently running unsandboxed.
+        // auth, sessions and rollout discovery with it.
         "--ignore-rules".to_string(),
         // The general form of the same rule: a `hrafnar` run is a function of
         // `.hrafnar.toml` plus argv, never of a file the operator edited for
@@ -389,9 +380,14 @@ pub(super) async fn run_codex(
     // `invoke`, and `src/writable_roots/` for why they are derived at all).
     // Placed before profile `config` so a profile can restate
     // `sandbox_workspace_write.writable_roots` and win.
-    if let Some(override_arg) = roots::config_override_paths(root_paths) {
+    //
+    // A `workspace-write` resume states them even when there are none: codex
+    // otherwise restores the roots its session last had, which the row would
+    // not record and `hrafnar message` promises to derive afresh.
+    let stated = !session.is_fresh() && sandbox == "workspace-write";
+    if stated || !root_paths.is_empty() {
         args.push("-c".to_string());
-        args.push(override_arg);
+        args.push(roots::config_override_paths(root_paths));
     }
     // A `workspace-write` run gets network access, because without it codex
     // cannot use **unix domain sockets**, which has nothing to do with the
@@ -449,6 +445,12 @@ pub(super) async fn run_codex(
         args.push(last_msg_path.clone());
         None
     } else {
+        // Without `-C`, codex resumes in the directory the session last ran
+        // in, not the one it is started in: elsewhere when the project moved,
+        // or the operator took the session up from another directory. A
+        // message runs in the recorded project, so the directory is stated.
+        args.push("-C".to_string());
+        args.push(launch.root.to_string_lossy().into_owned());
         args.push("resume".to_string());
         let session_id = session.id().expect("resume identity").as_str();
         args.push(session_id.to_string());
@@ -547,37 +549,21 @@ async fn run_codex_json(
         }
         // Resume: the rollout already holds earlier turns, so we must know
         // exactly where they end. If we cannot read it, we do not guess.
-        (Some(home), Some(sid)) => {
-            match crate::transcript::find_transcript_path_checked_in_home(sid, home) {
-                crate::transcript::Lookup::Found(path) => {
-                    match super::span::Opening::existing(&path) {
-                        Ok(opened) => {
-                            let start = opened.start();
-                            opening = Some(opened);
-                            Some(start)
-                        }
-                        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-                            baseline_problem =
-                                Some("the rollout disappeared before it could be read".to_string());
-                            None
-                        }
-                        Err(error) => {
-                            baseline_problem =
-                                Some(format!("the rollout could not be read: {error}"));
-                            None
-                        }
-                    }
+        (Some(_), Some(sid)) => {
+            let opened = crate::transcript::find_codex_rollout(codex_home.as_deref(), sid.as_str())
+                .for_run()
+                .and_then(|path| {
+                    super::span::Opening::existing(&path)
+                        .map_err(|e| format!("the rollout could not be read: {e}"))
+                });
+            match opened {
+                Ok(opened) => {
+                    let start = opened.start();
+                    opening = Some(opened);
+                    Some(start)
                 }
-                crate::transcript::Lookup::Absent => {
-                    baseline_problem = Some("the rollout was not found".to_string());
-                    None
-                }
-                crate::transcript::Lookup::Unreadable(error) => {
-                    baseline_problem = Some(format!("the rollout search was unreadable: {error}"));
-                    None
-                }
-                crate::transcript::Lookup::UnknownHome => {
-                    baseline_problem = Some("Codex home is unknown".to_string());
+                Err(why) => {
+                    baseline_problem = Some(why);
                     None
                 }
             }
@@ -838,38 +824,24 @@ async fn run_codex_json(
     let suspicious = !captured || !status.success();
     let transcript = if suspicious {
         // Scoped to the bytes this run appended (see `rollout_baseline`), so a
-        // previous turn's `final_answer` can never be recovered as ours. When
-        // the baseline is untrustworthy this yields nothing rather than the
-        // whole history, which is the safe direction: no recovery beats a wrong
-        // answer that also suppresses auto-resume.
-        match (session_id.as_deref(), codex_home.as_deref()) {
-            (Some(sid), Some(home)) => {
-                match crate::transcript::summarize_session_in_home_lookup(sid, home, rollout_scope)
-                {
-                    crate::transcript::Lookup::Found(summary) => Some(summary),
-                    crate::transcript::Lookup::Absent => {
-                        errln!(
-                            "warning: rollout for codex session {sid} was not found during recovery"
-                        );
-                        None
-                    }
-                    crate::transcript::Lookup::Unreadable(error) => {
-                        errln!(
-                            "warning: rollout for codex session {sid} could not be read during recovery: {error}"
-                        );
-                        None
-                    }
-                    crate::transcript::Lookup::UnknownHome => {
-                        errln!("warning: Codex home is unknown during transcript recovery");
+        // previous turn's `final_answer` can never be recovered as ours.
+        // With no baseline there is nothing to read it for, and the missing
+        // answer stays unknown rather than reading as none from no bytes.
+        match session_id.as_deref() {
+            Some(sid) if rollout_scope != Scope::Untrusted => {
+                let summary = crate::transcript::find_codex_rollout(codex_home.as_deref(), sid)
+                    .for_run()
+                    .and_then(|path| {
+                        crate::transcript::summarize(&path, rollout_scope)
+                            .map_err(|e| format!("the rollout could not be read: {e}"))
+                    });
+                match summary {
+                    Ok(summary) => Some(summary),
+                    Err(why) => {
+                        errln!("warning: no answer recovered for codex session {sid}: {why}");
                         None
                     }
                 }
-            }
-            (Some(sid), None) => {
-                errln!(
-                    "warning: Codex home is unknown for session {sid}; transcript recovery is disabled"
-                );
-                None
             }
             _ => None,
         }
@@ -890,7 +862,7 @@ async fn run_codex_json(
     // their own rules; invoke fixtures exercise this live composition.
     let recovered =
         watchdog_answer.or_else(|| transcript.as_ref().and_then(|t| t.final_answer.clone()));
-    // The bundle's answer flag must agree with recovery: a trailing phantom
+    // The bundle's answer flag must agree with recovery: a trailing
     // turn resets the summary's `final_answer`, but the watchdog's scoped
     // answer still proves this run produced one.
     let answer_in_scope = recovered.is_some();
@@ -925,15 +897,13 @@ async fn run_codex_json(
     // Seal the attempt's span of the rollout now, after teardown and before
     // any recovery attempt appends to the same file, and read what it spent
     // from its own records (`ledger`).
-    let sealed = match (&opening, session_id.as_deref(), codex_home.as_deref()) {
-        (Some(opening), Some(sid), Some(home)) => {
-            match crate::transcript::find_transcript_path_in_home_lookup(sid, home) {
-                crate::transcript::Lookup::Found(path) => super::span::seal(opening, &path),
-                _ => Err("the rollout was not found when the run ended".to_owned()),
-            }
+    let sealed = match (&opening, session_id.as_deref()) {
+        (Some(opening), Some(sid)) => {
+            let located = crate::transcript::find_codex_rollout(codex_home.as_deref(), sid);
+            seal_rollout(opening, located)
         }
-        (None, _, _) => Err("the rollout start was unknown".to_owned()),
-        _ => Err("the session or Codex home is unknown".to_owned()),
+        (None, _) => Err("the rollout start was unknown".to_owned()),
+        (_, None) => Err("the session is unknown".to_owned()),
     };
     let (transcript_span, ledger) = match sealed {
         Ok(sealed) => {
@@ -1072,6 +1042,26 @@ async fn run_codex_json(
         served: Served::ledger_only(ledger),
         leftovers,
     })
+}
+
+/// Seal the attempt's part of the rollout a search located. Where the search
+/// could not finish, only growth shows that the file seen is the one codex
+/// wrote to: an empty span over it could be a stale copy's, recorded as a run
+/// that spent nothing.
+fn seal_rollout(
+    opening: &super::span::Opening,
+    located: crate::transcript::Located,
+) -> std::result::Result<super::span::Sealed, String> {
+    let unsure = matches!(located, crate::transcript::Located::Incomplete { .. });
+    let path = located.for_run()?;
+    let sealed = super::span::seal(opening, &path)?;
+    if unsure && sealed.own().is_empty() {
+        return Err(format!(
+            "nothing was appended to {}, and the search for another copy could not finish",
+            path.display()
+        ));
+    }
+    Ok(sealed)
 }
 
 #[cfg(test)]

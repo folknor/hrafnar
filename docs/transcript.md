@@ -21,17 +21,18 @@ session:
   `~/.claude`)
 
 A grok or maki session is refused: `hrafnar` does not read their transcripts.
-A transcript that is missing or unreadable, or a claude or agy transcript
-found in more than one place, or in one while another could not be searched,
-is an error that says which. For a session with no record yet, a transcript
-not found says where it was looked for. A fresh codex or agy run cannot be
-found until the harness has named its session to `hrafnar`, which `hrafnar
-sessions` then lists it under. An agy session is looked up under
-`.gemini/antigravity-cli` in the `HOME` its runs had, or the current
-environment's for a row that recorded none. For a codex session the first
-file that identifies itself as the session is read. `-C` asserts the
-session's project: the recorded one, or for a session with no record yet the
-project its run was launched in.
+A transcript that is missing or unreadable, or found in more than one place,
+or in one while another could not be searched, is an error that says which.
+A codex session is in more than one place when its transcript was copied or
+restored beside the original, and when the session was reverted to an earlier
+turn in codex, which goes on in a new file and leaves the old one. For a
+session with no record yet, a transcript not found says where it was looked
+for. A fresh codex or agy run cannot be found until the harness has named
+its session to `hrafnar`, which `hrafnar sessions` then lists it under. An
+agy session is looked up under `.gemini/antigravity-cli` in the `HOME` its
+runs had, or the current environment's for a row that recorded none. `-C`
+asserts the session's project: the recorded one, or for a session with no
+record yet the project its run was launched in.
 
 ## Subagents
 

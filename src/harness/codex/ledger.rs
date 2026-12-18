@@ -1,9 +1,9 @@
 //! What one codex invocation spent, from its own span of the rollout.
 //!
-//! A codex digest's token figures are not this: the one `turn.completed` it
-//! trusts carries the thread's running total as exec saw it, and a resume
-//! seeds that total from the rollout, so on a resumed session the digest
-//! holds every earlier invocation's spend too.
+//! A codex digest's token figures are not this: what `turn.completed` carries
+//! adds up to the thread's running total as exec saw it, and a resume seeds
+//! that total from the rollout, so on a resumed session the digest holds
+//! every earlier invocation's spend too.
 //! Differencing two digests is not a substitute either, since a run that died
 //! before `turn.completed` records none.
 //!
@@ -46,7 +46,8 @@ impl Counters {
         Some(Self {
             input: get("input_tokens")?,
             cached: get("cached_input_tokens")?,
-            // Older codex versions do not report it.
+            // The total before a resume can be an older codex's, which did
+            // not report it.
             cache_write: get("cache_write_input_tokens").unwrap_or(0),
             output: get("output_tokens")?,
             reasoning: get("reasoning_output_tokens").unwrap_or(0),
@@ -138,13 +139,12 @@ pub(crate) fn ledger(before: &[u8], own: &[u8], fresh: bool, ended_cleanly: bool
     let mut seen: BTreeMap<String, Counters> = BTreeMap::new();
     let mut by_model: BTreeMap<String, Option<Counters>> = BTreeMap::new();
     let mut reasons = std::collections::BTreeSet::new();
-    // Settlement belongs to the last real turn: a turn started after a
-    // completed one must complete too. A turn that opens and aborts with no
-    // content is codex's shutdown phantom (see `rollout::fold`), which
-    // spends nothing, so the turn before it still stands.
+    // Settlement belongs to the last turn: one started after a completed one
+    // must complete too. Codex can open a turn for mail that arrived late and
+    // abort it at teardown having spent nothing; that span reads as unsettled
+    // as well, a lower bound that happens to be whole, rather than this
+    // reader judging which aborted turns were real.
     let mut settled = false;
-    let mut before_turn = false;
-    let mut turn_has_content = false;
     let mut last_total = None;
     for rec in records(own) {
         let Some(rec) = rec else {
@@ -158,10 +158,8 @@ pub(crate) fn ledger(before: &[u8], own: &[u8], fresh: bool, ended_cleanly: bool
         let payload = rec.get("payload");
         let ptype = payload.and_then(|p| p.get("type")).and_then(|t| t.as_str());
         match ptype {
-            Some("task_started" | "turn_started") => {
-                before_turn = settled;
+            Some("task_started") => {
                 settled = false;
-                turn_has_content = false;
                 continue;
             }
             // codex closes a failed turn with `task_complete` too, carrying
@@ -173,40 +171,19 @@ pub(crate) fn ledger(before: &[u8], own: &[u8], fresh: bool, ended_cleanly: bool
                     .is_none_or(serde_json::Value::is_null);
                 continue;
             }
-            // The UI's mirror of the operator's input: a turn that carries
-            // one is real, whatever else survived of it.
-            Some("item_completed") => {
-                turn_has_content = true;
-                continue;
-            }
-            Some("turn_aborted") => {
-                if !turn_has_content {
-                    settled = before_turn;
-                }
-                continue;
-            }
-            // The phantom carries a synthetic developer-role note; that is
-            // not content.
-            Some("message")
-                if payload.and_then(|p| p.get("role")).and_then(|r| r.as_str())
-                    == Some("developer") => {}
-            Some("user_message" | "message" | "reasoning") => turn_has_content = true,
-            Some(pt) if pt.ends_with("_call") || pt.ends_with("_call_output") => {
-                turn_has_content = true;
-            }
             _ => {}
         }
         if rec.get("type").and_then(|t| t.as_str()) != Some("token_usage_record") {
             continue;
         }
-        turn_has_content = true;
         let Some(payload) = payload else {
             reasons.insert(PartialReason::UnreadableRecord);
             continue;
         };
         let id = payload.get("response_id").and_then(|v| v.as_str());
+        let model = payload.get("model").and_then(|m| m.as_str());
         let usage = payload.get("usage").and_then(Counters::read);
-        let (Some(id), Some(usage)) = (id, usage) else {
+        let (Some(id), Some(model), Some(usage)) = (id, model, usage) else {
             // A record this reader cannot read is spend it cannot count.
             reasons.insert(PartialReason::UnreadableRecord);
             continue;
@@ -220,12 +197,9 @@ pub(crate) fn ledger(before: &[u8], own: &[u8], fresh: bool, ended_cleanly: bool
             None => {}
         }
         seen.insert(id.to_owned(), usage);
-        let model = payload
-            .get("model")
-            .and_then(|m| m.as_str())
-            .unwrap_or("(model not stated)")
-            .to_owned();
-        let sum = by_model.entry(model).or_insert(Some(Counters::default()));
+        let sum = by_model
+            .entry(model.to_owned())
+            .or_insert(Some(Counters::default()));
         *sum = sum.and_then(|sum| sum.checked_add(&usage));
     }
     let recorded = by_model
@@ -459,41 +433,35 @@ mod tests {
     const STARTED: &str = r#"{"type":"event_msg","payload":{"type":"task_started"}}"#;
 
     #[test]
-    fn settlement_belongs_to_the_last_real_turn() {
+    fn settlement_belongs_to_the_last_turn() {
         let first = [STARTED, &record("a", 10, 0, 1), &total(10, 0, 1), DONE];
-        // A second real turn that never completed.
+        assert!(ledger(b"", &lines(&first), true, true).complete);
+        // A second turn that never completed.
         let mut unsettled = first.to_vec();
         unsettled.extend([
             STARTED,
             r#"{"type":"event_msg","payload":{"type":"user_message","message":"next"}}"#,
         ]);
         assert!(!ledger(b"", &lines(&unsettled), true, true).complete);
-        // codex's shutdown phantom: opens, carries a developer note, aborts.
-        let mut phantom = first.to_vec();
-        phantom.extend([
+        // One that opened and aborted with nothing in it.
+        let mut aborted = first.to_vec();
+        aborted.extend([
             STARTED,
-            r#"{"type":"response_item","payload":{"type":"message","role":"developer"}}"#,
             r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#,
         ]);
-        assert!(ledger(b"", &lines(&phantom), true, true).complete);
+        assert_eq!(
+            reasons(ledger(b"", &lines(&aborted), true, true)),
+            [PartialReason::UnsettledTurn]
+        );
     }
 
     #[test]
-    fn a_failed_turn_or_an_aborted_real_turn_is_not_settled() {
+    fn a_failed_turn_is_not_settled() {
         let failed = lines(&[
             &total(0, 0, 0),
             r#"{"type":"event_msg","payload":{"type":"task_complete","error":{"message":"boom"}}}"#,
         ]);
         assert!(!ledger(b"", &failed, true, true).complete);
-        let aborted = lines(&[
-            &record("a", 10, 0, 1),
-            &total(10, 0, 1),
-            DONE,
-            STARTED,
-            r#"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage"}}}"#,
-            r#"{"type":"event_msg","payload":{"type":"turn_aborted"}}"#,
-        ]);
-        assert!(!ledger(b"", &aborted, true, true).complete);
     }
 
     #[test]

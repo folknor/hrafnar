@@ -63,11 +63,10 @@ line up across modules:
 - Env values and profile `config` aren't recorded, so a resume can't
   inherit them.
 
-Model and effort are inherited because codex resolves the model again on
-every invocation. A resume without `-m` runs on codex's built-in default at
-its default effort, and under `--ignore-user-config` that isn't the
-operator's configured model either. A field session's rollout `turn_context`
-showed one turn on the profile's model and five resumed turns on another. Grok
+Model and effort are inherited because codex keeps the session's own only
+when a resume states neither
+([codex.md](codex.md#what-a-resume-keeps)): a model without an effort runs at
+the default effort, and the reverse on the default model. Grok
 stores the model with the session: measured on grok 1.0.40, a session
 created with `-m grok-4.6` and resumed without `-m` was still served by
 `grok-4.6-build`. The inherited `-m` is redundant there, and harmless.

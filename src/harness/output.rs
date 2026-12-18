@@ -183,9 +183,6 @@ pub(crate) fn print_digest_summary(d: &super::DigestSummary, harness: Option<sup
     if let Some(false) = d.task_complete {
         let _ = writeln!(out, "task_complete: false");
     }
-    if let Some(true) = d.stream_error {
-        let _ = writeln!(out, "stream_error: true");
-    }
     render_usage(
         &mut out,
         d.turns_known(harness),

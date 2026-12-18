@@ -4,9 +4,16 @@
 //! (default `~/.codex/sessions`), named `rollout-<ts>-<session_id>.jsonl`. It
 //! carries the same turn events as the `--json` stream plus tool calls, and it
 //! survives a frozen/halted stream. When a fresh codex run ends without a clean
-//! capture, we read this to classify *why* it stopped: a `stream_error`, or a
-//! terminal `function_call` with no matching output (the tool that was running
-//! when it died).
+//! capture, we read this to say how far it got: whether the turn completed, its
+//! last event, and a terminal `function_call` with no matching output (the tool
+//! that was running when it died).
+//!
+//! A session can have more than one rollout: a copy, a restored backup, or one
+//! codex made itself. Its `thread/revert` keeps the thread id and goes on in a
+//! new file, `rollout-<ts>-<session_id>_<rollout_id>.jsonl`, that holds only
+//! what follows the point reverted to, and leaves the old file as it was. Which
+//! one is current is in codex's state database, which hrafnar does not read, so
+//! the search reports them all (`find_codex_rollout`).
 //!
 //! Discovery accepts a file only when its first record, capped at 1 MiB, is
 //! `session_meta` whose `payload.id` or legacy `payload.session_id` matches the
@@ -94,24 +101,10 @@ impl Scope {
     }
 }
 
-/// Result of looking for or reading a rollout artifact.
-///
-/// Callers can distinguish an absent artifact, an unreadable artifact, and an
-/// unresolved Codex home without inferring the cause from `None`.
-#[derive(Debug)]
-pub enum Lookup<T> {
-    Found(T),
-    Absent,
-    Unreadable(io::Error),
-    UnknownHome,
-}
-
 pub struct TranscriptSummary {
     pub path: PathBuf,
     /// A `task_complete` event was seen (codex reported the turn done).
     pub task_complete: bool,
-    /// A `stream_error` event was seen (internal-tool error froze the stream).
-    pub stream_error: bool,
     /// `type/payload.type` of the final transcript event.
     pub last_event: Option<EventKind>,
     /// The last tool call with no matching output.
@@ -345,20 +338,39 @@ impl Located {
             (seen, false) => Self::Incomplete { seen, failures },
         }
     }
-}
 
-/// The codex search's answer: its walk stops at the first file that
-/// identifies itself as the session, so it is never ambiguous.
-impl From<Lookup<PathBuf>> for Located {
-    fn from(lookup: Lookup<PathBuf>) -> Self {
-        match lookup {
-            Lookup::Found(path) => Self::Found(path),
-            Lookup::Absent => Self::Absent,
-            Lookup::Unreadable(e) => Self::Incomplete {
+    /// The file a codex run takes for its own session, or why there is none.
+    ///
+    /// Laxer than a reader of the whole transcript, which takes only `Found`:
+    /// it has nothing but uniqueness to keep it from showing a stale copy. A
+    /// run reads only the bytes appended while it runs (`Scope::From`), so if
+    /// the part of the search that failed hides the live file, the one seen
+    /// does not grow and yields nothing, never an earlier turn's answer. One
+    /// unreadable directory therefore does not cost every run on the host its
+    /// recovery. Of several files nothing says which codex will append to.
+    pub(crate) fn for_run(self) -> Result<PathBuf, String> {
+        match self {
+            Self::Found(path)
+            | Self::Incomplete {
+                seen: Some(path), ..
+            } => Ok(path),
+            Self::Ambiguous(paths) => Err(format!(
+                "the session has more than one rollout ({})",
+                paths
+                    .iter()
+                    .map(|p| p.display().to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )),
+            Self::Absent => Err("the rollout was not found".to_owned()),
+            Self::Incomplete {
                 seen: None,
-                failures: vec![e.to_string()],
-            },
-            Lookup::UnknownHome => Self::UnknownHome,
+                failures,
+            } => Err(format!(
+                "the rollout search could not finish ({})",
+                failures.join("; ")
+            )),
+            Self::UnknownHome => Err("Codex home is unknown".to_owned()),
         }
     }
 }
@@ -567,130 +579,132 @@ fn home_directory_from_passwd() -> Option<PathBuf> {
     }
 }
 
-/// Locate candidates by filename suffix, then require exact session identity
-/// from their first session_meta record. This also supports opaque IDs. Bounded
-/// recursive walk of the date-nested `sessions/` tree. A missing override uses
-/// the current process environment and the account home from the system user
-/// database when `HOME` is unset.
-pub fn find_transcript_path_lookup(
-    session_id: &str,
-    override_home: Option<&str>,
-) -> Lookup<PathBuf> {
+/// The rollout of a codex session under `home`: every file in the date-nested
+/// `sessions/` tree whose name ends in the session id, or in the id and the
+/// rollout id of a reverted thread, and whose first record names the session.
+/// A candidate whose first record cannot be read is a failure of the search,
+/// since it may be a copy.
+///
+/// One file reached by several names counts once, under a path that does not
+/// depend on directory order: one reached through no symlink if there is one,
+/// then the first by name. Metadata supplies identity at discovery time; a
+/// later path read is not pinned against replacement.
+pub(crate) fn find_codex_rollout(home: Option<&Path>, session_id: &str) -> Located {
     let Ok(id) = crate::harness::SessionId::parse(session_id) else {
-        return Lookup::Absent;
+        return Located::Absent;
     };
-    let Some(home) = codex_home(override_home, None, &PathBuf::new()) else {
-        return Lookup::UnknownHome;
+    let Some(home) = home else {
+        return Located::UnknownHome;
     };
-    find_session_path(&id, &home)
-}
-
-/// Locate and summarize a rollout under an already resolved home.
-pub(crate) fn summarize_session_in_home_lookup(
-    session_id: &str,
-    home: &Path,
-    scope: Scope,
-) -> Lookup<TranscriptSummary> {
-    match find_transcript_path_in_home_lookup(session_id, home) {
-        Lookup::Found(path) => summarize_lookup(&path, scope),
-        Lookup::Absent => Lookup::Absent,
-        Lookup::Unreadable(error) => Lookup::Unreadable(error),
-        Lookup::UnknownHome => Lookup::UnknownHome,
-    }
-}
-
-pub(crate) fn find_transcript_path_in_home_lookup(
-    session_id: &str,
-    home: &Path,
-) -> Lookup<PathBuf> {
-    let Ok(id) = crate::harness::SessionId::parse(session_id) else {
-        return Lookup::Absent;
-    };
-    find_transcript_path_checked_in_home(&id, home)
-}
-
-pub(crate) fn find_transcript_path_checked_in_home(
-    session_id: &crate::harness::SessionId,
-    home: &Path,
-) -> Lookup<PathBuf> {
-    find_session_path(session_id, home)
-}
-
-// Suffixes only select candidates. Metadata supplies identity at discovery time;
-// a later path read is not pinned against replacement, nor confined by symlinks.
-fn find_session_path(session_id: &crate::harness::SessionId, home: &Path) -> Lookup<PathBuf> {
-    let session_id = session_id.as_str();
-    let sessions = home.join("sessions");
-    let needle = format!("-{session_id}.jsonl");
-    let mut stack = vec![(sessions, 0u32)];
-    let mut unreadable = None;
-    while let Some((dir, depth)) = stack.pop() {
+    let id = id.as_str();
+    // (reached through a symlink, path, device and inode)
+    let mut hits: Vec<(bool, PathBuf, (u64, u64))> = Vec::new();
+    let mut failures = Vec::new();
+    let mut stack = vec![(home.join("sessions"), 0u32, false)];
+    while let Some((dir, depth, linked)) = stack.pop() {
+        let mut failed =
+            |path: &Path, e: &io::Error| failures.push(format!("{}: {e}", path.display()));
         let entries = match std::fs::read_dir(&dir) {
             Ok(entries) => entries,
             // A missing root or a directory that disappeared during the walk
             // is absence. Other errors mean the search may be incomplete.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                if unreadable.is_none() {
-                    unreadable = Some(error);
-                }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                failed(&dir, &e);
                 continue;
             }
         };
         for entry in entries {
             let entry = match entry {
                 Ok(entry) => entry,
-                Err(error) => {
-                    if unreadable.is_none() {
-                        unreadable = Some(error);
-                    }
+                Err(e) => {
+                    failed(&dir, &e);
                     continue;
                 }
             };
             let path = entry.path();
-            let metadata = match std::fs::metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    if unreadable.is_none() {
-                        unreadable = Some(error);
-                    }
+            // Only a symlink is statted: the tree holds every rollout on the
+            // host, and the others' state is no part of this search.
+            let kind = match entry.file_type() {
+                Ok(kind) if kind.is_symlink() => {
+                    std::fs::metadata(&path).map(|meta| (meta.is_dir(), meta.is_file(), true))
+                }
+                Ok(kind) => Ok((kind.is_dir(), kind.is_file(), linked)),
+                Err(e) => Err(e),
+            };
+            let (is_dir, is_file, linked) = match kind {
+                Ok(kind) => kind,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    failed(&path, &e);
                     continue;
                 }
             };
-            if metadata.is_dir() {
+            if is_dir {
                 // sessions/YYYY/MM/DD/file.jsonl -> cap the descent.
                 if depth < 5 {
-                    stack.push((path, depth + 1));
+                    stack.push((path, depth + 1, linked));
                 }
-            } else if has_transcript_name(&path, &needle) {
-                match identifies_session(&path, session_id) {
-                    Ok(true) => return Lookup::Found(path),
-                    Ok(false) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(error) => {
-                        unreadable.get_or_insert(error);
-                    }
+            } else if is_file && names_session(&path, id) {
+                match identifies_session(&path, id) {
+                    Ok(Some(file)) => hits.push((linked, path, file)),
+                    Ok(None) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => failed(&path, &e),
                 }
             }
         }
     }
-    match unreadable {
-        Some(error) => Lookup::Unreadable(error),
-        None => Lookup::Absent,
-    }
+    hits.sort();
+    let mut files = std::collections::HashSet::new();
+    hits.retain(|(_, _, file)| files.insert(*file));
+    Located::decide(
+        hits.into_iter().map(|(_, path, _)| path).collect(),
+        failures,
+    )
+}
+
+/// Whether a file name is one a rollout of session `id` has: `...-ID.jsonl`,
+/// or `...-ID_ROLLOUT.jsonl` with the uuid codex gives a reverted thread's
+/// new rollout. A candidate only: its metadata decides.
+fn names_session(path: &Path, id: &str) -> bool {
+    let Some(stem) = path
+        .file_name()
+        .and_then(|name| name.as_bytes().strip_suffix(b".jsonl"))
+    else {
+        return false;
+    };
+    let ends_in_id = |stem: &[u8]| {
+        stem.strip_suffix(id.as_bytes())
+            .is_some_and(|rest| rest.ends_with(b"-"))
+    };
+    let is_uuid = |text: &[u8]| {
+        text.len() == 36
+            && text.iter().enumerate().all(|(at, b)| match at {
+                8 | 13 | 18 | 23 => *b == b'-',
+                _ => b.is_ascii_hexdigit(),
+            })
+    };
+    ends_in_id(stem)
+        || stem
+            .iter()
+            .rposition(|b| *b == b'_')
+            .is_some_and(|at| is_uuid(&stem[at + 1..]) && ends_in_id(&stem[..at]))
 }
 
 // Bound the first physical record, including its optional LF, before decoding.
 // A complete JSON record at EOF is valid. Never scan ahead or decode lossily.
 const HEADER_LIMIT: u64 = 1 << 20;
 
-fn identifies_session(path: &Path, requested: &str) -> io::Result<bool> {
+/// The device and inode of the rollout at `path` if it names `requested`.
+fn identifies_session(path: &Path, requested: &str) -> io::Result<Option<(u64, u64)>> {
+    use std::os::unix::fs::MetadataExt;
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NONBLOCK)
         .open(path)?;
-    if !file.metadata()?.is_file() {
+    let meta = file.metadata()?;
+    if !meta.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "rollout is not a regular file",
@@ -704,7 +718,7 @@ fn identifies_session(path: &Path, requested: &str) -> io::Result<bool> {
             "rollout metadata header is oversized",
         ));
     }
-    metadata_identifies(&header, requested)
+    Ok(metadata_identifies(&header, requested)?.then(|| (meta.dev(), meta.ino())))
 }
 
 fn metadata_identifies(header: &[u8], requested: &str) -> io::Result<bool> {
@@ -737,49 +751,20 @@ fn metadata_identifies(header: &[u8], requested: &str) -> io::Result<bool> {
     }
 }
 
-fn has_transcript_name(path: &Path, needle: &str) -> bool {
-    path.file_name()
-        .is_some_and(|name| name.as_bytes().ends_with(needle.as_bytes()))
-}
-
-pub(crate) fn summarize_lookup(path: &Path, scope: Scope) -> Lookup<TranscriptSummary> {
-    let bytes = match std::fs::read(path) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Lookup::Absent,
-        Err(error) => return Lookup::Unreadable(error),
-    };
+/// Read the rollout at `path` as far as `scope` allows.
+pub(crate) fn summarize(path: &Path, scope: Scope) -> io::Result<TranscriptSummary> {
+    let bytes = std::fs::read(path)?;
     // Lossy is safe: an offset landing mid-line leaves one unparseable fragment,
     // which is skipped like any other malformed line.
     let content = String::from_utf8_lossy(scope.bytes(&bytes));
     let mut summary = parse(&content);
     summary.path = path.to_path_buf();
-    Lookup::Found(summary)
+    Ok(summary)
 }
 
-/// Current real turn, using the same evidence fold as the watchdog and bundles.
+/// Current turn, using the same evidence fold as the watchdog and bundles.
 fn parse(content: &str) -> TranscriptSummary {
     crate::harness::codex::rollout::fold(content).current_turn
-}
-
-/// Find and summarize the transcript for a codex session id, if one exists.
-/// `override_home` is the run's effective `CODEX_HOME` (a profile `env`
-/// override), if any.
-/// Scope restricts the summary to the run's own events. A From offset is the
-/// rollout's size at launch, restricting the
-/// summary to that run's own events. Recovery uses it so a prior turn's
-/// `final_answer` can never be reported as this run's result. Use WholeFile to
-/// summarize the whole rollout (e.g. `hrafnar sessions <id>`).
-pub fn summarize_session_lookup(
-    session_id: &str,
-    override_home: Option<&str>,
-    scope: Scope,
-) -> Lookup<TranscriptSummary> {
-    match find_transcript_path_lookup(session_id, override_home) {
-        Lookup::Found(path) => summarize_lookup(&path, scope),
-        Lookup::Absent => Lookup::Absent,
-        Lookup::Unreadable(error) => Lookup::Unreadable(error),
-        Lookup::UnknownHome => Lookup::UnknownHome,
-    }
 }
 
 #[cfg(test)]
@@ -817,25 +802,23 @@ mod tests {
         assert_eq!(resolve(Some(""), Some("/u")), Path::new("/u/.codex"));
     }
 
-    // A run that ran one tool to completion, started a second, then hit a
-    // stream_error and never reached task_complete: the frozen-stream case.
+    // A run that ran one tool to completion, started a second and never
+    // reached task_complete: the frozen-stream case.
     const FROZEN: &str = r#"
 {"type":"session_meta","payload":{"originator":"codex_exec","session_id":"abc"}}
 {"type":"event_msg","payload":{"type":"task_started"}}
 {"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"ls\"}","call_id":"call_1"}}
 {"type":"response_item","payload":{"type":"function_call_output","call_id":"call_1","output":"ok"}}
 {"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"sleep 999\"}","call_id":"call_2"}}
-{"type":"event_msg","payload":{"type":"stream_error"}}
 "#;
 
     #[test]
     fn frozen_run_surfaces_last_in_flight_tool() {
         let s = parse(FROZEN);
         assert!(!s.task_complete);
-        assert!(s.stream_error);
         assert_eq!(
             s.last_event.as_ref().map(ToString::to_string).as_deref(),
-            Some("event_msg/stream_error")
+            Some("response_item/function_call")
         );
         let tool = s.last_in_flight_tool.expect("in-flight tool");
         assert_eq!(tool.name, "exec_command");
@@ -873,7 +856,6 @@ mod tests {
         );
         let s = parse(&clean);
         assert!(s.task_complete);
-        assert!(!s.stream_error);
         assert!(s.last_in_flight_tool.is_none());
     }
 
@@ -886,13 +868,13 @@ mod tests {
             "{}{}{}{}{}{}{}{}{}{}{}",
             fixtures::event(Some("event_msg"), "task_started"),
             "\n",
-            fixtures::legacy_message("I am now running the checks.", "commentary"),
+            fixtures::assistant_message("I am now running the checks.", "commentary"),
             "\n",
             r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{}","call_id":"c1"}}"#,
             "\n",
             r#"{"type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"ok"}}"#,
             "\n",
-            fixtures::legacy_message("All checks passed. No files changed.", "final_answer"),
+            fixtures::assistant_message("All checks passed. No files changed.", "final_answer"),
             "\n",
             fixtures::event(Some("event_msg"), "task_complete")
         );
@@ -904,11 +886,10 @@ mod tests {
         );
     }
 
-    // codex 0.157.0's shape, taken from a real rollout: no `agent_message`
-    // event, the answer is an assistant `message` response item (preceded by an
-    // `item_completed` event carrying the same text, which is not read, so
-    // here it carries different text, to show it). A commentary-phase assistant
-    // message earlier in the turn must not count.
+    // The shape of a real rollout: the answer is an assistant `message`
+    // response item, preceded by an `item_completed` event carrying the same
+    // text, which is not read, so here it carries different text, to show it.
+    // A commentary-phase assistant message earlier in the turn must not count.
     #[test]
     fn recovers_final_answer_from_an_assistant_message() {
         let run = format!(
@@ -966,7 +947,7 @@ mod tests {
             "{}{}{}{}{}{}{}{}{}",
             fixtures::event(Some("event_msg"), "task_started"),
             "\n",
-            fixtures::legacy_message("I am moving through the checks now.", "commentary"),
+            fixtures::assistant_message("I am moving through the checks now.", "commentary"),
             "\n",
             r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{}","call_id":"c1"}}"#,
             "\n",
@@ -980,140 +961,48 @@ mod tests {
     }
 
     // A resumed rollout: the first turn completed, then a second turn started
-    // (resume), ran a tool, and hit a stream_error without completing. The
-    // summary must reflect the current turn, not the completed earlier one.
+    // (resume) and died in a tool without completing. The summary must reflect the current turn, not the completed earlier one.
     #[test]
     fn resumed_turn_does_not_inherit_prior_completion() {
         let resumed = format!(
-            "{}{}{}{}{}{}{}{}{}",
+            "{}{}{}{}{}{}{}",
             fixtures::event(Some("event_msg"), "task_started"),
             "\n",
             fixtures::event(Some("event_msg"), "task_complete"),
             "\n",
             fixtures::event(Some("event_msg"), "task_started"),
             "\n",
-            r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"sleep 999\"}","call_id":"c9"}}"#,
-            "\n",
-            r#"{"type":"event_msg","payload":{"type":"stream_error"}}"#
+            r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"sleep 999\"}","call_id":"c9"}}"#
         );
         let s = parse(&resumed);
         assert!(!s.task_complete, "second turn must not report complete");
-        assert!(s.stream_error);
         let tool = s.last_in_flight_tool.expect("in-flight tool from turn 2");
         assert_eq!(tool.name, "exec_command");
     }
 
-    // codex-cli 0.147.0 opens a turn at `codex exec` teardown and aborts it
-    // milliseconds later. Transcribed from the field (session 019fefb0), which
-    // is why it includes the `turn_context` and the synthetic developer message;
-    // the phantom is NOT an empty event sequence:
-    //   07:23:23.220  event_msg     task_started   turn_id 67a4fabf-...
-    //   07:23:23.228  turn_context  (no payload.type)
-    //   07:23:23.265  response_item message        role "developer", <turn_aborted>
-    //   07:23:23.266  event_msg     turn_aborted   reason "interrupted"
-    // The summary must still describe the real (completed) turn underneath.
+    // A turn aborted before it produced anything is the current turn, and must
+    // never lend itself the completion or the answer of the one before it.
     #[test]
-    fn phantom_shutdown_turn_does_not_mask_real_completion() {
-        let rollout = format!(
-            "{}{}{}{}{}{}{}{}{}{}{}{}{}{}{}",
-            fixtures::event(Some("event_msg"), "task_started"),
-            "\n",
-            r#"{"type":"event_msg","payload":{"type":"user_message","message":"do the thing"}}"#,
-            "\n",
-            fixtures::legacy_message("The real report.", "final_answer"),
-            "\n",
-            fixtures::event(Some("event_msg"), "task_complete"),
-            "\n",
-            fixtures::event(Some("event_msg"), "task_started"),
-            "\n",
-            r#"{"type":"turn_context","payload":{"cwd":"/home/folk/Programs/mogwai"}}"#,
-            "\n",
+    fn an_aborted_turn_does_not_inherit_the_prior_turns_completion() {
+        for content in [
             r#"{"type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"<turn_aborted>"}]}}"#,
-            "\n",
-            r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#
-        );
-        let s = parse(&rollout);
-        assert!(s.task_complete, "phantom turn must not clear task_complete");
-        assert_eq!(s.final_answer.as_deref(), Some("The real report."));
-    }
-
-    // A real turn cancelled before it emitted any agent message or tool call is
-    // a genuine early cancellation. It must NOT be rolled back into the previous
-    // turn's completion: doing so would report a cancelled turn as finished,
-    // with a stale answer attached.
-    #[test]
-    fn early_cancelled_turn_with_a_user_message_is_not_a_phantom() {
-        let rollout = format!(
-            "{}{}{}{}{}{}{}{}{}{}{}",
-            fixtures::event(Some("event_msg"), "task_started"),
-            "\n",
-            fixtures::legacy_message("Old answer.", "final_answer"),
-            "\n",
-            fixtures::event(Some("event_msg"), "task_complete"),
-            "\n",
-            fixtures::event(Some("event_msg"), "task_started"),
-            "\n",
-            r#"{"type":"event_msg","payload":{"type":"user_message","message":"now do the next thing"}}"#,
-            "\n",
-            r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#
-        );
-        let s = parse(&rollout);
-        assert!(
-            !s.task_complete,
-            "a cancelled real turn must not inherit the prior turn's completion"
-        );
-        assert!(
-            s.final_answer.is_none(),
-            "a cancelled real turn must not surface the prior turn's answer"
-        );
-    }
-
-    // Same, for a turn cancelled after only reasoning events. No user_message
-    // in this rollout at all, so the reasoning is what proves it was real.
-    #[test]
-    fn turn_cancelled_after_only_reasoning_is_not_a_phantom() {
-        let rollout = format!(
-            "{}{}{}{}{}{}{}{}{}",
-            fixtures::event(Some("event_msg"), "task_started"),
-            "\n",
-            fixtures::event(Some("event_msg"), "task_complete"),
-            "\n",
-            fixtures::event(Some("event_msg"), "task_started"),
-            "\n",
+            r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"next"}]}}"#,
             r#"{"type":"response_item","payload":{"type":"reasoning","summary":[]}}"#,
-            "\n",
-            r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#
-        );
-        let s = parse(&rollout);
-        assert!(
-            !s.task_complete,
-            "reasoning proves the turn was real, not a teardown phantom"
-        );
-    }
-
-    // The rollback must not swallow a *genuine* interruption: a turn that ran
-    // tools and was then aborted really did fail, and must report as such.
-    #[test]
-    fn aborted_turn_with_content_is_not_rolled_back() {
-        let rollout = format!(
-            "{}{}{}{}{}{}{}{}{}",
-            fixtures::event(Some("event_msg"), "task_started"),
-            "\n",
-            fixtures::event(Some("event_msg"), "task_complete"),
-            "\n",
-            fixtures::event(Some("event_msg"), "task_started"),
-            "\n",
             r#"{"type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{}","call_id":"c1"}}"#,
-            "\n",
-            r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#
-        );
-        let s = parse(&rollout);
-        assert!(
-            !s.task_complete,
-            "a real aborted turn must not inherit the prior turn's completion"
-        );
-        let tool = s.last_in_flight_tool.expect("in-flight tool from turn 2");
-        assert_eq!(tool.name, "exec_command");
+        ] {
+            let rollout = [
+                &fixtures::event(Some("event_msg"), "task_started"),
+                &fixtures::assistant_message("Old answer.", "final_answer"),
+                &fixtures::event(Some("event_msg"), "task_complete"),
+                &fixtures::event(Some("event_msg"), "task_started"),
+                content,
+                r#"{"type":"event_msg","payload":{"type":"turn_aborted","reason":"interrupted"}}"#,
+            ]
+            .join("\n");
+            let s = parse(&rollout);
+            assert!(!s.task_complete, "{content}");
+            assert!(s.final_answer.is_none(), "{content}");
+        }
     }
 
     // A prior turn completed with a real final_answer; a later resume died
@@ -1139,7 +1028,7 @@ mod tests {
             ),
             "\n",
             fixtures::timestamp(
-                &fixtures::legacy_message("Old answer from turn one.", "final_answer"),
+                &fixtures::assistant_message("Old answer from turn one.", "final_answer"),
                 "2026-07-17T10:00:05.000Z"
             ),
             "\n",
@@ -1175,7 +1064,7 @@ mod tests {
         let prior = format!(
             "{}{}",
             fixtures::timestamp(
-                &fixtures::legacy_message("Old answer.", "final_answer"),
+                &fixtures::assistant_message("Old answer.", "final_answer"),
                 "2026-07-17T10:00:05.100Z"
             ),
             "\n"
@@ -1198,7 +1087,7 @@ mod tests {
     fn offset_past_the_end_yields_nothing() {
         let rollout = format!(
             "{}{}",
-            fixtures::legacy_message("Answer.", "final_answer"),
+            fixtures::assistant_message("Answer.", "final_answer"),
             "\n"
         );
         let offset = u64::try_from(rollout.len() + 1000).expect("fits");
@@ -1315,15 +1204,14 @@ mod identity_tests {
     #[test]
     fn malformed_identity_never_searches_even_with_unknown_home() {
         for id in ["", "../escape", "a/b", "a.b"] {
-            assert!(matches!(
-                find_transcript_path_lookup(id, Some("relative")),
-                Lookup::Absent
-            ));
-            assert!(matches!(
-                find_transcript_path_in_home_lookup(id, Path::new("/missing")),
-                Lookup::Absent
-            ));
+            for home in [None, Some(Path::new("/missing"))] {
+                assert!(matches!(find_codex_rollout(home, id), Located::Absent));
+            }
         }
+        assert!(matches!(
+            find_codex_rollout(None, "foo"),
+            Located::UnknownHome
+        ));
     }
 }
 
@@ -1421,41 +1309,95 @@ mod scope_and_metadata_tests {
         );
     }
 
+    impl Scratch {
+        fn find(&self, id: &str) -> Located {
+            find_codex_rollout(Some(&self.0), id)
+        }
+    }
+
     #[test]
-    fn discovery_verifies_metadata_and_continues_past_wrong_or_bad_candidates() {
+    fn discovery_verifies_metadata_and_reports_what_it_could_not_read() {
         let scratch = Scratch::new();
         let wrong = scratch.put(
             "rollout-date-bar-foo.jsonl",
             fixtures::metadata("bar-foo").as_bytes(),
         );
+        assert!(matches!(scratch.find("foo"), Located::Absent));
+        assert!(matches!(scratch.find("bar-foo"), Located::Found(p) if p == wrong));
+        let broken = scratch.put("broken-foo.jsonl", b"not json\n");
         assert!(matches!(
-            find_transcript_path_in_home_lookup("foo", &scratch.0),
-            Lookup::Absent
+            scratch.find("foo"),
+            Located::Incomplete { seen: None, failures } if failures[0].contains("broken-foo")
         ));
-        assert!(
-            matches!(find_transcript_path_in_home_lookup("bar-foo", &scratch.0), Lookup::Found(p) if p == wrong)
-        );
-        scratch.put("broken-foo.jsonl", b"not json\n");
-        assert!(matches!(
-            find_transcript_path_in_home_lookup("foo", &scratch.0),
-            Lookup::Unreadable(_)
-        ));
-        // The metadata is authoritative even when the candidate's prefix was renamed.
+        // The metadata is authoritative even when the candidate's prefix was
+        // renamed. The unreadable one may be a copy: a reader is refused, and
+        // a run, whose scope guards it, is not.
         let exact = scratch.put(
             "renamed-prefix-foo.jsonl",
             b"{\"type\":\"session_meta\",\"payload\":{\"session_id\":\"foo\"}}\r\n",
         );
+        let located = scratch.find("foo");
         assert!(
-            matches!(find_transcript_path_in_home_lookup("foo", &scratch.0), Lookup::Found(p) if p == exact)
+            matches!(&located, Located::Incomplete { seen: Some(p), .. } if *p == exact),
+            "{located:?}"
         );
-        std::fs::remove_file(exact).expect("remove exact");
-        scratch.put(
-            "rollout-date-bar-foo.jsonl",
+        assert_eq!(located.for_run(), Ok(exact.clone()));
+        std::fs::remove_file(broken).expect("remove broken");
+        assert!(matches!(scratch.find("foo"), Located::Found(p) if p == exact));
+    }
+
+    #[test]
+    fn every_rollout_of_a_session_is_reported() {
+        let scratch = Scratch::new();
+        let meta = fixtures::metadata("foo");
+        let first = scratch.put("rollout-1-foo.jsonl", meta.as_bytes());
+        // Named as codex names the new rollout of a reverted thread. The same
+        // shape without a uuid is not one.
+        let reverted = scratch.put(
+            "rollout-2-foo_01920000-0000-7000-8000-00000000000a.jsonl",
+            meta.as_bytes(),
+        );
+        scratch.put("rollout-2-foo_notes.jsonl", meta.as_bytes());
+        let located = scratch.find("foo");
+        assert!(
+            matches!(&located, Located::Ambiguous(paths) if *paths == [first.clone(), reverted.clone()]),
+            "{located:?}"
+        );
+        let why = located.for_run().expect_err("nothing says which");
+        assert!(
+            why.contains("rollout-1-foo") && why.contains("_01920000"),
+            "{why}"
+        );
+        // Alone, the reverted one is the session's.
+        std::fs::remove_file(first).expect("remove");
+        assert!(matches!(scratch.find("foo"), Located::Found(p) if p == reverted));
+    }
+
+    #[test]
+    fn one_file_under_several_names_is_one_rollout() {
+        use std::os::unix::fs::symlink;
+        let scratch = Scratch::new();
+        let sessions = scratch.0.join("sessions");
+        std::fs::create_dir(sessions.join("real")).expect("real");
+        let file = scratch.put(
+            "real/rollout-foo.jsonl",
             fixtures::metadata("foo").as_bytes(),
         );
-        assert!(
-            matches!(find_transcript_path_in_home_lookup("foo", &scratch.0), Lookup::Found(p) if p == wrong)
-        );
+        // Sorting before the real directory, so order alone would pick them.
+        symlink(sessions.join("real"), sessions.join("a-link")).expect("link");
+        symlink(&sessions, sessions.join("loop")).expect("loop");
+        symlink(&file, sessions.join("a-foo.jsonl")).expect("file link");
+        symlink(sessions.join("gone"), sessions.join("dangling")).expect("dangling");
+        assert!(matches!(scratch.find("foo"), Located::Found(p) if p == file));
+        // Only through a symlink is still found, as codex writes through one.
+        let outside = scratch.0.join("outside");
+        std::fs::rename(sessions.join("real"), &outside).expect("move");
+        std::fs::remove_file(sessions.join("a-foo.jsonl")).expect("unlink");
+        std::fs::remove_file(sessions.join("a-link")).expect("unlink");
+        std::fs::remove_file(sessions.join("loop")).expect("unlink");
+        symlink(&outside, sessions.join("2026")).expect("year");
+        let through = sessions.join("2026/rollout-foo.jsonl");
+        assert!(matches!(scratch.find("foo"), Located::Found(p) if p == through));
     }
 
     #[test]
@@ -1471,20 +1413,14 @@ mod scope_and_metadata_tests {
             format!(
                 "{}\n{}\n",
                 fixtures::metadata("foo"),
-                fixtures::legacy_message("native answer", "final_answer")
+                fixtures::assistant_message("native answer", "final_answer")
             ),
         )
         .expect("native rollout");
-        assert!(
-            matches!(find_transcript_path_in_home_lookup("foo", &home), Lookup::Found(p) if p == path)
-        );
-        match summarize_session_in_home_lookup("foo", &home, Scope::WholeFile) {
-            Lookup::Found(summary) => {
-                assert_eq!(summary.path, path);
-                assert_eq!(summary.final_answer.as_deref(), Some("native answer"));
-            }
-            _ => panic!("native path summary"),
-        }
+        assert!(matches!(find_codex_rollout(Some(&home), "foo"), Located::Found(p) if p == path));
+        let summary = summarize(&path, Scope::WholeFile).expect("native path summary");
+        assert_eq!(summary.path, path);
+        assert_eq!(summary.final_answer.as_deref(), Some("native answer"));
     }
 
     #[test]
@@ -1494,7 +1430,11 @@ mod scope_and_metadata_tests {
         let mut bytes = header.as_bytes().to_vec();
         bytes.resize(usize::try_from(HEADER_LIMIT).expect("fits"), b' ');
         let path = scratch.put("limit-foo.jsonl", &bytes);
-        assert!(identifies_session(&path, "foo").expect("limit includes optional LF"));
+        assert!(
+            identifies_session(&path, "foo")
+                .expect("limit includes optional LF")
+                .is_some()
+        );
         bytes.push(b'\n');
         std::fs::write(&path, &bytes).expect("oversize");
         assert_eq!(

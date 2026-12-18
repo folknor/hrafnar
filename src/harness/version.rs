@@ -62,9 +62,10 @@ impl Harness {
             // network on at both sandboxed levels. From 0.153 to 0.162 the
             // usage of an incomplete response is in no record. Below 0.174 a
             // symlinked writable root could be mounted over a deny rule, and
-            // usage records name no model. From 0.178 the usage on
-            // `turn.completed` is the turn's. Codex has no 1.x yet and breaks
-            // in minors, so a minor bound would refuse every release.
+            // usage records name no model. From 0.178 the usage of an exec's
+            // `turn.completed` events adds up; before, each carried the
+            // running total. Codex has no 1.x yet and breaks in minors, so a
+            // minor bound would refuse every release.
             Harness::Codex => Bounds {
                 minimum: Triple(0, 178, 0),
                 refused_from: Some(Triple(1, 0, 0)),

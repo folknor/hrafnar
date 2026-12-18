@@ -89,6 +89,31 @@ fn only_what_the_model_produced_is_codex_model_evidence() {
     );
 }
 
+/// A search that could not finish may have missed the live rollout, so the
+/// one it saw is the attempt's only if the attempt made it grow.
+#[test]
+fn an_unsure_rollout_is_sealed_only_if_it_grew() {
+    use crate::transcript::Located;
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/test-scratch")
+        .join(crate::ids::generate_uuid());
+    std::fs::create_dir_all(&dir).expect("scratch");
+    let path = dir.join("rollout.jsonl");
+    std::fs::write(&path, "{}\n").expect("rollout");
+    let opening = super::super::span::Opening::existing(&path).expect("opening");
+    let unsure = || Located::Incomplete {
+        seen: Some(path.clone()),
+        failures: vec!["denied".into()],
+    };
+    let sealed = super::seal_rollout(&opening, Located::Found(path.clone()));
+    assert!(sealed.is_ok_and(|s| s.own().is_empty()));
+    assert!(super::seal_rollout(&opening, unsure()).is_err());
+    std::fs::write(&path, "{}\n{\"own\":1}\n").expect("grow");
+    let sealed = super::seal_rollout(&opening, unsure());
+    assert!(sealed.is_ok_and(|s| s.own() == b"{\"own\":1}\n"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Every level but `read-only` selects the sandbox the plain way.
 #[test]
 fn a_writable_level_is_passed_as_the_sandbox_flag() {

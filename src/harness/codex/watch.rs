@@ -22,7 +22,7 @@
 //! notices as errors too and a repeating one must not keep a dead run alive.
 //! Stdout bounds the runs whose rollout cannot be read: a fresh run before
 //! `thread.started`, a resume with no baseline, a rollout that never
-//! appeared.
+//! appeared, a session with more than one.
 //!
 //! The stall branch is a timeout and is named one, because it rests on an
 //! observed property of codex, not a documented contract: codex does not go
@@ -159,7 +159,8 @@ pub async fn wait_for_stranded_completion(
         home: codex_home,
         baseline,
         cached_transcript: None,
-        unreadable_session: None,
+        warned: false,
+        gave_up: false,
         stdout,
         read_from: None,
         rollout_progress: 0,
@@ -237,7 +238,10 @@ struct CodexRollout {
     /// count starts where the rollout was first seen and no answer counts.
     baseline: Option<RolloutOffset>,
     cached_transcript: Option<(String, PathBuf)>,
-    unreadable_session: Option<String>,
+    /// A search that yielded no rollout has been reported.
+    warned: bool,
+    /// The session has several rollouts, so none is watched.
+    gave_up: bool,
     stdout: std::sync::Arc<StdoutProgress>,
     /// The next rollout byte to classify, once the rollout has been seen.
     read_from: Option<u64>,
@@ -258,30 +262,31 @@ impl CodexRollout {
         // Still waiting to learn which session this is (fresh run, pre-
         // `thread.started`). Nothing to watch yet.
         let session_id = self.session_rx.borrow_and_update().clone()?;
+        if self.gave_up {
+            return None;
+        }
 
         let codex_home = self.home.as_deref()?;
 
         let (path, cache_matches) = match self.cached_transcript.as_ref() {
             Some((cached_id, path)) if cached_id == &session_id => (path.clone(), true),
             _ => {
-                match crate::transcript::find_transcript_path_in_home_lookup(
-                    &session_id,
-                    codex_home,
-                ) {
-                    crate::transcript::Lookup::Found(path) => {
-                        self.unreadable_session = None;
-                        (path, false)
-                    }
-                    crate::transcript::Lookup::Absent | crate::transcript::Lookup::UnknownHome => {
-                        return None;
-                    }
-                    crate::transcript::Lookup::Unreadable(error) => {
-                        if self.unreadable_session.as_deref() != Some(session_id.as_str()) {
-                            errln!(
-                                "warning: rollout search for codex session {session_id} is unreadable: {error}"
-                            );
-                            self.unreadable_session = Some(session_id);
+                let located = crate::transcript::find_codex_rollout(Some(codex_home), &session_id);
+                // Not written yet, as before a fresh run's first record.
+                if matches!(located, crate::transcript::Located::Absent) {
+                    return None;
+                }
+                // A copy is not going to go away: stop walking the tree.
+                let ambiguous = matches!(located, crate::transcript::Located::Ambiguous(_));
+                match located.for_run() {
+                    Ok(path) => (path, false),
+                    Err(why) => {
+                        // Without a baseline the runner has already said so.
+                        if self.baseline.is_some() && !self.warned {
+                            errln!("warning: codex session {session_id}: {why}");
                         }
+                        self.warned = true;
+                        self.gave_up = ambiguous;
                         return None;
                     }
                 }
@@ -434,13 +439,13 @@ mod tests {
     }
     fn answer_record() -> String {
         fixtures::timestamp(
-            &fixtures::legacy_message("Done.", "final_answer"),
+            &fixtures::assistant_message("Done.", "final_answer"),
             "2026-08-11T07:42:20.000Z",
         )
     }
     fn commentary() -> String {
         fixtures::timestamp(
-            &fixtures::legacy_message("I am now regenerating the pilot.", "commentary"),
+            &fixtures::assistant_message("I am now regenerating the pilot.", "commentary"),
             "2026-08-11T07:30:00.000Z",
         )
     }
@@ -454,20 +459,6 @@ mod tests {
         let final_answer = answer_record();
         let task_started = task_started();
         let rollout = format!("{task_started}\n{final_answer}\n");
-        assert!(scan(&rollout, 0));
-    }
-
-    // codex 0.157.0 writes no `agent_message` event; the phase-tagged answer is
-    // an assistant `message` response item. A stranded 0.157.0 run must still be
-    // recognised as answered.
-    #[test]
-    fn detects_a_final_answer_as_an_assistant_message() {
-        let task_started = task_started();
-        let answer = fixtures::timestamp(
-            &fixtures::assistant_message("Done.", "final_answer"),
-            "2026-09-29T06:28:09.406Z",
-        );
-        let rollout = format!("{task_started}\n{answer}\n");
         assert!(scan(&rollout, 0));
     }
 
@@ -518,7 +509,7 @@ mod tests {
     #[test]
     fn a_prior_answer_in_the_same_second_does_not_count() {
         let same_second_answer = fixtures::timestamp(
-            &fixtures::legacy_message("Old answer.", "final_answer"),
+            &fixtures::assistant_message("Old answer.", "final_answer"),
             "2026-08-11T07:25:08.100Z",
         );
         let prior = format!("{same_second_answer}\n");
@@ -551,10 +542,7 @@ mod tests {
         );
         // Unscoped, it would have reported the previous turn's answer event,
         // the misreport this scoping prevents.
-        assert_eq!(
-            last_event(&bytes).as_deref(),
-            Some("event_msg/agent_message")
-        );
+        assert_eq!(last_event(&bytes).as_deref(), Some("response_item/message"));
 
         // Once the run does write, its own last event is reported.
         let tool_call =
@@ -602,7 +590,8 @@ mod tests {
             home: None,
             baseline: baseline.map(RolloutOffset),
             cached_transcript: None,
-            unreadable_session: None,
+            warned: false,
+            gave_up: false,
             stdout: std::sync::Arc::default(),
             read_from: None,
             rollout_progress: 0,

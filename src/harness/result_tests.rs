@@ -92,7 +92,7 @@ fn harness_extension_projects_the_unchanged_flat_digest_schema() {
     let legacy = serde_json::json!({
         "exit_code": null, "signal": "SIGKILL", "captured": false,
         "recovered_from_transcript": true, "turns": 2,
-        "task_complete": true, "stream_error": false,
+        "task_complete": true,
         "input_tokens": 0, "cached_input_tokens": 0,
         "output_tokens": 0, "reasoning_output_tokens": 0,
         "incident_path": "/bundle", "terminated_by_hrafnar": "watchdog: stranded completion",

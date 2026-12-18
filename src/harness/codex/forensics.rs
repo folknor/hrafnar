@@ -78,11 +78,7 @@ pub(crate) fn print_transcript(t: &crate::transcript::TranscriptSummary) {
 fn render_transcript(out: &mut String, t: &crate::transcript::TranscriptSummary) {
     use std::fmt::Write as _;
     let _ = writeln!(out, "transcript: {}", t.path.display());
-    let _ = writeln!(
-        out,
-        "  task_complete={} stream_error={}",
-        t.task_complete, t.stream_error
-    );
+    let _ = writeln!(out, "  task_complete={}", t.task_complete);
     if let Some(ref last) = t.last_event {
         let _ = writeln!(out, "  last_event: {last}");
     }

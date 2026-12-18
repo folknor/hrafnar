@@ -197,7 +197,7 @@ impl Scratch {
 
     /// Path the stub is expected to write its rollout to, matching the real
     /// codex layout (`sessions/YYYY/MM/DD/rollout-<ts>-<id>.jsonl`) that
-    /// `transcript::find_transcript_path` walks.
+    /// `transcript::find_codex_rollout` walks.
     fn rollout_path(&self) -> PathBuf {
         self.codex_home()
             .join("sessions/2026/01/01")
@@ -214,7 +214,7 @@ impl Scratch {
             format!("{}\n{}\n{}\n{}\n{}\n",
                 fixtures::metadata(STUB_SESSION),
                 fixtures::event(Some("event_msg"), "task_started"),
-                fixtures::legacy_message("OLD PREVIOUS ANSWER", "final_answer"),
+                fixtures::assistant_message("OLD PREVIOUS ANSWER", "final_answer"),
                 fixtures::event(Some("event_msg"), "task_complete"),
                 r#"{"type":"event_msg","payload":{"type":"token_count","rate_limits":{"primary":{"used_percent":99.0}}}}"#,
             ),
@@ -244,7 +244,7 @@ impl Drop for Scratch {
 fn stub_preamble() -> String {
     let metadata = fixtures::metadata(STUB_SESSION);
     let started = fixtures::event(Some("event_msg"), "task_started");
-    let message = fixtures::legacy_message("MESSAGE_PLACEHOLDER", "PHASE_PLACEHOLDER");
+    let message = fixtures::assistant_message("MESSAGE_PLACEHOLDER", "PHASE_PLACEHOLDER");
     format!(
         r#"
 # Record our own pid so a test that deliberately leaves this process unreaped
@@ -824,8 +824,8 @@ sleep 3600
 
 /// A resumed run's incident excerpt and metadata must use the same byte scope
 /// and final-answer recognizer as recovery. Previous turns must not leak into
-/// this bundle, commentary is not an answer, and a trailing Codex phantom turn
-/// must not erase a real answer from the current run.
+/// this bundle, commentary is not an answer, and a trailing aborted turn must
+/// not erase a real answer from the current run.
 #[tokio::test]
 async fn incident_bundle_scopes_resumed_rollout_and_uses_phase_aware_answers() {
     let cases = [
@@ -838,7 +838,7 @@ printf '%s\n' '{"type":"event_msg","payload":{"type":"task_complete","last_agent
             "CURRENT COMMENTARY",
         ),
         (
-            "answer-before-phantom",
+            "answer-before-an-aborted-turn",
             r#"rollout_message "CURRENT FINAL" "final_answer"
 printf '%s\n' '{"type":"event_msg","payload":{"type":"task_complete","last_agent_message":"CURRENT FINAL"}}' >> "$ROLL"
 rollout_started
@@ -901,6 +901,33 @@ printf '%s\n' '{"type":"event_msg","payload":{"type":"turn_aborted","reason":"in
             "{case}: previous turn must not appear in the excerpt"
         );
     }
+}
+
+/// With two rollouts naming the session, nothing says which codex goes on
+/// in: the run keeps its captured answer, and neither file's bytes are
+/// attributed to it.
+#[tokio::test]
+async fn a_resume_of_a_session_with_two_rollouts_attributes_neither() {
+    let scratch = Scratch::new();
+    scratch.seed_previous_rollout();
+    let rollout = scratch.rollout_path();
+    std::fs::copy(
+        &rollout,
+        rollout.with_file_name(format!(
+            "rollout-2026-01-02T00-00-00-{STUB_SESSION}_01920000-0000-7000-8000-00000000000a.jsonl"
+        )),
+    )
+    .expect("second rollout");
+    let stub = scratch.write_stub(&format!(
+        "{preamble}\nrollout_message \"ANSWER\" \"final_answer\"\nprintf 'ANSWER' > \"$LAST_MSG\"\n",
+        preamble = stub_preamble(),
+    ));
+    let run = run_resume_stub(&scratch, &stub)
+        .await
+        .expect("resume completes");
+    assert_eq!(run.text, "ANSWER");
+    assert!(summary_of(&run).captured);
+    assert!(run.owner.transcript_span.is_none());
 }
 
 #[tokio::test]
@@ -3987,7 +4014,12 @@ async fn codex_launch_argv_table_covers_permissions_overrides_and_resume_output(
                 ),
             ]);
             if resume {
-                expected.extend(["resume".into(), STUB_SESSION.into()]);
+                expected.extend([
+                    "-C".into(),
+                    scratch.project().to_string_lossy().into_owned(),
+                    "resume".into(),
+                    STUB_SESSION.into(),
+                ]);
             }
             expected.extend(["--json", "-o", "<file>"].into_iter().map(str::to_owned));
             assert_eq!(

@@ -1,14 +1,11 @@
 /// Render the resolved effective set, which may come from a raw profile override.
-pub(super) fn config_override_paths(paths: &[String]) -> Option<String> {
-    if paths.is_empty() {
-        return None;
-    }
+pub(super) fn config_override_paths(paths: &[String]) -> String {
     let list = paths
         .iter()
         .map(|g| format!("\"{}\"", escape_toml(g)))
         .collect::<Vec<_>>()
         .join(",");
-    Some(format!("sandbox_workspace_write.writable_roots=[{list}]"))
+    format!("sandbox_workspace_write.writable_roots=[{list}]")
 }
 
 fn escape_toml(value: &str) -> String {
@@ -44,12 +41,13 @@ mod tests {
             "/media/disk/cargo",
         ]
         .map(str::to_string);
-        assert_eq!(config_override_paths(&[]), None);
         assert_eq!(
-            config_override_paths(&paths).as_deref(),
-            Some(
-                r#"sandbox_workspace_write.writable_roots=["/home/dev/.brokkr","/home/dev/.cargo","/home/dev/.local/share/brokkr","/media/disk/cargo"]"#
-            )
+            config_override_paths(&[]),
+            "sandbox_workspace_write.writable_roots=[]"
+        );
+        assert_eq!(
+            config_override_paths(&paths),
+            r#"sandbox_workspace_write.writable_roots=["/home/dev/.brokkr","/home/dev/.cargo","/home/dev/.local/share/brokkr","/media/disk/cargo"]"#
         );
     }
 
@@ -67,7 +65,7 @@ mod tests {
         );
         let paths = super::super::config_writable_roots_override(&[raw]).expect("raw override");
         assert_eq!(paths, [path.clone()]);
-        let generated = config_override_paths(&paths).expect("generated override");
+        let generated = config_override_paths(&paths);
         let doc: toml::Table = generated.parse().expect("all controls escaped for TOML");
         assert_eq!(
             doc["sandbox_workspace_write"]["writable_roots"][0].as_str(),
@@ -82,9 +80,7 @@ mod tests {
     fn a_quote_in_a_path_cannot_inject_another_config_key() {
         let hostile = "/run/\"],approval_policy=\"on-request";
         let paths = [format!("{hostile}/.brokkr"), format!("{hostile}/.cargo")];
-        let Some(rendered) = config_override_paths(&paths) else {
-            panic!("a granted root must render an override");
-        };
+        let rendered = config_override_paths(&paths);
 
         // Substring checks would be fooled here: the injected text is present
         // verbatim, correctly quarantined *inside* a TOML string. The property

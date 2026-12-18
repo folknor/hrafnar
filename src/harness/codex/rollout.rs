@@ -1,6 +1,6 @@
 //! Codex evidence decoding. Callers scope bytes to the invocation before folding.
 //! Current-turn state and any answer in that scope are deliberately distinct:
-//! a later real turn clears the former, while the watchdog may use the latter.
+//! a later turn clears the former, while the watchdog may use the latter.
 use crate::transcript::{EventKind, InFlightTool, TranscriptSummary};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -17,42 +17,32 @@ pub(crate) struct Rollout {
 /// `phase: "commentary"`, which never count. Shared with `watchdog` so the two
 /// readers cannot disagree about what an answer looks like.
 ///
-/// Two shapes, because codex versions differ in which one carries the phase:
-/// - an `event_msg` payload of type `agent_message`, text in `message` (codex
-///   0.147.0 and earlier);
-/// - a `response_item` payload of type `message` with `role: "assistant"`,
-///   text in the `output_text` items of `content` (codex 0.157.0, which
-///   writes no `agent_message` event at all).
-///
-/// Both count, or a clean turn on one version reads as a death and the stall
-/// watchdog is blind to its answer. Empty text is not a report for either.
+/// It is a `response_item` payload of type `message` with `role: "assistant"`,
+/// text in the `output_text` items of `content`. A session created by an older
+/// codex can also hold it as an `agent_message` event, which is not read: it
+/// is a copy of that same message, also when a newer codex resumes the session.
 /// `task_complete.last_agent_message` often echoes the answer but never counts
 /// alone: `task_complete` fires on aborted turns too.
 fn final_answer_text(payload: &serde_json::Value) -> Option<String> {
     if payload.get("phase").and_then(|p| p.as_str()) != Some("final_answer") {
         return None;
     }
-    match payload.get("type").and_then(|t| t.as_str()) {
-        Some("agent_message") => payload
-            .get("message")
-            .and_then(|m| m.as_str())
-            .filter(|text| !text.is_empty())
-            .map(str::to_string),
-        Some("message") if payload.get("role").and_then(|r| r.as_str()) == Some("assistant") => {
-            let text: String = payload
-                .get("content")
-                .and_then(|c| c.as_array())?
-                .iter()
-                .filter(|item| item.get("type").and_then(|t| t.as_str()) == Some("output_text"))
-                .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
-                .collect();
-            // A final-phase message with no text is not an answer: counting it
-            // would let the watchdog call a run that said nothing Stranded
-            // and kill it as finished.
-            (!text.is_empty()).then_some(text)
-        }
-        _ => None,
+    if payload.get("type").and_then(|t| t.as_str()) != Some("message")
+        || payload.get("role").and_then(|r| r.as_str()) != Some("assistant")
+    {
+        return None;
     }
+    let text: String = payload
+        .get("content")
+        .and_then(|c| c.as_array())?
+        .iter()
+        .filter(|item| item.get("type").and_then(|t| t.as_str()) == Some("output_text"))
+        .filter_map(|item| item.get("text").and_then(|t| t.as_str()))
+        .collect();
+    // A final-phase message with no text is not an answer: counting it would
+    // let the watchdog call a run that said nothing Stranded and kill it as
+    // finished.
+    (!text.is_empty()).then_some(text)
 }
 
 /// Parse transcript NDJSON content into a summary. Split from file IO so the
@@ -60,11 +50,10 @@ fn final_answer_text(payload: &serde_json::Value) -> Option<String> {
 /// is the caller's job, via `Scope::bytes`.
 pub(crate) fn fold(content: &str) -> Rollout {
     // Per-turn state. A resumed session appends to the same rollout, so this is
-    // snapshotted and reset at each turn boundary (see the `task_started` arm).
-    #[derive(Default, Clone)]
+    // reset at each turn boundary (see the `task_started` arm).
+    #[derive(Default)]
     struct TurnState {
         task_complete: bool,
-        stream_error: bool,
         final_answer: Option<String>,
         /// Raw optional call IDs (including empty strings), preserving insertion order
         /// and distinct id-less calls via a Vec.
@@ -75,12 +64,6 @@ pub(crate) fn fold(content: &str) -> Rollout {
     let mut rate_limits = None;
     let mut cur = TurnState::default();
     let mut last_event = None;
-    // The turn we were in before the most recent `task_started`. Kept so an
-    // empty turn that immediately aborts can be rolled back (see below).
-    let mut prev: Option<TurnState> = None;
-    // Did the current turn emit anything at all? Distinguishes a real turn from
-    // codex's shutdown-time phantom turn.
-    let mut turn_produced_content = false;
 
     for line in content.lines() {
         if line.trim().is_empty() {
@@ -94,9 +77,6 @@ pub(crate) fn fold(content: &str) -> Rollout {
         let payload = event.get("payload");
         let ptype = payload.and_then(|p| p.get("type")).and_then(|t| t.as_str());
 
-        if let Some(answer) = payload.and_then(final_answer_text) {
-            latest_phase_answer = Some(PhaseAnswer(answer));
-        }
         if ptype == Some("token_count")
             && let Some(limits) = payload.and_then(|p| p.get("rate_limits"))
             && !limits.is_null()
@@ -112,74 +92,17 @@ pub(crate) fn fold(content: &str) -> Rollout {
         match ptype {
             // A resumed session appends new turns to the same rollout file. Reset
             // per-turn state on each turn boundary so the summary reflects the
-            // current (last) turn, not a completed earlier one. The outgoing turn
-            // is stashed in `prev` in case this new turn turns out to be a
-            // phantom (see the `turn_aborted` arm).
-            Some("task_started") => {
-                prev = Some(std::mem::take(&mut cur));
-                turn_produced_content = false;
-            }
-            // A turn that aborts without ever carrying a user request or model
-            // output is codex's shutdown-time phantom, not a real turn: on
-            // codex-cli 0.147.0, `codex exec` opens a turn during teardown and
-            // aborts it within milliseconds. Observed shape, in order:
-            // `task_started`, a `turn_context`, a synthetic `role: "developer"`
-            // message whose text is `<turn_aborted>`, then `turn_aborted` with
-            // `reason: "interrupted"`, 46 ms end to end.
-            //
-            // Note it is *not* an empty event sequence, so "zero items" cannot
-            // be the test. What distinguishes it is the absence of both a
-            // `user_message` (every real turn is opened by one) and any model
-            // output. `turn_produced_content` is therefore keyed on a positive
-            // list of real-content events rather than on "any event at all";
-            // see the arms below for what counts.
-            //
-            // Attributing this phantom as the session's final state would make
-            // clean, fully-completed sessions report `task_complete=false`, a
-            // truncated turn that never happened. Roll back to the real turn
-            // instead. A turn that *did* carry content and then aborted is a
-            // genuine interruption and is kept as-is.
-            Some("turn_aborted") if !turn_produced_content => {
-                if let Some(p) = prev.take() {
-                    cur = p;
-                }
-            }
-            // The operator's request. Its presence alone proves a real turn:
-            // the phantom is synthesised at teardown and never carries one.
-            Some("user_message") => turn_produced_content = true,
-            // Model output short of an agent message. A turn cancelled after
-            // only reasoning is a genuine early cancellation, not a phantom,
-            // and must not be rolled back.
-            Some("reasoning") => turn_produced_content = true,
-            // A conversation message. Excluding `role: "developer"` is the
-            // point: that is the synthetic `<turn_aborted>` note codex injects
-            // into the phantom itself, so counting it would defeat the check.
+            // current (last) turn, not a completed earlier one, also when that
+            // turn is aborted before it says anything.
+            Some("task_started") => cur = TurnState::default(),
             Some("message") => {
-                let role = payload.and_then(|p| p.get("role")).and_then(|r| r.as_str());
-                if role != Some("developer") {
-                    turn_produced_content = true;
-                }
                 if let Some(text) = payload.and_then(final_answer_text) {
+                    latest_phase_answer = Some(PhaseAnswer(text.clone()));
                     cur.final_answer = Some(text);
                 }
             }
-            Some("task_complete") => {
-                turn_produced_content = true;
-                cur.task_complete = true;
-            }
-            Some("stream_error") => {
-                turn_produced_content = true;
-                cur.stream_error = true;
-            }
-            // The older shape of the turn's report; see `final_answer_text`.
-            Some("agent_message") => {
-                turn_produced_content = true;
-                if let Some(text) = payload.and_then(final_answer_text) {
-                    cur.final_answer = Some(text);
-                }
-            }
+            Some("task_complete") => cur.task_complete = true,
             Some(pt) if pt.ends_with("_call") => {
-                turn_produced_content = true;
                 if let Some(p) = payload {
                     let call_id = p
                         .get("call_id")
@@ -208,7 +131,6 @@ pub(crate) fn fold(content: &str) -> Rollout {
                 }
             }
             Some(pt) if pt.ends_with("_call_output") => {
-                turn_produced_content = true;
                 let output_call_id = payload
                     .and_then(|p| p.get("call_id"))
                     .and_then(|c| c.as_str());
@@ -228,7 +150,6 @@ pub(crate) fn fold(content: &str) -> Rollout {
     let current_turn = TranscriptSummary {
         path: std::path::PathBuf::new(),
         task_complete: cur.task_complete,
-        stream_error: cur.stream_error,
         last_event,
         last_in_flight_tool,
         final_answer: cur.final_answer,
@@ -344,29 +265,24 @@ pub(crate) fn incomplete_stop(message: &str) -> Option<super::super::Stop> {
 /// grace. Exact or unknown: it is `Some` only when nothing could hide a
 /// figure the reported one leaves out.
 ///
-/// Exactly one `turn.completed` is required. Codex exec has reported its
-/// usage two ways: before 0.178.0 each completion carried the thread's
-/// running total (`usage_from_last_total`); from 0.178.0 each carries what
-/// the turn added to an accumulator that starts at zero per exec, so the
-/// first completion of an exec still carries the whole running total. One
-/// completion reads the same under both. Several (exec continuing across
-/// goal turns) would be summed under one scheme and replaced under the
-/// other, and the payload does not say which, so their usage is unknown.
-/// Probing the codex version to pick the scheme was weighed and refused: a
-/// sum is still only the accumulator, which a counter reset before the exec
-/// or a response without usage leaves short of the session's spend, no
-/// recorded invocation has completed more than one turn, and the ledger is
-/// the per-invocation figure for goal runs as for any other.
+/// Each `turn.completed` carries, and takes, what exec accumulated since the
+/// one before it, so the completions of an exec that went on across goal turns
+/// add up. The accumulator starts at zero per exec while the thread's counters
+/// do not, so the first completion of a resume carries every earlier
+/// invocation's spend too, and the sum is the session's running total as exec
+/// saw it: short of the spend where codex reset its counters before the exec,
+/// or a response carried no usage. The ledger is the per-invocation figure.
 #[derive(Default)]
 pub(crate) struct ExecUsage {
-    completions: u32,
+    /// The completions so far, added up; `None` before the first.
     usage: Option<super::super::Usage>,
-    /// Turn work after the completion: a later turn that started or failed
+    /// Turn work after the last completion: a turn that started or failed
     /// spent tokens no completion reported.
     after_completion: bool,
     /// A line that was skipped, did not parse as an exec event, or was
     /// codex stating that events were dropped or replaced: any of them
-    /// could have been, or hidden, a later completion.
+    /// could have been, or hidden, a completion. Or a completion whose
+    /// figures could not be read or added.
     gap: bool,
     eof: bool,
 }
@@ -403,22 +319,26 @@ impl ExecUsage {
         }
         match kind {
             // Exec's `Usage` always carries these four counters; a
-            // completion missing one, or its usage, leaves usage unknown.
+            // completion missing one, or its usage, leaves usage unknown,
+            // whatever a later one carries.
             "turn.completed" => {
-                self.completions = self.completions.saturating_add(1);
                 self.after_completion = false;
+                let sum = self.usage.take().unwrap_or_default();
                 self.usage = val.get("usage").and_then(|u| {
-                    let get = |k: &str| u.get(k).and_then(serde_json::Value::as_u64);
+                    let add = |sum: u64, k: &str| {
+                        sum.checked_add(u.get(k).and_then(serde_json::Value::as_u64)?)
+                    };
                     Some(super::super::Usage {
-                        total_input: get("input_tokens")?,
-                        cached_input: get("cached_input_tokens")?,
-                        output: get("output_tokens")?,
-                        reasoning_output: get("reasoning_output_tokens")?,
+                        total_input: add(sum.total_input, "input_tokens")?,
+                        cached_input: add(sum.cached_input, "cached_input_tokens")?,
+                        output: add(sum.output, "output_tokens")?,
+                        reasoning_output: add(sum.reasoning_output, "reasoning_output_tokens")?,
                     })
                 });
+                self.gap |= self.usage.is_none();
             }
             "turn.started" | "turn.failed" | "item.started" | "item.updated" | "item.completed"
-                if self.completions > 0 =>
+                if self.usage.is_some() =>
             {
                 self.after_completion = true;
             }
@@ -438,8 +358,7 @@ impl ExecUsage {
     /// counts against it: exec's writer can abandon output on the way out,
     /// and a record it never wrote leaves no gap the reader can see.
     pub(crate) fn usage(&self, exited_zero: bool) -> Option<super::super::Usage> {
-        let whole =
-            exited_zero && self.eof && !self.gap && self.completions == 1 && !self.after_completion;
+        let whole = exited_zero && self.eof && !self.gap && !self.after_completion;
         if whole { self.usage.clone() } else { None }
     }
 }
@@ -592,7 +511,6 @@ mod exec_usage_tests {
             r#"{"type":"turn.started"}"#,
             r#"{"type":"turn.failed","error":{"message":"x"}}"#,
             r#"{"type":"item.completed","item":{"type":"agent_message"}}"#,
-            DONE,
         ] {
             assert!(fold(&[DONE, later], true).usage(true).is_none(), "{later}");
         }
@@ -602,11 +520,40 @@ mod exec_usage_tests {
             "codex said it lost events"
         );
         let partial = r#"{"type":"turn.completed","usage":{"input_tokens":1}}"#;
-        assert!(
-            fold(&[partial], true).usage(true).is_none(),
-            "missing counters"
+        let max = format!(
+            r#"{{"type":"turn.completed","usage":{{"input_tokens":{},"cached_input_tokens":0,"output_tokens":0,"reasoning_output_tokens":0}}}}"#,
+            u64::MAX
         );
+        for lines in [
+            &[partial][..],
+            &[partial, DONE],
+            &[DONE, partial, DONE],
+            &[DONE, &max],
+        ] {
+            assert!(fold(lines, true).usage(true).is_none(), "{lines:?}");
+        }
         assert!(fold(&[], true).usage(true).is_none(), "no completion");
+    }
+
+    // Exec going on across goal turns: each completion carries what came
+    // after the one before it, a failed turn's spend included.
+    #[test]
+    fn completions_add_up() {
+        let started = r#"{"type":"turn.started"}"#;
+        let failed = r#"{"type":"turn.failed","error":{"message":"x"}}"#;
+        let u = fold(&[started, DONE, started, failed, started, DONE], true);
+        let usage = u.usage(true).expect("read whole");
+        assert_eq!(
+            (
+                usage.total_input,
+                usage.cached_input,
+                usage.output,
+                usage.reasoning_output
+            ),
+            (20, 8, 6, 2)
+        );
+        let u = fold(&[DONE, DONE, started], true);
+        assert!(u.usage(true).is_none(), "a turn no completion covers");
     }
 
     #[test]
@@ -684,27 +631,24 @@ mod tests {
     use crate::codex_fixtures as fixtures;
 
     #[test]
-    fn answer_projections_distinguish_real_turns_and_shutdown_phantoms() {
+    fn a_later_turn_clears_the_current_answer_and_not_the_latest() {
         let answer = format!(
             "{}\n{}\n{}\n",
             fixtures::event(None, "task_started"),
-            r#"{"payload":{"type":"agent_message","phase":"final_answer","message":"A"}}"#,
+            fixtures::assistant_message("A", "final_answer"),
             fixtures::event(None, "task_complete")
         );
-        let phantom = format!(
-            "{}\n{}\n{}\n",
+        let aborted = format!(
+            "{}\n{}\n",
             fixtures::event(None, "task_started"),
-            r#"{"payload":{"type":"message","role":"developer"}}"#,
             r#"{"payload":{"type":"turn_aborted"}}"#
         );
-        let rolled_back = fold(&format!("{answer}{phantom}"));
-        assert_eq!(rolled_back.current_turn.final_answer.as_deref(), Some("A"));
+        let later = fold(&format!("{answer}{aborted}"));
+        assert!(later.current_turn.final_answer.is_none());
+        assert!(!later.current_turn.task_complete);
+        assert_eq!(later.latest_phase_answer, Some(PhaseAnswer("A".into())));
         assert_eq!(
-            rolled_back.latest_phase_answer,
-            Some(PhaseAnswer("A".into()))
-        );
-        assert_eq!(
-            rolled_back
+            later
                 .current_turn
                 .last_event
                 .as_ref()
@@ -712,19 +656,7 @@ mod tests {
                 .as_deref(),
             Some("?/turn_aborted")
         );
-        let real = format!(
-            "{}\n{}\n{}\n{}\n",
-            fixtures::event(None, "task_started"),
-            r#"{"payload":{"type":"user_message","message":"next"}}"#,
-            r#"{"payload":{"type":"reasoning"}}"#,
-            r#"{"payload":{"type":"turn_aborted"}}"#
-        );
-        let later = fold(&format!("{answer}{real}"));
-        assert!(later.current_turn.final_answer.is_none());
-        assert!(!later.current_turn.task_complete);
-        assert_eq!(later.latest_phase_answer, Some(PhaseAnswer("A".into())));
-        let scoped = fold(&real);
-        assert!(scoped.latest_phase_answer.is_none());
+        assert!(fold(&aborted).latest_phase_answer.is_none());
     }
 
     #[test]

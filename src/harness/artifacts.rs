@@ -58,10 +58,7 @@ pub(crate) fn locate_in_home(
     Some(match transcript_format(harness)? {
         Format::Claude => transcript::find_claude_transcript(home, session_id),
         Format::Agy => transcript::find_agy_transcript(home, session_id),
-        Format::Codex => match home {
-            Some(home) => transcript::find_transcript_path_in_home_lookup(session_id, home).into(),
-            None => Located::UnknownHome,
-        },
+        Format::Codex => transcript::find_codex_rollout(home, session_id),
     })
 }
 
@@ -199,13 +196,10 @@ pub(crate) fn session_artifacts(
     if harness == Harness::Codex
         && let Located::Found(path) = &located
     {
-        match transcript::summarize_lookup(path, transcript::Scope::WholeFile) {
-            transcript::Lookup::Found(summary) => codex = Some(Ok(summary)),
-            transcript::Lookup::Unreadable(e) => codex = Some(Err(e)),
+        match transcript::summarize(path, transcript::Scope::WholeFile) {
             // Gone since the search.
-            transcript::Lookup::Absent | transcript::Lookup::UnknownHome => {
-                located = Located::Absent;
-            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => located = Located::Absent,
+            summary => codex = Some(summary),
         }
     }
     Some(SessionArtifacts {
@@ -347,7 +341,7 @@ mod tests {
             "{}\n{}\n{}\n{}\n",
             crate::codex_fixtures::metadata("session"),
             crate::codex_fixtures::event(None, "task_started"),
-            crate::codex_fixtures::legacy_message("answer", "final_answer"),
+            crate::codex_fixtures::assistant_message("answer", "final_answer"),
             crate::codex_fixtures::event(None, "task_complete")
         );
         std::fs::write(&path, &initial).expect("rollout");
@@ -369,6 +363,14 @@ mod tests {
         )
         .expect("later real turn");
         assert!(shown(&record, &[&record]).final_answer().is_none());
+        // A second rollout naming the session: neither is shown as its own.
+        let copy = home.join("sessions/rollout-restored-session.jsonl");
+        std::fs::write(&copy, &initial).expect("copy");
+        let both = shown(&record, &[&record]);
+        assert!(both.final_answer().is_none());
+        assert_eq!(both.view().status, "ambiguous");
+        assert_eq!(both.view().paths.len(), 2);
+        std::fs::remove_file(&copy).expect("remove copy");
         // Historical names are still displayed even when their harness was
         // removed, with no transcript.
         record.harness = "removed-provider".into();
