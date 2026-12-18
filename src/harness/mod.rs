@@ -39,6 +39,7 @@ pub(crate) use artifacts::{
     SessionArtifacts, TranscriptView, claude_session_streams, locate_in_home, locate_recorded,
     session_artifacts, transcript_format, transcript_home_name, transcript_served_names,
 };
+pub(crate) use claude_compat::refuse_moved_home;
 use claude_compat::{Dialect, run_claude_compat};
 pub use kind::{Harness, UnknownHarness};
 pub(crate) use kind::{and_names, or_names};
@@ -117,7 +118,7 @@ pub fn refuse_continuation(harness: Harness, project: &std::path::Path) -> Resul
         );
     }
     match harness {
-        Harness::Claude => claude_compat::refuse_config_dir_in(None),
+        Harness::Claude => claude_compat::refuse_config_dir_in(|name| std::env::var_os(name)),
         Harness::Codex | Harness::Grok | Harness::Maki | Harness::Agy => Ok(()),
     }
 }
@@ -261,9 +262,8 @@ async fn collect_reader(
         let _ = handle.await;
         errln!(
             "warning: {what} was still open {}s after the process was reaped \
-             (something inherited the pipe); using the {} bytes captured so far",
-            grace.as_secs(),
-            buf.lock().map(|b| b.len()).unwrap_or(0)
+             (something inherited the pipe); using what was read of it so far",
+            grace.as_secs()
         );
     }
     buf.lock().map(|b| b.clone()).unwrap_or_default()

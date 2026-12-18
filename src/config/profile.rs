@@ -12,6 +12,9 @@ impl Profile {
                         "claude does not honour 'sandbox'; remove sandbox from this profile and configure permissions in Claude Code instead"
                     );
                 }
+                if let Some(env) = &self.env {
+                    crate::harness::refuse_moved_home(env)?;
+                }
             }
             Harness::Maki => {
                 if self.sandbox.is_some() {
@@ -232,6 +235,20 @@ mod tests {
             Some(crate::harness::PromptCacheTtl::FiveMinutes),
             "and is read as the setting, so messages carry it"
         );
+    }
+
+    #[test]
+    fn a_claude_entry_cannot_move_where_its_sessions_are_kept() {
+        for var in ["HOME", "CLAUDE_CONFIG_DIR"] {
+            let entry =
+                |harness: &str| format!("[profiles.t.{harness}]\nenv = {{ {var} = '/elsewhere' }}");
+            let error = parse_file(&entry("claude"), "s.toml", Layer::Global)
+                .expect_err("a message could not find the session")
+                .to_string();
+            assert!(error.contains(var), "{error}");
+            assert!(error.contains("[profiles.t.claude]"), "{error}");
+            parse_file(&entry("codex"), "s.toml", Layer::Global).expect("claude's alone");
+        }
     }
 
     #[test]

@@ -161,8 +161,8 @@ answer stands and the run succeeds.
 A `hrafnar failed:` line means `hrafnar` needed a fact to accept the result
 and couldn't get it. The cases are:
 
-- a claude or maki result object that lacks the fields `hrafnar` uses to tell
-  an answer from an error
+- a claude or maki run whose last result can't be read or classified, or that
+  went on after it without another
 - a grok turn with no stop reason, or an unrecognised result object
 - an agy result with no status, an unknown status or finish reason, no
   response text beside a success, or more than one result for the prompt;

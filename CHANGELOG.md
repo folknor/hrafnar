@@ -5,6 +5,34 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A stderr that nobody reads no longer holds `hrafnar` up: the run is
+  recorded, and a signal ends it in the usual time. Before, a full pipe
+  stopped it at its next message, SIGTERM included. Unsignalled, it still
+  waits at the end for a slow reader, such as a pager.
+- A harness starts with no signal ignored, whatever started `hrafnar`: an
+  interrupt reaches one launched from a shell's background job. `hrafnar`
+  also works when started with SIGCHLD ignored, where every run hung, or
+  with SIGINT or SIGTERM blocked.
+- A codex session whose transcript is in more than one file, or in one while
+  another place could not be searched, is reported as `ambiguous` or
+  `unreadable` with the paths, as for claude; `hrafnar transcript` refuses it.
+  Before, the first file found was read, which could be a stale copy. Delete
+  or move the copy. A session reverted in codex has two files by design.
+- A message to a codex session runs in the session's recorded project. Codex
+  took the directory the session last ran in when that had changed, except
+  with writable roots, and could bring back roots the record did not name.
+- A codex digest's usage covers a run that completed several turns; before it
+  was `usage: unreported`.
+- `stream_error` is gone from the digest and the transcript summary of a
+  codex run. It was never true: codex does not record it.
+- A claude profile entry that sets `HOME` or `CLAUDE_CONFIG_DIR` in `env` is
+  an error when the config is read. `HOME` was accepted before, and the next
+  message could not find the session. Remove it; to run claude under another
+  home, start `hrafnar` itself with that `HOME`, which must be UTF-8.
+- A claude or maki run whose last result `hrafnar` can't read, or that went on
+  after its last result without another, fails with `hrafnar failed:`. Before,
+  an earlier result was reported as the run's. A refused claude login is
+  retried with `claude_token_command` only when no result came before it.
 - A grok turn that fails or is killed under way keeps its session ID, usage
   and cost, prints a digest on stdout, and can be messaged. Before, such a
   run printed only an error on stderr and its session was lost. A failure
@@ -125,8 +153,8 @@ output. Each entry says what to do if you relied on the old behaviour.
   a failed run printed without a digest, which used to show zeros.
 - A codex digest's usage is read from every line of codex's stdout, not the
   captured head, and is `usage: unreported` unless the stream was read to
-  its end with nothing skipped or unreadable, codex exited 0, and exactly one
-  turn completed with no turn work after it.
+  its end with nothing skipped or unreadable, codex exited 0, and a
+  turn completed with no turn work after the last one.
 - `--help` and `hrafnar man limits` say hrafnar sets no command deadline in
   codex, grok, maki and agy, rather than that each sets its own, and
   `man limits` states agy's behaviour: no hard limit, a long command is

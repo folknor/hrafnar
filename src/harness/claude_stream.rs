@@ -5,7 +5,7 @@
 //!
 //! The stream opens with a `system`/`init` event naming the session and ends
 //! in one `result` object per run, whatever the outcome; that result alone
-//! decides the answer (`interpret_claude_output`). How the outcome maps onto
+//! decides the answer (`ClaudeMetrics::conclude`). How the outcome maps onto
 //! `HarnessResult`:
 //!
 //! - **An answer**: `Ok`, session id kept.
@@ -16,6 +16,14 @@
 //! - **No result, after `init`**: the session exists, so the adapter returns
 //!   `Ok` with a death digest and the id, as codex's deaths do.
 //! - **No result, before `init`**: nothing ran, an `Err`.
+//!
+//! The result that decides is the last line whose `type` says `result`, kept
+//! as the live reader met it. No earlier result stands in for it: not when
+//! its fields cannot be read, and not when the harness went on working after
+//! it without closing that turn. Either is `unverified`, since an earlier
+//! turn's account is not the run's. The credential verdict is read from that
+//! same result and returned inside its outcome, so the two cannot describe
+//! different turns.
 //!
 //! An answer followed by a non-zero exit stays an answer with the observed
 //! status recorded; that status is not a stated reason. The exit code decides
@@ -91,6 +99,12 @@ pub(super) struct ClaudeMetrics {
     models: std::collections::BTreeSet<String>,
     cost_usd: Option<f64>,
     auth: AuthEvidence,
+    /// The last line that says it is a `result`: the one the outcome and the
+    /// credential verdict are both read from (`conclude`).
+    last_result: Option<LastResult>,
+    /// The last line that was not blank, kept only until a result arrives:
+    /// it is what the error for a run without one quotes.
+    last_line: Vec<u8>,
     ledger: LedgerEvidence,
     pub(super) denials: Denials,
     /// claude's `tool_use_id`s already counted, so a refusal reported twice
@@ -315,8 +329,8 @@ struct ResultsRead {
     indexes: std::collections::BTreeSet<u64>,
     indexed: u32,
     repeated: bool,
-    /// Model or tool work arrived after the last result: work no result
-    /// has accounted for.
+    /// Model or tool work arrived after the last result, or a line too long
+    /// to be anything else: work no result has accounted for.
     work_after_result: bool,
 }
 
@@ -341,15 +355,13 @@ impl ResultsRead {
 #[derive(Default, Clone)]
 struct AuthEvidence {
     /// A main-agent assistant event carried `error: "authentication_failed"`
-    /// since the last result.
+    /// since the last result. The result that closes the turn takes it
+    /// (`LastResult::Read::auth_error`).
     pending: bool,
-    /// The last result closed a turn whose auth error came since the result
-    /// before it, and ended with `terminal_reason: "api_error"`: the failure
-    /// belongs to the result the adapter interprets, the last one.
-    ended_on_auth: bool,
-    /// Anywhere in the attempt: model output, tool activity, or anything from
-    /// a subagent. An auth error that came before work and was followed by it
-    /// is still an attempt that did work.
+    /// Anywhere in the attempt: model output, tool activity, anything from a
+    /// subagent, or a turn that ended before the last one. An auth error that
+    /// came before work and was followed by it is still an attempt that did
+    /// work.
     work: bool,
     /// A line was discarded or unreadable.
     skipped: bool,
@@ -357,8 +369,38 @@ struct AuthEvidence {
     eof: bool,
 }
 
-/// The fields of an event that say whether work happened, or how a result
-/// ended.
+impl AuthEvidence {
+    /// The failure of a run its last result says ended on a credential error.
+    /// Replay is offered only for one seen in a fully observed stream before
+    /// any work.
+    fn failure(&self) -> AuthFailure {
+        if self.work || self.skipped || !self.eof {
+            AuthFailure::Unknown
+        } else {
+            AuthFailure::BeforeWork
+        }
+    }
+}
+
+/// The last `result` line of the stream.
+#[derive(Clone)]
+enum LastResult {
+    Read {
+        result: ClaudeResult,
+        /// A main-agent auth error came since the result before this one.
+        auth_error: bool,
+    },
+    /// Its `type` says `result`, and a field the outcome needs has a shape
+    /// hrafnar does not know.
+    Unreadable {
+        /// The line, redacted and cut, to show what the harness said.
+        excerpt: String,
+        session_id: Option<String>,
+    },
+}
+
+/// The fields of an event that is not a result which say whether work
+/// happened.
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 struct ActivityEvent {
@@ -367,7 +409,6 @@ struct ActivityEvent {
     subtype: Option<String>,
     error: Option<String>,
     parent_tool_use_id: Option<serde_json::Value>,
-    terminal_reason: Option<String>,
     message: Option<ActivityMessage>,
 }
 
@@ -471,6 +512,10 @@ impl ClaudeMetrics {
     pub(super) fn skipped(&mut self) {
         self.auth.skipped = true;
         self.results_read.unread = true;
+        // No notice is that long: it was an event of a turn under way.
+        if self.last_result.is_some() {
+            self.results_read.work_after_result = true;
+        }
         self.ledger
             .fail(crate::harness::PartialReason::UnreadableLine);
     }
@@ -481,22 +526,9 @@ impl ClaudeMetrics {
         self.ledger.ended = true;
     }
 
-    /// The credential failure this stream showed, if any. Replay is offered
-    /// only for a failure seen in a fully observed stream before any work.
-    pub(super) fn auth_failure(&self) -> Option<AuthFailure> {
-        let auth = &self.auth;
-        if !auth.ended_on_auth {
-            // An auth error the last result does not close is not what
-            // ended the run; a partial stream may have hidden that result.
-            return auth.pending.then_some(AuthFailure::Unknown);
-        }
-        Some(if auth.work || auth.skipped || !auth.eof {
-            AuthFailure::Unknown
-        } else {
-            AuthFailure::BeforeWork
-        })
-    }
-
+    /// Whether a line that is not a result shows work, or a credential
+    /// error. Results never come here: an unrelated field of one that does
+    /// not fit `ActivityEvent` must not hide that it closed the turn.
     fn record_activity(&mut self, line: &[u8]) {
         let Ok(event) = serde_json::from_slice::<ActivityEvent>(line) else {
             // An event that could not be read might have been work.
@@ -521,11 +553,6 @@ impl ClaudeMetrics {
                         event.subtype.as_deref(),
                         Some("init" | "hook_started" | "hook_response")
                     ) => {}
-            "result" => {
-                self.auth.ended_on_auth =
-                    self.auth.pending && event.terminal_reason.as_deref() == Some("api_error");
-                self.auth.pending = false;
-            }
             "assistant"
                 if main_agent && event.error.as_deref() == Some("authentication_failed") =>
             {
@@ -565,11 +592,48 @@ impl ClaudeMetrics {
         }
     }
 
+    /// The turn this result closes is the run's, until another follows it.
+    fn record_result(&mut self, line: &[u8]) {
+        // An earlier turn ended in this run, which a resend would repeat.
+        self.auth.work |= self.last_result.is_some();
+        let auth_error = std::mem::take(&mut self.auth.pending);
+        self.last_line = Vec::new();
+        self.last_result = Some(match serde_json::from_slice::<ClaudeResult>(line) {
+            Ok(result) => LastResult::Read { result, auth_error },
+            Err(_) => LastResult::Unreadable {
+                excerpt: self.excerpt(line),
+                session_id: serde_json::from_slice::<serde_json::Value>(line)
+                    .ok()
+                    .and_then(|v| v.get("session_id")?.as_str().map(str::to_owned)),
+            },
+        });
+    }
+
+    /// A stream line for an error message, which is printed and persisted,
+    /// so it is bounded. The run's token leaves it last of all but the cut:
+    /// a JSON escape inside the token would otherwise hide it from the
+    /// search.
+    fn excerpt(&self, line: &[u8]) -> String {
+        let source = match serde_json::from_slice::<serde_json::Value>(line) {
+            Ok(mut event) => {
+                self.redactor.redact_json(&mut event);
+                event.to_string()
+            }
+            Err(_) => String::from_utf8_lossy(line).into_owned(),
+        };
+        truncate(&self.redactor.redact_cut(&source), CLAUDE_DETAIL_MAX)
+    }
+
     pub(super) fn record_line(&mut self, line: &[u8]) {
-        self.record_evidence(line);
-        if self.dialect == Dialect::Claude {
-            self.record_activity(line);
+        // One reading of bytes that are not UTF-8, for every reader below.
+        let text = String::from_utf8_lossy(line);
+        let line = text.as_bytes();
+        let blank = line.iter().all(u8::is_ascii_whitespace);
+        if self.last_result.is_none() && !blank {
+            self.last_line.clear();
+            self.last_line.extend_from_slice(line);
         }
+        self.record_evidence(line);
         self.record_denials(line);
         if self.dialect == Dialect::Claude {
             self.record_ledger(line);
@@ -583,11 +647,18 @@ impl ClaudeMetrics {
         // whose usage does not decode still states its turns, and one whose
         // count does not keeps its usage.
         let Ok(envelope) = serde_json::from_slice::<ResultEnvelope>(line) else {
-            if !line.iter().all(u8::is_ascii_whitespace) {
+            if !blank {
                 self.results_read.unread = true;
+                // It might have been work.
+                self.auth.skipped = true;
             }
             return;
         };
+        if envelope.kind.as_deref() == Some("result") {
+            self.record_result(line);
+        } else if self.dialect == Dialect::Claude {
+            self.record_activity(line);
+        }
         let read = &mut self.results_read;
         if envelope.kind.as_deref() != Some("result") {
             // Both dialects print the model's responses as `assistant`
@@ -790,25 +861,11 @@ pub(super) fn is_claude_init(line: &[u8]) -> bool {
     })
 }
 
-/// The last result object in the stream, as its own line. Every event is one
-/// line; a run ends with a `result`, and a run in which claude woke the model
-/// for a background subagent carries one per turn, the last being the answer.
-fn last_claude_result(stdout: &str) -> Option<&str> {
-    stdout.lines().rev().find(|line| {
-        serde_json::from_str::<ClaudeResult>(line)
-            .is_ok_and(|r| r.kind.as_deref() == Some("result"))
-    })
-}
-
 /// The result object that ends the stream: one per run, whatever the outcome.
 /// Only the fields that decide the outcome are modelled here; `ClaudeMetrics`
 /// accumulates usage and served details while the full stream is read.
-#[derive(serde::Deserialize)]
+#[derive(Clone, serde::Deserialize)]
 struct ClaudeResult {
-    /// `"result"`. Checked so that some other JSON on stdout is not mistaken
-    /// for a result; every other field here is optional.
-    #[serde(rename = "type", default)]
-    kind: Option<String>,
     /// `"success"` even for an API error (a model claude could not find
     /// reported `subtype: "success"`, `is_error: true`), so `is_error`, not
     /// this, decides. Named in the reason when it says something else.
@@ -854,6 +911,9 @@ pub(super) enum ClaudeOutcome {
         stopped: Option<Stop>,
         text: String,
         session_id: Option<String>,
+        /// The stated failure was claude's credentials being refused. Set
+        /// only beside `stated`, from the same result.
+        auth: Option<AuthFailure>,
     },
 }
 
@@ -865,75 +925,98 @@ struct Verdict {
     stopped: Option<Stop>,
 }
 
+impl Verdict {
+    fn unverified(reason: String) -> Self {
+        Self {
+            unverified: Some(reason),
+            ..Self::default()
+        }
+    }
+}
+
 /// maki's `stop_reason` values for a turn that ended without finishing its
 /// answer (`DoneReason` in maki-agent, `snake_case`). `end_turn` is the only
 /// answer; maki sets `is_error` for `cancelled` alone, so the rest would pass
 /// as answers if `is_error` decided.
 const MAKI_UNFINISHED: [&str; 5] = ["max_tokens", "max_turns", "cancelled", "compact", "dropped"];
 
-/// Decide whether a finished run produced an answer, from its streams alone.
-/// Pure, so each shape is tested without a harness binary.
-///
-/// Only `is_error: false` can be an answer. A result missing the flag is
-/// treated as a failure rather than a success: a harness that stopped
-/// reporting it should fail loudly, not pass every run off as answered. maki
-/// additionally needs `stop_reason: "end_turn"`, for the same reason.
-pub(super) fn interpret_claude_output(
-    redactor: &Redactor,
-    dialect: Dialect,
-    stdout: &str,
-    stderr: &str,
-) -> Result<ClaudeOutcome> {
-    let harness = dialect.harness();
-    // Why there is no result, for the error message, which is printed and
-    // persisted in `audit.jsonl`, so it is bounded and free of terminal
-    // escapes (maki colours its error banner unconditionally). stderr is the
-    // harness's own account when it gives one. Otherwise only the last line
-    // of the stream: the whole stream is every event of the run, tool output
-    // included, up to `STDOUT_CAPTURE_CAP`. The run's token leaves it last
-    // of all but the cut: an escape inside the token, terminal or JSON,
-    // would otherwise hide it from the search.
-    let detail = || {
-        let stderr = strip_ansi(stderr);
-        let source = if stderr.trim().is_empty() {
-            let line = stdout
-                .lines()
-                .rev()
-                .find(|l| !l.trim().is_empty())
-                .unwrap_or("(no output)");
-            match serde_json::from_str::<serde_json::Value>(line) {
-                Ok(mut event) => {
-                    redactor.redact_json(&mut event);
-                    event.to_string()
-                }
-                Err(_) => line.to_string(),
-            }
-        } else {
-            stderr.trim().to_string()
+impl ClaudeMetrics {
+    /// Decide whether a finished run produced an answer, from its streams
+    /// alone: the result the stream ended on, and `stderr` for a run without
+    /// one.
+    ///
+    /// Only `is_error: false` can be an answer. A result missing the flag is
+    /// treated as a failure rather than a success: a harness that stopped
+    /// reporting it should fail loudly, not pass every run off as answered.
+    /// maki additionally needs `stop_reason: "end_turn"`, for the same reason.
+    pub(super) fn conclude(&self, stderr: &str) -> Result<ClaudeOutcome> {
+        let harness = self.dialect.harness();
+        let Some(last) = &self.last_result else {
+            anyhow::bail!(
+                "{harness} produced no result object: {}",
+                self.detail(stderr)
+            );
         };
-        truncate(&redactor.redact_cut(&source), CLAUDE_DETAIL_MAX)
-    };
-    let Some(result) =
-        last_claude_result(stdout).and_then(|line| serde_json::from_str::<ClaudeResult>(line).ok())
-    else {
-        anyhow::bail!("{harness} produced no result object: {}", detail());
-    };
-    let text = result.result.clone().unwrap_or_default();
-    let session_id = result.session_id.clone();
-    let verdict = match dialect {
-        Dialect::Claude => claude_verdict(&result, &text),
-        Dialect::Maki => maki_verdict(&result, &text),
-    };
-    if verdict == Verdict::default() {
-        return Ok(ClaudeOutcome::Answered { text, session_id });
+        let (text, session_id) = match last {
+            LastResult::Read { result, .. } => (
+                result.result.clone().unwrap_or_default(),
+                result.session_id.clone(),
+            ),
+            LastResult::Unreadable { session_id, .. } => (String::new(), session_id.clone()),
+        };
+        // A turn that began after the last result and was never closed by one
+        // is how the run ended. Its events are the sign; a stray line that is
+        // no event is not, and only bars a replay (`AuthEvidence::skipped`).
+        let unfinished = self.results_read.work_after_result.then(|| {
+            format!("{harness} went on after its last result and never said how that turn ended")
+        });
+        let (verdict, auth) = match (unfinished, last) {
+            (Some(reason), _) => (Verdict::unverified(reason), None),
+            (None, LastResult::Unreadable { excerpt, .. }) => (
+                Verdict::unverified(format!(
+                    "hrafnar could not read {harness}'s last result: {excerpt}"
+                )),
+                None,
+            ),
+            (None, LastResult::Read { result, auth_error }) => {
+                let verdict = match self.dialect {
+                    Dialect::Claude => claude_verdict(result, &text),
+                    Dialect::Maki => maki_verdict(result, &text),
+                };
+                let refused = *auth_error
+                    && verdict.stated.is_some()
+                    && result.terminal_reason.as_deref() == Some("api_error");
+                (verdict, refused.then(|| self.auth.failure()))
+            }
+        };
+        if verdict == Verdict::default() {
+            return Ok(ClaudeOutcome::Answered { text, session_id });
+        }
+        Ok(ClaudeOutcome::NoAnswer {
+            stated: verdict.stated,
+            unverified: verdict.unverified,
+            stopped: verdict.stopped,
+            text,
+            session_id,
+            auth,
+        })
     }
-    Ok(ClaudeOutcome::NoAnswer {
-        stated: verdict.stated,
-        unverified: verdict.unverified,
-        stopped: verdict.stopped,
-        text,
-        session_id,
-    })
+
+    /// Why there is no result: stderr, the harness's own account when it
+    /// gives one, without terminal escapes (maki colours its error banner
+    /// unconditionally). Otherwise only the last line of the stream: the
+    /// whole stream is every event of the run, tool output included.
+    fn detail(&self, stderr: &str) -> String {
+        let stderr = strip_ansi(stderr);
+        let stderr = stderr.trim();
+        if !stderr.is_empty() {
+            truncate(&self.redactor.redact_cut(stderr), CLAUDE_DETAIL_MAX)
+        } else if self.last_line.is_empty() {
+            "(no output)".to_owned()
+        } else {
+            self.excerpt(&self.last_line)
+        }
+    }
 }
 
 /// The first non-blank line of the result text: on an error it is the

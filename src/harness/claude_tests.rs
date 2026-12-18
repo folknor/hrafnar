@@ -38,22 +38,34 @@ fn a_profile_moving_the_claude_config_directory_is_refused() {
         prompt: "p".into(),
         root: "/project".into(),
     };
-    // Only the profile half is tested: the inherited half reads this test
-    // process's own environment, which other tests share.
-    if std::env::var_os("CLAUDE_CONFIG_DIR").is_none() {
-        assert!(refuse_config_dir(&spec(settings.clone())).is_ok());
+    // Through the launch guard too, for a spec no config file was read for.
+    for var in ["CLAUDE_CONFIG_DIR", "HOME"] {
+        settings.env = Some(std::collections::BTreeMap::from([(
+            var.to_owned(),
+            "/elsewhere".to_owned(),
+        )]));
+        let err = refuse_config_dir(&spec(settings.clone())).expect_err("refused");
+        let err = err.to_string();
+        assert!(err.contains(var) && err.contains("entry's env"), "{err}");
     }
-    settings.env = Some(std::collections::BTreeMap::from([(
-        "CLAUDE_CONFIG_DIR".to_owned(),
-        "/elsewhere".to_owned(),
-    )]));
-    let err = refuse_config_dir(&spec(settings)).expect_err("refused");
-    assert!(err.to_string().contains("profile's env"), "{err}");
+}
+
+#[test]
+fn an_inherited_environment_that_hides_claudes_sessions_is_refused() {
+    use std::os::unix::ffi::OsStringExt;
+    let check = |name: &'static str, value: &[u8]| {
+        let value = std::ffi::OsString::from_vec(value.to_vec());
+        refuse_config_dir_in(move |asked| (asked == name).then(|| value.clone()))
+    };
+    check("HOME", b"/home/someone").expect("an ordinary home");
+    let err = check("HOME", b"/h/\xff").expect_err("claude cannot represent it");
+    assert!(err.to_string().contains("not valid UTF-8"), "{err}");
+    let err = check("CLAUDE_CONFIG_DIR", b"").expect_err("set at all");
+    assert!(err.to_string().contains("CLAUDE_CONFIG_DIR"), "{err}");
 }
 
 #[tokio::test]
-async fn claude_output_past_the_cap_keeps_its_final_result_and_middle_metrics() {
-    // The stream ends in the result: keeping only the head would lose it.
+async fn a_claude_stream_is_read_whole_without_being_captured() {
     let mut stream = format!("{CLAUDE_INIT}\n");
     let middle = r#"{"type":"result","subtype":"success","is_error":false,"result":"MIDDLE-ANSWER","session_id":"s","num_turns":3,"usage":{"input_tokens":10,"cache_creation_input_tokens":20,"cache_read_input_tokens":30,"output_tokens":40,"output_tokens_details":{"thinking_tokens":5}},"total_cost_usd":0.1,"modelUsage":{"claude-sonnet-4":{"costUSD":0.1}}}"#;
     stream.push_str(middle);
@@ -75,14 +87,9 @@ async fn claude_output_past_the_cap_keeps_its_final_result_and_middle_metrics() 
         None,
     );
     let lease = Lease::clone(&owner);
-    // The keep must exceed the result line, as production's 8 MiB does; the
-    // stream is several times larger, so the tail really is trimmed.
-    let keep = 1024;
-    assert!(CLAUDE_OK.len() < keep && stream.len() > 4 * keep);
-    let capture = Capture::head_tail(std::sync::Arc::clone(&head), 100, keep);
     read_stream(
         stream.as_bytes(),
-        capture.clone(),
+        Capture::head(std::sync::Arc::clone(&head), 0),
         ClaudeObserver {
             metrics: std::sync::Arc::clone(&metrics),
             lease: lease.clone(),
@@ -90,19 +97,13 @@ async fn claude_output_past_the_cap_keeps_its_final_result_and_middle_metrics() 
     )
     .await;
     assert!(lease.is_ready(), "the init event is seen");
-    let head = head.lock().expect("head").clone();
-    let joined_bytes = capture.snapshot();
-    assert_eq!(head.len(), 100, "the head is capped");
-    let joined = String::from_utf8_lossy(&joined_bytes);
-    assert!(
-        !joined.contains("MIDDLE-ANSWER"),
-        "the head-tail capture trims the middle event"
-    );
-    let outcome =
-        super::interpret_claude_output(&Redactor::default(), Dialect::Claude, &joined, "")
-            .expect("the result survived");
-    assert!(matches!(outcome, super::ClaudeOutcome::Answered { .. }));
+    assert!(head.lock().expect("head").is_empty());
     let metrics = metrics.lock().expect("metrics").clone();
+    let super::ClaudeOutcome::Answered { text, .. } = metrics.conclude("").expect("a result")
+    else {
+        panic!("the last result is an answer");
+    };
+    assert_eq!(text, "LAUNCHED");
     assert_eq!(metrics.turns, 5);
     let usage = metrics.whole_usage().expect("usage");
     assert_eq!(usage.total_input, 10 + 20 + 30 + 4 + 25470 + 22520);
@@ -1125,6 +1126,7 @@ const AUTH_INIT: &str = r#"{"type":"system","subtype":"init","session_id":"s"}"#
 const AUTH_ERROR: &str = r#"{"type":"assistant","error":"authentication_failed","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Failed to authenticate"}]}}"#;
 const AUTH_RESULT: &str = r#"{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","result":"Failed to authenticate: OAuth session expired and could not be refreshed","session_id":"s"}"#;
 
+/// The credential verdict of a stream, as its outcome carries it.
 fn auth_of(lines: &[&str], eof: bool) -> Option<AuthFailure> {
     let mut metrics = ClaudeMetrics::new(Dialect::Claude);
     for line in lines {
@@ -1133,7 +1135,14 @@ fn auth_of(lines: &[&str], eof: bool) -> Option<AuthFailure> {
     if eof {
         metrics.eof();
     }
-    metrics.auth_failure()
+    auth_in(&metrics)
+}
+
+fn auth_in(metrics: &ClaudeMetrics) -> Option<AuthFailure> {
+    match metrics.conclude("") {
+        Ok(ClaudeOutcome::NoAnswer { auth, .. }) => auth,
+        Ok(ClaudeOutcome::Answered { .. }) | Err(_) => None,
+    }
 }
 
 #[test]
@@ -1175,11 +1184,128 @@ fn an_auth_error_not_closed_by_the_last_result_is_not_the_runs() {
         auth_of(&[AUTH_INIT, AUTH_ERROR, completed, AUTH_RESULT], true),
         None
     );
-    // An auth error with no result after it at all: reported, not replayed.
-    assert_eq!(
-        auth_of(&[AUTH_INIT, AUTH_ERROR], true),
-        Some(AuthFailure::Unknown)
+    // One no result closes at all is no result's: with none, or after one
+    // that failed for another reason.
+    assert_eq!(auth_of(&[AUTH_INIT, AUTH_ERROR], true), None);
+    assert_eq!(auth_of(&[AUTH_INIT, AUTH_RESULT, AUTH_ERROR], true), None);
+}
+
+/// The outcome and the credential verdict come from one result, the last: one
+/// hrafnar cannot read neither lets an earlier failure answer for the run nor
+/// certifies a replay beside it.
+#[test]
+fn an_unreadable_last_result_is_never_replaced_by_an_earlier_one() {
+    let unreadable = AUTH_RESULT.replace(
+        r#""result":"Failed"#,
+        r#""api_error_status":"none","result":"Failed"#,
     );
+    let odd_text = r#"{"type":"result","is_error":false,"result":7,"session_id":"late"}"#;
+    for (earlier, last, quoted, id) in [
+        (
+            AUTH_RESULT,
+            unreadable.as_str(),
+            "Failed to authenticate",
+            "s",
+        ),
+        (CLAUDE_OK, odd_text, "7", "late"),
+    ] {
+        let stdout = claude_stream(&[AUTH_INIT, earlier, AUTH_ERROR, last]);
+        let ClaudeOutcome::NoAnswer {
+            stated: None,
+            unverified: Some(reason),
+            session_id,
+            auth: None,
+            ..
+        } = interpret_claude_output(&Redactor::default(), Dialect::Claude, &stdout, "")
+            .expect("a result object")
+        else {
+            panic!("{last}: hrafnar's diagnosis alone");
+        };
+        assert!(
+            reason.contains("could not read claude's last result"),
+            "{reason}"
+        );
+        assert!(reason.contains(quoted), "{reason}");
+        assert_eq!(session_id.as_deref(), Some(id));
+    }
+    // What it quotes is redacted as JSON, then cut.
+    let token = "sk-ant-oat01-0123456789abcdefghijklmnop";
+    let env = std::collections::BTreeMap::from([(
+        crate::harness::claude_token::TOKEN_VAR.to_owned(),
+        token.to_owned(),
+    )]);
+    let line = format!(
+        r#"{{"type":"result","is_error":"{}","result":"{}"}}"#,
+        token.replace('a', "\\u0061"),
+        "x".repeat(100_000)
+    );
+    let outcome =
+        interpret_claude_output(&Redactor::for_child(Some(&env)), Dialect::Claude, &line, "");
+    let shown = format!("{outcome:?}");
+    assert!(!shown.contains(token) && shown.len() < 3000, "{shown}");
+}
+
+/// A turn the harness began after its last result and never closed is how
+/// the run ended, so the earlier result is not its answer. A stray line is
+/// no turn.
+#[test]
+fn work_after_the_last_result_unseats_it() {
+    let tool = r#"{"type":"assistant","message":{"content":[{"type":"tool_use","name":"Bash"}]}}"#;
+    let maki_ok = maki_result("false", Some(r#""end_turn""#), "LAUNCHED");
+    for (dialect, ok) in [
+        (Dialect::Claude, CLAUDE_OK),
+        (Dialect::Maki, maki_ok.as_str()),
+    ] {
+        let read = |lines: &[&str]| {
+            interpret_claude_output(&Redactor::default(), dialect, &claude_stream(lines), "")
+                .expect("a result object")
+        };
+        for after in [tool, AUTH_ERROR] {
+            let ClaudeOutcome::NoAnswer {
+                stated: None,
+                unverified: Some(reason),
+                text,
+                auth: None,
+                ..
+            } = read(&[ok, after, "{\"type\":\"res"])
+            else {
+                panic!("the last turn never ended");
+            };
+            assert!(reason.contains("went on after its last result"), "{reason}");
+            assert_eq!(text, "LAUNCHED", "the text is kept");
+        }
+        for harmless in ["a hook printed this", r#"{"type":"system","subtype":"x"}"#] {
+            assert!(matches!(
+                read(&[ok, harmless]),
+                ClaudeOutcome::Answered { .. }
+            ));
+        }
+        assert!(matches!(
+            read(&[ok, tool, ok]),
+            ClaudeOutcome::Answered { .. }
+        ));
+        // A line too long to read is no notice.
+        let mut metrics = ClaudeMetrics::new(dialect);
+        metrics.record_line(ok.as_bytes());
+        metrics.skipped();
+        assert!(matches!(
+            metrics.conclude(""),
+            Ok(ClaudeOutcome::NoAnswer { .. })
+        ));
+    }
+}
+
+/// A turn that ended before the refused one may have done work, whatever the
+/// stream showed of it.
+#[test]
+fn an_auth_failure_after_an_earlier_result_is_not_replayable() {
+    for earlier in [CLAUDE_OK, AUTH_RESULT] {
+        assert_eq!(
+            auth_of(&[AUTH_INIT, earlier, AUTH_ERROR, AUTH_RESULT], true),
+            Some(AuthFailure::Unknown),
+            "{earlier}"
+        );
+    }
 }
 
 /// A partial view of the stream cannot prove nothing ran.
@@ -1198,7 +1324,8 @@ fn an_incompletely_observed_auth_failure_is_not_replayable() {
     metrics.skipped();
     metrics.record_line(AUTH_ERROR.as_bytes());
     metrics.eof();
-    assert_eq!(metrics.auth_failure(), Some(AuthFailure::Unknown));
+    metrics.record_line(AUTH_RESULT.as_bytes());
+    assert_eq!(auth_in(&metrics), Some(AuthFailure::Unknown));
 }
 
 /// A subagent's system event, or tool use carried on the auth event itself,

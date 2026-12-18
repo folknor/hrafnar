@@ -1,6 +1,7 @@
 use super::*;
 use crate::harness::{Harness, Lease, new_shared_buf};
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 use tokio::io::AsyncWriteExt;
 
 #[derive(Default)]
@@ -72,7 +73,8 @@ fn framing_is_independent_of_chunk_boundaries_and_discards_whole_oversized_lines
 async fn capture_and_observation_finish_independently() {
     for input in [b"stop\nafter\n".as_slice(), b"one\ntwo\nlast".as_slice()] {
         let seen = Arc::new(Mutex::new(Seen::default()));
-        let capture = Capture::head(new_shared_buf(), 5);
+        let head = new_shared_buf();
+        let capture = Capture::head(Arc::clone(&head), 5);
         read_stream(
             input,
             capture.clone(),
@@ -82,7 +84,7 @@ async fn capture_and_observation_finish_independently() {
             },
         )
         .await;
-        assert_eq!(capture.snapshot(), &input[..5]);
+        assert_eq!(*head.lock().expect("head"), &input[..5]);
         let seen = seen.lock().expect("test operation succeeds");
         assert!(seen.first);
         assert_eq!(
@@ -90,7 +92,8 @@ async fn capture_and_observation_finish_independently() {
             if input.starts_with(b"stop") { 1 } else { 3 }
         );
     }
-    let capture = Capture::head(new_shared_buf(), 100);
+    let head = new_shared_buf();
+    let capture = Capture::head(Arc::clone(&head), 100);
     read_stream(
         b"stop\nafter\n".as_slice(),
         capture.clone(),
@@ -100,34 +103,7 @@ async fn capture_and_observation_finish_independently() {
         },
     )
     .await;
-    assert_eq!(capture.snapshot(), b"stop\nafter\n");
-}
-
-#[test]
-fn head_tail_snapshots_reject_cut_fragments_and_preserve_true_boundaries() {
-    let capture = Capture::head_tail(new_shared_buf(), 2, 2);
-    capture.push(b"{}aaaaaaaaaa{}\n");
-    assert!(
-        capture.snapshot().is_empty(),
-        "neither JSON-looking cut is a line"
-    );
-    assert!(
-        capture.snapshot().is_empty(),
-        "snapshot does not mutate state"
-    );
-    let capture = Capture::head_tail(new_shared_buf(), 2, 3);
-    capture.push(b"x\nabc\nok\n");
-    assert_eq!(capture.snapshot(), b"x\nok\n", "trim exactly after newline");
-    let capture = Capture::head_tail(new_shared_buf(), 2, 0);
-    capture.push(b"{}more");
-    assert!(capture.snapshot().is_empty());
-    let capture = Capture::head_tail(new_shared_buf(), 10, 2);
-    capture.push(b"partial");
-    assert_eq!(
-        capture.snapshot(),
-        b"partial",
-        "untruncated EOF partial survives"
-    );
+    assert_eq!(*head.lock().expect("head"), b"stop\nafter\n");
 }
 
 #[tokio::test]

@@ -27,7 +27,7 @@
 //! `reference/claude.md` and `reference/maki.md`.
 
 pub(super) use super::claude_stream::Dialect;
-use super::claude_stream::{ClaudeMetrics, ClaudeOutcome, interpret_claude_output, is_claude_init};
+use super::claude_stream::{ClaudeMetrics, ClaudeOutcome, is_claude_init};
 use super::stream::{Capture, Observer, read_stream};
 use super::*;
 
@@ -35,12 +35,9 @@ type SharedClaudeMetrics = std::sync::Arc<std::sync::Mutex<ClaudeMetrics>>;
 
 /// The longest line checked for the `init` event; a longer one is not it.
 const CLAUDE_INIT_SCAN_MAX: usize = 1 << 20;
-/// Past the `STDOUT_CAPTURE_CAP` head, at least this much of the stream's end
-/// is kept, because the result is the last line: keeping only the head would
-/// lose the answer of any run that outgrew the cap. Metrics are read from
-/// every line as it arrives, so the cut never drops a result event's usage.
-const CLAUDE_TAIL_KEEP: usize = 8 << 20;
 
+/// Reads the stream for everything the run reports: the stream itself is not
+/// captured, so there is no second copy of it to decide anything from.
 struct ClaudeObserver {
     metrics: SharedClaudeMetrics,
     lease: Lease,
@@ -405,19 +402,13 @@ pub(super) async fn run_claude_compat(
     let lease = Lease::clone(&owner);
     let (mut run, pipes) = Run::spawn(harness, &spec, session, LeaseUse::Owned(owner), runtime)?;
 
-    let stdout_shared = new_shared_buf();
-    let capture = Capture::head_tail(
-        std::sync::Arc::clone(&stdout_shared),
-        STDOUT_CAPTURE_CAP,
-        CLAUDE_TAIL_KEEP,
-    );
     let claude_metrics = std::sync::Arc::new(std::sync::Mutex::new(
         ClaudeMetrics::new(dialect).redacting(redactor.clone()),
     ));
     let stderr_shared = new_shared_buf();
     let stdout_task = tokio::spawn(read_stream(
         pipes.stdout,
-        capture.clone(),
+        Capture::head(new_shared_buf(), 0),
         ClaudeObserver {
             metrics: std::sync::Arc::clone(&claude_metrics),
             lease: lease.clone(),
@@ -453,12 +444,11 @@ pub(super) async fn run_claude_compat(
     let status = ended.status;
     let _ = collect_reader(
         stdout_task,
-        &stdout_shared,
+        &new_shared_buf(),
         runtime.drain_grace,
         &format!("{harness} stdout"),
     )
     .await;
-    let stdout_buf = capture.snapshot();
     let stderr_buf = collect_reader(
         stderr_task,
         &stderr_shared,
@@ -467,9 +457,8 @@ pub(super) async fn run_claude_compat(
     )
     .await;
     let write_res = ended.stdin;
-    // Read as claude wrote them. Text derived from them is printed and
+    // Read as claude wrote it. Text derived from either stream is printed and
     // recorded, so it passes `redactor` first (`claude_token`).
-    let stdout = String::from_utf8_lossy(&stdout_buf).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_buf).into_owned();
 
     // The echoed ID wins on a fresh run in case claude reassigned the requested
@@ -480,7 +469,7 @@ pub(super) async fn run_claude_compat(
         .map(|metrics| metrics.clone())
         .unwrap_or_default();
     let mut served = metrics.served();
-    let auth_failure = metrics.auth_failure();
+    let concluded = metrics.conclude(&stderr);
     let turns = metrics.turn_count();
     let usage = metrics.whole_usage();
     let denials = metrics.denials;
@@ -519,70 +508,64 @@ pub(super) async fn run_claude_compat(
     // refuses a resume of such an id cleanly ("not found", exit 1).
     let started = lease.is_ready();
 
-    let (text, outcome, session_id) =
-        match interpret_claude_output(&redactor, dialect, &stdout, &stderr) {
-            Ok(ClaudeOutcome::Answered { text, session_id }) => {
-                (text, Outcome::answered(Answer::Captured), session_id)
+    let (text, outcome, session_id) = match concluded {
+        Ok(ClaudeOutcome::Answered { text, session_id }) => {
+            (text, Outcome::answered(Answer::Captured), session_id)
+        }
+        Ok(ClaudeOutcome::NoAnswer {
+            stated,
+            unverified,
+            stopped,
+            text,
+            session_id,
+            auth,
+        }) => {
+            let mut outcome = Outcome::no_answer().auth(auth);
+            if let Some(stop) = stopped {
+                outcome = outcome.stop(stop);
             }
-            Ok(ClaudeOutcome::NoAnswer {
-                stated,
-                unverified,
-                stopped,
-                text,
-                session_id,
-            }) => {
-                let mut outcome = Outcome::no_answer();
-                if let Some(stop) = stopped {
-                    outcome = outcome.stop(stop);
-                }
-                if let Some(reason) = stated {
-                    outcome = outcome.stated(reason);
-                }
-                if let Some(reason) = unverified {
-                    outcome = outcome.unverified(reason);
-                }
-                (text, outcome, session_id)
+            if let Some(reason) = stated {
+                outcome = outcome.stated(reason);
             }
-            // No result, but the harness had started: interrupted before it
-            // could answer for itself, or died (killed from outside, crashed)
-            // after starting. Dropping its id (as an `Err` would, `invoke`
-            // setting none) makes the one turn most worth resuming unresumable.
-            // A death is `Ok` with no stated reason, as for codex, because the
-            // harness stated none. An interrupted one shows the interrupt text
-            // instead of the error.
-            Err(e) if started => (
-                if interrupt_requested {
-                    String::new()
-                } else {
-                    format!("({harness} ended without a result: {e})")
-                },
-                Outcome::no_answer(),
-                None,
-            ),
-            // Stopped before the first event: the group was killed before the
-            // harness could have written anything, so there is no session to
-            // name. Recording one would print a resume command that fails.
-            Err(_) if stopped_by_signal => {
-                anyhow::bail!(
-                    "not started: hrafnar was signalled to stop before {harness}'s first event"
-                );
+            if let Some(reason) = unverified {
+                outcome = outcome.unverified(reason);
             }
-            // No result object and claude never started: the prompt may never
-            // have arrived, which is the more useful thing to say when it didn't.
-            Err(e) => match write_res {
-                Err(write_err) => {
-                    return Err(redactor.redact_error(write_err.context(e.to_string())));
-                }
-                Ok(()) => return Err(redactor.redact_error(e)),
+            (text, outcome, session_id)
+        }
+        // No result, but the harness had started: interrupted before it
+        // could answer for itself, or died (killed from outside, crashed)
+        // after starting. Dropping its id (as an `Err` would, `invoke`
+        // setting none) makes the one turn most worth resuming unresumable.
+        // A death is `Ok` with no stated reason, as for codex, because the
+        // harness stated none. An interrupted one shows the interrupt text
+        // instead of the error.
+        Err(e) if started => (
+            if interrupt_requested {
+                String::new()
+            } else {
+                format!("({harness} ended without a result: {e})")
             },
-        };
-    // A failure claude reported, not a run that ended without saying why.
-    let auth = if outcome.stated.is_some() && !outcome.has_answer() {
-        auth_failure
-    } else {
-        None
+            Outcome::no_answer(),
+            None,
+        ),
+        // Stopped before the first event: the group was killed before the
+        // harness could have written anything, so there is no session to
+        // name. Recording one would print a resume command that fails.
+        Err(_) if stopped_by_signal => {
+            anyhow::bail!(
+                "not started: hrafnar was signalled to stop before {harness}'s first event"
+            );
+        }
+        // No result object and claude never started: the prompt may never
+        // have arrived, which is the more useful thing to say when it didn't.
+        Err(e) => match write_res {
+            Err(write_err) => {
+                return Err(redactor.redact_error(write_err.context(e.to_string())));
+            }
+            Ok(()) => return Err(redactor.redact_error(e)),
+        },
     };
-    let outcome = settle(outcome).auth(auth);
+    let outcome = settle(outcome);
     // A run whose end hrafnar did not see as clean may have spent more than
     // its last result stated. Read from the termination evidence hrafnar
     // observed, not the outcome: an earlier answer wins the outcome over a
@@ -671,6 +654,22 @@ fn summarize_output(dialect: Dialect, stdout: &str) -> ClaudeMetrics {
     metrics
 }
 
+/// The outcome of a whole stream, read as a run reads it.
+#[cfg(test)]
+fn interpret_claude_output(
+    redactor: &super::claude_token::Redactor,
+    dialect: Dialect,
+    stdout: &str,
+    stderr: &str,
+) -> Result<ClaudeOutcome> {
+    let mut metrics = ClaudeMetrics::new(dialect).redacting(redactor.clone());
+    for line in stdout.lines() {
+        metrics.record_line(line.as_bytes());
+    }
+    metrics.eof();
+    metrics.conclude(stderr)
+}
+
 #[cfg(test)]
 fn claude_usage(stdout: &str) -> (Option<u32>, Option<Usage>) {
     let metrics = summarize_claude_output(stdout);
@@ -690,45 +689,59 @@ mod tests;
 /// on its own permission configuration.
 pub(super) fn prepare(_launch: &super::LaunchSpec) {}
 
-/// Refuse a claude launch whose `CLAUDE_CONFIG_DIR` is set, by the profile or
-/// inherited. It moves where claude keeps its sessions, and a `hrafnar
-/// message` carries no profile env, so the session would be launched in one
-/// directory and resumed against another. Setting it at all also moves where
-/// claude reads `.claude.json`, so it cannot simply be saved and replayed.
+/// The variables that decide where claude keeps its sessions.
+const HOME_VARS: [&str; 2] = ["CLAUDE_CONFIG_DIR", "HOME"];
+
+/// Refuse a claude launch that would keep its session where a later message
+/// could not find it: `refuse_moved_home` for the profile's env,
+/// `refuse_config_dir_in` for the environment it inherits.
 pub(super) fn refuse_config_dir(launch: &super::LaunchSpec) -> anyhow::Result<()> {
-    refuse_config_dir_in(launch.settings.env.as_ref())
+    if let Some(env) = &launch.settings.env {
+        refuse_moved_home(env)?;
+    }
+    refuse_config_dir_in(|name| std::env::var_os(name))
 }
 
-/// `refuse_config_dir` against a profile env, or none (a message carries
-/// none), and this process's environment.
-pub(super) fn refuse_config_dir_in(
-    profile_env: Option<&std::collections::BTreeMap<String, String>>,
+/// Refuse a profile env that moves where claude keeps its sessions. A
+/// `hrafnar message` carries no profile env, so the session would be launched
+/// in one directory and resumed against another. Neither variable is saved
+/// and replayed instead: setting `CLAUDE_CONFIG_DIR` at all also moves where
+/// claude reads `.claude.json`, and `HOME` moves the state of every other
+/// program the session runs.
+pub(crate) fn refuse_moved_home(
+    env: &std::collections::BTreeMap<String, String>,
 ) -> anyhow::Result<()> {
-    const VAR: &str = "CLAUDE_CONFIG_DIR";
-    let from_profile = profile_env.is_some_and(|env| env.contains_key(VAR));
-    if from_profile || std::env::var_os(VAR).is_some() {
-        let source = if from_profile {
-            "the profile's env"
-        } else {
-            "the environment hrafnar was started in"
-        };
+    if let Some(var) = HOME_VARS.iter().find(|var| env.contains_key(**var)) {
         anyhow::bail!(
-            "not launched: {VAR} is set in {source}. hrafnar does not support a moved claude \
-             config directory: a later `hrafnar message` could not find the session. Unset it."
+            "{var} is set in a claude entry's env, which moves where claude keeps its \
+             sessions: a later `hrafnar message` carries no profile env and could not find \
+             the session. Remove it from env."
+        );
+    }
+    Ok(())
+}
+
+/// Refuse an environment claude would inherit, at a launch or a message
+/// alike, that hides its sessions. `var` reads that environment.
+pub(super) fn refuse_config_dir_in(
+    var: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> anyhow::Result<()> {
+    if var("CLAUDE_CONFIG_DIR").is_some() {
+        anyhow::bail!(
+            "not launched: CLAUDE_CONFIG_DIR is set in the environment hrafnar was started in. \
+             hrafnar does not support a moved claude config directory: a later `hrafnar \
+             message` could not find the session. Unset it."
         );
     }
     // Claude is Node, which decodes HOME as UTF-8: a HOME that is not reaches
     // it altered, so where it keeps the session is not known and its
-    // transcript could not be found. A profile's HOME is always UTF-8 and
-    // replaces the inherited one.
-    let from_profile = profile_env.is_some_and(|env| env.contains_key("HOME"));
-    if !from_profile
-        && let Some(home) = std::env::var_os("HOME")
+    // transcript could not be found.
+    if let Some(home) = var("HOME")
         && home.to_str().is_none()
     {
         anyhow::bail!(
             "not launched: HOME ({}) is not valid UTF-8, which claude cannot represent, so \
-             hrafnar could not find the session it writes.",
+             hrafnar could not find the session it writes. Run hrafnar with a HOME that is.",
             std::path::Path::new(&home).display()
         );
     }

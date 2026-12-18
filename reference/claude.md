@@ -106,9 +106,11 @@ On claude 2.1.330 the failed run printed, in order:
 3. a `result` with `is_error: true`, `terminal_reason: "api_error"` and no
    API status
 
-`ClaudeMetrics` classifies that as `AuthFailure::BeforeWork` only from a
-fully observed stream with no work in it; anything less is `Unknown`, and
-is never replayed, because a resend could repeat work.
+`ClaudeMetrics::conclude` reads the credential verdict from the result the
+outcome is read from, the stream's last. It is `AuthFailure::BeforeWork` only
+in a fully observed stream with no work and no earlier result in it; anything
+less is `Unknown`, and is never replayed, because a resend could repeat work.
+An auth error no result closes gives no verdict.
 
 ### How the token command is used
 
