@@ -15,10 +15,8 @@ fn main() -> std::process::ExitCode {
         .and_then(|runtime| runtime.block_on(hrafnar::app::run()));
     match result {
         Ok(exit) => exit.into(),
-        // The form `fn main() -> anyhow::Result<()>` printed, kept so an
-        // error reads as it always has.
         Err(e) => {
-            hrafnar::errln!("Error: {e:?}");
+            hrafnar::errln!("{}", hrafnar::exit::error_text(&e));
             hrafnar::exit::CommandExit::Failed.into()
         }
     }

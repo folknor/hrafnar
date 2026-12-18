@@ -61,6 +61,7 @@ impl Env {
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("TMPDIR", self.root.join("tmp"))
+            .env(hrafnar::lock::TEST_PATH_ENV, self.root.join("launch.lock"))
             .env("PATH", &self.path)
             // The opposite of the profile's, which must not win.
             .env("CLAUDE_CODE_PROMPT_CACHE_TTL", "1h")

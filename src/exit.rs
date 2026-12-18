@@ -4,8 +4,9 @@
 
 /// How a `hrafnar` command ended. `app::run` returns it and `main` exits with
 /// it; an `Err` from `app::run` is reported and exits `Failed`, as it always
-/// has. The signal supervisor is the one other exit site: it ends the process
-/// from its own task once every turn it could end has been recorded, because
+/// has. The signal supervisor is the one other exit site, and the only one a
+/// signalled launch has: it ends the process from its own task once every turn
+/// it could end has been recorded and the command has had its say, because
 /// routing it through `main` would mean dropping the run's future, running
 /// the in-flight leases' and keepers' destructors in the middle of a teardown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -79,6 +80,12 @@ impl CommandExit {
             Self::Success
         }
     }
+}
+
+/// How the error a command ended on is printed: the form
+/// `fn main() -> anyhow::Result<()>` prints.
+pub fn error_text(e: &anyhow::Error) -> String {
+    format!("Error: {e:?}")
 }
 
 impl From<CommandExit> for std::process::ExitCode {

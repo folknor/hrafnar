@@ -80,6 +80,7 @@ impl Fixture {
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("TMPDIR", &tmp)
+            .env(hrafnar::lock::TEST_PATH_ENV, tmp.join("launch.lock"))
             .env("PATH", path)
             .env("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
             .env_remove("CLAUDE_CONFIG_DIR")

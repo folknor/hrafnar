@@ -5,9 +5,7 @@ use anyhow::{Result, bail};
 use super::{format_runtime, print_left_running, run_failed, selected_root};
 // Interrupt remains a separate verb owner; message composes its signalling
 // and wording without duplicating it or moving storage policy into the app.
-use crate::{
-    config, config_write, harness, inflight, input, interrupt_cmd, lock, project, sessions,
-};
+use crate::{config, config_write, harness, inflight, input, interrupt_cmd, project, sessions};
 
 /// The harness a `hrafnar message` talks to: the one the sidecar recorded for the
 /// session.
@@ -1091,11 +1089,14 @@ pub(super) async fn run_message(
     // before calling `invoke` would leave a critical section guarding nothing,
     // letting every queued resume through to spawn simultaneously and defeating the
     // rate limiting the lock exists to provide.
-    // Held to the end, past the sidecar row: see `run_launch`.
-    let _unrecorded = lifecycle.unrecorded_for(harness_name);
-    let lock_path = std::env::temp_dir().join("hrafnar.lock");
-    let lock_file = lock::open_lock_file(&lock_path).map_err(refuse)?;
-    lock::acquire_blocking(&lock_file).map_err(refuse)?;
+    let Some(host_lock) = crate::lock::HostLock::take(lifecycle)
+        .await
+        .map_err(refuse)?
+    else {
+        return Err(refuse(anyhow::anyhow!(
+            "hrafnar was signalled to stop.\n  Nothing was sent."
+        )));
+    };
     // Persist an id before launching so every concurrent resume records the
     // same project identity, and a write failure cannot leave an unidentifiable
     // session behind.
@@ -1197,6 +1198,10 @@ pub(super) async fn run_message(
     let continuation = spec.clone();
     // As in `launch::run_launch`: a stop closes this launch to messages.
     let _stopping = super::launch::StopWatch::start(&harness_runtime.lifecycle, launch);
+    // Held to the end, past the sidecar row: see `run_launch`. Not before
+    // this, or a stop would announce a turn to end where none was started;
+    // after one it is refused, and so is the spawn.
+    let _unrecorded = lifecycle.unrecorded_for(harness_name);
     let (launched_tx, launched_rx) = tokio::sync::oneshot::channel();
     // On a task of its own, so a panic in it is caught here and reconciled
     // (`crate::launches`) rather than unwinding past what it still owes.
@@ -1214,11 +1219,11 @@ pub(super) async fn run_message(
     // `invoke` arm covers a harness that returns before signalling at all.
     let joined = tokio::select! {
         result = &mut invoke => {
-            drop(lock_file);
+            drop(host_lock);
             result
         }
         _ = launched_rx => {
-            drop(lock_file);
+            drop(host_lock);
             invoke.await
         }
     };

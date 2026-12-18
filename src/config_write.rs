@@ -29,24 +29,27 @@ fn save_doc(config_path: &Path, doc: &DocumentMut) -> Result<()> {
 }
 
 /// Return the configured audit id, creating and persisting one when absent.
-/// The config file lock also serializes callers whose global locks differ.
+/// The lock on the config file is what makes concurrent callers agree. It is
+/// held for one small rewrite, so the wait for it is neither announced nor
+/// ended by a stop.
 pub fn ensure_audit_id(config_path: &Path) -> Result<crate::data::AuditId> {
     let doc = load_doc(config_path)?;
     if let Some(id) = configured_audit_id(&doc)? {
         return Ok(id);
     }
 
+    let failed = || {
+        format!(
+            "failed to lock {} for audit id update",
+            config_path.display()
+        )
+    };
     let file_lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .open(config_path)
-        .with_context(|| {
-            format!(
-                "failed to lock {} for audit id update",
-                config_path.display()
-            )
-        })?;
-    crate::lock::acquire_blocking(&file_lock)?;
+        .with_context(failed)?;
+    file_lock.lock().with_context(failed)?;
 
     let mut doc = load_doc(config_path)?;
     if let Some(id) = configured_audit_id(&doc)? {

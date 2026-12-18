@@ -97,6 +97,7 @@ impl Env {
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("TMPDIR", self.root.join("tmp"))
+            .env(hrafnar::lock::TEST_PATH_ENV, self.root.join("launch.lock"))
             // Only the stub and the system's own tools, so `list` asks none
             // of this host's harnesses.
             .env(

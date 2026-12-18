@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use crate::cli::{self, Cli};
 use crate::exit::CommandExit;
 use crate::{
-    config, config_cmd, config_write, contained, harness, input, interrupt_cmd, lock, man, project,
+    config, config_cmd, config_write, contained, harness, input, interrupt_cmd, man, project,
     prompt,
 };
 
@@ -201,7 +201,18 @@ pub async fn run() -> Result<CommandExit> {
     {
         provision::ensure_hook();
     }
-    let result = dispatch(&cli, started, seal.as_ref().map(|s| &s.0)).await;
+    // Forward SIGINT/SIGTERM to any running codex process groups before exiting.
+    // codex runs in its own process group (so we can kill it and its children as
+    // a unit), which means it no longer receives a terminal Ctrl-C implicitly;
+    // without this, killing `hrafnar` would leave codex running detached.
+    // Installed once, process-wide, and before any harness can be spawned; see
+    // `supervisor::install_signal_supervisor` for why it cannot be per-run.
+    let lifecycle = crate::supervisor::Lifecycle::default();
+    crate::supervisor::install_signal_supervisor(
+        lifecycle.clone(),
+        seal.as_ref().map(|s| s.0.clone()),
+    );
+    let result = dispatch(&cli, started, seal.as_ref().map(|s| &s.0), &lifecycle).await;
     // What reached stdout is part of the status the launch is sealed with: a
     // success whose output was lost seals as the failure it exits with.
     let (result, undelivered) = crate::out::settle(result);
@@ -213,9 +224,12 @@ pub async fn run() -> Result<CommandExit> {
         let launch = seal.0.clone();
         // A refusal is read from the error the command ends on, never from
         // one it superseded, so the seal says what this command ended on.
-        let (code, refusal) = match &result {
-            Ok(exit) => (exit.code(), None),
-            Err(e) => (
+        // A signalled command exits with the signal's status, whatever it
+        // ended on, so that is what its seal says.
+        let signalled = lifecycle.signalled();
+        let (code, refusal) = match (&signalled, &result) {
+            (Some(exit), _) | (None, Ok(exit)) => (exit.code(), None),
+            (None, Err(e)) => (
                 CommandExit::Failed.code(),
                 e.downcast_ref::<brokered::Refused>()
                     .map(|r| r.refusal.clone()),
@@ -226,6 +240,16 @@ pub async fn run() -> Result<CommandExit> {
         // decides this command's status, never what it finished with.
         if let Some(code) = launch.forced_exit() {
             return Ok(CommandExit::from_code(code));
+        }
+        if signalled.is_some() {
+            // The supervisor ends the process, once this has been said: an
+            // error returned from here would race that exit to be printed.
+            report_undelivered(undelivered);
+            if let Err(e) = result {
+                errln!("{}", crate::exit::error_text(&e));
+            }
+            lifecycle.reported();
+            return std::future::pending().await;
         }
     }
     report_undelivered(undelivered);
@@ -265,16 +289,8 @@ async fn dispatch(
     cli: &Cli,
     started: std::time::Instant,
     launch: Option<&crate::launches::Launch>,
+    lifecycle: &crate::supervisor::Lifecycle,
 ) -> Result<CommandExit> {
-    // Forward SIGINT/SIGTERM to any running codex process groups before exiting.
-    // codex runs in its own process group (so we can kill it and its children as
-    // a unit), which means it no longer receives a terminal Ctrl-C implicitly;
-    // without this, killing `hrafnar` would leave codex running detached.
-    // Installed once, process-wide, and before any harness can be spawned; see
-    // `supervisor::install_signal_supervisor` for why it cannot be per-run.
-    let lifecycle = crate::supervisor::Lifecycle::default();
-    crate::supervisor::install_signal_supervisor(lifecycle.clone(), launch.cloned());
-
     // Refused before the registry is read, so `interrupt -C typo <ID>` reports
     // the misuse rather than a lookup failure. These commands are host-wide or
     // session-addressed with no project to assert, so accepting -C would
@@ -320,7 +336,7 @@ async fn dispatch(
                 (false, false, true) => config_cmd::View::Json,
                 (false, false, false) => config_cmd::View::Terse,
             };
-            config_cmd::run(&project::select(selector)?, view, &lifecycle).await?;
+            config_cmd::run(&project::select(selector)?, view, lifecycle).await?;
             return Ok(CommandExit::Success);
         }
         Some(cli::Command::Message {
@@ -332,7 +348,7 @@ async fn dispatch(
         }) => {
             if let Some(target) = target {
                 return message::run_launch_message(
-                    target, *dry_run, selector, started, &lifecycle, launch,
+                    target, *dry_run, selector, started, lifecycle, launch,
                 )
                 .await;
             }
@@ -346,7 +362,7 @@ async fn dispatch(
                 *no_continue,
                 selector,
                 started,
-                &lifecycle,
+                lifecycle,
                 launch,
             )
             .await;
@@ -502,7 +518,7 @@ async fn dispatch(
         harness: prov_name,
         project: &project_root,
         env: settings.env(),
-        lifecycle: &lifecycle,
+        lifecycle,
     };
 
     // Dry run: print what would be sent and exit. It launches nothing, so a
@@ -555,11 +571,10 @@ async fn dispatch(
 
     // Harness execution and recording live in launch; views live in history.
     // The host-wide launch lock spaces out `hrafnar` calls fired together.
-    let lock_path = std::env::temp_dir().join("hrafnar.lock");
-    let lock_file = lock::open_lock_file(&lock_path)?;
-    lock::acquire_blocking(&lock_file)?;
-    let host_lock: launch::HostLockSlot =
-        std::sync::Arc::new(std::sync::Mutex::new(Some(lock_file)));
+    let Some(held) = crate::lock::HostLock::take(lifecycle).await? else {
+        bail!("hrafnar was signalled to stop.\n  Nothing was launched.");
+    };
+    let host_lock: launch::HostLockSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(held)));
 
     // Serves the `hrafnar` calls the session makes (`crate::broker`). Not
     // before the lock: a run queued behind it holds no socket, so a forced
@@ -569,7 +584,7 @@ async fn dispatch(
     if profile_def.nested.required() {
         crate::broker::require_nested();
     }
-    let broker = brokered::start(&data, &lifecycle, profile_def.nested)?;
+    let broker = brokered::start(&data, lifecycle, profile_def.nested)?;
 
     // Refresh the cached audit id from the project file. ensure_audit_id locks
     // and rereads that file, so concurrent first runs share the persisted id.
@@ -623,7 +638,6 @@ async fn dispatch(
         runtime: harness_runtime,
         admission,
         host_lock: std::sync::Arc::clone(&host_lock),
-        host_lock_path: lock_path.clone(),
     };
     let mut handle = tokio::spawn(run_launch(job, std::sync::Arc::clone(&ctx)));
 
@@ -678,7 +692,7 @@ async fn dispatch(
     // so the result says whether the session can be continued.
     let blocked = launch.and_then(crate::launches::Launch::release_claims);
     harness::print_result(&result, blocked.as_deref());
-    let left_running = print_left_running(&lifecycle);
+    let left_running = print_left_running(lifecycle);
 
     outln!("\nruntime: {}", format_runtime(started.elapsed()));
 

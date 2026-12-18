@@ -73,10 +73,21 @@ struct State {
     // Escalation can close admission without publishing this notification.
     stop: tokio::sync::watch::Sender<bool>,
     unrecorded: Arc<AtomicUsize>,
+    signal: Arc<Signal>,
     /// 0 for the root; a scope's id otherwise.
     scope: u64,
     /// Every scope above this one, nearest last; the root is implicit.
     ancestors: Vec<u64>,
+}
+
+/// Between the signal supervisor and the command it is ending.
+#[derive(Default)]
+struct Signal {
+    /// The status the process will exit with. Only the supervisor sets it,
+    /// so a stop from anywhere else never has a command wait for its exit.
+    exit: std::sync::OnceLock<crate::exit::CommandExit>,
+    /// The command has printed all it will.
+    reported: tokio::sync::watch::Sender<bool>,
 }
 
 impl Default for Lifecycle {
@@ -86,6 +97,7 @@ impl Default for Lifecycle {
             ledger: Arc::new(Mutex::new(Vec::new())),
             stop: tokio::sync::watch::channel(false).0,
             unrecorded: Arc::new(AtomicUsize::new(0)),
+            signal: Arc::default(),
             scope: 0,
             ancestors: Vec::new(),
         }))
@@ -166,6 +178,7 @@ impl Lifecycle {
             ledger: Arc::clone(&self.0.ledger),
             stop: tokio::sync::watch::channel(false).0,
             unrecorded: Arc::clone(&self.0.unrecorded),
+            signal: Arc::clone(&self.0.signal),
             scope: NEXT.fetch_add(1, Ordering::Relaxed),
             ancestors,
         }));
@@ -196,6 +209,17 @@ impl Lifecycle {
     /// `terminate_all` can close admission without changing this notification.
     pub fn stop_requested(&self) -> bool {
         *self.0.stop.borrow()
+    }
+
+    /// The status a signal is ending this process with, if one is. Set before
+    /// the stop is, so whoever saw the stop of a signal sees it.
+    pub fn signalled(&self) -> Option<crate::exit::CommandExit> {
+        self.0.signal.exit.get().copied()
+    }
+
+    /// The command has printed all it will: the supervisor may exit.
+    pub fn reported(&self) {
+        self.0.signal.reported.send_replace(true);
     }
 
     /// Close admission and notify turns without terminating their keepers.
@@ -421,6 +445,7 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
         } else {
             libc::SIGTERM
         });
+        let _ = lifecycle.0.signal.exit.set(exit);
         lifecycle.request_stop();
         let mut forced = false;
         let unrecorded = || lifecycle.unrecorded();
@@ -503,9 +528,23 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
             if forced {
                 forced_seal().await;
             } else {
-                tokio::select! {
-                    () = launch.wait_sealed() => {}
-                    _ = next_signal() => forced_seal().await,
+                let sealed = tokio::select! {
+                    () = launch.wait_sealed() => true,
+                    _ = next_signal() => {
+                        forced_seal().await;
+                        false
+                    }
+                };
+                // Then what the command ended on, which it prints after the
+                // seal. Bounded: its stderr may have a reader that stopped
+                // draining.
+                if sealed {
+                    let mut reported = lifecycle.0.signal.reported.subscribe();
+                    tokio::select! {
+                        _ = reported.wait_for(|r| *r) => {}
+                        () = tokio::time::sleep(crate::timings::SEAL_WRITE) => {}
+                        _ = next_signal() => {}
+                    }
                 }
             }
         }

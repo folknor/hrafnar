@@ -104,8 +104,8 @@ interrupted run is never one that would be refused.
 4. Rereads the rows, validates the project again and requires it to match
    step 2, applies the stale-cache gate and inherits the settings from the
    latest row.
-5. Takes the host launch lock and invokes the harness, releasing it the
-   moment the harness spawns.
+5. Takes the host launch lock, a wait a stop ends too, and invokes the
+   harness, releasing the lock the moment the harness spawns.
 
 A second message that arrives while the first holds the claim waits for the
 first's marker, then interrupts it. A grok turn in flight is refused,

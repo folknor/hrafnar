@@ -451,12 +451,10 @@ pub(super) struct Launch {
     /// claude auth retry takes it before taking the lock again: the lock is
     /// per open file, so this process would otherwise wait on its own hold.
     pub(super) host_lock: HostLockSlot,
-    /// Where the host launch lock is, for the retry to take it again.
-    pub(super) host_lock_path: std::path::PathBuf,
 }
 
 /// The first attempt's hold on the host launch lock; empty once released.
-pub(super) type HostLockSlot = std::sync::Arc<std::sync::Mutex<Option<std::fs::File>>>;
+pub(super) type HostLockSlot = std::sync::Arc<std::sync::Mutex<Option<crate::lock::HostLock>>>;
 
 /// Release the hold in `slot`, if any is left. Idempotent.
 pub(super) fn release_host_lock(slot: &HostLockSlot) {
@@ -750,10 +748,6 @@ async fn claude_auth_retry(
         }
         None => return Ok(settled(first)),
     };
-    if launch.runtime.lifecycle.stop_requested() {
-        errln!("hrafnar is stopping; not retrying.");
-        return Ok(settled(first));
-    }
     let spec = harness::LaunchSpec {
         start: harness::SessionStart::Fresh { id: None },
         settings: launch.spec.settings.clone().with_claude_token(token),
@@ -766,19 +760,14 @@ async fn claude_auth_retry(
     // wait out the rest of its spacing on itself, then print that wait as if
     // another launch had caused it.
     release_host_lock(&launch.host_lock);
-    let lock_path = launch.host_lock_path.clone();
-    let lock = tokio::task::spawn_blocking(move || {
-        let file = crate::lock::open_lock_file(&lock_path)?;
-        crate::lock::acquire_blocking(&file)?;
-        Ok::<_, anyhow::Error>(file)
-    })
-    .await
-    .map_err(anyhow::Error::from)
-    .and_then(|r| r);
-    let lock = match lock {
-        Ok(lock) => lock,
+    let lock = match crate::lock::HostLock::take(&launch.runtime.lifecycle).await {
+        Ok(Some(lock)) => lock,
+        Ok(None) => {
+            errln!("hrafnar is stopping; not retrying.");
+            return Ok(settled(first));
+        }
         Err(e) => {
-            errln!("not retrying: could not take the launch lock: {e}");
+            errln!("not retrying: {e:#}");
             return Ok(settled(first));
         }
     };

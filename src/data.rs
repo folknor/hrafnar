@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 /// HOME's `.local/share`. Unavailable storage stays unavailable for the
 /// process; nothing retries it. The orphan-log path is derived from the
 /// scope's `LogFamily` before the keeper spawns, since the keeper writes it.
-/// The host launch lock is not here: it stays at `temp_dir()/hrafnar.lock`.
+/// The host launch lock is not here (`crate::lock` says why).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct DataDir(Option<PathBuf>);
 

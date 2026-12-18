@@ -169,6 +169,10 @@ pub const INTERRUPT_PID_POLL: Duration = Duration::from_millis(100);
 /// run ends first. Not tunable, because no caller has needed another value.
 pub const LAUNCH_SPACING: Duration = Duration::from_secs(30);
 
+/// How often a launch waiting for that lock tries it again. Far below the
+/// spacing it adds to.
+pub const LAUNCH_LOCK_POLL: Duration = Duration::from_millis(100);
+
 #[cfg(test)]
 mod tests {
     use super::*;

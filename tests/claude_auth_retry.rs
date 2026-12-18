@@ -2,8 +2,8 @@
 //! login is refused before any work is relaunched as a new session with a
 //! token from `claude_token_command`. Run as a child process, because what is
 //! tested is the launch as a whole (its host launch lock, the retry's own
-//! take of that lock, and that it prints nothing about the recovery) in a home, config, data directory
-//! and temp directory (where the lock lives) of its own.
+//! take of that lock, and that it prints nothing about the recovery) in a
+//! home, config, data directory, temp directory and launch lock of its own.
 
 #[path = "support/version.rs"]
 mod version;
@@ -101,6 +101,7 @@ fn the_token_command_leaves_nothing_behind_a_retry_or_a_message() {
             .env("XDG_DATA_HOME", root.join("data"))
             .env("XDG_STATE_HOME", root.join("state"))
             .env("TMPDIR", root.join("tmp"))
+            .env(hrafnar::lock::TEST_PATH_ENV, root.join("launch.lock"))
             .env("PATH", &path)
             .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
             .env_remove("CLAUDE_CONFIG_DIR")
@@ -193,6 +194,7 @@ fn a_claude_auth_retry_does_not_wait_on_its_own_launch_lock() {
         .env("XDG_DATA_HOME", root.join("data"))
         .env("XDG_STATE_HOME", root.join("state"))
         .env("TMPDIR", &tmp)
+        .env(hrafnar::lock::TEST_PATH_ENV, root.join("launch.lock"))
         .env("PATH", path)
         .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
         .env_remove("CLAUDE_CONFIG_DIR")
