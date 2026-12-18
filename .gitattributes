@@ -1,0 +1,4 @@
+* text=auto eol=lf
+
+# Preserve captured transcripts byte for byte.
+src/harness/maki_denials_fixtures/** -text !eol
