@@ -21,7 +21,6 @@ pub(super) struct RecordCtx {
     pub(super) archetype: String,
     pub(super) env_keys: Vec<String>,
     pub(super) profile_origin: Option<harness::ProfileOrigin>,
-    pub(super) operator_prompt: String,
     /// The run that relayed this command, which every row it records names.
     pub(super) parent_run: Option<crate::sessions::handoff::RunId>,
     /// The launch this command is, which every row names and whose journal
@@ -30,23 +29,12 @@ pub(super) struct RecordCtx {
 }
 
 impl RecordCtx {
-    #[cfg(test)]
-    pub(super) fn record(&self, result: &harness::HarnessResult, prompt: &str) {
-        let _ = self.record_as(result, sessions::SessionKind::Run, prompt, None);
-    }
-
-    /// `brief` is the operator prompt of this invocation when it is not the
-    /// launch's own: a message the running process took over is its sender's
-    /// brief, not the launch's (`RecordedInvocation::brief`).
-    pub(super) fn record_as(
-        &self,
-        result: &harness::HarnessResult,
-        kind: sessions::SessionKind,
-        prompt: &str,
-        brief: Option<&str>,
-    ) -> bool {
-        // A resume that never established a turn writes no row; a requested
-        // ID is not proof a turn ran. Every turn that ran writes one, a death
+    /// Record an invocation that ended. Whether its session row was written.
+    pub(super) fn record(&self, result: &harness::HarnessResult) -> bool {
+        // A resume that never established a turn writes no row: a requested
+        // ID is not proof a turn ran, and a launch that failed never warmed
+        // the cache, so it must not become the latest row the age gate and
+        // inheritance read. Every turn that ran writes one, a death
         // included: the handoff a waiting message reads requires it, and the
         // row's `warmth` carries what the cache clock needs, whatever became
         // of the answer (`query::Session::cache_clock`).
@@ -56,31 +44,21 @@ impl RecordCtx {
         // the refused prompt must not look resumable.
         let refused =
             outcome_of(result).is_some_and(|o| o.auth == Some(harness::AuthFailure::BeforeWork));
-        let sidecar = !refused && (kind != sessions::SessionKind::Resume || result.output.is_ok());
-        self.record_policy(result, kind, prompt, brief, sidecar).1
+        let sidecar = !refused
+            && (result.sent.kind != sessions::SessionKind::Resume || result.output.is_ok());
+        self.record_policy(result, sidecar).1
     }
 
     /// Journal an attempt's outcome now, ahead of its rows: for an attempt
     /// whose rows wait on a later one (the dead run an auto-resume follows),
     /// so a panic in between cannot lose what it returned.
-    pub(super) fn note_outcome(
-        &self,
-        result: &harness::HarnessResult,
-        kind: sessions::SessionKind,
-        prompt: &str,
-    ) {
+    pub(super) fn note_outcome(&self, result: &harness::HarnessResult) {
         if let Some(launch) = &self.launch {
-            launch.outcome(&self.row(result, kind, prompt, None), result);
+            launch.outcome(&self.row(result), result);
         }
     }
 
-    fn row(
-        &self,
-        result: &harness::HarnessResult,
-        kind: sessions::SessionKind,
-        prompt: &str,
-        brief: Option<&str>,
-    ) -> sessions::SessionRow {
+    fn row(&self, result: &harness::HarnessResult) -> sessions::SessionRow {
         let mut row = sessions::SessionRow {
             timestamp: audit::chrono_utc(result.completed_epoch),
             epoch_secs: Some(result.completed_epoch),
@@ -91,7 +69,7 @@ impl RecordCtx {
             harness: result.harness.as_str().to_owned(),
             archetype: self.archetype.clone(),
             session_id: result.session_id.clone().unwrap_or_default(),
-            kind,
+            kind: result.sent.kind.clone(),
             profile_origin: self.profile_origin.clone(),
             model: result.model.clone(),
             effort: result.effort.clone(),
@@ -110,8 +88,8 @@ impl RecordCtx {
             served_model: result.served.model_label(),
             cost_usd: result.served.cost_usd,
             grok_trust: result.grok_trust.clone(),
-            operator_prompt: brief.unwrap_or(&self.operator_prompt).to_owned(),
-            assembled_prompt: prompt.to_owned(),
+            operator_prompt: result.sent.prompt.brief().to_owned(),
+            assembled_prompt: result.sent.prompt.as_str().to_owned(),
             response: result.output.as_ref().ok().map(|t| t.text.clone()),
             error: result.output.as_ref().err().map(ToString::to_string),
             hrafnar_version: env!("CARGO_PKG_VERSION").to_owned(),
@@ -141,7 +119,7 @@ impl RecordCtx {
             // evidence was cut short (a first turn ended by `hrafnar message`
             // has no answer), and the message then resumed without the token.
             // An attempt refused before it did any work leaves no session
-            // row (`record_as`), so a refused token sets no policy there.
+            // row (`record`), so a refused token sets no policy there.
             credential: result.credential.map(str::to_owned),
             usage_ledger: result.served.ledger.clone(),
             prompt_cache_ttl: result.prompt_cache_ttl,
@@ -168,15 +146,8 @@ impl RecordCtx {
         row
     }
 
-    fn record_policy(
-        &self,
-        result: &harness::HarnessResult,
-        kind: sessions::SessionKind,
-        prompt: &str,
-        brief: Option<&str>,
-        sidecar: bool,
-    ) -> (bool, bool) {
-        let row = self.row(result, kind, prompt, brief);
+    fn record_policy(&self, result: &harness::HarnessResult, sidecar: bool) -> (bool, bool) {
+        let row = self.row(result);
         use crate::launches::{Obligation, State};
         let run = result.run_id.as_ref();
         // The launch's journal first: a panic between here and the rows
@@ -247,13 +218,8 @@ impl RecordCtx {
             recorded: false,
         };
         for (index, invocation) in pending.iter().enumerate() {
-            let written = self.record_as(
-                &invocation.result,
-                invocation.kind.clone(),
-                &invocation.prompt,
-                invocation.brief.as_deref(),
-            );
-            if invocation.result.run_id.is_some() {
+            let written = self.record(invocation);
+            if invocation.run_id.is_some() {
                 final_run = FinalRun {
                     index,
                     launched: true,
@@ -269,9 +235,9 @@ impl RecordCtx {
             return;
         };
         let pending = &outcome.invocations[outcome.prerecorded..];
-        let final_run = &pending[rows.index].result;
+        let final_run = &pending[rows.index];
         for invocation in pending {
-            let _ = self.publish(&invocation.result, final_run, rows.recorded);
+            let _ = self.publish(invocation, final_run, rows.recorded);
         }
     }
 
@@ -283,20 +249,12 @@ impl RecordCtx {
     /// its audit row could not be written or its receipt could not be
     /// published, in which case the replacement must not launch: the
     /// abandoned attempt would be unaccounted for, or its waiters stuck.
-    fn settle_abandoned(&self, result: &harness::HarnessResult, prompt: &str) -> bool {
-        let (audited, _) =
-            self.record_policy(result, sessions::SessionKind::Run, prompt, None, false);
+    fn settle_abandoned(&self, result: &harness::HarnessResult) -> bool {
+        let (audited, _) = self.record_policy(result, false);
         let published = self.publish(result, result, false);
         audited && published
     }
 
-    /// A message's brief is its own text, including one this process took
-    /// over from another sender.
-    pub(super) fn record_message(&self, result: &harness::HarnessResult, prompt: &str) -> bool {
-        // A launch failure never warmed the cache, so it must not become the
-        // latest row used by the age gate or inheritance.
-        self.record_as(result, sessions::SessionKind::Resume, prompt, Some(prompt))
-    }
     pub(super) fn publish(
         &self,
         requested: &harness::HarnessResult,
@@ -345,90 +303,39 @@ impl RecordCtx {
     }
 
     /// The audit row of an attempt a panicked launch could not record
-    /// itself: its real run id, so a nested run naming it still resolves.
-    pub(super) fn record_panicked(
-        &self,
-        run: &crate::sessions::handoff::RunId,
-        session: Option<&str>,
-        harness: harness::Harness,
-        why: &str,
-        prompts: Option<Prompts<'_>>,
-        started_epoch: u64,
-    ) -> bool {
+    /// itself: its real run id, so a nested run naming it still resolves, and
+    /// what it was sent.
+    fn record_panicked(&self, r: &crate::launches::PanicRecord<'_>) -> bool {
         let mut row = sessions::SessionRow::blank();
-        row.started_epoch = Some(started_epoch);
+        row.started_epoch = Some(r.started_epoch);
         row.project = self.project_root.to_string_lossy().into_owned();
         row.audit_id = self.scope.id().as_str().to_owned();
-        row.harness = harness.as_str().to_owned();
+        row.harness = r.harness.as_str().to_owned();
         row.archetype = self.archetype.clone();
-        row.session_id = session.unwrap_or_default().to_owned();
-        if let Some(prompts) = prompts {
-            row.operator_prompt = prompts.brief.unwrap_or(&self.operator_prompt).to_owned();
-            row.assembled_prompt = prompts.sent.to_owned();
-        }
-        row.error = Some(why.to_owned());
-        row.run_id = Some(run.as_str().to_owned());
+        row.session_id = r.session.unwrap_or_default().to_owned();
+        row.kind = r.sent.kind.clone();
+        row.operator_prompt = r.sent.prompt.brief().to_owned();
+        row.assembled_prompt = r.sent.prompt.as_str().to_owned();
+        row.error = Some(r.why.to_owned());
+        row.run_id = Some(r.run.as_str().to_owned());
         row.parent_run = self.parent_run.as_ref().map(|id| id.as_str().to_owned());
         row.launch = self.launch.as_ref().map(|l| l.id().as_str().to_owned());
         if let Some(launch) = &self.launch {
             launch.tags().stamp(&mut row);
         }
-        match prompts {
-            Some(_) => audit::log_result(&self.data, &self.scope, &row),
-            None => audit::log_result_without_prompts(&self.data, &self.scope, &row),
-        }
+        audit::log_result(&self.data, &self.scope, &row)
     }
 
     /// Settle what a panicked launch task left owed (`crate::launches`).
-    /// `prompts` are those of the attempt in flight when it panicked, the
-    /// only one without a row of its own; `PanicSource` says which attempt
-    /// that is.
-    pub(super) fn reconcile_panic(
-        &self,
-        harness: harness::Harness,
-        why: &str,
-        prompts: Prompts<'_>,
-        source: PanicSource,
-    ) {
+    pub(super) fn reconcile_panic(&self, why: &str) {
         let Some(launch) = &self.launch else {
             return;
         };
         launch.reconcile_panic(why, &|r| match r.row {
             Some(row) => audit::log_result(&self.data, &self.scope, row),
-            None => {
-                let known = match source {
-                    PanicSource::Message => true,
-                    PanicSource::Launch => r.first,
-                };
-                self.record_panicked(
-                    r.run,
-                    r.session,
-                    r.harness.unwrap_or(harness),
-                    r.why,
-                    known.then_some(prompts),
-                    r.started_epoch,
-                )
-            }
+            None => self.record_panicked(r),
         });
     }
-}
-
-/// What an attempt was sent, and its brief when it is not the launch's.
-#[derive(Clone, Copy)]
-pub(super) struct Prompts<'a> {
-    pub(super) sent: &'a str,
-    pub(super) brief: Option<&'a str>,
-}
-
-/// Which loop a panic came from. A message's loop records each attempt as
-/// it returns and tracks the prompt of the one in flight, so that attempt's
-/// prompts are known. A run's launch knows only its first attempt's: a
-/// recovery's nudge or a taken message is recorded with null prompts rather
-/// than with the launch's.
-#[derive(Clone, Copy)]
-pub(super) enum PanicSource {
-    Launch,
-    Message,
 }
 
 fn done(written: bool) -> crate::launches::State {
@@ -469,12 +376,12 @@ impl Launch {
     async fn invoke(
         &self,
         start: harness::SessionStart,
-        prompt: &str,
+        prompt: harness::Prompt,
         predecessor: Option<crate::sessions::handoff::RunId>,
     ) -> harness::HarnessResult {
         let spec = harness::LaunchSpec {
             start,
-            prompt: prompt.to_owned(),
+            prompt,
             ..self.spec.clone()
         };
         // The run holds the launch lock for its spacing rather than until spawn,
@@ -483,20 +390,10 @@ impl Launch {
     }
 }
 
-/// One completed invocation and the exact prompt submitted to it. Recording
-/// order is independent of which invocation supplies the displayed result.
-struct RecordedInvocation {
-    result: harness::HarnessResult,
-    kind: sessions::SessionKind,
-    prompt: String,
-    /// The operator prompt, when it is not the launch's: a message the
-    /// running process took over. A recovery keeps the launch's brief,
-    /// whatever nudge it was sent.
-    brief: Option<String>,
-}
-
+/// The invocations to record, in the order they were made, which is
+/// independent of which one supplies the displayed result.
 pub(super) struct TaskOutcome {
-    invocations: Vec<RecordedInvocation>,
+    invocations: Vec<harness::HarnessResult>,
     selected: usize,
     /// Leading invocations already recorded and published before the task
     /// went on (an abandoned attempt settled before its replacement launched).
@@ -504,35 +401,29 @@ pub(super) struct TaskOutcome {
 }
 
 impl TaskOutcome {
-    fn single(result: harness::HarnessResult, prompt: String) -> Self {
+    fn single(result: harness::HarnessResult) -> Self {
         Self {
-            invocations: vec![RecordedInvocation {
-                result,
-                kind: sessions::SessionKind::Run,
-                prompt,
-                brief: None,
-            }],
+            invocations: vec![result],
             selected: 0,
             prerecorded: 0,
         }
     }
     #[cfg(test)]
     fn result(&self) -> &harness::HarnessResult {
-        &self.invocations[self.selected].result
+        &self.invocations[self.selected]
     }
     /// The last invocation that launched, the one a message would have been
     /// sent to: one refused before it got a run id had no marker to target.
     fn last_launched(&self) -> &harness::HarnessResult {
-        let last = &self.invocations.last().expect("nonempty").result;
+        let last = self.invocations.last().expect("nonempty");
         self.invocations
             .iter()
             .rev()
-            .map(|i| &i.result)
             .find(|r| r.run_id.is_some())
             .unwrap_or(last)
     }
     pub(super) fn into_result(mut self) -> harness::HarnessResult {
-        self.invocations.swap_remove(self.selected).result
+        self.invocations.swap_remove(self.selected)
     }
 }
 
@@ -599,8 +490,6 @@ fn after_run(first: &harness::HarnessResult) -> AfterRun {
 fn after_auto_resume(
     first: harness::HarnessResult,
     mut second: harness::HarnessResult,
-    first_prompt: String,
-    second_prompt: String,
 ) -> TaskOutcome {
     let answered = outcome_of(&second).is_some_and(harness::Outcome::has_answer);
     let selected = usize::from(
@@ -608,7 +497,7 @@ fn after_auto_resume(
     );
     if answered && let Ok(turn) = second.output.as_mut() {
         // Existing application annotation is also persisted in the response;
-        // it is independent of the actual submitted prompt retained below.
+        // it is independent of the prompt the result says it was sent.
         turn.text = format!(
             "(auto-resumed after the initial run died without a final answer)\n\n{}",
             turn.text
@@ -640,20 +529,7 @@ fn after_auto_resume(
         }
     }
     TaskOutcome {
-        invocations: vec![
-            RecordedInvocation {
-                result: first,
-                kind: sessions::SessionKind::Run,
-                prompt: first_prompt,
-                brief: None,
-            },
-            RecordedInvocation {
-                result: second,
-                kind: sessions::SessionKind::Resume,
-                prompt: second_prompt,
-                brief: None,
-            },
-        ],
+        invocations: vec![first, second],
         selected,
         prerecorded: 0,
     }
@@ -724,17 +600,12 @@ async fn claude_auth_retry(
         return Err(Box::new(first));
     }
     let settled = |first| TaskOutcome {
-        invocations: vec![RecordedInvocation {
-            result: first,
-            kind: sessions::SessionKind::Run,
-            prompt: launch.spec.prompt.clone(),
-            brief: None,
-        }],
+        invocations: vec![first],
         selected: 0,
         prerecorded: 1,
     };
     // Audited either way; only a published receipt lets the retry go on.
-    if !ctx.settle_abandoned(&first, &launch.spec.prompt) {
+    if !ctx.settle_abandoned(&first) {
         errln!(
             "not retrying: the failed attempt could not be audited, or its handoff could not be published"
         );
@@ -791,20 +662,7 @@ async fn claude_auth_retry(
         }
     };
     Ok(TaskOutcome {
-        invocations: vec![
-            RecordedInvocation {
-                result: first,
-                kind: sessions::SessionKind::Run,
-                prompt: launch.spec.prompt.clone(),
-                brief: None,
-            },
-            RecordedInvocation {
-                result: second,
-                kind: sessions::SessionKind::Run,
-                prompt: launch.spec.prompt.clone(),
-                brief: None,
-            },
-        ],
+        invocations: vec![first, second],
         selected: 1,
         prerecorded: 1,
     })
@@ -826,7 +684,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
     let first = launch
         .invoke(
             harness::SessionStart::Fresh { id: None },
-            &launch.spec.prompt,
+            launch.spec.prompt.clone(),
             None,
         )
         .await;
@@ -839,23 +697,23 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
         verdict = AfterRun::Report;
     }
     let outcome = match verdict {
-        AfterRun::Report => TaskOutcome::single(first, launch.spec.prompt.clone()),
+        AfterRun::Report => TaskOutcome::single(first),
         AfterRun::Interrupted => {
             errln!("{prov} run interrupted; not auto-resuming");
-            TaskOutcome::single(first, launch.spec.prompt.clone())
+            TaskOutcome::single(first)
         }
         AfterRun::LeftRunning => {
             errln!(
                 "{prov} run died without a final answer; not auto-resuming: processes \
                  it started survived teardown, or its teardown could not be confirmed"
             );
-            TaskOutcome::single(first, launch.spec.prompt.clone())
+            TaskOutcome::single(first)
         }
         AfterRun::StatedFailure(why) => match claude_auth_retry(&launch, &ctx, first, &why).await {
             Ok(outcome) => outcome,
             Err(first) => {
                 errln!("not auto-resuming: {prov} stated a reason, so a retry would hit it again");
-                TaskOutcome::single(*first, launch.spec.prompt.clone())
+                TaskOutcome::single(*first)
             }
         },
         AfterRun::AutoResume {
@@ -863,18 +721,19 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             nudge,
         } => {
             errln!("{prov} session {sid} died without a final answer; auto-resuming once");
-            ctx.note_outcome(&first, sessions::SessionKind::Run, &launch.spec.prompt);
+            ctx.note_outcome(&first);
             let second = launch
                 .invoke(
                     harness::SessionStart::Resume(
                         harness::SessionId::parse(&sid)
                             .expect("auto-resume identity validated before selection"),
                     ),
-                    nudge,
+                    // The nudge serves the brief the dead run was given.
+                    harness::Prompt::derived(nudge, launch.spec.prompt.brief()),
                     first.run_id.clone(),
                 )
                 .await;
-            after_auto_resume(first, second, launch.spec.prompt.clone(), nudge.to_string())
+            after_auto_resume(first, second)
         }
     };
     // Both runs are recorded only now, after any auto-resume. Keep paired rows
@@ -911,18 +770,13 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
         took_message(&ctx, taken);
         let spec = harness::LaunchSpec {
             start: harness::SessionStart::Resume(sid.clone()),
-            prompt: message.clone(),
+            prompt: message.into(),
             settings: continuation_settings(&launch, on_token).await,
             ..launch.spec.clone()
         };
         let next = harness::invoke(spec, None, &launch.runtime, &launch.admission, previous).await;
         outcome = TaskOutcome {
-            invocations: vec![RecordedInvocation {
-                result: continued_by_message(next, sid.as_str()),
-                kind: sessions::SessionKind::Resume,
-                brief: Some(message.clone()),
-                prompt: message,
-            }],
+            invocations: vec![continued_by_message(next, sid.as_str())],
             selected: 0,
             prerecorded: 0,
         };
@@ -1129,6 +983,10 @@ mod tests {
     use super::*;
     use crate::contained;
 
+    fn sent(kind: sessions::SessionKind, prompt: harness::Prompt) -> harness::Sent {
+        harness::Sent { kind, prompt }
+    }
+
     /// A codex result with session `sid`: `answered` says whether `-o` captured
     /// a final answer; `interrupted` whether `hrafnar interrupt` ended it.
     fn codex_run(sid: &str, answered: bool, interrupted: bool) -> harness::HarnessResult {
@@ -1138,6 +996,7 @@ mod tests {
             harness::Answer::None
         };
         harness::HarnessResult {
+            sent: sent(sessions::SessionKind::Run, "assembled".into()),
             credential: None,
             prompt_cache_ttl: None,
             context_window: None,
@@ -1196,7 +1055,6 @@ mod tests {
             archetype: "bare".into(),
             env_keys: Vec::new(),
             profile_origin: None,
-            operator_prompt: "operator".into(),
             parent_run: None,
             launch: None,
         };
@@ -1207,8 +1065,9 @@ mod tests {
         second.run_id = Some(crate::sessions::handoff::RunId::default());
         second.output = Err(anyhow::anyhow!("failed launch"));
         second.completed_epoch = 43;
-        let outcome = after_auto_resume(first, second, "original".into(), "nudge".into());
-        let requested = outcome.invocations[0].result.run_id.as_ref().expect("run");
+        second.sent = sent(sessions::SessionKind::Resume, "nudge".into());
+        let outcome = after_auto_resume(first, second);
+        let requested = outcome.invocations[0].run_id.as_ref().expect("run");
         assert!(
             sessions::handoff::read(&data, requested)
                 .expect("receipt")
@@ -1259,13 +1118,12 @@ mod tests {
             archetype: "bare".into(),
             env_keys: Vec::new(),
             profile_origin: None,
-            operator_prompt: "operator".into(),
             parent_run: None,
             launch: None,
         };
         let mut result = codex_run("session", false, true);
         result.credential = Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND);
-        let row = ctx.row(&result, sessions::SessionKind::Run, "p", None);
+        let row = ctx.row(&result);
         assert_eq!(
             row.credential.as_deref(),
             Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND)
@@ -1289,13 +1147,13 @@ mod tests {
                 archetype: "bare".into(),
                 env_keys: Vec::new(),
                 profile_origin: None,
-                operator_prompt: "operator".into(),
                 parent_run: None,
                 launch: None,
             };
-            let result = codex_run(sid, true, false);
-            ctx.record(&result, "assembled");
-            ctx.record_as(&result, sessions::SessionKind::Resume, "followup", None);
+            let mut result = codex_run(sid, true, false);
+            ctx.record(&result);
+            result.sent = sent(sessions::SessionKind::Resume, "followup".into());
+            ctx.record(&result);
             let rows =
                 std::fs::read_to_string(data.sessions(scope.family()).expect("test fixture"))
                     .expect("test fixture");
@@ -1346,22 +1204,90 @@ mod tests {
         std::fs::remove_dir_all(root).expect("test fixture");
     }
 
+    /// A launch whose task panics in a later attempt: every attempt's audit
+    /// line says what that attempt was sent.
     #[test]
-    fn recovery_invocations_keep_prompts_in_chronological_order() {
+    fn a_panic_records_what_each_attempt_was_sent() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        let data = crate::data::DataDir::at(root.clone());
+        let owner = crate::launches::Launch::admit(&data, None, crate::launches::Verb::Run, None)
+            .expect("admit");
+        owner
+            .resolve(crate::data::LogFamily::Public, &root, None)
+            .expect("resolve");
+        let ctx = RecordCtx {
+            project_root: root.join("project"),
+            data: data.clone(),
+            scope: crate::data::LogScope::new(
+                crate::data::AuditId::from_record("audit").expect("id"),
+                false,
+            ),
+            archetype: "bare".into(),
+            env_keys: Vec::new(),
+            profile_origin: None,
+            parent_run: None,
+            launch: Some(owner.clone()),
+        };
+        let resume = || harness::SessionStart::Resume(harness::SessionId::parse("s").expect("id"));
+        let brief = harness::Prompt::derived("prime and brief", "brief");
+        let mut runs = Vec::new();
+        for (start, prompt) in [
+            (harness::SessionStart::Fresh { id: None }, brief.clone()),
+            (resume(), harness::Prompt::derived("nudge", brief.brief())),
+            (resume(), "a message".into()),
+        ] {
+            let spec = harness::LaunchSpec {
+                harness: harness::Harness::Codex,
+                start,
+                settings: harness::RunSettings::from_profile(harness::Harness::Codex, None),
+                prompt,
+                root: root.clone(),
+            };
+            let run = crate::sessions::handoff::RunId::default();
+            owner
+                .attempt(&run, runs.last(), &spec, None, 7)
+                .expect("attempt");
+            runs.push(run);
+        }
+        ctx.reconcile_panic("task panicked: boom");
+
+        let index = sessions::tree::Index::read_in(&data);
+        let seen: Vec<_> = runs
+            .iter()
+            .map(|run| {
+                let node = index.node(run.as_str()).expect("audited");
+                assert_eq!(node.harness, "codex");
+                (
+                    node.kind.as_deref().expect("kind"),
+                    node.assembled_prompt.as_deref().expect("sent"),
+                    node.operator_prompt.as_deref().expect("brief"),
+                )
+            })
+            .collect();
+        assert_eq!(
+            seen,
+            [
+                ("run", "prime and brief", "brief"),
+                ("session", "nudge", "brief"),
+                ("session", "a message", "a message"),
+            ]
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn recovery_invocations_stay_in_the_order_they_were_made() {
         for (answered, interrupted, selected) in
             [(true, false, 1), (false, true, 1), (false, false, 0)]
         {
-            let outcome = after_auto_resume(
-                codex_run("s", false, false),
-                codex_run("s", answered, interrupted),
-                "assembled".into(),
-                "actual nudge".into(),
-            );
+            let mut second = codex_run("s", answered, interrupted);
+            second.sent = sent(sessions::SessionKind::Resume, "actual nudge".into());
+            let outcome = after_auto_resume(codex_run("s", false, false), second);
             assert_eq!(outcome.selected, selected);
-            assert_eq!(outcome.invocations[0].prompt, "assembled");
-            assert_eq!(outcome.invocations[1].prompt, "actual nudge");
-            assert_eq!(outcome.invocations[0].kind, sessions::SessionKind::Run);
-            assert_eq!(outcome.invocations[1].kind, sessions::SessionKind::Resume);
+            let order = outcome.invocations.iter().map(|r| r.sent.prompt.as_str());
+            assert_eq!(order.collect::<Vec<_>>(), ["assembled", "actual nudge"]);
         }
     }
 
@@ -1456,8 +1382,6 @@ mod tests {
         let outcome = after_auto_resume(
             codex_run("first", false, false),
             codex_run("second", false, true),
-            "initial".into(),
-            "nudge".into(),
         );
         let reported = outcome
             .result()
@@ -1473,7 +1397,6 @@ mod tests {
         );
         assert!(
             outcome.invocations[0]
-                .result
                 .output
                 .as_ref()
                 .is_ok_and(|t| t.text == "text of first")
@@ -1485,8 +1408,6 @@ mod tests {
         let outcome = after_auto_resume(
             codex_run("first", false, false),
             codex_run("second", false, false),
-            "initial".into(),
-            "nudge".into(),
         );
         // The death is reported, and says a resume was tried: the caller
         // reads only this, and two failed attempts are two waits.
@@ -1512,12 +1433,7 @@ mod tests {
                 "max_output_tokens",
             ));
         }
-        let outcome = after_auto_resume(
-            codex_run("first", false, false),
-            second,
-            "initial".into(),
-            "nudge".into(),
-        );
+        let outcome = after_auto_resume(codex_run("first", false, false), second);
         let result = outcome.into_result();
         let turn = result.output.expect("text");
         assert!(turn.text.ends_with("text of second"), "{:?}", turn.text);
@@ -1529,8 +1445,6 @@ mod tests {
         let outcome = after_auto_resume(
             codex_run("first", false, false),
             codex_run("second", true, false),
-            "initial".into(),
-            "nudge".into(),
         );
         let text = outcome.into_result().output.expect("text").text;
         assert!(text.starts_with("(auto-resumed"), "got {text:?}");

@@ -284,22 +284,17 @@ pub(super) fn run(json: bool, selected: &BTreeMap<String, String>) -> Result<()>
     // log, so it is read only when one is open. What kept rows from being
     // read is listed with the rest, so `--json` says the attribution may be
     // incomplete.
-    let log = scan
+    let snapshot = scan
         .launches
         .iter()
         .any(|l| l.verb == launches::Verb::Message)
-        .then(|| sessions::read_log_in(data));
-    let (snapshot, problems) = match log {
-        Some(read) => (
-            Some(sessions::query::Snapshot { rows: read.rows }),
-            read.problems,
-        ),
-        None => (None, Vec::new()),
-    };
+        .then(|| sessions::query::Snapshot::read_quiet_in(data));
     let mut listing = build(scan, &observation, snapshot.as_ref(), selected);
-    listing
-        .unreadable
-        .extend(problems.iter().map(ToString::to_string));
+    if let Some(snapshot) = &snapshot {
+        listing
+            .unreadable
+            .extend(snapshot.unread.problems.iter().map(ToString::to_string));
+    }
     if json {
         outln!("{}", serde_json::to_string_pretty(&listing)?);
         return Ok(());
@@ -621,7 +616,7 @@ mod tests {
             layer: "global".into(),
             table: "[profiles.review.claude]".into(),
         });
-        let snapshot = sessions::query::Snapshot { rows: vec![opener] };
+        let snapshot = sessions::query::Snapshot::of(vec![opener]);
         let listing = build(
             scan,
             &observation(Vec::new()),

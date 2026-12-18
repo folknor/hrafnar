@@ -90,6 +90,15 @@ struct Source {
     format: entries::Format,
     /// The spans recorded for the session's invocations, with their run ids.
     spans: Vec<(String, harness::TranscriptSpan)>,
+    /// What of the session log could not be read that may be about the
+    /// session: its spans, or a home it used, are then missing above.
+    unreadable: Vec<String>,
+}
+
+/// `Source::unreadable` for session `id`.
+fn unread_rows(snapshot: &sessions::query::Snapshot, id: &str) -> Vec<String> {
+    let hiding = snapshot.unread.hiding(id);
+    hiding.iter().map(ToString::to_string).collect()
 }
 
 /// Where session `id`'s transcript is. `streams` is a read of its subagent
@@ -107,36 +116,34 @@ fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
     // two markers of a run and its auto-resume resolve to the one in flight.
     // A reader: the observation removes nothing, stale markers included.
     let observation = sessions::query::Observation::observe(None);
+    // A turn of a recorded session is in flight like a first one when none
+    // of the session's rows could be read.
+    let in_flight = |marker: &crate::inflight::Marker, state: &str| -> Result<Source> {
+        let mut source = in_flight(marker, state, id, selector, streams)?;
+        source.unreadable = unread_rows(&snapshot, id);
+        Ok(source)
+    };
     match observation.state(id, &snapshot) {
         sessions::query::State::InFlight(m) => {
-            return in_flight(m, "turn in flight", id, selector, streams);
+            return in_flight(m, "turn in flight");
         }
         sessions::query::State::HandoffPending(m) => {
-            return in_flight(
-                m,
-                "turn that returned and is being recorded",
-                id,
-                selector,
-                streams,
-            );
+            return in_flight(m, "turn that returned and is being recorded");
         }
         sessions::query::State::CleanupPending(m) => {
             return in_flight(
                 m,
                 "run whose hrafnar is gone while its processes are torn down",
-                id,
-                selector,
-                streams,
             );
         }
         sessions::query::State::Ambiguous if observation.unreadable_for(id).next().is_some() => {
             bail!(
-                "session {id} has no record yet: {}",
+                "session {id} has no readable record yet: {}",
                 observation.ambiguous_reason(id)
             )
         }
         sessions::query::State::Ambiguous => bail!(
-            "session {id} has no record yet, and its in-flight markers on this host do not \
+            "session {id} has no readable record yet, and its in-flight markers on this host do not \
              single out one run (a scan can catch one mid-change); try again shortly"
         ),
         _ => {}
@@ -219,7 +226,7 @@ fn in_flight(
         sessions::query::assert_project(id, &marker.project, selected.as_path(), sel)?;
     }
     let harness: harness::Harness = marker.harness.parse()?;
-    let what = format!("session {id} has a {harness} {state} and no record yet");
+    let what = format!("session {id} has a {harness} {state} and no readable record yet");
     let format = served_format(harness)?;
     if streams && harness != harness::Harness::Claude {
         bail!("--agent and --agents apply to a claude session; this is a {harness} session");
@@ -238,6 +245,7 @@ fn in_flight(
         harness,
         format,
         spans: Vec::new(),
+        unreadable: Vec::new(),
     })
 }
 
@@ -248,6 +256,11 @@ fn locate_in(
     streams: bool,
 ) -> Result<Source> {
     let Some(session) = snapshot.find(id) else {
+        // Recorded, but not readably: a file found under this environment's
+        // claude config directory could be another copy, or not claude's.
+        if let Some(refusal) = snapshot.hidden(id) {
+            return Err(refusal);
+        }
         // Not one hrafnar recorded: a claude session started elsewhere, found
         // under this environment's claude config directory.
         if selector.is_some() {
@@ -282,6 +295,7 @@ fn locate_in(
             harness,
             format: entries::Format::Claude,
             spans: Vec::new(),
+            unreadable: Vec::new(),
         });
     };
     let latest = session.latest();
@@ -306,6 +320,7 @@ fn locate_in(
         harness,
         format,
         spans: spans_of(&session.rows),
+        unreadable: unread_rows(snapshot, id),
     })
 }
 
@@ -352,8 +367,11 @@ struct Coverage<'a> {
     /// Recorded invocation spans and whether each still verifies.
     spans: Vec<SpanView<'a>>,
     /// Entries no verified span holds: written outside hrafnar, by
-    /// invocations recorded before spans were, or in a span that failed.
+    /// invocations recorded before spans were, in a span that failed, or by
+    /// one whose row could not be read.
     unattributed: usize,
+    /// `Source::unreadable`.
+    unreadable: &'a [String],
 }
 
 /// A subagent's sidecar, as far as it could be read.
@@ -597,6 +615,7 @@ pub(super) fn run(req: &Request) -> Result<()> {
             malformed: decoded.malformed,
             spans,
             unattributed,
+            unreadable: &source.unreadable,
         },
     };
     if req.json {
@@ -837,6 +856,11 @@ fn print_text(page: &Page) {
             span.run_id
         );
     }
+    for problem in c.unreadable {
+        outln!(
+            "a row of the session may be missing, and its run's entries unattributed: {problem}"
+        );
+    }
     outln!("continuation: {}", page.continuation);
 }
 
@@ -1063,7 +1087,7 @@ mod tests {
         row.harness = "agy".into();
         row.project = root.to_string_lossy().into_owned();
         row.agy_dir = Some(dir.into());
-        let snapshot = sessions::query::Snapshot { rows: vec![row] };
+        let snapshot = sessions::query::Snapshot::of(vec![row]);
         let source = locate_in(&snapshot, sid, None, false).expect("located");
         assert_eq!(source.path, file);
         let streams = error_of(locate_in(&snapshot, sid, None, true));
@@ -1110,13 +1134,59 @@ mod tests {
         row.harness = "claude".into();
         row.project = root.to_string_lossy().into_owned();
         row.claude_config_dir = Some(config.clone().into());
-        let snapshot = sessions::query::Snapshot { rows: vec![row] };
+        let snapshot = sessions::query::Snapshot::of(vec![row]);
         let source = locate_in(&snapshot, sid, None, false).expect("located");
         assert_eq!(source.path, file);
         assert_eq!(
             source_key(&source.path, &Stream::Main),
             source_key(&file, &Stream::Main)
         );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    // A session whose only row cannot be read is not one started elsewhere:
+    // this environment's claude directory is never searched for it, and -C
+    // does not call it unrecorded. With another row read, it is shown, saying
+    // what is missing.
+    #[test]
+    fn a_session_with_an_unreadable_row_is_never_taken_for_an_external_one() {
+        let root = scratch();
+        let sid = "0b7a4c2e-1111-4222-8333-9444555566dd";
+        let config = root.join("config");
+        let project = config.join("projects").join("-p");
+        std::fs::create_dir_all(&project).expect("project");
+        let file = project.join(format!("{sid}.jsonl"));
+        std::fs::write(&file, "{}\n").expect("transcript");
+        let mut row = sessions::SessionRow::blank();
+        row.session_id = sid.into();
+        row.harness = "claude".into();
+        row.project = root.to_string_lossy().into_owned();
+        row.claude_config_dir = Some(config.into());
+        let good = serde_json::to_value(&row).expect("row");
+        let mut damaged = good.clone();
+        damaged.as_object_mut().expect("object").remove("project");
+        let data = crate::data::DataDir::at(root.join("data"));
+        let log = data
+            .sessions(crate::data::LogFamily::Public)
+            .expect("log path");
+        std::fs::create_dir_all(log.parent().expect("parent")).expect("data dir");
+        let read = |text: String| {
+            std::fs::write(&log, text).expect("write log");
+            sessions::query::Snapshot::read_quiet_in(&data)
+        };
+        let alone = read(format!("{damaged}\n"));
+        for selector in [None, Some("/elsewhere")] {
+            let refused = error_of(locate_in(&alone, sid, selector, false));
+            assert!(
+                refused.contains("is recorded on this host") && refused.contains("line 1 of"),
+                "{refused}"
+            );
+        }
+        let source = locate_in(&read(format!("{good}\n{damaged}\n")), sid, None, false)
+            .expect("located by the row that reads");
+        assert_eq!(source.path, file);
+        assert_eq!(source.unreadable.len(), 1);
+        assert!(source.unreadable[0].contains("line 2 of"));
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 

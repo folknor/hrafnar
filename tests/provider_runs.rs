@@ -1666,7 +1666,7 @@ async fn run_compat_stub_as(
                     }
                 },
                 settings,
-                prompt: ("review this").to_owned(),
+                prompt: "review this".into(),
                 root: scratch.project(),
             },
             None,
@@ -2252,7 +2252,7 @@ async fn a_claude_resume_is_marked_in_flight_before_it_launches() {
                 ..Default::default()
             },
         ),
-        prompt: ("more").to_owned(),
+        prompt: "more".into(),
         root: project.clone(),
     };
     let (run, marked) = tokio::join!(
@@ -2661,7 +2661,7 @@ async fn model_selection_arguments_and_record_share_the_prepared_spec() {
                     ..Default::default()
                 },
             ),
-            prompt: ("review this").to_owned(),
+            prompt: "review this".into(),
             root: scratch.project(),
         },
         None,
@@ -2702,7 +2702,7 @@ async fn invalid_model_selection_is_refused_before_a_session_launches() {
                     ..Default::default()
                 },
             ),
-            prompt: ("review this").to_owned(),
+            prompt: "review this".into(),
             root: scratch.project(),
         },
         None,
@@ -2795,7 +2795,7 @@ exit 1
                         ..Default::default()
                     },
                 ),
-                prompt: ("prompt").to_owned(),
+                prompt: "prompt".into(),
                 root: scratch.project(),
             },
             None,
@@ -3006,7 +3006,7 @@ printf '{"text":"fixture answer","stopReason":"%s","sessionId":"%s","numTurns":1
                         ..Default::default()
                     },
                 ),
-                prompt: ("inspect this prompt").to_owned(),
+                prompt: "inspect this prompt".into(),
                 root: scratch.project(),
             },
             None,
@@ -3080,7 +3080,7 @@ printf '{"text":"fixture answer","stopReason":"%s","sessionId":"%s","numTurns":1
                     ..Default::default()
                 },
             ),
-            prompt: ("start background work").to_owned(),
+            prompt: "start background work".into(),
             root: scratch.project(),
         },
         None,

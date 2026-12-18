@@ -906,6 +906,9 @@ pub(super) fn run_invocation_list(
         #[serde(skip_serializing_if = "no_selection")]
         selected: &'a super::usage::Selection,
         invocations: Vec<Listed<'a>>,
+        /// What of the session log could not be read: any entry means
+        /// invocations can be missing here, and labels from those listed.
+        unreadable: Vec<String>,
     }
     let listing = Listing {
         all_projects: all,
@@ -913,6 +916,12 @@ pub(super) fn run_invocation_list(
         invocations: rows
             .into_iter()
             .map(|row| Listed::of(row, &index))
+            .collect(),
+        unreadable: snapshot
+            .unread
+            .problems
+            .iter()
+            .map(ToString::to_string)
             .collect(),
     };
     outln!("{}", serde_json::to_string_pretty(&listing)?);

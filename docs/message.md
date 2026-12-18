@@ -167,12 +167,11 @@ If any check fails, nothing is interrupted and nothing is sent.
 
 ## Which sessions can be messaged
 
-You can message a session this host's `hrafnar` recorded, or a fresh run on
-this host still in flight that hasn't recorded yet. The fresh run writes its
-record when it returns, and the message waits for that record after the
-interrupt. `hrafnar` reads the harness from the record. It refuses an ID with
-neither a record nor a run in flight; `hrafnar sessions` lists what this host
-knows.
+You can message a session this host's `hrafnar` recorded, or a fresh run
+still in flight here, whose record the message waits for after the interrupt.
+An ID with neither is refused; `hrafnar sessions` lists what this host knows.
+So is a session with a row that can't be read (`hrafnar man session-log`),
+unless the message is only to be handed to a run in flight.
 
 A session whose earlier `hrafnar` died while its processes were still being
 torn down shows as `[cleanup pending]` in `hrafnar sessions`. `hrafnar`

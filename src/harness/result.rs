@@ -375,6 +375,8 @@ impl DigestSummary {
 }
 
 pub struct HarnessResult {
+    /// What the invocation was sent, as its launch admitted it.
+    pub sent: super::Sent,
     /// `claude_token::CREDENTIAL_TOKEN_COMMAND` when this run's session is a
     /// token-command session (`RunSettings::credential_policy`). The fact only.
     pub credential: Option<&'static str>,

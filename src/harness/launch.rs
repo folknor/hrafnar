@@ -255,13 +255,83 @@ impl RunSettings {
     }
 }
 
+/// What an invocation is sent, and what the operator asked. One value, so a
+/// spec built from another's replaces both or neither: a message's `From` text
+/// is its own brief, while a primed run and a recovery state the brief they
+/// serve (`derived`). Harnesses see the sent text, as which it derefs.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Prompt {
+    sent: String,
+    brief: String,
+}
+
+impl Prompt {
+    pub fn derived(sent: impl Into<String>, brief: impl Into<String>) -> Self {
+        Self {
+            sent: sent.into(),
+            brief: brief.into(),
+        }
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.sent
+    }
+
+    pub fn brief(&self) -> &str {
+        &self.brief
+    }
+}
+
+impl std::ops::Deref for Prompt {
+    type Target = str;
+    fn deref(&self) -> &str {
+        &self.sent
+    }
+}
+
+impl From<String> for Prompt {
+    fn from(text: String) -> Self {
+        Self {
+            sent: text.clone(),
+            brief: text,
+        }
+    }
+}
+
+impl From<&str> for Prompt {
+    fn from(text: &str) -> Self {
+        text.to_owned().into()
+    }
+}
+
+/// What one invocation was asked to do, as every record of it states it.
+/// Taken from its spec once (`LaunchSpec::sent`): its launch keeps it from
+/// admission, for an attempt a panic cuts short, and its result returns it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Sent {
+    pub kind: sessions::SessionKind,
+    pub prompt: Prompt,
+}
+
 #[derive(Debug, Clone)]
 pub struct LaunchSpec {
     pub harness: Harness,
     pub start: SessionStart,
     pub settings: RunSettings,
-    pub prompt: String,
+    pub prompt: Prompt,
     pub root: PathBuf,
+}
+
+impl LaunchSpec {
+    pub fn sent(&self) -> Sent {
+        Sent {
+            kind: match self.start {
+                SessionStart::Fresh { .. } => sessions::SessionKind::Run,
+                SessionStart::Resume(_) => sessions::SessionKind::Resume,
+            },
+            prompt: self.prompt.clone(),
+        }
+    }
 }
 
 #[derive(Default)]

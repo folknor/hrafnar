@@ -177,6 +177,67 @@ fn a_message_to_a_run_in_flight_is_continued_by_that_run_in_its_environment() {
     let _ = std::fs::remove_dir_all(&env.root);
 }
 
+/// What a message would continue with comes from every row of the session, so
+/// one that cannot be read refuses it while the turn still runs.
+#[test]
+fn an_unreadable_row_refuses_a_message_before_the_turn_is_interrupted() {
+    let env = Env::new();
+    let owner = env.spawn(&["--harness", "claude"], "owner", b"the task");
+    let sid = env.signalable();
+    let log = env.root.join("data/hrafnar/sessions.jsonl");
+    std::fs::write(&log, format!("{{\"session_id\":\"{sid}\"}}\n")).expect("damaged row");
+
+    for args in [vec!["message", &sid], vec!["message", "--dry-run", &sid]] {
+        let sent = env
+            .spawn(&args, "sender", b"the follow-up")
+            .wait_with_output()
+            .expect("message exits");
+        let err = String::from_utf8_lossy(&sent.stderr);
+        assert_eq!(sent.status.code(), Some(1), "{args:?}: {err}");
+        assert!(
+            err.contains("line 1 of") && err.contains("Nothing was interrupted or sent."),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(env.signalable(), sid, "the turn still runs");
+
+    // With the line deleted, as the refusal says, the same message goes out.
+    std::fs::remove_file(&log).expect("repaired");
+    let sent = env
+        .spawn(&["message", &sid], "sender", b"the follow-up")
+        .wait_with_output()
+        .expect("message exits");
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let ran = owner.wait_with_output().expect("run exits");
+    let ran_out = String::from_utf8_lossy(&ran.stdout);
+    assert!(
+        ran_out.contains("GOT the follow-up FROM owner"),
+        "{ran_out}"
+    );
+
+    // Recorded and idle, with one more row that cannot be read: not continued
+    // from the rest, while `--no-continue` gets as far as finding no run.
+    let rows = std::fs::read_to_string(&log).expect("log");
+    std::fs::write(&log, format!("{rows}{{\"session_id\":\"{sid}\"}}\n")).expect("damaged row");
+    for (args, code) in [
+        (vec!["message", &sid], 1),
+        (vec!["message", "--no-continue", &sid], 4),
+        (vec!["message", "--no-continue", "--dry-run", &sid], 0),
+    ] {
+        let sent = env
+            .spawn(&args, "sender", b"more")
+            .wait_with_output()
+            .expect("message exits");
+        let err = String::from_utf8_lossy(&sent.stderr);
+        assert_eq!(sent.status.code(), Some(code), "{args:?}: {err}");
+    }
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
 #[test]
 fn a_message_to_a_launch_reaches_its_run_and_is_refused_once_it_has_ended() {
     let env = Env::new();

@@ -103,6 +103,10 @@ struct Report {
     by_label: Option<LabelGroups>,
     /// Rows with no completion time, left out because `--since` was given.
     undated_excluded: u64,
+    /// What of the session log could not be read, as `hrafnar ps` lists it.
+    /// Any entry makes every figure a lower bound, and can leave a session
+    /// without its opener or its labels; empty means the log was read whole.
+    unreadable: Vec<String>,
 }
 
 #[derive(serde::Serialize)]
@@ -192,14 +196,18 @@ pub(super) fn parse_since(text: &str) -> Result<std::time::Duration> {
     Ok(std::time::Duration::from_secs(secs))
 }
 
-/// The profile a session's spend is charged to.
-fn opener_label(session: &sessions::query::Session<'_>) -> String {
+/// The profile a session's spend is charged to. A session with no `run` row
+/// read is told apart from one that has none.
+fn opener_label(session: &sessions::query::Session<'_>, unread: &sessions::Unread) -> String {
     let runs: Vec<_> = session
         .rows
         .iter()
         .filter(|r| r.kind == sessions::SessionKind::Run)
         .collect();
     match runs.as_slice() {
+        [] if !unread.hiding(&session.opener().session_id).is_empty() => {
+            "(no readable opener)".to_owned()
+        }
         [] => "(no opener recorded)".to_owned(),
         [run] => match &run.profile_origin {
             Some(origin) => format!("{} ({})", origin.table, origin.layer),
@@ -221,11 +229,17 @@ fn build(
     let index = sessions::labels::Index::new(&snapshot.rows);
     let mut report = Report {
         selected: selection.clone(),
+        unreadable: snapshot
+            .unread
+            .problems
+            .iter()
+            .map(ToString::to_string)
+            .collect(),
         ..Report::default()
     };
     let mut by_value: BTreeMap<Option<String>, ProfileUsage> = BTreeMap::new();
     for session in snapshot.sessions() {
-        let profile = opener_label(&session);
+        let profile = opener_label(&session, &snapshot.unread);
         for row in &session.rows {
             if !is_counted(&row.harness) || !in_scope(&row.project) {
                 continue;
@@ -423,6 +437,16 @@ fn render(report: &Report, root: Option<&std::path::Path>, since: Option<&str>) 
             "\n{} invocations with no completion time left out of the window",
             report.undated_excluded
         );
+    }
+    if !report.unreadable.is_empty() {
+        let _ = writeln!(
+            out,
+            "\nincomplete: part of the session log could not be read, so invocations can be \
+             missing from these figures, and a session's profile or labels from its group"
+        );
+        for problem in &report.unreadable {
+            let _ = writeln!(out, "  {problem}");
+        }
     }
     out
 }
@@ -637,25 +661,23 @@ mod tests {
 
     #[test]
     fn a_message_is_charged_to_its_openers_profile_even_when_the_opener_is_out_of_window() {
-        let snapshot = sessions::query::Snapshot {
-            rows: vec![
-                row(
-                    "s",
-                    sessions::SessionKind::Run,
-                    Some(100),
-                    Some("[profiles.p.claude]"),
-                    Some(ledger("opus", 1.0, true)),
-                ),
-                row(
-                    "s",
-                    sessions::SessionKind::Resume,
-                    Some(1_000),
-                    None,
-                    Some(ledger("opus", 0.25, false)),
-                ),
-                row("t", sessions::SessionKind::Resume, None, None, None),
-            ],
-        };
+        let snapshot = sessions::query::Snapshot::of(vec![
+            row(
+                "s",
+                sessions::SessionKind::Run,
+                Some(100),
+                Some("[profiles.p.claude]"),
+                Some(ledger("opus", 1.0, true)),
+            ),
+            row(
+                "s",
+                sessions::SessionKind::Resume,
+                Some(1_000),
+                None,
+                Some(ledger("opus", 0.25, false)),
+            ),
+            row("t", sessions::SessionKind::Resume, None, None, None),
+        ]);
         let report = build(
             &snapshot,
             |_| true,
@@ -678,13 +700,11 @@ mod tests {
 
     #[test]
     fn without_a_window_every_invocation_counts_and_unknowns_are_named() {
-        let snapshot = sessions::query::Snapshot {
-            rows: vec![
-                row("a", sessions::SessionKind::Run, Some(1), Some("[x]"), None),
-                row("a", sessions::SessionKind::Run, Some(2), Some("[y]"), None),
-                row("b", sessions::SessionKind::Resume, None, None, None),
-            ],
-        };
+        let snapshot = sessions::query::Snapshot::of(vec![
+            row("a", sessions::SessionKind::Run, Some(1), Some("[x]"), None),
+            row("a", sessions::SessionKind::Run, Some(2), Some("[y]"), None),
+            row("b", sessions::SessionKind::Resume, None, None, None),
+        ]);
         let report = build(
             &snapshot,
             |_| true,
@@ -729,9 +749,7 @@ mod tests {
             Some(ledger("opus", 2.0, true)),
         );
         other.run_id = Some("r3".into());
-        let snapshot = sessions::query::Snapshot {
-            rows: vec![opener, message, other],
-        };
+        let snapshot = sessions::query::Snapshot::of(vec![opener, message, other]);
         let report = build(
             &snapshot,
             |_| true,
@@ -842,35 +860,82 @@ mod tests {
     }
 
     fn mixed_snapshot() -> sessions::query::Snapshot {
-        sessions::query::Snapshot {
-            rows: vec![
+        sessions::query::Snapshot::of(vec![
+            row(
+                "c",
+                sessions::SessionKind::Run,
+                Some(1),
+                Some("[p]"),
+                Some(ledger("shared", 1.0, true)),
+            ),
+            with_harness(
                 row(
-                    "c",
+                    "x",
                     sessions::SessionKind::Run,
-                    Some(1),
+                    Some(2),
                     Some("[p]"),
-                    Some(ledger("shared", 1.0, true)),
+                    Some(codex_ledger("shared", true)),
                 ),
-                with_harness(
-                    row(
-                        "x",
-                        sessions::SessionKind::Run,
-                        Some(2),
-                        Some("[p]"),
-                        Some(codex_ledger("shared", true)),
-                    ),
-                    "codex",
-                ),
-                with_harness(
-                    row("x", sessions::SessionKind::Resume, Some(3), None, None),
-                    "codex",
-                ),
-                with_harness(
-                    row("g", sessions::SessionKind::Run, Some(4), Some("[p]"), None),
-                    "grok",
-                ),
-            ],
-        }
+                "codex",
+            ),
+            with_harness(
+                row("x", sessions::SessionKind::Resume, Some(3), None, None),
+                "codex",
+            ),
+            with_harness(
+                row("g", sessions::SessionKind::Run, Some(4), Some("[p]"), None),
+                "grok",
+            ),
+        ])
+    }
+
+    #[test]
+    fn a_report_over_a_log_not_read_whole_says_so() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        let data = crate::data::DataDir::at(root.clone());
+        let path = data
+            .sessions(crate::data::LogFamily::Public)
+            .expect("log path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("data dir");
+        let line = |session: &str, kind| {
+            serde_json::to_value(row(session, kind, Some(1), None, None)).expect("row")
+        };
+        // Session a's opener lost a required field; b never had one.
+        let mut opener = line("a", sessions::SessionKind::Run);
+        opener.as_object_mut().expect("object").remove("project");
+        let messages = ["a", "b"].map(|s| line(s, sessions::SessionKind::Resume));
+        let write = |lines: &[&serde_json::Value]| {
+            let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+            std::fs::write(&path, text).expect("write log");
+            build(
+                &sessions::query::Snapshot::read_quiet_in(&data),
+                |_| true,
+                None,
+                &Selection::default(),
+                &GroupBy::Profile,
+            )
+        };
+        let report = write(&[&opener, &messages[0], &messages[1]]);
+        assert_eq!(
+            report.profiles.keys().collect::<Vec<_>>(),
+            ["(no opener recorded)", "(no readable opener)"]
+        );
+        assert_eq!(report.unreadable.len(), 1);
+        let text = render(&report, None, None);
+        assert!(
+            text.contains("incomplete: ") && text.contains("skipped 1 unreadable row of"),
+            "{text}"
+        );
+        // Nothing left to group still says why.
+        let text = render(&write(&[&opener]), None, None);
+        assert!(text.contains("(none)") && text.contains("incomplete: "));
+        let whole = write(&[&messages[1]]);
+        assert!(!render(&whole, None, None).contains("incomplete"));
+        let json = serde_json::to_value(&whole).expect("json");
+        assert_eq!(json["unreadable"], serde_json::json!([]));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

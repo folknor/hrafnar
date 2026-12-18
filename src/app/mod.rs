@@ -676,7 +676,6 @@ async fn dispatch(
         archetype: arch_name,
         env_keys: settings.env_keys(),
         profile_origin: settings.origin().cloned(),
-        operator_prompt: stdin_instructions,
         parent_run: crate::broker::relay_context().parent_run.clone(),
         launch: launch.cloned(),
     });
@@ -685,7 +684,7 @@ async fn dispatch(
             harness: prov_name,
             start: harness::SessionStart::Fresh { id: None },
             settings,
-            prompt: assembled.clone(),
+            prompt: harness::Prompt::derived(assembled, stdin_instructions),
             root: project_root,
         },
         runtime: harness_runtime,
@@ -717,15 +716,7 @@ async fn dispatch(
             let why = format!("task panicked: {err}");
             // Each attempt it admitted keeps its real run id, and what it
             // still owed is settled from what the launch saw.
-            ctx.reconcile_panic(
-                prov_name,
-                &why,
-                launch::Prompts {
-                    sent: &assembled,
-                    brief: None,
-                },
-                launch::PanicSource::Launch,
-            );
+            ctx.reconcile_panic(&why);
             let mut result = panicked_result(prov_name, &why);
             result.run_id = launch.and_then(|l| l.run_ids().pop());
             result
@@ -759,6 +750,8 @@ async fn dispatch(
 /// The result reported for a launch task that panicked.
 fn panicked_result(harness: harness::Harness, why: &str) -> harness::HarnessResult {
     harness::HarnessResult {
+        // Only printed, as `started_epoch` below.
+        sent: harness::Sent::default(),
         credential: None,
         prompt_cache_ttl: None,
         context_window: None,

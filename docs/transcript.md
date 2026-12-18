@@ -18,7 +18,8 @@ session:
   written
 - a claude session `hrafnar` did not start, looked up under the claude config
   directory of the current environment (`CLAUDE_CONFIG_DIR`, else
-  `~/.claude`)
+  `~/.claude`). A session whose row can't be read is not one of these: it is
+  refused, naming the row (`hrafnar man session-log`)
 
 A grok or maki session is refused: `hrafnar` does not read their transcripts.
 A transcript that is missing or unreadable, or found in more than one place,
@@ -150,6 +151,7 @@ invocation ends and again on every read. An entry's `run_id` is null when:
 - it was written while no `hrafnar` run of the session was going, such as by
   the harness used directly
 - more than one run's recorded part holds it
+- the row of the run that wrote it can't be read
 - the run that wrote it has not been recorded yet: a turn in flight. Its
   entries gain their `run_id` on a read after it ends, a later page of the
   same `--expect` read included, since `--expect` holds the file's bytes and
@@ -170,6 +172,7 @@ mistaken for a complete one:
 - lines that are not JSON
 - each recorded run's part of the file, and whether it still verifies
 - how many entries no verified part holds
+- rows of the session, or log files, that could not be read
 
 ## Paging
 
@@ -190,5 +193,5 @@ the continuation. `--json` prints one object: `session`, `harness`, `agent`
 fields `meta`, `description`, `agent_type` and `spawn_call_id`), `path`,
 `bytes` (how much of the file the read covers), `continuation`, `total` (the
 entries in the whole view), `from`, `entries`, and `coverage` with `skipped`,
-`malformed`, `spans` (each with `run_id`, `start`, `end` and `verified`) and
-`unattributed`.
+`malformed`, `spans` (each with `run_id`, `start`, `end` and `verified`),
+`unattributed` and `unreadable`.

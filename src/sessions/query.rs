@@ -1,34 +1,46 @@
 //! Explicit snapshots, not an immutable process cache: messages deliberately
 //! refresh after another owner records a turn. Epoch ties retain append order;
 //! epochs across public/private files are historical clocks, not a total order.
-use super::SessionRow;
+use super::{Hidden, SessionRow, Unread};
 use anyhow::{Result, bail};
 
+#[derive(Default)]
 pub struct Snapshot {
     pub rows: Vec<SessionRow>,
+    /// What the read left out: `rows` is all there is only when it is empty.
+    pub unread: Unread,
+}
+impl From<super::LogRead> for Snapshot {
+    fn from(read: super::LogRead) -> Self {
+        let super::LogRead { rows, unread } = read;
+        Self { rows, unread }
+    }
 }
 impl Snapshot {
     pub fn read() -> Self {
-        Self {
-            rows: super::read_all(),
-        }
+        Self::read_in(crate::data::DataDir::process())
     }
     /// The session log of `data`, for a reader whose other records come from
     /// there rather than the process data directory.
     pub fn read_in(data: &crate::data::DataDir) -> Self {
-        Self {
-            rows: super::read_all_in(data),
-        }
+        let snapshot = Self::read_quiet_in(data);
+        super::report_problems(&snapshot.unread.problems);
+        snapshot
     }
     /// As `read_in`, reporting nothing about rows it could not read: for a
     /// gate whose answer matters only when something is waiting on it.
     pub fn read_quiet_in(data: &crate::data::DataDir) -> Self {
+        super::read_log_in(data).into()
+    }
+    /// A snapshot of exactly `rows`, with nothing left out.
+    pub fn of(rows: Vec<SessionRow>) -> Self {
         Self {
-            rows: super::read_log_in(data).rows,
+            rows,
+            unread: Unread::default(),
         }
     }
     pub fn empty() -> Self {
-        Self { rows: Vec::new() }
+        Self::default()
     }
     pub fn find(&self, id: &str) -> Option<Session<'_>> {
         Session::new(self.rows.iter().filter(|r| r.session_id == id).collect())
@@ -49,7 +61,29 @@ impl Snapshot {
         self.find(id).map(|s| s.latest())
     }
     pub fn require(&self, id: &str) -> Result<Session<'_>> {
-        self.find(id).ok_or_else(|| not_found(id))
+        self.find(id).ok_or_else(|| self.missing(id))
+    }
+    /// The refusal of a caller that decides on session `id`'s whole record,
+    /// when part of it may be among what was not read. The rows that were
+    /// read, if any, cannot say what the others held.
+    pub fn hidden(&self, id: &str) -> Option<anyhow::Error> {
+        let hidden = self.unread.hiding(id).into_iter().next()?;
+        Some(match hidden {
+            Hidden::Row(_) => anyhow::anyhow!(
+                "session {id} is recorded on this host, but a row that names it cannot be \
+                 read: {hidden}\n  Repair that line, or delete it to go on with what the rest \
+                 of the log says."
+            ),
+            Hidden::File(_) => anyhow::anyhow!(
+                "what this host recorded of session {id} is unknown: {hidden}\n  Restore \
+                 access to it, then retry."
+            ),
+        })
+    }
+    /// Why `find(id)` had no answer: the record is there and cannot be read,
+    /// or there is none. The two are never reported alike.
+    pub fn missing(&self, id: &str) -> anyhow::Error {
+        self.hidden(id).unwrap_or_else(|| not_found(id))
     }
 }
 pub struct Session<'a> {
@@ -441,13 +475,11 @@ mod tests {
 
     #[test]
     fn queries_share_stable_epoch_order_and_state_precedence() {
-        let snapshot = Snapshot {
-            rows: vec![
-                row(Some(7), "first"),
-                row(None, "old"),
-                row(Some(7), "last"),
-            ],
-        };
+        let snapshot = Snapshot::of(vec![
+            row(Some(7), "first"),
+            row(None, "old"),
+            row(Some(7), "last"),
+        ]);
         assert_eq!(
             snapshot
                 .require("s")

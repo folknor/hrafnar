@@ -1,12 +1,12 @@
 //! The audit log: one append-only `audit.jsonl` per project and log family,
 //! holding each invocation's full prompt and response. It is a record for the
-//! operator; nothing in `hrafnar` reads it back. Where it lives is
-//! `data::DataDir::audit`.
+//! operator, read back only by the invocation index (`sessions::tree`). Where
+//! it lives is `data::DataDir::audit`.
 
 use serde::{Deserialize, Serialize};
 
-/// One audit line. Read back only by the invocation index
-/// (`sessions::tree`), which needs the attempts the session log never holds.
+/// One audit line. The invocation index reads it for the attempts the session
+/// log never holds.
 #[derive(Serialize, Deserialize)]
 pub(crate) struct AuditEntry {
     pub timestamp: String,
@@ -17,8 +17,8 @@ pub(crate) struct AuditEntry {
     pub harness: String,
     pub session: String,
     /// What the invocation was sent: the session row's `assembled_prompt`.
-    /// Null only on the line of an attempt a panicked launch recorded for
-    /// it without knowing what it was sent.
+    /// Always written; null on some older lines of attempts a panic cut
+    /// short, whose launch did not keep what each was sent.
     #[serde(default)]
     pub prompt: Option<String>,
     /// What the operator asked: the session row's `operator_prompt`. Absent
@@ -61,25 +61,6 @@ pub(crate) fn log_result(
     scope: &crate::data::LogScope,
     row: &crate::sessions::SessionRow,
 ) -> bool {
-    log_entry(data, scope, row, true)
-}
-
-/// The line of an attempt whose prompts are not known: both are recorded as
-/// null rather than as another attempt's.
-pub(crate) fn log_result_without_prompts(
-    data: &crate::data::DataDir,
-    scope: &crate::data::LogScope,
-    row: &crate::sessions::SessionRow,
-) -> bool {
-    log_entry(data, scope, row, false)
-}
-
-fn log_entry(
-    data: &crate::data::DataDir,
-    scope: &crate::data::LogScope,
-    row: &crate::sessions::SessionRow,
-    prompts_known: bool,
-) -> bool {
     let project_root = std::path::Path::new(&row.project);
     let dir = match data.audit(project_root, scope) {
         Some(d) => d,
@@ -101,8 +82,8 @@ fn log_entry(
         archetype: row.archetype.clone(),
         harness: row.harness.clone(),
         session: row.session_id.clone(),
-        prompt: prompts_known.then(|| row.assembled_prompt.clone()),
-        operator_prompt: prompts_known.then(|| row.operator_prompt.clone()),
+        prompt: Some(row.assembled_prompt.clone()),
+        operator_prompt: Some(row.operator_prompt.clone()),
         response: row.response.clone(),
         error: row.error.clone(),
         digest: row.digest.clone(),

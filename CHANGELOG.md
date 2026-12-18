@@ -5,6 +5,15 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A session-log row that cannot be read no longer passes for one that does
+  not exist. `hrafnar message` refuses its session before interrupting
+  anything, where it went on from the rows that did read; `transcript` and
+  `sessions ID` name the row instead of looking elsewhere or saying there is
+  no record. `sessions --usage` and `sessions --json` list what they could
+  not read as `unreadable`. Repair or delete the line the refusal names.
+- An attempt cut short by an internal failure of `hrafnar` is recorded with
+  the prompts it was itself sent, its kind and its harness. A recovery or a
+  taken message had null prompts, and each was called a `run`.
 - A stderr that nobody reads no longer holds `hrafnar` up: the run is
   recorded, and a signal ends it in the usual time. Before, a full pipe
   stopped it at its next message, SIGTERM included. Unsignalled, it still

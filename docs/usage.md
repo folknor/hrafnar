@@ -21,7 +21,13 @@ The report covers invocations that recorded a session row. An attempt that
 left none, such as a claude login refused before any work, is only in the
 audit log. Invocations are grouped by the profile their session was started
 under: a message has no profile of its own and counts toward its session's.
-A session with no `run` row, or more than one, is grouped as such.
+A session with no `run` row, or more than one, is grouped as such, and as
+`(no readable opener)` when a row of it could not be read.
+
+When part of the session log could not be read, the report ends with
+`incomplete:` and what was left out, and `unreadable` in its JSON lists the
+same: every figure is then a lower bound, and a session can be missing its
+profile or labels. An empty `unreadable` means the log was read whole.
 
 Each group is split by harness, then by model, so a model name both
 harnesses use is never pooled across them. For each harness in a group it

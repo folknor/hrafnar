@@ -32,9 +32,9 @@ use crate::{config, config_write, harness, inflight, input, interrupt_cmd, proje
 /// a missing or malformed version refused.
 fn resume_record(
     session_id: &str,
-    record: Option<sessions::SessionRecord>,
+    snapshot: &sessions::query::Snapshot,
 ) -> Result<(sessions::SessionRecord, harness::Harness)> {
-    let record = record.ok_or_else(|| sessions::query::not_found(session_id))?;
+    let record = snapshot.require(session_id)?.latest().clone();
     let Ok(harness) = record.harness.parse::<harness::Harness>() else {
         bail!(
             "session {session_id} was recorded for harness '{}', which hrafnar no \
@@ -44,6 +44,16 @@ fn resume_record(
         );
     };
     Ok((record, harness))
+}
+
+/// Refuse to continue a session part of whose record cannot be read. What a
+/// message continues with is decided from all of its rows: the settings from
+/// the latest, the credential source from its `run` row, the need for nested
+/// calls from any, the cache's age from every one. Missing one, each of those
+/// falls back to another answer and nothing would say so. A message only
+/// handed to a run in flight decides none of them, so it is not refused.
+fn whole_record(session_id: &str, snapshot: &sessions::query::Snapshot) -> Result<()> {
+    snapshot.hidden(session_id).map_or(Ok(()), Err)
 }
 
 /// The project a message to `session_id` runs in, with its config: the one
@@ -758,6 +768,13 @@ pub(super) async fn run_message(
     {
         bail!("{pointer}");
     }
+    if record.is_none() && marker.is_none() {
+        return Err(snapshot.missing(session_id));
+    }
+    if !no_continue {
+        whole_record(session_id, &snapshot)
+            .map_err(|e| anyhow::anyhow!("{e}\n  Nothing was interrupted or sent."))?;
+    }
     // Under the launch lock, before any signal: a message bound for the wrong
     // project, or one whose project config is broken, must not cost the turn.
     let target = message_target(
@@ -950,11 +967,14 @@ pub(super) async fn run_message(
     // Every refusal from here to the spawn follows the claim: when steering
     // interrupted a turn to get it, the refusal says so, since that turn is
     // lost whatever this command does next. The exit stays 1: exit 5 belongs
-    // to `--no-continue` and `--launch`, which never reach this far.
+    // to `--no-continue` and `--launch`, which get this far only on a dry run.
     let refuse = |e: anyhow::Error| interrupted_note(e, acted);
     // Looked up once and reused by the cache-age gate and inheritance below.
-    let (record, harness_name) =
-        resume_record(session_id, snapshot.latest(session_id).cloned()).map_err(refuse)?;
+    if !no_continue {
+        whole_record(session_id, &snapshot)
+            .map_err(|e| refuse(anyhow::anyhow!("{e}\n  Nothing was sent.")))?;
+    }
+    let (record, harness_name) = resume_record(session_id, &snapshot).map_err(refuse)?;
     errln!("harness: {harness_name} (from the session record)");
     let archetype = record.archetype.as_str();
 
@@ -1192,7 +1212,7 @@ pub(super) async fn run_message(
         harness: harness_name,
         start: harness::SessionStart::Resume(validated_id),
         settings,
-        prompt: stdin_instructions.clone(),
+        prompt: stdin_instructions.into(),
         root: project_root.clone(),
     };
     let continuation = spec.clone();
@@ -1237,13 +1257,11 @@ pub(super) async fn run_message(
         // actually used, never copy names for values it did not inherit.
         env_keys: Vec::new(),
         profile_origin: None,
-        operator_prompt: stdin_instructions.clone(),
         // A message relayed from a session is a turn that session delegated.
         parent_run: crate::broker::relay_context().parent_run.clone(),
         launch: launch.cloned(),
     };
     let mut joined = joined;
-    let mut prompt = stdin_instructions.clone();
     let mut taken = 0;
     let result = loop {
         match joined {
@@ -1255,7 +1273,7 @@ pub(super) async fn run_message(
                 // this turn's row, and the receipt tells the sender the
                 // decision is made. A turn whose row was not written is
                 // never continued.
-                let recorded = ctx.record_message(&result, &prompt);
+                let recorded = ctx.record(&result);
                 let next = if recorded {
                     super::launch::take_message(&ctx, &harness_runtime, &result, taken)
                 } else {
@@ -1269,7 +1287,7 @@ pub(super) async fn run_message(
                 super::launch::took_message(&ctx, taken);
                 let spec = harness::LaunchSpec {
                     start: harness::SessionStart::Resume(sid.clone()),
-                    prompt: message.clone(),
+                    prompt: message.into(),
                     ..continuation.clone()
                 };
                 let (runtime, admission) = (harness_runtime.clone(), admission.clone());
@@ -1279,19 +1297,10 @@ pub(super) async fn run_message(
                     super::launch::continued_by_message(next, sid.as_str())
                 })
                 .await;
-                prompt = message;
             }
             Err(err) => {
                 let why = format!("task panicked: {err}");
-                ctx.reconcile_panic(
-                    harness_name,
-                    &why,
-                    super::launch::Prompts {
-                        sent: &prompt,
-                        brief: Some(&prompt),
-                    },
-                    super::launch::PanicSource::Message,
-                );
+                ctx.reconcile_panic(&why);
                 let mut result = super::panicked_result(harness_name, &why);
                 result.run_id = launch.and_then(|l| l.run_ids().pop());
                 break result;
@@ -1743,25 +1752,26 @@ async fn steer(
                 // look, is held to before anything is published or signalled.
                 // A marker an older hrafnar wrote says nothing, so the
                 // session's rows are read again as they are now: a turn that
-                // ended while this command waited may have recorded it.
-                if !no_continue
-                    && !nested.required
-                    && (marker.nested_required
-                        || nested_seen(
-                            &sessions::query::Snapshot::read(),
-                            None,
-                            &SessionAnchor {
-                                session_id,
-                                audit,
-                                harness: &marker.harness,
-                                project,
-                            },
-                        ))
-                {
-                    nested.require().map_err(|e| {
-                        let text = format!("{e:#}\n  Nothing was interrupted or sent.");
-                        super::brokered::reword(&e, text)
-                    })?;
+                // ended while this command waited may have recorded it, or
+                // left a row that cannot be read.
+                if !no_continue {
+                    let snapshot = sessions::query::Snapshot::read();
+                    whole_record(session_id, &snapshot)
+                        .map_err(|e| anyhow::anyhow!("{e}\n  Nothing was interrupted or sent."))?;
+                    let anchor = SessionAnchor {
+                        session_id,
+                        audit,
+                        harness: &marker.harness,
+                        project,
+                    };
+                    if !nested.required
+                        && (marker.nested_required || nested_seen(&snapshot, None, &anchor))
+                    {
+                        nested.require().map_err(|e| {
+                            let text = format!("{e:#}\n  Nothing was interrupted or sent.");
+                            super::brokered::reword(&e, text)
+                        })?;
+                    }
                 }
                 if lineage.cycle(
                     &marker.run_id,
@@ -1977,7 +1987,11 @@ mod tests {
     fn a_resume_takes_the_harness_from_the_record() {
         // The session ID came from hrafnar's own output, whose run wrote this
         // row, so the harness is on record and is never asked for.
-        let (rec, harness) = resume_record("s", Some(minimal_row("codex"))).expect("resolved");
+        let (rec, harness) = resume_record(
+            "s",
+            &sessions::query::Snapshot::of(vec![minimal_row("codex")]),
+        )
+        .expect("resolved");
         assert_eq!(harness, harness::Harness::Codex);
         assert_eq!(rec.archetype, "security");
         assert_eq!(rec.codex_home, None);
@@ -2050,9 +2064,7 @@ mod tests {
     fn a_marker_without_a_declared_source_falls_back_to_the_run_row() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let row = local_claude_row(Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND));
-        let snapshot = sessions::query::Snapshot {
-            rows: vec![row.clone()],
-        };
+        let snapshot = sessions::query::Snapshot::of(vec![row.clone()]);
         let old = claude_marker(None);
         assert!(token_command_session(
             Some(&old),
@@ -2062,9 +2074,7 @@ mod tests {
         ));
         assert!(token_command_session(None, &snapshot, Some(&row), root));
         let plain = local_claude_row(None);
-        let snapshot = sessions::query::Snapshot {
-            rows: vec![plain.clone()],
-        };
+        let snapshot = sessions::query::Snapshot::of(vec![plain.clone()]);
         assert!(!token_command_session(
             Some(&old),
             &snapshot,
@@ -2214,7 +2224,8 @@ mod tests {
     }
 
     fn resume_error(record: Option<sessions::SessionRecord>) -> String {
-        match resume_record("s", record) {
+        let snapshot = sessions::query::Snapshot::of(record.into_iter().collect());
+        match resume_record("s", &snapshot) {
             Ok(_) => panic!("expected the resume to be refused"),
             Err(e) => e.to_string(),
         }

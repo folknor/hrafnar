@@ -292,7 +292,8 @@ interrupted; a failure there interrupts nothing.
 
 The session must come from a run on this host: its harness is read from the
 record that run left (`hrafnar sessions` lists them), and an ID with no record
-is refused. A launch id (the `launch:` line) is refused naming its session.
+is refused, as is a session with a record that cannot be read, unless the
+message is only handed to a run in flight. A launch id (the `launch:` line) is refused naming its session.
 The run continues in the project the session was started in,
 whatever the current directory; -C only asserts it. Under HRAFNAR_CONFIG_FILE
 -C is refused and the session must belong to the pinned project. There is no -a, -p or --harness. Stdin is sent as-is, with no

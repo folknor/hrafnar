@@ -44,8 +44,8 @@ use claude_compat::{Dialect, run_claude_compat};
 pub use kind::{Harness, UnknownHarness};
 pub(crate) use kind::{and_names, or_names};
 pub use launch::{
-    ContextWindow, InheritedSettings, LaunchSpec, ProfileOrigin, PromptCacheTtl, RunSettings,
-    codex_home_selector,
+    ContextWindow, InheritedSettings, LaunchSpec, ProfileOrigin, Prompt, PromptCacheTtl,
+    RunSettings, Sent, codex_home_selector,
 };
 use lifecycle::{Lease, LeaseUse, Run};
 pub use lifecycle::{ProcessSpec, Stdin};
@@ -322,7 +322,7 @@ pub async fn invoke(
         && let Err(e) = owner.attempt(
             &invocation_runtime.run_id,
             invocation_runtime.predecessor.as_ref(),
-            &launch.start,
+            &launch,
             invocation_runtime.reservation.clone(),
             started_epoch,
         )
@@ -333,6 +333,7 @@ pub async fn invoke(
     }
     let runtime = &invocation_runtime;
     let harness = launch.harness;
+    let sent = launch.sent();
     let selection = &launch.settings.selection;
     let permissions = launch.settings.permissions.clone();
     let project_root = launch.root.as_path();
@@ -376,6 +377,7 @@ pub async fn invoke(
         // Refused before admission: it never began.
         let admitted = reservation_error.is_none();
         return HarnessResult {
+            sent,
             credential,
             // Launch settings, like the model below: nothing was launched
             // with them, so none is recorded.
@@ -516,6 +518,7 @@ pub async fn invoke(
     let completed_epoch = now_epoch_secs();
     let mut result = match result {
         Ok(run) => HarnessResult {
+            sent,
             credential,
             prompt_cache_ttl,
             context_window,
@@ -544,6 +547,7 @@ pub async fn invoke(
             leftovers: run.leftovers,
         },
         Err(e) => HarnessResult {
+            sent,
             credential,
             prompt_cache_ttl,
             context_window,

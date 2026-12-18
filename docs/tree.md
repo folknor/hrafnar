@@ -59,9 +59,8 @@ text:
 the text of a message. `assembled_prompt` is what the invocation was sent,
 which for an automatic recovery is its nudge while the brief stays the
 original. Each is a preview: `text`, the first 2000 characters, `chars`, the
-whole prompt's length, and `truncated`. An invocation recorded in the audit
-log only before it kept the brief has a null `operator_prompt`, and one a
-crashed `hrafnar` recorded without knowing what it was sent has both null.
+whole prompt's length, and `truncated`. Either can be null on an older record
+that only the audit log holds.
 A session's `opened` is the brief of the run that opened it, null when it
 has no `run` row or more than one. `usage_ledger` is what the invocation
 spent, per model (`hrafnar man usage`). `timestamp` is when an invocation
@@ -116,5 +115,7 @@ included; `caller` is always the row's own, never its session opener's.
 one listing reads both which invocations ran and what each spent, as
 `--usage` sums it. Where two rows share a `run_id`, each keeps its own,
 while `--run` shows the first. The object also
-has `all_projects` and, when selecting, `selected`. Invocations recorded in
-the audit log only are not listed; `--launch` shows them.
+has `all_projects`, `unreadable`, what of the session log could not be read
+(any entry means invocations or inherited labels can be missing), and, when
+selecting, `selected`. Invocations recorded in the audit log only are not
+listed; `--launch` shows them.

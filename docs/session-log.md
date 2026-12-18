@@ -9,6 +9,26 @@ the line numbers of the first and last, and why the first did not read. It
 warns again only if what it reads changes. The one read that never warns is
 a run's check, at the end of its turn, for a message waiting to continue it.
 
+## Rows that can't be read
+
+`hrafnar` never takes a session for unrecorded because its row can't be read.
+A row that can't be read but names a session, or a log file that can't be
+read at all, has these effects:
+
+- `hrafnar message ID` refuses the session before it interrupts anything,
+  even when other rows of it read: the settings, credential source and cache
+  age it would continue on come from all of them. `--no-continue` and
+  `--launch`, which only hand the message to a run in flight, still work
+- `hrafnar sessions ID` and `hrafnar transcript ID` refuse a session with no
+  other row, and show one with another row from what was read. A transcript
+  is also still found through a run in flight
+- `hrafnar sessions --usage` and `hrafnar sessions --json` list the problem,
+  since what they count or list can be incomplete
+
+The refusal names the file and line. Repair the line, or delete it to go on
+with what the rest of the log says; a file that can't be read at all needs
+its access restored. A damaged line that names no session refuses nothing.
+
 ## The fields of a row
 
 - **`session_id`**, **`kind`**, **`timestamp`**, **`epoch_secs`**: the

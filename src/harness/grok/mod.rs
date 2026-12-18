@@ -240,7 +240,7 @@ pub(super) async fn run_grok(
         };
         let wake_launch = super::LaunchSpec {
             start: wake,
-            prompt,
+            prompt: prompt.into(),
             ..launch.clone()
         };
         let next = match run_grok_turn(

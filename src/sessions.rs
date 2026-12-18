@@ -370,18 +370,12 @@ where
     Ok(Option::<u64>::deserialize(deserializer)?.filter(|epoch| *epoch != 0))
 }
 
-/// Read every well-formed entry from both the public and private sidecar logs.
-/// Malformed lines are skipped with a warning; missing files are treated as empty.
-pub fn read_all() -> Vec<SessionRecord> {
-    read_all_in(crate::data::DataDir::process())
-}
-
 /// Whether any row of either sidecar log may name `session_id`, for binding
 /// a fresh id (`crate::launches`). Strict where `read_all_in` is lenient: a
-/// log it cannot read is an error, and a line that does not parse counts
-/// when the quoted id appears anywhere in it.
+/// log it cannot read is an error, and a line that is no row counts by what it
+/// may name (`Names`). Stops at the first such line: it runs under the
+/// session's lock on every fresh run.
 pub fn may_have_row(data: &crate::data::DataDir, session_id: &str) -> std::io::Result<bool> {
-    let quoted = serde_json::Value::from(session_id).to_string();
     for family in [
         crate::data::LogFamily::Public,
         crate::data::LogFamily::Private,
@@ -398,11 +392,7 @@ pub fn may_have_row(data: &crate::data::DataDir, session_id: &str) -> std::io::R
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            let names = match serde_json::from_slice::<serde_json::Value>(line) {
-                Ok(row) => row.get("session_id").and_then(|v| v.as_str()) == Some(session_id),
-                Err(_) => line.windows(quoted.len()).any(|w| w == quoted.as_bytes()),
-            };
-            if names {
+            if Names::of(line).may_be(session_id) {
                 return Ok(true);
             }
         }
@@ -415,7 +405,101 @@ pub fn may_have_row(data: &crate::data::DataDir, session_id: &str) -> std::io::R
 /// decision worth reporting (`report_problems`).
 pub struct LogRead {
     pub rows: Vec<SessionRecord>,
+    pub unread: Unread,
+}
+
+/// What a read of the logs left out. It travels with the rows
+/// (`query::Snapshot`), so a reader can tell a session with no row from one
+/// whose row it could not read, and a total from a lower bound.
+#[derive(Default)]
+pub struct Unread {
+    /// At most one per log file, for a reader to report.
     pub problems: Vec<LogProblem>,
+    lines: Vec<SkippedLine>,
+}
+
+impl Unread {
+    /// Everything left out that may be about session `id`: the skipped lines
+    /// that name it, then each log file that was not read at all, which could
+    /// hold anything. A skipped line that names no session is not among them:
+    /// it would put every session in doubt for as long as it stays.
+    pub fn hiding(&self, id: &str) -> Vec<Hidden<'_>> {
+        let lines = self
+            .lines
+            .iter()
+            .filter(|line| line.names.may_be(id))
+            .map(Hidden::Row);
+        let files = self.problems.iter().filter_map(|p| match p {
+            LogProblem::Unreadable { .. } => Some(Hidden::File(p)),
+            LogProblem::SkippedRows { .. } => None,
+        });
+        lines.chain(files).collect()
+    }
+}
+
+/// One line that did not read as a row.
+pub struct SkippedLine {
+    path: PathBuf,
+    /// Physical, as in `LogProblem::SkippedRows`.
+    number: usize,
+    fault: RowFault,
+    names: Names,
+}
+
+/// What `Unread::hiding` found.
+pub enum Hidden<'a> {
+    Row(&'a SkippedLine),
+    /// Always `LogProblem::Unreadable`.
+    File(&'a LogProblem),
+}
+
+impl fmt::Display for Hidden<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Row(line) => write!(
+                f,
+                "could not read line {} of {}: {}",
+                line.number,
+                one_line_path(&line.path),
+                line.fault
+            ),
+            Self::File(problem) => problem.fmt(f),
+        }
+    }
+}
+
+/// Which session a line of the log names, whether or not it is a row.
+enum Names {
+    Session(String),
+    /// JSON with no session id.
+    Nothing,
+    /// Not JSON, such as a line cut short: it may name any session whose
+    /// quoted id appears in it. Inside a recorded prompt the quotes are
+    /// escaped, so an id mentioned there does not match.
+    Any(Vec<u8>),
+}
+
+impl Names {
+    fn of(line: &[u8]) -> Self {
+        match serde_json::from_slice::<serde_json::Value>(line) {
+            Ok(row) => match row.get("session_id").and_then(|v| v.as_str()) {
+                Some(id) => Self::Session(id.to_owned()),
+                None => Self::Nothing,
+            },
+            Err(_) => Self::Any(line.to_vec()),
+        }
+    }
+
+    fn may_be(&self, id: &str) -> bool {
+        match self {
+            Self::Session(named) => named == id,
+            Self::Nothing => false,
+            Self::Any(line) => {
+                let quoted = serde_json::Value::from(id).to_string();
+                line.windows(quoted.len()).any(|w| w == quoted.as_bytes())
+            }
+        }
+    }
 }
 
 /// One log file that was not read whole.
@@ -565,7 +649,7 @@ pub fn report_problems(problems: &[LogProblem]) {
 /// for any caller whose output or decision rests on the rows.
 pub fn read_all_in(data: &crate::data::DataDir) -> Vec<SessionRecord> {
     let read = read_log_in(data);
-    report_problems(&read.problems);
+    report_problems(&read.unread.problems);
     read.rows
 }
 
@@ -573,7 +657,7 @@ pub fn read_all_in(data: &crate::data::DataDir) -> Vec<SessionRecord> {
 /// such as the launch's check for a waiting message.
 pub fn read_log_in(data: &crate::data::DataDir) -> LogRead {
     let mut rows = Vec::new();
-    let mut problems = Vec::new();
+    let mut unread = Unread::default();
     for family in [
         crate::data::LogFamily::Public,
         crate::data::LogFamily::Private,
@@ -586,7 +670,7 @@ pub fn read_log_in(data: &crate::data::DataDir) -> LogRead {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(e) => {
-                problems.push(LogProblem::Unreadable {
+                unread.problems.push(LogProblem::Unreadable {
                     path,
                     error: e.to_string(),
                 });
@@ -602,18 +686,25 @@ pub fn read_log_in(data: &crate::data::DataDir) -> LogRead {
                 Ok(r) => rows.push(r),
                 Err(e) => {
                     let number = index + 1;
+                    let fault = RowFault::of(&e);
+                    unread.lines.push(SkippedLine {
+                        path: path.clone(),
+                        number,
+                        fault,
+                        names: Names::of(line),
+                    });
                     match &mut skipped {
                         Some((count, _, last, _)) => {
                             *count += 1;
                             *last = number;
                         }
-                        None => skipped = Some((1, number, number, RowFault::of(&e))),
+                        None => skipped = Some((1, number, number, fault)),
                     }
                 }
             }
         }
         if let Some((count, first_line, last_line, first_fault)) = skipped {
-            problems.push(LogProblem::SkippedRows {
+            unread.problems.push(LogProblem::SkippedRows {
                 path,
                 count,
                 first_line,
@@ -622,12 +713,7 @@ pub fn read_log_in(data: &crate::data::DataDir) -> LogRead {
             });
         }
     }
-    LogRead { rows, problems }
-}
-
-/// Most recent record matching the given session ID, if any.
-pub fn latest_for_session(session_id: &str) -> Option<SessionRecord> {
-    query::Snapshot::read().latest(session_id).cloned()
+    LogRead { rows, unread }
 }
 
 /// Compact elapsed time for session listings, with second precision below a minute.
@@ -769,7 +855,7 @@ mod tests {
         assert_eq!(read.rows.len(), 3);
         assert_eq!(read.rows[2].hrafnar_version, "0.0.9");
         assert_eq!(
-            read.problems,
+            read.unread.problems,
             [LogProblem::SkippedRows {
                 path: path.clone(),
                 count: 3,
@@ -779,12 +865,73 @@ mod tests {
             }]
         );
         assert_eq!(
-            read.problems[0].to_string(),
+            read.unread.problems[0].to_string(),
             format!(
                 "skipped 3 unreadable rows of {} (lines 1 to 5; the first: missing field `hrafnar_version`)",
                 path.display()
             )
         );
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn what_was_left_out_hides_only_the_sessions_it_may_name() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        let data = crate::data::DataDir::at(root.clone());
+        let path = data
+            .sessions(crate::data::LogFamily::Public)
+            .expect("log path");
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("data dir");
+        let good = serde_json::Value::Object(minimal_row()).to_string();
+        let mut broken = minimal_row();
+        broken.remove("hrafnar_version");
+        broken.insert("session_id".into(), "damaged".into());
+        broken.insert("operator_prompt".into(), "see \"mentioned\"".into());
+        let broken = serde_json::Value::Object(broken).to_string();
+        let cut = r#"{"session_id":"cut","operator_prompt":"see \"mentioned\" and"#;
+        let nameless = r#"{"project":"/p"}"#;
+        std::fs::write(&path, format!("{good}\n{broken}\n{cut}\n{nameless}\n")).expect("write");
+        let snapshot = query::Snapshot::read_quiet_in(&data);
+        assert!(snapshot.find("s").is_some() && snapshot.hidden("s").is_none());
+        let shown = |id: &str| snapshot.hidden(id).map(|e| e.to_string());
+        let damaged = shown("damaged").expect("named by a damaged row");
+        assert!(
+            damaged.contains(&format!(
+                "line 2 of {}: missing field `hrafnar_version`",
+                path.display()
+            )),
+            "{damaged}"
+        );
+        assert!(shown("cut").expect("named").contains("line 3 of"));
+        assert!(shown("mentioned").is_none(), "only in a prompt");
+        assert!(
+            snapshot
+                .missing("other")
+                .to_string()
+                .starts_with("no record of session other")
+        );
+        for (id, named) in [
+            ("s", true),
+            ("damaged", true),
+            ("cut", true),
+            ("other", false),
+        ] {
+            assert_eq!(may_have_row(&data, id).expect("read"), named, "{id}");
+        }
+        // A whole file that cannot be read could hold any session.
+        let private = data
+            .sessions(crate::data::LogFamily::Private)
+            .expect("log path");
+        std::fs::create_dir_all(&private).expect("a directory in its place");
+        let snapshot = query::Snapshot::read_quiet_in(&data);
+        let unknown = snapshot.missing("other").to_string();
+        assert!(
+            unknown.contains("unknown") && unknown.contains("Restore access"),
+            "{unknown}"
+        );
+        assert!(may_have_row(&data, "other").is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 

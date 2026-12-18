@@ -505,10 +505,13 @@ pub fn read_closure(data: &DataDir, id: &LaunchId) -> std::io::Result<Option<Clo
 
 /// One attempt as this process saw it, kept above the panic boundary: its
 /// reservation (so unwinding the launch task cannot drop the last one and
-/// take the markers with it), the session it asked for, and what it still
-/// owes.
+/// take the markers with it), what it was sent, the session it asked for, and
+/// what it still owes.
 pub struct Attempt {
     pub run_id: RunId,
+    harness: crate::harness::Harness,
+    /// In memory only: the journal holds no prompt text.
+    sent: crate::harness::Sent,
     pub requested_session: Option<String>,
     /// When it was admitted: the same value its journal line and every row
     /// of it carry, a panicked attempt's included.
@@ -541,7 +544,6 @@ struct Verdict {
 /// prompts included, as its recorder built it.
 #[derive(Clone)]
 struct AttemptFacts {
-    harness: crate::harness::Harness,
     session_id: Option<String>,
     row: crate::sessions::SessionRow,
 }
@@ -1077,18 +1079,18 @@ impl Launch {
         &self,
         run_id: &RunId,
         predecessor: Option<&RunId>,
-        start: &crate::harness::SessionStart,
+        spec: &crate::harness::LaunchSpec,
         reservation: Option<Arc<crate::inflight::Reservation>>,
         started_epoch: u64,
     ) -> std::io::Result<()> {
-        let session = match start {
+        let session = match &spec.start {
             crate::harness::SessionStart::Resume(id) => Some(id.as_str().to_owned()),
             crate::harness::SessionStart::Fresh { .. } => None,
         };
         self.append(&Event::Attempt {
             run_id: run_id.as_str().to_owned(),
             predecessor: predecessor.map(|p| p.as_str().to_owned()),
-            start: match start {
+            start: match &spec.start {
                 crate::harness::SessionStart::Resume(_) => "resume".into(),
                 crate::harness::SessionStart::Fresh { .. } => "fresh".into(),
             },
@@ -1097,6 +1099,8 @@ impl Launch {
         })?;
         lock(&self.0.attempts).push(Attempt {
             run_id: run_id.clone(),
+            harness: spec.harness,
+            sent: spec.sent(),
             requested_session: session,
             started_epoch,
             reservation,
@@ -1131,7 +1135,6 @@ impl Launch {
         let owed = self
             .with_attempt(&run_id, |a| {
                 a.result = Some(AttemptFacts {
-                    harness: result.harness,
                     session_id: result.session_id.clone(),
                     row: row.clone(),
                 });
@@ -1344,13 +1347,13 @@ impl Launch {
             .panicked
             .store(true, std::sync::atomic::Ordering::SeqCst);
         let mut attempts = std::mem::take(&mut *lock(&self.0.attempts));
-        for (i, attempt) in attempts.iter_mut().enumerate() {
-            self.reconcile_one(attempt, why, record, i == 0);
+        for attempt in &mut attempts {
+            self.reconcile_one(attempt, why, record);
         }
         *lock(&self.0.attempts) = attempts;
     }
 
-    fn reconcile_one(&self, a: &mut Attempt, why: &str, record: &Recorder<'_>, first: bool) {
+    fn reconcile_one(&self, a: &mut Attempt, why: &str, record: &Recorder<'_>) {
         let run = a.run_id.clone();
         let session = a
             .result
@@ -1362,7 +1365,6 @@ impl Launch {
                     .as_ref()
                     .and_then(|r| r.sessions().into_iter().next())
             });
-        let harness = a.result.as_ref().map(|r| r.harness);
         // The outcome first: what the launch knows of this attempt.
         if a.outcome == State::NotAttempted {
             let mut row = crate::sessions::SessionRow::blank();
@@ -1370,7 +1372,8 @@ impl Launch {
             row.started_epoch = Some(a.started_epoch);
             row.run_id = Some(run.as_str().to_owned());
             row.session_id = session.clone().unwrap_or_default();
-            row.harness = harness.map(|h| h.as_str().to_owned()).unwrap_or_default();
+            row.harness = a.harness.as_str().to_owned();
+            row.kind = a.sent.kind.clone();
             row.error = Some(why.to_owned());
             a.outcome = match self.append(&Event::Outcome {
                 run_id: run.as_str().to_owned(),
@@ -1390,10 +1393,10 @@ impl Launch {
                 let state = if record(&PanicRecord {
                     run: &run,
                     session: session.as_deref(),
-                    harness,
+                    harness: a.harness,
+                    sent: &a.sent,
                     row: a.result.as_ref().map(|r| &r.row),
                     why,
-                    first,
                     started_epoch: a.started_epoch,
                 }) {
                     State::Done
@@ -1494,17 +1497,13 @@ impl Launch {
 pub struct PanicRecord<'a> {
     pub run: &'a RunId,
     pub session: Option<&'a str>,
-    /// Known once the attempt returned; the caller supplies the launch's
-    /// otherwise.
-    pub harness: Option<crate::harness::Harness>,
+    pub harness: crate::harness::Harness,
+    /// What this attempt itself was sent, never the launch's first prompt.
+    pub sent: &'a crate::harness::Sent,
     /// The attempt's own row, when it returned before the panic: written as
     /// it is, since the attempt itself ended normally.
     pub row: Option<&'a crate::sessions::SessionRow>,
     pub why: &'a str,
-    /// The launch's first attempt: the only one whose prompts are the
-    /// launch's own. A later one (a recovery, a taken message) was sent
-    /// something the launch did not keep.
-    pub first: bool,
     /// When the attempt was admitted (`Attempt::started_epoch`).
     pub started_epoch: u64,
 }
@@ -2016,7 +2015,13 @@ fn view(
                         a.session = Some(row.session_id.clone());
                     }
                     a.harness = (!row.harness.is_empty()).then(|| row.harness.clone());
-                    a.kind = (!panicked).then(|| row.kind.to_string());
+                    // Journals of an older hrafnar call every panicked
+                    // attempt a run, so its start is what says.
+                    a.kind = Some(if panicked && a.start == "resume" {
+                        crate::sessions::SessionKind::Resume.to_string()
+                    } else {
+                        row.kind.to_string()
+                    });
                     a.model = row.model.clone();
                     a.effort = row.effort.clone();
                     a.served_model = row.served_model.clone();

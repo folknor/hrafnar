@@ -22,6 +22,7 @@ fn row(run: &RunId, session: &str) -> crate::sessions::SessionRow {
 
 fn result(run: &RunId, session: &str) -> crate::harness::HarnessResult {
     crate::harness::HarnessResult {
+        sent: crate::harness::Sent::default(),
         credential: None,
         prompt_cache_ttl: None,
         context_window: None,
@@ -47,8 +48,19 @@ fn result(run: &RunId, session: &str) -> crate::harness::HarnessResult {
     }
 }
 
-fn fresh() -> crate::harness::SessionStart {
-    crate::harness::SessionStart::Fresh { id: None }
+fn spec(start: crate::harness::SessionStart) -> crate::harness::LaunchSpec {
+    let harness = crate::harness::Harness::Codex;
+    crate::harness::LaunchSpec {
+        harness,
+        start,
+        settings: crate::harness::RunSettings::from_profile(harness, None),
+        prompt: "secret prompt".into(),
+        root: "/p".into(),
+    }
+}
+
+fn fresh() -> crate::harness::LaunchSpec {
+    spec(crate::harness::SessionStart::Fresh { id: None })
 }
 
 #[test]
@@ -377,8 +389,7 @@ fn a_panic_records_each_owed_attempt_keeps_its_claim_and_wakes_waiters_with_a_re
     let reservation = crate::inflight::reserve(&data, &run)
         .expect("reserve")
         .map(Arc::new);
-    let resume =
-        crate::harness::SessionStart::Resume(crate::harness::SessionId::parse("sess").expect("id"));
+    let resume = spec(crate::harness::SessionStart::Resume(sid.clone()));
     launch
         .attempt(&run, None, &resume, reservation, 7)
         .expect("attempt");
@@ -416,6 +427,8 @@ fn a_panic_records_each_owed_attempt_keeps_its_claim_and_wakes_waiters_with_a_re
     let view = tree(&data, launch.id()).expect("tree");
     let a = &view.attempts[0];
     assert!(a.panicked && a.recorded);
+    assert_eq!(a.harness.as_deref(), Some("codex"));
+    assert_eq!(a.kind.as_deref(), Some("session"), "a resume, not a run");
     assert_eq!(a.audit, Some(State::Done));
     assert_eq!(a.sidecar, Some(State::Skipped));
     assert_eq!(a.handoff, Some(State::FailureReceipt));
@@ -459,6 +472,10 @@ fn a_panic_during_recovery_keeps_the_returned_attempts_real_outcome() {
     assert_eq!(view.attempts[0].started_epoch, Some(7));
     assert!(view.attempts[1].panicked);
     assert_eq!(view.attempts[1].started_epoch, Some(9));
+    // The prompts each attempt was admitted with stay out of the journal.
+    let path = journal_path(&data, LogFamily::Public, launch.id()).expect("path");
+    let journal = std::fs::read_to_string(path).expect("journal");
+    assert!(!journal.contains("secret"), "{journal}");
     let _ = std::fs::remove_dir_all(root);
 }
 
