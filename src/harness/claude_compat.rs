@@ -216,20 +216,16 @@ fn launch_args(
 /// restate any of it.
 fn forced_env(dialect: Dialect) -> Vec<(&'static str, String)> {
     match dialect {
-        // Keep the model's shell commands in the foreground. `--print` does
-        // wait for a background command of the main conversation and wakes the
-        // model with its outcome, but two cases would make hrafnar report a
-        // run wrongly (`reference/claude.md`, "Shell commands stay in the
-        // foreground"):
-        //
-        // - The turn has already ended with a successful result ("I'll report
-        //   when it finishes") while claude waits. A SIGINT in that wait, which
-        //   is what `hrafnar message` and `hrafnar interrupt` send, kills the
-        //   command and exits 0 with no further result, so the interim text
-        //   would pass for the run's answer.
-        // - A subagent's command that reaches its timeout moves to the
-        //   background and is killed when the subagent ends, under a run that
-        //   exits 0.
+        // Keep the model's shell commands in the foreground. `--print` waits for
+        // a background command of the main conversation and wakes the model
+        // with its outcome, but not so for a subagent's
+        // (`reference/claude.md`, "Background work"). One the subagent put
+        // there is killed if it still runs 5 seconds after the main
+        // conversation's last reply. One moved there at its timeout is killed
+        // when the subagent ends. The work is lost under a run that exits 0:
+        // the reader refuses the first as an answer (`Background` in
+        // `claude_stream`), but in the second the model has replied since, so
+        // nothing marks it.
         //
         // Claude's switch removes the `run_in_background` parameter and the
         // move at a timeout: the output comes back in the call, and a command

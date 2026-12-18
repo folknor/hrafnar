@@ -21,7 +21,9 @@
 //! as the live reader met it. No earlier result stands in for it: not when
 //! its fields cannot be read, and not when the harness went on working after
 //! it without closing that turn. Either is `unverified`, since an earlier
-//! turn's account is not the run's. The credential verdict is read from that
+//! turn's account is not the run's. Nor is a result claude calls a success an
+//! answer while background work it started has ended or runs on without the
+//! model having read it (`Background`). The credential verdict is read from that
 //! same result and returned inside its outcome, so the two cannot describe
 //! different turns.
 //!
@@ -96,6 +98,7 @@ pub(super) struct ClaudeMetrics {
     /// Whether every `result` the stream printed was read. Counting what
     /// was recognised cannot see a result that was not.
     results_read: ResultsRead,
+    background: Background,
     models: std::collections::BTreeSet<String>,
     cost_usd: Option<f64>,
     auth: AuthEvidence,
@@ -329,8 +332,9 @@ struct ResultsRead {
     indexes: std::collections::BTreeSet<u64>,
     indexed: u32,
     repeated: bool,
-    /// Model or tool work arrived after the last result, or a line too long
-    /// to be anything else: work no result has accounted for.
+    /// Model or tool work arrived after the last result, or claude's `init`
+    /// for another turn, or a line too long to be anything else: work no
+    /// result has accounted for.
     work_after_result: bool,
 }
 
@@ -344,6 +348,100 @@ impl ResultsRead {
                     .last()
                     .is_some_and(|&last| last.checked_add(1) == Some(u64::from(results))));
         results > 0 && self.eof && !self.unread && !self.work_after_result && numbered
+    }
+}
+
+/// Whether the model has read the outcome of the background work claude ran,
+/// which decides whether its last reply is an answer. `claude -p` can print a
+/// successful result ("I'll report when it finishes") and wait, and nothing
+/// after it has to say that the wait was cut short: a SIGINT then ends claude
+/// with exit 0, and claude itself gives up on some work after a few seconds
+/// (`reference/claude.md`, "Background work").
+///
+/// Judged by what the model could have read, not by what was running when the
+/// result was printed: claude holds a result back while a background subagent
+/// runs, and work can end while the model is still writing a reply that
+/// doesn't know of it. So after the work ends, something has to be handed to
+/// the main agent, and then the main agent has to speak.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Background {
+    /// None was started, or the model has spoken since it was handed the
+    /// outcome of the last of it.
+    #[default]
+    Read,
+    /// Work is running, or a subagent waits to be started again.
+    Live,
+    /// The work ended, and the main agent has been given nothing since.
+    Ended,
+    /// The main agent was given input after the work ended, and has not
+    /// replied. A result doesn't leave this state: the one printed here can
+    /// be an earlier turn's, held back.
+    Delivered,
+}
+
+/// The fields of a claude event that `Background` reads, untyped where an
+/// unexpected shape must not hide the event.
+#[derive(serde::Deserialize)]
+struct BackgroundEvent {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    subtype: serde_json::Value,
+    #[serde(default)]
+    parent_tool_use_id: serde_json::Value,
+    #[serde(default)]
+    error: serde_json::Value,
+    #[serde(default)]
+    tasks: serde_json::Value,
+    #[serde(default)]
+    waiting_task_ids: serde_json::Value,
+}
+
+impl BackgroundEvent {
+    /// claude's `init`, printed at the start of every turn.
+    fn begins_turn(&self) -> bool {
+        self.kind == "system" && self.subtype == "init" && self.parent_tool_use_id.is_null()
+    }
+
+    /// Whether a `background_tasks_changed` event, which lists all the work
+    /// there is, lists any. claude marks its own housekeeping `ambient`. A
+    /// list that cannot be read counts as work, since claude is saying there
+    /// was some.
+    fn lists_work(&self) -> bool {
+        let running = self.tasks.as_array().is_none_or(|tasks| {
+            tasks
+                .iter()
+                .any(|task| task.get("ambient") != Some(&serde_json::Value::Bool(true)))
+        });
+        let waiting = match &self.waiting_task_ids {
+            serde_json::Value::Null => false,
+            serde_json::Value::Array(ids) => !ids.is_empty(),
+            _ => true,
+        };
+        running || waiting
+    }
+}
+
+impl Background {
+    fn after(self, event: &BackgroundEvent) -> Self {
+        let main_agent = event.parent_tool_use_id.is_null();
+        match event.kind.as_str() {
+            "system" if event.subtype == "background_tasks_changed" => {
+                if event.lists_work() {
+                    Self::Live
+                } else if self == Self::Live {
+                    Self::Ended
+                } else {
+                    self
+                }
+            }
+            "user" if main_agent && self == Self::Ended => Self::Delivered,
+            "system" if event.begins_turn() && self == Self::Ended => Self::Delivered,
+            "assistant" if main_agent && event.error.is_null() && self == Self::Delivered => {
+                Self::Read
+            }
+            _ => self,
+        }
     }
 }
 
@@ -566,6 +664,18 @@ impl ClaudeMetrics {
         }
     }
 
+    /// Follow claude's background work, and the turns it wakes the model for.
+    fn record_background(&mut self, line: &[u8]) {
+        let Ok(event) = serde_json::from_slice::<BackgroundEvent>(line) else {
+            return;
+        };
+        self.background = self.background.after(&event);
+        // A turn cut short before its first reply shows nothing else.
+        if self.turn_results > 0 && event.begins_turn() {
+            self.results_read.work_after_result = true;
+        }
+    }
+
     /// A main-agent `assistant` event with content and no error. Both
     /// dialects print one per model response, a tool-call-only response
     /// included (its content is the `tool_use` blocks); maki prints it when
@@ -637,8 +747,9 @@ impl ClaudeMetrics {
         self.record_denials(line);
         if self.dialect == Dialect::Claude {
             self.record_ledger(line);
-            // Read from the first line that carries one: a run has one init,
-            // and later lines are not parsed for it.
+            self.record_background(line);
+            // Read from the first line that carries one: every turn has an
+            // init, and those after a result are not parsed for it.
             if self.reported_version.is_none() && self.turn_results == 0 {
                 self.reported_version = reported_version(line);
             }
@@ -986,6 +1097,17 @@ impl ClaudeMetrics {
                 let refused = *auth_error
                     && verdict.stated.is_some()
                     && result.terminal_reason.as_deref() == Some("api_error");
+                // Only an answer is unseated: a failure claude states is how
+                // the run ended, whatever was left running.
+                let verdict =
+                    if verdict == Verdict::default() && self.background != Background::Read {
+                        Verdict::unverified(format!(
+                            "{harness}'s last reply came before it had read the outcome of \
+                             background work it started"
+                        ))
+                    } else {
+                        verdict
+                    };
                 (verdict, refused.then(|| self.auth.failure()))
             }
         };

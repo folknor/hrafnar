@@ -5,6 +5,11 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A claude run that ends, or is interrupted, while background work it started
+  is unfinished or unread has no answer. Its last reply, often "I'll report
+  when it's done", is still printed; before, it passed for the answer. This
+  needs a profile that turns claude's background tasks back on. Message the
+  session to go on.
 - `--deadline-secs N` on a run or message makes it stop by itself N seconds
   after it started, waits and nested calls included. It exits with a new
   status, 7, once everything it started is confirmed over, and 3 when that

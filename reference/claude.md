@@ -22,7 +22,7 @@ The `init` event arrives within half a second of launch, and claude writes
 the session's transcript to `~/.claude/projects/` by then. That is why a run
 that dies after `init` keeps its session id.
 
-## Shell commands stay in the foreground
+## Background work
 
 Probed on Claude Code 2.1.353 with `scripts/claude_background_probe.py`,
 background tasks left on:
@@ -35,11 +35,37 @@ background tasks left on:
   `system` events only, no further result (`bg-bash-walkaway --signal=INT
   --after-result`). The stream's last result is then the interim reply, a
   success, and nothing in it says that claude was interrupted.
+- While a background subagent runs, claude holds the finished turn's result
+  back. A `SIGINT` then printed it, still a success, and ended claude with
+  exit 0 (`bg-agent-walkaway --signal=INT`). In the turn the subagent's report
+  started, a `SIGINT` printed the held result and then the aborted one
+  (`bg-agent-wake --signal=INT`).
+- A subagent that put a command in the background and ended its turn was
+  started again when the command ended after 4 seconds (`bg-agent-resumed`).
+  With a 30-second command, claude killed the command 5 seconds after the
+  main conversation's last result and exited 0, with no signal from anyone.
+  That last result said it was interim (`bg-agent-parked`).
 - A subagent's command that reached its timeout was moved to the background
   and killed when the subagent ended, under a run that exited 0 with a
   successful result (`subagent-timeout BASH_DEFAULT_TIMEOUT_MS=5000`, whose
   prompt tells the subagent not to wait). With the switch below, the subagent
   got `Command timed out after 5s` instead.
+- A job the model scheduled with `CronCreate` is not waited for: claude exited
+  at its result and dropped it, also with the switch below (`cron-walkaway`).
+  Claude's changelog (2.1.292) says a scheduled wakeup is waited for. That was
+  not seen: the `ScheduleWakeup` tool is denied in the settings of the host
+  probed, and whether the stream shows a pending one is not known.
+
+So a successful result can be a reply the model gave before it knew how its
+work ended, interrupted or not. The stream says so in
+`background_tasks_changed` events. Claude's embedded schema defines `tasks`
+there as all the live background work, sent at every change, and
+`waiting_task_ids` as the subagents that will be started again when a command
+of theirs ends; the latter emptied in `bg-agent-resumed` and did not in
+`bg-agent-parked`. Work in the foreground is not listed. When work ends, the
+list changes before the tool result or the `init` of the turn that tells the
+model (`bg-bash-stopped`, `bg-bash-walkaway`). `Background` in
+`claude_stream.rs` follows that order, so an interim reply is no answer.
 
 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` removes the `run_in_background`
 parameter from the Bash tool. A headless model asked for the Monitor tool

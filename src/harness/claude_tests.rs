@@ -1295,6 +1295,129 @@ fn work_after_the_last_result_unseats_it() {
     }
 }
 
+/// Streams of background work, trimmed from claude 2.1.353's
+/// (`scripts/claude_background_probe.py`): `None` where the last result is an
+/// answer, else what the reason for refusing it says.
+#[test]
+fn a_reply_is_an_answer_only_once_background_work_was_read() {
+    const LIVE: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"b1","task_type":"local_bash"}]}"#;
+    const NONE: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[]}"#;
+    const WAITING: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[],"waiting_task_ids":["a1"]}"#;
+    const AMBIENT: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":[{"task_id":"w1","ambient":true}]}"#;
+    const UNREADABLE: &str = r#"{"type":"system","subtype":"background_tasks_changed","tasks":7}"#;
+    const ENDED: &str = r#"{"type":"system","subtype":"task_notification","status":"stopped"}"#;
+    const SAYS: &str = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"x"}]}}"#;
+    const GIVEN: &str = r#"{"type":"user","parent_tool_use_id":null,"message":{"content":[{"type":"tool_result"}]}}"#;
+    const SUB_SAYS: &str = r#"{"type":"assistant","parent_tool_use_id":"toolu_1","message":{"content":[{"type":"text","text":"x"}]}}"#;
+    const SUB_GIVEN: &str = r#"{"type":"user","parent_tool_use_id":"toolu_1","message":{"content":[{"type":"tool_result"}]}}"#;
+    const INIT: &str = CLAUDE_INIT;
+    const OK: &str = CLAUDE_OK;
+    let unread = Some("before it had read the outcome of background work");
+    let went_on = Some("went on after its last result");
+    for (what, events, refused) in [
+        (
+            "woken with the outcome",
+            &[
+                INIT, SAYS, LIVE, GIVEN, SAYS, OK, ENDED, NONE, INIT, SAYS, OK,
+            ][..],
+            None,
+        ),
+        (
+            "interrupted in the wait",
+            &[INIT, SAYS, LIVE, GIVEN, SAYS, OK, ENDED, NONE],
+            unread,
+        ),
+        (
+            "a result held back for a subagent, printed at the interrupt",
+            &[INIT, SAYS, LIVE, GIVEN, SAYS, SUB_SAYS, SUB_GIVEN, OK],
+            unread,
+        ),
+        (
+            "a held result printed once the work was over",
+            &[INIT, SAYS, LIVE, GIVEN, SAYS, NONE, INIT, OK],
+            unread,
+        ),
+        (
+            "a reply written while only a waiting subagent was left",
+            &[INIT, WAITING, SAYS, OK],
+            unread,
+        ),
+        (
+            "a subagent started again",
+            &[
+                INIT, SAYS, LIVE, GIVEN, SAYS, OK, WAITING, LIVE, SUB_GIVEN, SUB_SAYS, NONE, INIT,
+                SAYS, OK,
+            ],
+            None,
+        ),
+        (
+            "work that ended while the model was writing its reply",
+            &[INIT, SAYS, LIVE, GIVEN, NONE, SAYS, OK],
+            unread,
+        ),
+        (
+            "a subagent's input is not the main agent's",
+            &[INIT, SAYS, LIVE, GIVEN, NONE, SUB_GIVEN, SAYS, OK],
+            unread,
+        ),
+        (
+            "nor is its reply",
+            &[INIT, SAYS, LIVE, GIVEN, NONE, INIT, SUB_SAYS, OK],
+            unread,
+        ),
+        (
+            "stopped by the model, or over during another command",
+            &[INIT, SAYS, LIVE, GIVEN, SAYS, NONE, GIVEN, SAYS, OK],
+            None,
+        ),
+        (
+            "cut short as the wake turn began",
+            &[INIT, SAYS, LIVE, GIVEN, SAYS, NONE, GIVEN, SAYS, OK, INIT],
+            went_on,
+        ),
+        ("housekeeping", &[INIT, AMBIENT, SAYS, OK], None),
+        (
+            "a list in no known shape",
+            &[INIT, UNREADABLE, SAYS, OK],
+            unread,
+        ),
+    ] {
+        let outcome = interpret_claude_output(
+            &Redactor::default(),
+            Dialect::Claude,
+            &claude_stream(events),
+            "",
+        )
+        .expect("a result object");
+        match (outcome, refused) {
+            (ClaudeOutcome::Answered { .. }, None) => {}
+            (
+                ClaudeOutcome::NoAnswer {
+                    stated: None,
+                    unverified: Some(reason),
+                    text,
+                    ..
+                },
+                Some(says),
+            ) => {
+                assert!(reason.contains(says), "{what}: {reason}");
+                assert_eq!(text, "LAUNCHED", "{what}: the text is kept");
+            }
+            (outcome, _) => panic!("{what}: {outcome:?}"),
+        }
+    }
+    // A failure claude states is not replaced by hrafnar's own reason.
+    let failed = claude_stream(&[INIT, LIVE, AUTH_RESULT]);
+    assert!(matches!(
+        interpret_claude_output(&Redactor::default(), Dialect::Claude, &failed, ""),
+        Ok(ClaudeOutcome::NoAnswer {
+            stated: Some(_),
+            unverified: None,
+            ..
+        })
+    ));
+}
+
 /// A turn that ended before the refused one may have done work, whatever the
 /// stream showed of it.
 #[test]

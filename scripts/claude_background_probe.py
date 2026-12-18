@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Probe how `claude --print` handles background work, timeouts and failures.
 
-The evidence behind `run_claude`'s environment (`reference/claude.md`, "Shell
-commands stay in the foreground"). Re-run after a Claude Code upgrade: each
+The evidence behind claude's forced environment and its reader's `Background`
+(`reference/claude.md`, "Background work"). Re-run after a Claude Code upgrade: each
 probe costs a real turn, and the long ones take a minute or more.
 
 Each probe launches claude the way `hrafnar` does (fresh --session-id, --print,
@@ -48,6 +48,17 @@ What these showed on Claude Code 2.1.353, defaults unless stated:
                       timeout and was killed when the subagent ended; exit 0.
                       With background disabled: killed at the timeout, and the
                       subagent told so.
+  bg-agent-walkaway   --signal=INT: the result claude had held back while the
+                      subagent ran, a success, then exit 0.
+  bg-agent-wake       --signal=INT: the held result, then the aborted one.
+  bg-agent-parked     the subagent's command killed 5s after the last result,
+                      which was an interim reply; exit 0.
+  bg-agent-resumed    waiting_task_ids emptied when the subagent started again;
+                      three results, the last the answer.
+  bg-bash-stopped     the emptied task list came before TaskStop's result.
+  cron-walkaway       with or without background disabled: claude exited at its
+                      result and dropped the job.
+  wakeup-walkaway     no ScheduleWakeup tool, which that host's settings deny.
   monitor-walkaway    background disabled: no Monitor tool.
 
 And on 2.1.284:
@@ -118,6 +129,56 @@ PROBES = {
         "LAUNCHED. Do not wait for the subagent. If you are later given its "
         "result, reply with the exact text it reported."
     ),
+    # A background subagent that itself waits on a background command, so for a
+    # while neither of them is running a turn. Does the stream still say so?
+    "bg-agent-parked": (
+        PREAMBLE
+        + "Use the Agent tool with run_in_background set to true to launch one "
+        "general-purpose subagent with this task: \"Use the Bash tool with "
+        "run_in_background set to true to start exactly this command: "
+        + PY_SLEEP.format(secs=30, marker="PROBE-K-DONE")
+        + " Then end your turn at once, replying with only the word STARTED. When "
+        "you are given its result, read its output file and reply with the exact "
+        "text it printed.\"\n\nThen immediately end your turn, replying with only "
+        "the word LAUNCHED. Do not wait for the subagent. If you are later given "
+        "its result, reply with the exact text it reported."
+    ),
+    # The same with a command short enough for the subagent to be resumed: does
+    # the list of waiting subagents empty again?
+    "bg-agent-resumed": (
+        PREAMBLE
+        + "Use the Agent tool with run_in_background set to true to launch one "
+        "general-purpose subagent with this task: \"Use the Bash tool with "
+        "run_in_background set to true to start exactly this command: "
+        + PY_SLEEP.format(secs=4, marker="PROBE-J-DONE")
+        + " Then end your turn at once, replying with only the word STARTED. When "
+        "you are given its result, read its output file and reply with the exact "
+        "text it printed.\"\n\nThen immediately end your turn, replying with only "
+        "the word LAUNCHED. Do not wait for the subagent. If you are later given "
+        "its result, reply with the exact text it reported."
+    ),
+    # The turn a background subagent's report starts, long enough to signal
+    # claude in the middle of; use with --signal. Which results are printed?
+    "bg-agent-wake": (
+        PREAMBLE
+        + "Use the Agent tool with run_in_background set to true to launch one "
+        "general-purpose subagent with this task: \"Reply with only the word "
+        "READY.\"\n\nThen immediately end your turn, replying with only the word "
+        "LAUNCHED. Do not wait for the subagent. When you are later given its "
+        "report, run exactly this command in the foreground and report the exact "
+        "text it printed:\n\n"
+        + PY_SLEEP.format(secs=30, marker="PROBE-H-DONE")
+    ),
+    # A background command the model stops itself: does its end come before the
+    # tool result, so that the model's last message is known to follow it?
+    "bg-bash-stopped": (
+        PREAMBLE
+        + "Use the Bash tool with run_in_background set to true to start exactly "
+        "this command:\n\n"
+        + PY_SLEEP.format(secs=60, marker="PROBE-T-DONE")
+        + "\n\nThen stop it with the TaskStop tool, and then end your turn, "
+        "replying with only the word STOPPED."
+    ),
     # A foreground subagent's command that reaches Bash's timeout. Pass
     # BASH_DEFAULT_TIMEOUT_MS=5000 so it does.
     "subagent-timeout": (
@@ -139,6 +200,27 @@ PROBES = {
         + "\n\nThen immediately end your turn, replying with only the word "
         "WATCHING. When the watch reports, reply with the exact text it reported. "
         "If there is no Monitor tool, reply NO MONITOR."
+    ),
+    # A job scheduled in the session, which CLAUDE_CODE_DISABLE_BACKGROUND_TASKS
+    # leaves on. Does claude --print wait for it, and does the stream say so?
+    "cron-walkaway": (
+        PREAMBLE
+        + "Use the CronCreate tool (find it with ToolSearch if it is not listed) "
+        "to schedule a one-shot job (recurring false) that fires two minutes from "
+        "now, with exactly this prompt: Reply with exactly PROBE-R-DONE\n\n"
+        "Run `date` first if you need the time. Then immediately end your turn, "
+        "replying with only the word SCHEDULED. If there is no CronCreate tool, "
+        "reply NO CRON."
+    ),
+    # A wakeup the model sets for itself, which claude's changelog (2.1.292)
+    # says a one-shot run waits for.
+    "wakeup-walkaway": (
+        PREAMBLE
+        + "Use the ScheduleWakeup tool (find it with ToolSearch if it is not "
+        "listed) to wake yourself in 60 seconds, with exactly this prompt: Reply "
+        "with exactly PROBE-W-DONE\n\nThen immediately end your turn, replying with "
+        "only the word SCHEDULED. If there is no ScheduleWakeup tool, reply NO "
+        "WAKEUP."
     ),
     # Longer than Bash's default 2-minute timeout, with no mention of background
     # or timeouts.
@@ -165,8 +247,14 @@ MARKERS = {
     "bg-bash-natural": "PROBE-C-DONE",
     "bg-bash-walkaway": "PROBE-A-DONE",
     "bg-agent-walkaway": "PROBE-B-DONE",
+    "bg-agent-parked": "PROBE-K-DONE",
+    "bg-agent-resumed": "PROBE-J-DONE",
+    "bg-agent-wake": "PROBE-H-DONE",
+    "bg-bash-stopped": "PROBE-T-DONE",
     "subagent-timeout": "PROBE-E-DONE",
     "monitor-walkaway": "PROBE-M-DONE",
+    "cron-walkaway": "PROBE-R-DONE",
+    "wakeup-walkaway": "PROBE-W-DONE",
     "long-foreground": "PROBE-D-DONE",
     "mid-command": "PROBE-S-DONE",
 }

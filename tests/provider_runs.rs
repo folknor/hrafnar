@@ -1929,6 +1929,37 @@ async fn a_claude_compatible_answer_that_beats_the_interrupt_stands() {
     }
 }
 
+/// claude ended its turn with a successful result and waits for background
+/// work. A SIGINT there ends it with exit 0 and no further result (claude
+/// 2.1.353), so only its task list says the reply was not the answer.
+#[tokio::test]
+async fn a_claude_interrupted_while_it_waits_for_background_work_has_no_answer() {
+    let scratch = Scratch::new();
+    let tasks = |list: &str| {
+        format!(
+            r#"printf "%s\n" "{{\"type\":\"system\",\"subtype\":\"background_tasks_changed\",\"tasks\":[{list}]}}""#
+        )
+    };
+    // The stub acts on the signal only once its result is out, however early
+    // it comes.
+    let body = format!(
+        "STOP=''\ntrap 'STOP=1' INT\n{CLAUDE_STUB_INIT}\n{}\n{}\n\
+         while [ -z \"$STOP\" ]; do sleep 0.05; done\n{}\nexit 0",
+        tasks(r#"{\"task_id\":\"b1\"}"#),
+        stub_answer(Harness::Claude, "I WILL REPORT BACK"),
+        tasks("")
+    );
+    let (run, outcome) = compat_interrupt_stub(Harness::Claude, &scratch, &body).await;
+    assert!(outcome.expect("the verb succeeds").interrupted);
+    assert!(run.outcome.interrupted(), "{:?}", run.outcome);
+    assert_eq!(
+        run.outcome.unverified, None,
+        "the interrupt explains the missing answer"
+    );
+    assert_eq!(run.text, "I WILL REPORT BACK", "the reply is still shown");
+    assert!(run.session_id.is_some());
+}
+
 #[tokio::test]
 async fn a_stop_signal_ends_a_started_claude_compatible_turn_as_an_interrupt() {
     for harness in CLAUDE_COMPAT {
