@@ -92,6 +92,7 @@ places to start:
 - **`profiles`**: profile fields and how a run picks its harness
 - **`message`**: steering and continuing a session
 - **`failures`**: what a failed run tells you, and what to do
+- **`denials`**: what the count of refused tool calls covers
 
 Changes that affect how you use `hrafnar` are in
 [CHANGELOG.md](CHANGELOG.md).

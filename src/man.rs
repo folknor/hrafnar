@@ -94,6 +94,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/failures.md"),
     },
     Topic {
+        name: "denials",
+        summary: "what the count of refused tool calls covers, and misses on maki",
+        path: "docs/denials.md",
+        content: include_str!("../docs/denials.md"),
+    },
+    Topic {
         name: "sessions",
         summary: "hrafnar sessions, ps and incidents: what a run left behind, and what runs now",
         path: "docs/sessions.md",

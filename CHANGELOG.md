@@ -5,6 +5,11 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- The `permission denied` line and `permission_denials` of a maki run count
+  calls refused inside maki's `batch`, and the one that ended a
+  `code_execution` script; before, only direct calls were. A command that
+  fails after printing a saved refusal is no longer counted. The number is a
+  lower bound, and `hrafnar man denials` lists what it misses.
 - `hrafnar` refuses a harness whose version it does not support, before it
   starts one and, for a message, before it interrupts anything. Supported:
   claude 2.1.352 up to 2.2.0, codex 0.178.0 up to 1.0.0, grok 1.0.40 up to

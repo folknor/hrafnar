@@ -134,7 +134,9 @@ grok run omits it when it captured a clean answer and exited 0:
   recovered         the final answer was restored from codex's transcript
   permission denied how many tool calls the permission gate refused, and
                     the first few; on claude or maki an answer beside it
-                    stands, but was reached without those calls; agy ends
+                    stands, but was reached without those calls; maki's
+                    number is a lower bound, missing refusals a script
+                    handled (`hrafnar man denials`); agy ends
                     the turn there, so where it can resume the session
                     hrafnar continues it past a denial it recognises (at
                     most 5 times) and says how many times

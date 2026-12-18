@@ -1254,18 +1254,10 @@ fn denial(id: &str, description: &str) -> Denial {
 /// real dontAsk run.
 const CLAUDE_DENIED_RESULT: &str = r#"{"type":"result","subtype":"success","is_error":false,"result":"done","session_id":"s","num_turns":2,"permission_denials":[{"tool_name":"Bash","tool_use_id":"toolu_1","tool_input":{"command":"rm -rf\n build","timeout":5000}},{"tool_name":"Write","tool_use_id":"toolu_2","tool_input":{"file_path":"/etc/x","content":"y"}},{"tool_name":"WebSearch","tool_use_id":"toolu_3","tool_input":{"query":"q"}}]}"#;
 
-/// maki 0.7.3's stream-json `user` event for a refused call: the tool result
-/// is the gate's message, flagged as an error.
-const MAKI_DENIED_USER: &str = r#"{"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"Permission denied for `bash` (head -3): deny rule `head *` for `bash`. Do not retry. Try a different approach or ask the user for guidance.","is_error":true},{"type":"tool_result","tool_use_id":"t2","content":"ok"}]},"session_id":"s"}"#;
-
 #[test]
 fn claude_permission_denials_are_decoded_from_the_result() {
     assert_eq!(
-        denials_in(
-            &Redactor::default(),
-            Dialect::Claude,
-            CLAUDE_DENIED_RESULT.as_bytes()
-        ),
+        denials_in(&Redactor::default(), CLAUDE_DENIED_RESULT.as_bytes()),
         vec![
             denial("toolu_1", "Bash (rm -rf build)"),
             denial("toolu_2", "Write (/etc/x)"),
@@ -1275,7 +1267,7 @@ fn claude_permission_denials_are_decoded_from_the_result() {
     // An entry in an unknown shape still counts.
     let odd = r#"{"type":"result","permission_denials":["Bash"]}"#;
     assert_eq!(
-        denials_in(&Redactor::default(), Dialect::Claude, odd.as_bytes()),
+        denials_in(&Redactor::default(), odd.as_bytes()),
         vec![Denial {
             id: None,
             description: "Bash".into()
@@ -1286,55 +1278,10 @@ fn claude_permission_denials_are_decoded_from_the_result() {
     let elsewhere = r#"{"type":"assistant","permission_denials":[{"tool_name":"Bash"}]}"#;
     for line in [empty, elsewhere, CLAUDE_OK] {
         assert!(
-            denials_in(&Redactor::default(), Dialect::Claude, line.as_bytes()).is_empty(),
+            denials_in(&Redactor::default(), line.as_bytes()).is_empty(),
             "{line}"
         );
     }
-    // maki's marker means nothing to claude.
-    assert!(
-        denials_in(
-            &Redactor::default(),
-            Dialect::Claude,
-            MAKI_DENIED_USER.as_bytes()
-        )
-        .is_empty()
-    );
-}
-
-#[test]
-fn maki_permission_denials_are_decoded_from_tool_results() {
-    assert_eq!(
-        denials_in(
-            &Redactor::default(),
-            Dialect::Maki,
-            MAKI_DENIED_USER.as_bytes()
-        ),
-        vec![denial("t1", "bash (head -3)")]
-    );
-    // The marker in a result that is not an error, or in model text, is not
-    // a refusal.
-    let not_error = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"Permission denied for `bash` (ls): x."}]}}"#;
-    let text = r#"{"type":"assistant","message":{"content":[{"type":"text","text":"Permission denied for `bash` (ls): x."}]}}"#;
-    for line in [not_error, text] {
-        assert!(
-            denials_in(&Redactor::default(), Dialect::Maki, line.as_bytes()).is_empty(),
-            "{line}"
-        );
-    }
-    // A message after the prefix in another shape is shown as it reads.
-    let other = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t9","content":"Permission denied for plugin call\nsecond line","is_error":true}]}}"#;
-    assert_eq!(
-        denials_in(&Redactor::default(), Dialect::Maki, other.as_bytes()),
-        vec![denial("t9", "plugin call second line")]
-    );
-    assert!(
-        denials_in(
-            &Redactor::default(),
-            Dialect::Maki,
-            CLAUDE_DENIED_RESULT.as_bytes()
-        )
-        .is_empty()
-    );
 }
 
 /// Denials are counted once per call across every result, bounded in what
@@ -1367,11 +1314,18 @@ fn denials_are_counted_once_and_bounded_beside_an_answer() {
     );
     assert!(rendered.ends_with("(+7 more)"), "{rendered}");
 
+    // maki's are read from its tool results, and none is dropped for
+    // repeating another.
     let mut maki = ClaudeMetrics::new(Dialect::Maki);
-    maki.record_line(MAKI_DENIED_USER.as_bytes());
+    for line in include_str!("maki_denials_fixtures/batch.jsonl").lines() {
+        maki.record_line(line.as_bytes());
+    }
     assert_eq!(
         maki.denials.line().as_deref(),
-        Some("permission denied: 1 tool call: bash (head -3)")
+        Some(
+            "permission denied: 4 tool calls: bash (rm -f x); bash (touch x); \
+             bash (touch x); write (/nonexistent/x)"
+        )
     );
 
     // The outcome is decided by the result alone.

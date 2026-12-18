@@ -53,7 +53,8 @@ a run's check, at the end of its turn, for a message waiting to continue it.
   that process opened the conversation and its result states the running
   total. Its `permission_denials` counts the
   tool calls claude's, maki's or agy's permission gate refused, and
-  `denied` describes the first few; `denial_continuations` counts the
+  `denied` describes the first few; maki's number is a lower bound
+  (`hrafnar man denials`); `denial_continuations` counts the
   times `hrafnar` continued an agy session past a turn a denial cut short
 - **`served_model`**, **`cost_usd`**, **`grok_trust`**, **`leftovers`**:
   what the harness reported serving, and what the run left running. For

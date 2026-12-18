@@ -7,8 +7,9 @@ directly or through OpenRouter) and is driven by claude's runner because
 its headless mode reproduces Claude Code's stream-json format. Source
 findings are from the `research/maki` checkout at `v0.7.3`; probes ran
 against maki 0.7.3 (`scripts/maki-probe.sh`,
-`scripts/maki-probe-signal.py`). Re-run both after a maki upgrade, because
-upstream changes fast.
+`scripts/maki-probe-signal.py`), and for refused calls against 0.7.4
+(`scripts/maki-probe-denial.py`). Re-run all three after a maki upgrade,
+because upstream changes fast.
 
 ## Flags maki ignores
 
@@ -36,17 +37,42 @@ Headless maki still applies a saved trust answer and the operator's
 allow `write`, `edit`, `multiedit` and `edit_lines` inside the working
 directory and `task` everywhere.
 
-A refused call goes back to the model as a tool result, and nothing else in
-the stream records it: the `-p` `result` has no denial list (only SDK mode's
-does, and it is always empty). Under stream-json each batch of tool results
-is a `user` event, `message.content` holding maki's own `ContentBlock`s
-verbatim (`print.rs`, `ToolResultsSubmitted`), so a refusal is a
-`tool_result` block with `is_error: true` whose string `content` is the
-gate's message: `Permission denied for`, the tool name in backticks, the
-scope in parentheses, a colon and the reason. The prefix is
-`PERMISSION_DENIED_PREFIX` in `maki-agent/src/permissions.rs`, which maki's
-tests assert on. Source only: no probe has captured one.
-`denials_in` reads these.
+A refused call goes back to the model as a tool result, and nothing else a
+run leaves says so reliably. The `-p` `result` has no denial list (only SDK
+mode's does, and it is always empty), and the session file of a `-p` run
+holds messages alone, without the per-child state the interface saves for
+`batch`. `maki.log` has a line per refusal, but every maki on the host writes
+that file, a deny rule's line names no session, and `MAKI_LOG` can turn it
+off. Telemetry counts refusals exactly, but drops events under load and at
+exit, and pointing it at `hrafnar` would take it from the operator's
+collector. So `maki_denials` reads the results.
+
+Under stream-json the calls of one response are an `assistant` event's
+`tool_use` blocks, and all their results one `user` event, `message.content`
+holding maki's own `ContentBlock`s (`print.rs`, `ToolResultsSubmitted`). A
+subagent's carry `parent_tool_use_id`. Captured on 0.7.4 with
+`scripts/maki-probe-denial.py`, from a scripted model and once from a real
+one; the source of 0.8.0 has the same shapes:
+
+- **Direct**: `is_error: true`, and `content` is the gate's message, whole:
+  `Permission denied for`, the tool in backticks, the scope in parentheses, a
+  colon, the reason, and a fixed closing sentence or a plugin's words.
+- **In `batch`**: a section per child in call order, `## <tool>`, then the
+  output, with `[ERROR] ` before a failed child's, then a summary with the
+  number that failed. The result is an error only when the batch was
+  cancelled. Output is raw, so a child can print lines that read like
+  sections. Instruction files the calls turned up follow the summary.
+- **In `code_execution`**: the call raises `RuntimeError` in the script. If
+  nothing catches it, the result is an error holding the traceback, which
+  underlines the failing expression when that was a call and not when it was
+  a `raise`. A long error is cut in the middle, and one whose text holds
+  `time limit exceeded` is replaced by a timeout notice (source only). If the
+  script catches it, the result holds what the script
+  printed, which can be nothing, and maki's own `gather` catches.
+
+An allowed `bash` that prints a saved refusal and fails is told apart by the
+`Exit code` line maki adds. The probe's streams are the test fixtures; after
+a maki upgrade, run it again and compare.
 
 ## Reading the run
 
@@ -119,5 +145,6 @@ These maki changes would fix gaps `hrafnar` works around or can't report:
    onto `bash` rules for that run only. Every place maki reads permission
    rules from is a file in the operator's config or the checkout, so
    `hrafnar` cannot grant a run the commands it needs without writing one.
-6. A denial list on the `-p` `result`, so refused calls need not be read
-   out of tool-result text.
+6. A denial list on the `-p` `result`, with every refused call in it, those
+   inside `batch` and `code_execution` too. Tool-result text can't prove
+   them all.

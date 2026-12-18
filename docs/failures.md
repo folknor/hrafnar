@@ -46,7 +46,8 @@ exists and you can inspect it or message it. Read the digest top down:
   refusal, so `hrafnar` continues the session, telling the model what was
   refused, up to five times, and says how often; then the run fails.
   A refused call the run needed means too narrow permissions
-  (`hrafnar man sandbox`).
+  (`hrafnar man sandbox`). For maki the number is a lower bound
+  (`hrafnar man denials`).
 
 `hrafnar sessions ID` shows the same digest later (see
 `hrafnar man sessions`).
