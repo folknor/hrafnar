@@ -10,9 +10,9 @@ run each entry belongs to. Where `hrafnar` keeps its own records is in
 `hrafnar transcript ID` reads the transcript the harness wrote for the
 session:
 
-- a claude or codex session `hrafnar` recorded, from wherever its rows say
-  the harness kept it
-- a claude or codex session with no record yet because its first run on
+- a claude, codex or agy session `hrafnar` recorded, from wherever its rows
+  say the harness kept it
+- a claude, codex or agy session with no record yet because its first run on
   this host has not been recorded, from where that run keeps it; its
   entries are attributed as "Runs" describes, so none until a record is
   written
@@ -20,16 +20,18 @@ session:
   directory of the current environment (`CLAUDE_CONFIG_DIR`, else
   `~/.claude`)
 
-A grok, maki or agy session is refused: `hrafnar` does not read their
-transcripts.
-A transcript that is missing or unreadable, or a claude transcript found in
-more than one place, or in one while another could not be searched, is an
-error that says which. For a session with no record yet, a transcript not
-found says where it was looked for. A fresh codex run cannot be found until
-codex has named its session to `hrafnar`, which `hrafnar sessions` then lists
-it under. For a codex session the first file that identifies itself as the
-session is read. `-C` asserts the session's project: the recorded one, or for
-a session with no record yet the project its run was launched in.
+A grok or maki session is refused: `hrafnar` does not read their transcripts.
+A transcript that is missing or unreadable, or a claude or agy transcript
+found in more than one place, or in one while another could not be searched,
+is an error that says which. For a session with no record yet, a transcript
+not found says where it was looked for. A fresh codex or agy run cannot be
+found until the harness has named its session to `hrafnar`, which `hrafnar
+sessions` then lists it under. An agy session is looked up under
+`.gemini/antigravity-cli` in the `HOME` its runs had, or the current
+environment's for a row that recorded none. For a codex session the first
+file that identifies itself as the session is read. `-C` asserts the
+session's project: the recorded one, or for a session with no record yet the
+project its run was launched in.
 
 ## Subagents
 
@@ -37,7 +39,7 @@ Claude writes each subagent's transcript to a file of its own beside the
 session's. Each is a separate stream: `hrafnar transcript ID` reads the main
 one, and `hrafnar transcript ID --agent AGENT` reads subagent `AGENT`'s, with
 the same entries, paging and coverage. An agent id is letters, digits, `_`
-and `-`. `--agent` and `--agents` refuse a codex session.
+and `-`. `--agent` and `--agents` refuse a codex or agy session.
 
 In a subagent's stream every entry's `run_id` is null: what each run
 appended is recorded for the main file only.
@@ -107,6 +109,26 @@ the byte `offset` and `end` of the record it came from, its `timestamp` when
 recorded, and for claude whether it is from a subagent (`sidechain`) and that
 subagent's `agent_id`.
 
+An agy entry can also have:
+
+- **`status`**: how its step ended, such as `ERROR` or `CANCELED`, when it did
+  not end normally. A response cut off with no text, reasoning or tool call
+  is an `assistant` entry with a `status` and no text
+- **`error`**: the error the step recorded
+- **`exit_code`** and **`media`**: the exit code of a tool result, and where
+  agy keeps the images it returned
+
+agy records no call ids. `hrafnar` infers an agy `call_id` from position: a
+response's calls are matched in order to the results that directly follow it.
+Both ends then carry `call_id_inferred: true`, and the match can be wrong. A
+batch with a step missing, or more or fewer results than calls, gets no
+`call_id`, and while a turn is still being written a later read can add or
+withdraw one. A `call_id` without `call_id_inferred` is the harness's own.
+
+An agy `user` entry is the whole message agy recorded, with the tags and the
+metadata agy adds around the text. It can also be a message `hrafnar` itself
+sent, to continue a turn a permission denial cut short.
+
 A `user` entry is that input as the harness confirmed it; how a
 message is told apart from injected text is the harness's own record, never
 the look of the text. While a turn is still being written, an `unconfirmed`
@@ -116,16 +138,16 @@ change.
 ## Runs
 
 Each entry carries the `run_id` of the invocation that appended it, when
-`hrafnar` can show that: `hrafnar` records the part of the file each claude
-and codex invocation appended, checked against the file when the invocation
-ends and again on every read. An entry's `run_id` is null when:
+`hrafnar` can show that: `hrafnar` records the part of the file each claude,
+codex and agy invocation appended, checked against the file when the
+invocation ends and again on every read. An entry's `run_id` is null when:
 
 - the invocation was recorded before this was
 - the part could not be established, for example because the harness rewrote
   the file during the run
 - the file was rewritten since, so the part no longer matches
-- something other than a `hrafnar` run wrote it, such as the harness used
-  directly
+- it was written while no `hrafnar` run of the session was going, such as by
+  the harness used directly
 - more than one run's recorded part holds it
 - the run that wrote it has not been recorded yet: a turn in flight. Its
   entries gain their `run_id` on a read after it ends, a later page of the
@@ -134,7 +156,9 @@ ends and again on every read. An entry's `run_id` is null when:
 
 A `run_id` says the entry was written while that invocation ran, not that the
 invocation authored it: a harness that copies earlier messages forward when
-it compacts a conversation copies them into the run in progress.
+it compacts a conversation copies them into the run in progress, and what a
+harness used directly on the same session adds during a run counts as the
+run's.
 
 ## Coverage
 

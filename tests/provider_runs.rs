@@ -3044,6 +3044,9 @@ interrupted() {
 case "$STUB_MODE" in await-interrupt|denied-then-await) trap interrupted INT ;; esac
 printf '{"event":"init","conversation_id":"%s","init":{}}\n' "$sid"
 [ "$STUB_MODE" != death ] || exit 7
+logs="$HOME/.gemini/antigravity-cli/brain/$sid/.system_generated/logs"
+mkdir -p "$logs"
+printf '{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"turn"}\n' >> "$logs/transcript_full.jsonl"
 cat "$STUB_DIR/prompt" >> "$STUB_DIR/prompts"
 if { [ "$STUB_MODE" = denied ] || [ "$STUB_MODE" = denied-then-await ]; } && [ ! -f "$STUB_DIR/denied-once" ]; then
     : > "$STUB_DIR/denied-once"
@@ -3113,7 +3116,7 @@ fi
         scratch.project().join("target"),
     )
     .expect("project target symlink");
-    let env = BTreeMap::from([
+    let mut env = BTreeMap::from([
         (
             "STUB_DIR".into(),
             scratch.root.to_string_lossy().into_owned(),
@@ -3135,6 +3138,13 @@ fi
         ("STUB_BARRIER_BEAT".into(), "0.01".into()),
         ("PWD".into(), "/wrong-profile-pwd".into()),
     ]);
+    // agy keeps its conversations under HOME, and the stub writes one.
+    if harness == Harness::Agy {
+        env.insert(
+            "HOME".into(),
+            scratch.root.join("agy-home").to_string_lossy().into_owned(),
+        );
+    }
     let config = match harness {
         Harness::Codex if mode != "derived" => vec![
             "model=\"raw-model\"".into(),
@@ -3470,8 +3480,26 @@ async fn agy_continues_a_turn_cut_short_on_a_denial_and_reports_it() {
     for resume in [false, true] {
         let scratch = Scratch::new();
         let (launch, runtime) = protocol_fixture(&scratch, Harness::Agy, resume, None, "denied");
+        let home = scratch.root.join("agy-home/.gemini/antigravity-cli");
+        let transcript = home
+            .join("brain")
+            .join(STUB_SESSION)
+            .join(".system_generated/logs/transcript_full.jsonl");
+        let earlier = "{\"earlier\":true}\n";
+        if resume {
+            std::fs::create_dir_all(transcript.parent().expect("logs")).expect("logs");
+            std::fs::write(&transcript, earlier).expect("earlier turn");
+        }
         let result = invoke(launch, None, &runtime, None).await;
         assert_eq!(result.session_id.as_deref(), Some(STUB_SESSION));
+        // Both processes' records are this one run's, and nothing before it.
+        assert_eq!(result.harness_home.as_deref(), Some(home.as_path()));
+        let span = result.transcript_span.as_ref().expect("a sealed span");
+        let bytes = std::fs::read(&transcript).expect("transcript");
+        assert_eq!(span.path.as_path(), transcript);
+        assert_eq!(span.start, if resume { earlier.len() as u64 } else { 0 });
+        assert_eq!(span.end, bytes.len() as u64);
+        assert!(span.verifies(&bytes));
         let turn = result.output.as_ref().expect("turn");
         assert!(
             turn.outcome.has_answer() && !turn.outcome.failed(),

@@ -338,9 +338,12 @@ const TRANSCRIPT_AFTER_HELP_TEMPLATE: &str = "\
 Entries come in the order the harness wrote them, numbered from 0: user and
 assistant text, reasoning, each tool call with its full arguments and each
 tool result with its content, as the harness recorded them. Injected
-instructions are `context`, never `user`. An entry carries the run_id of the
-invocation that appended it when hrafnar recorded and can still verify that
-invocation's part of the file; otherwise its run_id is null.
+instructions are `context`, never `user`, except what agy adds inside the user
+message itself. agy records no call ids: its are inferred from the order of
+calls and results, marked `call_id_inferred`, and can be wrong. An entry
+carries the run_id of the invocation it was written during when hrafnar
+recorded and can still verify that invocation's part of the file; otherwise
+its run_id is null.
 
 Sessions of {TRANSCRIPT_SERVED} are served; a {TRANSCRIPT_REFUSED} session is
 refused as unsupported. A claude session hrafnar did not start is looked up under the
@@ -858,7 +861,7 @@ mod tests {
         let transcript = TRANSCRIPT_AFTER_HELP.replace('\n', " ");
         assert!(
             transcript.contains(
-                "Sessions of claude and codex are served; a grok, maki or agy session is refused"
+                "Sessions of claude, codex and agy are served; a grok or maki session is refused"
             ),
             "{transcript}"
         );

@@ -74,7 +74,7 @@ is `session_log`, or `audit` for an invocation recorded in the audit log
 only. A session's `served_model` and each invocation's are what the harness
 reported serving. `transcript` has a `status`: `found` with a `path`,
 `ambiguous` with the `paths` seen, `absent`, `unreadable` with an `error`
-(and, for claude, the one path the rest of the search saw, if any, in
+(and, for claude and agy, the one path the rest of the search saw, if any, in
 `paths`), or `unknown_home`. It is null for a harness whose transcript
 `hrafnar` doesn't locate.
 

@@ -94,7 +94,7 @@ pub struct Marker {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_notice: Option<RetryNoticeMark>,
     /// Where the harness keeps this session's transcript (codex's home,
-    /// claude's config directory), exactly as the run resolved it before
+    /// claude's config directory, agy's data directory), exactly as the run resolved it before
     /// launch: the only record of it until the invocation's row is written,
     /// so `hrafnar transcript` can read a first turn in flight.
     #[serde(default, skip_serializing_if = "Option::is_none")]

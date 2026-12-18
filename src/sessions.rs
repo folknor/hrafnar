@@ -190,9 +190,13 @@ pub struct SessionRow {
     /// `codex_home`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claude_config_dir: Option<crate::recorded_path::RecordedPath>,
+    /// agy's data directory the run used, resolved at launch (agy rows), so
+    /// its transcript is found where it was written. Exact, as `codex_home`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_dir: Option<crate::recorded_path::RecordedPath>,
     /// The bytes of the session transcript this invocation appended
-    /// (`harness::span`). Codex and claude; absent on older rows and when the
-    /// interval could not be established.
+    /// (`harness::span`). Codex, claude and agy; absent on older rows and
+    /// when the interval could not be established.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transcript_span: Option<crate::harness::TranscriptSpan>,
     /// This invocation's id, the node a nested run's `parent_run` names.
@@ -325,6 +329,7 @@ impl SessionRow {
             digest: None,
             codex_home: None,
             claude_config_dir: None,
+            agy_dir: None,
             transcript_span: None,
             run_id: None,
             parent_run: None,

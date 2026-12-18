@@ -124,7 +124,7 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
             served_model: latest.served_model.as_deref(),
             sandbox: latest.sandbox.as_deref(),
             parent,
-            transcript: artifacts.view(),
+            transcript: artifacts.as_ref().map(harness::SessionArtifacts::view),
             digest: latest.digest.as_ref(),
             response: latest.response.as_deref(),
             error: latest.error.as_deref(),
@@ -230,8 +230,10 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
         }
     }
 
-    artifacts.print();
-    let recovered = artifacts.final_answer();
+    if let Some(artifacts) = &artifacts {
+        artifacts.print();
+    }
+    let recovered = artifacts.as_ref().and_then(|a| a.final_answer());
     outln!("--- response ---");
     match (recovered, &latest.response, &latest.error) {
         (Some(fa), sidecar, _) => {

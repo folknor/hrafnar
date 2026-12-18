@@ -340,10 +340,10 @@ pub(super) async fn run_claude_compat(
         (Dialect::Claude, Some(id)) => {
             match crate::transcript::find_claude_transcript(transcript_dir.as_deref(), id.as_str())
             {
-                crate::transcript::ClaudeTranscript::Absent if session.is_fresh() => {
+                crate::transcript::Located::Absent if session.is_fresh() => {
                     Some(super::span::Opening::fresh())
                 }
-                crate::transcript::ClaudeTranscript::Found(path) if !session.is_fresh() => {
+                crate::transcript::Located::Found(path) if !session.is_fresh() => {
                     super::span::Opening::existing(&path).ok()
                 }
                 _ => None,
@@ -647,11 +647,9 @@ pub(super) async fn run_claude_compat(
         (Some(opening), Some(id)) => {
             match crate::transcript::find_claude_transcript(transcript_dir.as_deref(), id.as_str())
             {
-                crate::transcript::ClaudeTranscript::Found(path) => {
-                    super::span::seal(opening, &path)
-                        .ok()
-                        .map(|sealed| sealed.span)
-                }
+                crate::transcript::Located::Found(path) => super::span::seal(opening, &path)
+                    .ok()
+                    .map(|sealed| sealed.span),
                 _ => None,
             }
         }

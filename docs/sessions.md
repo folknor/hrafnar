@@ -176,7 +176,7 @@ output has:
 - the run digest, when one was recorded
 - for a claude or codex session, what each of its invocations spent, oldest
   first
-- the transcript, for codex and claude sessions
+- the transcript, for codex, claude and agy sessions
 - the response, or the error when there was no response
 
 `hrafnar transcript ID` reads that transcript itself, entry by entry
@@ -188,9 +188,10 @@ row. A row with no saved `codex_home` uses the current environment's
 whether the turn completed, the last event, and any tool call still in
 flight. For a claude session, it is the path of the session's transcript
 under the claude config directory saved with each row, or under the current
-environment's for rows without one. When the transcript can't be found, the
-section says whether it was not found, unreadable, matched more than once, or
-the directory couldn't be resolved. A claude transcript is found only when
+environment's for rows without one; for an agy session, the same with agy's
+data directory. When the transcript can't be found, the section says whether
+it was not found, unreadable, matched more than once, or the directory
+couldn't be resolved. A claude or agy transcript is found only when
 every one of those directories was searched: one seen while another could
 not be searched or resolved is unreadable, with the path it was seen at.
 

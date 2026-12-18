@@ -28,6 +28,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Result, bail};
 
+use crate::transcript::Located;
 use crate::{entries, harness, sessions};
 
 /// Which stream of a session a read covers.
@@ -156,6 +157,53 @@ fn served_format(harness: harness::Harness) -> Result<entries::Format> {
     }
 }
 
+/// What a search looked for: a streams search (`--agent`, `--agents`) is also
+/// satisfied by a claude session's subagent directory.
+fn sought(streams: bool) -> &'static str {
+    if streams {
+        "transcript or subagent directory"
+    } else {
+        "transcript"
+    }
+}
+
+/// The path a search settled on, or the refusal saying why it settled on
+/// none. The path is taken as found, never through a display view: a
+/// non-UTF-8 component must reach the read and the continuation key intact.
+/// `what` names the session, `under` where the search looked.
+fn settled(
+    located: Located,
+    harness: harness::Harness,
+    what: &str,
+    sought: &str,
+    under: &str,
+) -> Result<PathBuf> {
+    match located {
+        Located::Found(path) => Ok(path),
+        Located::Ambiguous(paths) => bail!(
+            "{what}: it has more than one {sought}: {}",
+            paths
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        // Even with one seen: another may be where the search failed.
+        Located::Incomplete { seen, failures } => bail!(
+            "{what}: the search for its {sought} could not finish, so none is taken as \
+             the session's{}: {}",
+            seen.map(|p| format!(" (seen at {})", p.display()))
+                .unwrap_or_default(),
+            failures.join("; ")
+        ),
+        Located::Absent => bail!("{what}: no {sought} for it was found under {under}"),
+        Located::UnknownHome => bail!(
+            "{what}: its {} could not be resolved",
+            harness::transcript_home_name(harness)
+        ),
+    }
+}
+
 /// Where the transcript of a session with no row yet is, from its in-flight
 /// marker: the harness home the run resolved, searched as a row's would be.
 /// Nothing is attributed: spans are sealed only when an attempt returns.
@@ -179,64 +227,14 @@ fn in_flight(
     let Some(home) = marker.home.as_deref() else {
         bail!("{what}, and the hrafnar running it did not record where its transcript is");
     };
-    let path = match harness {
-        harness::Harness::Codex => {
-            use crate::transcript::Lookup;
-            match crate::transcript::find_transcript_path_in_home_lookup(id, home) {
-                Lookup::Found(path) => path,
-                Lookup::Absent => bail!(
-                    "{what}; no rollout for it was found under {}",
-                    home.display()
-                ),
-                Lookup::Unreadable(e) => bail!(
-                    "{what}; the search for its rollout under {} failed: {e}",
-                    home.display()
-                ),
-                Lookup::UnknownHome => bail!(
-                    "{what}; its codex home {} could not be searched",
-                    home.display()
-                ),
-            }
-        }
-        _ => {
-            use crate::transcript::ClaudeTranscript as T;
-            let lookup = if streams {
-                crate::transcript::find_claude_session_streams(Some(home), id)
-            } else {
-                crate::transcript::find_claude_transcript(Some(home), id)
-            };
-            match lookup {
-                T::Found(path) => path,
-                T::Ambiguous(paths) => bail!(
-                    "{what}, and it has more than one transcript under {}: {}",
-                    home.display(),
-                    paths
-                        .iter()
-                        .map(|p| p.display().to_string())
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                ),
-                T::Incomplete { seen, failures } => {
-                    bail!("{}", incomplete(id, seen.as_deref(), &failures))
-                }
-                T::Absent => bail!(
-                    "{what}; no {} for it was found under {}",
-                    if streams {
-                        "transcript or subagent directory"
-                    } else {
-                        "transcript"
-                    },
-                    home.display()
-                ),
-                T::UnknownHome => bail!(
-                    "{what}; its claude config directory {} could not be searched",
-                    home.display()
-                ),
-            }
-        }
+    let located = if streams {
+        crate::transcript::find_claude_session_streams(Some(home), id)
+    } else {
+        harness::locate_in_home(harness, Some(home), id).unwrap_or(Located::UnknownHome)
     };
+    let under = home.display().to_string();
     Ok(Source {
-        path,
+        path: settled(located, harness, &what, sought(streams), &under)?,
         harness,
         format,
         spans: Vec::new(),
@@ -260,50 +258,31 @@ fn locate_in(
             return Err(sessions::query::not_found(id));
         }
         let cwd = std::env::current_dir()?;
-        let config = crate::transcript::claude_config_dir(None, &cwd);
-        let lookup = if streams {
-            crate::transcript::find_claude_session_streams(config.as_deref(), id)
+        let Some(config) = crate::transcript::claude_config_dir(None, &cwd) else {
+            return Err(sessions::query::not_found(id));
+        };
+        let located = if streams {
+            crate::transcript::find_claude_session_streams(Some(&config), id)
         } else {
-            crate::transcript::find_claude_transcript(config.as_deref(), id)
+            crate::transcript::find_claude_transcript(Some(&config), id)
         };
-        return match lookup {
-            crate::transcript::ClaudeTranscript::Found(path) => Ok(Source {
-                path,
-                harness: harness::Harness::Claude,
-                format: entries::Format::Claude,
-                spans: Vec::new(),
-            }),
-            crate::transcript::ClaudeTranscript::Ambiguous(paths) => bail!(
-                "claude session {id} has more than one {}: {}",
-                if streams {
-                    "transcript or subagent directory"
-                } else {
-                    "transcript"
-                },
-                paths
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            crate::transcript::ClaudeTranscript::Incomplete { seen, failures } => {
-                bail!("{}", incomplete(id, seen.as_deref(), &failures))
-            }
-            // Says where it looked, not only that hrafnar has no record.
-            crate::transcript::ClaudeTranscript::Absent => match &config {
-                Some(config) => bail!(
-                    "no recorded session {id}, and no claude {} for it under {}",
-                    if streams {
-                        "transcript or subagent directory"
-                    } else {
-                        "transcript"
-                    },
-                    config.display()
-                ),
-                None => Err(sessions::query::not_found(id)),
-            },
-            crate::transcript::ClaudeTranscript::UnknownHome => Err(sessions::query::not_found(id)),
-        };
+        // Says where it looked, not only that hrafnar has no record.
+        if matches!(located, Located::Absent) {
+            bail!(
+                "no recorded session {id}, and no claude {} for it under {}",
+                sought(streams),
+                config.display()
+            );
+        }
+        let harness = harness::Harness::Claude;
+        let what = format!("claude session {id}");
+        let under = config.display().to_string();
+        return Ok(Source {
+            path: settled(located, harness, &what, sought(streams), &under)?,
+            harness,
+            format: entries::Format::Claude,
+            spans: Vec::new(),
+        });
     };
     let latest = session.latest();
     if let Some(sel) = selector {
@@ -312,87 +291,22 @@ fn locate_in(
     }
     let harness: harness::Harness = latest.harness.parse()?;
     let format = served_format(harness)?;
-    if streams && harness == harness::Harness::Claude {
-        use crate::transcript::ClaudeTranscript as T;
-        let path = match harness::claude_session_streams(id, &session.rows) {
-            T::Found(path) => path,
-            T::Ambiguous(paths) => bail!(
-                "session {id} has more than one transcript or subagent directory: {}",
-                paths
-                    .iter()
-                    .map(|p| p.display().to_string())
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
-            T::Incomplete { seen, failures } => {
-                bail!("{}", incomplete(id, seen.as_deref(), &failures))
-            }
-            T::Absent => bail!(
-                "session {id} has neither a transcript nor a subagent directory under the \
-                 claude config directories it used"
-            ),
-            T::UnknownHome => bail!("the transcript of session {id} could not be located"),
-        };
-        return Ok(Source {
-            path,
-            harness,
-            format,
-            spans: spans_of(&session.rows),
-        });
+    if streams && harness != harness::Harness::Claude {
+        bail!("--agent and --agents apply to a claude session; this is a {harness} session");
     }
-    // The path is taken as found, never through the display view: a
-    // non-UTF-8 component must reach the read and the continuation key intact.
-    use crate::transcript::{ClaudeTranscript as T, Lookup};
-    let path = match harness::session_artifacts(latest, &session.rows) {
-        harness::SessionArtifacts::Codex(Lookup::Found(t)) => t.path,
-        harness::SessionArtifacts::Claude(T::Found(path)) => path,
-        harness::SessionArtifacts::Claude(T::Ambiguous(paths)) => bail!(
-            "session {id} has more than one transcript: {}",
-            paths
-                .iter()
-                .map(|p| p.display().to_string())
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-        harness::SessionArtifacts::Claude(T::Incomplete { seen, failures }) => {
-            bail!("{}", incomplete(id, seen.as_deref(), &failures))
-        }
-        harness::SessionArtifacts::Codex(Lookup::Unreadable(e)) => {
-            bail!("the transcript of session {id} is unreadable: {e}")
-        }
-        harness::SessionArtifacts::Codex(Lookup::Absent)
-        | harness::SessionArtifacts::Claude(T::Absent) => {
-            bail!("the transcript of session {id} is absent")
-        }
-        harness::SessionArtifacts::Codex(Lookup::UnknownHome)
-        | harness::SessionArtifacts::Claude(T::UnknownHome) => {
-            bail!(
-                "the transcript of session {id} cannot be located: its harness home could not be resolved"
-            )
-        }
-        harness::SessionArtifacts::None => {
-            bail!("the transcript of session {id} could not be located")
-        }
+    let located = if streams {
+        harness::claude_session_streams(latest, &session.rows)
+    } else {
+        harness::locate_recorded(latest, &session.rows).unwrap_or(Located::UnknownHome)
     };
+    let what = format!("session {id}");
+    let under = format!("the {} it used", harness::transcript_home_name(harness));
     Ok(Source {
-        path,
+        path: settled(located, harness, &what, sought(streams), &under)?,
         harness,
         format,
         spans: spans_of(&session.rows),
     })
-}
-
-/// Why a claude session whose search did not finish cleanly is refused: which
-/// copy is the session's is not known, even with one seen.
-fn incomplete(id: &str, seen: Option<&std::path::Path>, failures: &[String]) -> String {
-    let seen = seen
-        .map(|p| format!(" (seen at {})", p.display()))
-        .unwrap_or_default();
-    format!(
-        "the search for claude session {id} could not finish, so which copy is the session's \
-         is not known{seen}: {}",
-        failures.join("; ")
-    )
 }
 
 /// Whether `span` attributes bytes of the file at `path`, read as `bytes`:
@@ -949,11 +863,21 @@ fn entry_line(view: &EntryView) -> String {
         (None, _, None, Some(text)) => text.clone(),
         (None, _, None, None) => String::new(),
     };
-    let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
+    let flat = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ");
+    let status = e
+        .status
+        .as_deref()
+        .map(|s| format!(" {s}"))
+        .unwrap_or_default();
+    let error = e
+        .error
+        .as_deref()
+        .map(|s| format!(" (error: {})", harness_truncate(&flat(s), 200)))
+        .unwrap_or_default();
     format!(
-        "#{} {kind}{side}{run}: {}",
+        "#{} {kind}{side}{status}{run}:{error} {}",
         e.n,
-        harness_truncate(&flat, 200)
+        harness_truncate(&flat(&body), 200)
     )
 }
 
@@ -1055,7 +979,7 @@ mod tests {
         let early = error_of(early);
         assert!(
             early.contains("has a codex turn in flight")
-                && early.contains("no rollout for it was found under"),
+                && early.contains("no transcript for it was found under"),
             "{early}"
         );
 
@@ -1112,6 +1036,56 @@ mod tests {
             false,
         ));
         assert!(maki.contains("does not read maki"), "{maki}");
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    // An agy session is found in the directory its run resolved, in flight
+    // and once recorded, and a failed or cut step says so on its line.
+    #[test]
+    fn an_agy_session_is_read_from_the_directory_its_run_used() {
+        let root = scratch();
+        let sid = "0bb64ad1-d49f-4ca4-92c4-03636a38478e";
+        let dir = root.join("home/.gemini/antigravity-cli");
+        let logs = dir.join("brain").join(sid).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).expect("logs");
+        let file = logs.join("transcript_full.jsonl");
+        std::fs::write(&file, "{}\n").expect("transcript");
+
+        let live = in_flight_now(&marker(sid, "agy", Some(&dir)), sid, None, false)
+            .expect("found through the marker");
+        assert_eq!(
+            (live.path, live.format),
+            (file.clone(), entries::Format::Agy)
+        );
+
+        let mut row = sessions::SessionRow::blank();
+        row.session_id = sid.into();
+        row.harness = "agy".into();
+        row.project = root.to_string_lossy().into_owned();
+        row.agy_dir = Some(dir.into());
+        let snapshot = sessions::query::Snapshot { rows: vec![row] };
+        let source = locate_in(&snapshot, sid, None, false).expect("located");
+        assert_eq!(source.path, file);
+        let streams = error_of(locate_in(&snapshot, sid, None, true));
+        assert!(streams.contains("apply to a claude session"), "{streams}");
+        std::fs::remove_file(&file).expect("gone");
+        let gone = error_of(locate_in(&snapshot, sid, None, false));
+        assert!(
+            gone.contains("no transcript for it was found under the agy data directory"),
+            "{gone}"
+        );
+
+        let failed =
+            r#"{"step_index":0,"type":"GENERIC","status":"ERROR","error":"denied","content":""}"#;
+        let decoded = entries::decode(entries::Format::Agy, format!("{failed}\n").as_bytes());
+        let line = entry_line(&EntryView {
+            entry: &decoded.entries[0],
+            run_id: None,
+        });
+        assert!(
+            line.starts_with("#0 tool_result ERROR: (error: denied)"),
+            "{line}"
+        );
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 

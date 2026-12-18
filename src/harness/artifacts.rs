@@ -1,28 +1,33 @@
-//! Harness-owned discovery and presentation of session artifacts.
-use super::Harness;
-use crate::{sessions::SessionRecord, transcript};
+//! Discovery and presentation of session transcripts, one way for every
+//! harness that keeps one hrafnar reads.
+//!
+//! Finding a transcript (`locate_in_home`, `locate_recorded`) says only where
+//! it is, in the one verdict every reader takes (`transcript::Located`).
+//! Reading it is the reader's own step. `SessionArtifacts` adds what only a
+//! codex rollout gives, the summary of its turn and its final answer; no
+//! other harness's transcript stands in for a recorded response.
+use std::path::{Path, PathBuf};
 
-pub(crate) enum SessionArtifacts {
-    Codex(transcript::Lookup<transcript::TranscriptSummary>),
-    Claude(transcript::ClaudeTranscript),
-    /// A harness whose transcript hrafnar does not locate.
-    None,
-}
+use super::Harness;
+use crate::entries::Format;
+use crate::sessions::SessionRecord;
+use crate::transcript::{self, Located};
 
 /// Which transcript format hrafnar reads for a harness's sessions; `None`
 /// for a harness whose transcript it does not locate. The one answer read by
-/// `session_artifacts`, `hrafnar transcript` and its help text, so they
-/// cannot disagree.
-pub(crate) fn transcript_format(harness: Harness) -> Option<crate::entries::Format> {
+/// the lookups here, `hrafnar transcript` and its help text, so they cannot
+/// disagree.
+pub(crate) fn transcript_format(harness: Harness) -> Option<Format> {
     match harness {
-        Harness::Claude => Some(crate::entries::Format::Claude),
-        Harness::Codex => Some(crate::entries::Format::Codex),
-        Harness::Grok | Harness::Maki | Harness::Agy => None,
+        Harness::Claude => Some(Format::Claude),
+        Harness::Codex => Some(Format::Codex),
+        Harness::Agy => Some(Format::Agy),
+        Harness::Grok | Harness::Maki => None,
     }
 }
 
-/// The harnesses whose transcripts are served, as `claude and codex`, and
-/// the rest, as `grok, maki or agy`.
+/// The harnesses whose transcripts are served, as `claude, codex and agy`,
+/// and the rest, as `grok or maki`.
 pub(crate) fn transcript_served_names() -> (String, String) {
     let (served, refused): (Vec<Harness>, Vec<Harness>) = Harness::all()
         .iter()
@@ -33,75 +38,107 @@ pub(crate) fn transcript_served_names() -> (String, String) {
     )
 }
 
-/// The transcript of the session `rows` belong to, `latest` last. Claude's
-/// config directory can differ between a session's invocations (a resume
-/// does not restore it), so each recorded directory is tried, newest first;
-/// rows that recorded none use the reader's environment.
-pub(crate) fn session_artifacts(
-    latest: &SessionRecord,
-    rows: &[&SessionRecord],
-) -> SessionArtifacts {
-    use crate::entries::Format;
-    match latest.harness.parse::<Harness>().map(transcript_format) {
-        Ok(Some(Format::Codex)) => {
-            // A saved home is where the run resolved it; only a row without
-            // one goes through resolution, against today's environment.
-            let home = match &latest.codex_home {
-                Some(home) => Some(home.to_path_buf()),
-                None => transcript::codex_home(None, None, std::path::Path::new(&latest.project)),
-            };
-            SessionArtifacts::Codex(match home.as_deref() {
-                Some(home) => transcript::summarize_session_in_home_lookup(
-                    &latest.session_id,
-                    home,
-                    transcript::Scope::WholeFile,
-                ),
-                None => transcript::Lookup::UnknownHome,
-            })
-        }
-        Ok(Some(Format::Claude)) => {
-            SessionArtifacts::Claude(combine(claude_config_dirs(rows).into_iter().map(|dir| {
-                transcript::find_claude_transcript(dir.as_deref(), &latest.session_id)
-            })))
-        }
-        // Historical names are still displayed even when their harness was removed.
-        Ok(None) | Err(_) => SessionArtifacts::None,
+/// What the directory a harness keeps its sessions under is called.
+pub(crate) fn transcript_home_name(harness: Harness) -> &'static str {
+    match harness {
+        Harness::Claude => "claude config directory",
+        Harness::Codex => "codex home",
+        Harness::Agy => "agy data directory",
+        Harness::Grok | Harness::Maki => "harness home",
     }
 }
 
-/// Every claude config directory a session's rows used, newest first; a row
-/// that recorded none uses the reader's environment.
-fn claude_config_dirs(rows: &[&SessionRecord]) -> Vec<Option<std::path::PathBuf>> {
-    let mut dirs: Vec<Option<std::path::PathBuf>> = Vec::new();
+/// Find a session's transcript under one harness directory; `None` for a
+/// harness whose transcripts are not served.
+pub(crate) fn locate_in_home(
+    harness: Harness,
+    home: Option<&Path>,
+    session_id: &str,
+) -> Option<Located> {
+    Some(match transcript_format(harness)? {
+        Format::Claude => transcript::find_claude_transcript(home, session_id),
+        Format::Agy => transcript::find_agy_transcript(home, session_id),
+        Format::Codex => match home {
+            Some(home) => transcript::find_transcript_path_in_home_lookup(session_id, home).into(),
+            None => Located::UnknownHome,
+        },
+    })
+}
+
+/// Every directory to search for the session `rows` belong to, `latest`
+/// last. A row that recorded none uses the reader's environment.
+///
+/// A message restores a codex session's saved home, so its latest row speaks
+/// for it. Claude's and agy's can differ between a session's invocations, so
+/// each one its rows name is searched, newest first.
+fn session_homes(
+    harness: Harness,
+    latest: &SessionRecord,
+    rows: &[&SessionRecord],
+) -> Vec<Option<PathBuf>> {
+    let home = |row: &SessionRecord| {
+        let project = Path::new(&row.project);
+        match harness {
+            Harness::Codex => row
+                .codex_home
+                .as_ref()
+                .map(|home| home.to_path_buf())
+                .or_else(|| transcript::codex_home(None, None, project)),
+            Harness::Claude => row
+                .claude_config_dir
+                .as_ref()
+                .map(|dir| dir.to_path_buf())
+                .or_else(|| transcript::claude_config_dir(None, project)),
+            Harness::Agy => row
+                .agy_dir
+                .as_ref()
+                .map(|dir| dir.to_path_buf())
+                .or_else(|| transcript::agy_dir(None, project)),
+            Harness::Grok | Harness::Maki => None,
+        }
+    };
+    if harness == Harness::Codex {
+        return vec![home(latest)];
+    }
+    let mut homes: Vec<Option<PathBuf>> = Vec::new();
     for row in rows.iter().rev() {
-        let dir = match &row.claude_config_dir {
-            Some(dir) => Some(dir.to_path_buf()),
-            None => transcript::claude_config_dir(None, std::path::Path::new(&row.project)),
-        };
-        if !dirs.contains(&dir) {
-            dirs.push(dir);
+        let home = home(row);
+        if !homes.contains(&home) {
+            homes.push(home);
         }
     }
-    dirs
+    homes
+}
+
+/// Where a recorded session's transcript is, over every directory its rows
+/// used; `None` for a harness whose transcripts are not served, or one that
+/// no longer exists.
+pub(crate) fn locate_recorded(latest: &SessionRecord, rows: &[&SessionRecord]) -> Option<Located> {
+    let harness = latest.harness.parse::<Harness>().ok()?;
+    transcript_format(harness)?;
+    Some(combine(
+        transcript_home_name(harness),
+        session_homes(harness, latest, rows)
+            .into_iter()
+            .filter_map(|home| locate_in_home(harness, home.as_deref(), &latest.session_id)),
+    ))
 }
 
 /// Where a recorded claude session's streams are: its main transcript path,
 /// found by the main file or, with that gone, by its surviving subagent
 /// directory (`transcript::find_claude_session_streams`), across every
 /// config directory its rows used.
-pub(crate) fn claude_session_streams(
-    session_id: &str,
-    rows: &[&SessionRecord],
-) -> transcript::ClaudeTranscript {
+pub(crate) fn claude_session_streams(latest: &SessionRecord, rows: &[&SessionRecord]) -> Located {
     combine(
-        claude_config_dirs(rows)
+        transcript_home_name(Harness::Claude),
+        session_homes(Harness::Claude, latest, rows)
             .into_iter()
-            .map(|dir| transcript::find_claude_session_streams(dir.as_deref(), session_id)),
+            .map(|dir| transcript::find_claude_session_streams(dir.as_deref(), &latest.session_id)),
     )
 }
 
 /// One verdict from the scans of every directory a session used, decided
-/// once over everything they observed (`ClaudeTranscript::decide`). Every
+/// once over everything they observed (`Located::decide`). Every
 /// reader of the main transcript takes this one answer, so it is never found
 /// by one command and refused by another (a streams search, which also
 /// counts subagent directories, can differ): a scan that failed anywhere, or a directory that
@@ -109,23 +146,20 @@ pub(crate) fn claude_session_streams(
 /// copy, and keeps a single hit from counting as found and a miss from
 /// counting as absent. Only when no directory resolved at all is the home
 /// unknown.
-fn combine(
-    scans: impl IntoIterator<Item = transcript::ClaudeTranscript>,
-) -> transcript::ClaudeTranscript {
-    use transcript::ClaudeTranscript as T;
-    let mut found: Vec<std::path::PathBuf> = Vec::new();
+fn combine(home_name: &str, scans: impl IntoIterator<Item = Located>) -> Located {
+    let mut found: Vec<PathBuf> = Vec::new();
     let mut failures = Vec::new();
     let (mut resolved, mut unresolved) = (false, false);
     for scan in scans {
         match scan {
-            T::Found(path) => found.push(path),
-            T::Ambiguous(paths) => found.extend(paths),
-            T::Absent => {}
-            T::Incomplete { seen, failures: f } => {
+            Located::Found(path) => found.push(path),
+            Located::Ambiguous(paths) => found.extend(paths),
+            Located::Absent => {}
+            Located::Incomplete { seen, failures: f } => {
                 found.extend(seen);
                 failures.extend(f);
             }
-            T::UnknownHome => {
+            Located::UnknownHome => {
                 unresolved = true;
                 continue;
             }
@@ -133,15 +167,52 @@ fn combine(
         resolved = true;
     }
     if !resolved {
-        return T::UnknownHome;
+        return Located::UnknownHome;
     }
     if unresolved {
-        failures.push(
-            "the claude config directory of a row that recorded none could not be resolved"
-                .to_owned(),
-        );
+        failures.push(format!(
+            "the {home_name} of a row that recorded none could not be resolved"
+        ));
     }
-    T::decide(found, failures)
+    Located::decide(found, failures)
+}
+
+/// A recorded session's transcript as `hrafnar sessions ID` and the launch
+/// views show it.
+pub(crate) struct SessionArtifacts {
+    harness: Harness,
+    located: Located,
+    /// Codex: what the rollout found says of its current turn, or why it
+    /// could not be read.
+    codex: Option<std::io::Result<transcript::TranscriptSummary>>,
+}
+
+/// The artifacts of the session `rows` belong to, `latest` last; `None` as
+/// `locate_recorded`.
+pub(crate) fn session_artifacts(
+    latest: &SessionRecord,
+    rows: &[&SessionRecord],
+) -> Option<SessionArtifacts> {
+    let harness = latest.harness.parse::<Harness>().ok()?;
+    let mut located = locate_recorded(latest, rows)?;
+    let mut codex = None;
+    if harness == Harness::Codex
+        && let Located::Found(path) = &located
+    {
+        match transcript::summarize_lookup(path, transcript::Scope::WholeFile) {
+            transcript::Lookup::Found(summary) => codex = Some(Ok(summary)),
+            transcript::Lookup::Unreadable(e) => codex = Some(Err(e)),
+            // Gone since the search.
+            transcript::Lookup::Absent | transcript::Lookup::UnknownHome => {
+                located = Located::Absent;
+            }
+        }
+    }
+    Some(SessionArtifacts {
+        harness,
+        located,
+        codex,
+    })
 }
 
 /// The transcript's location for machine readers: a status, and the path or
@@ -168,94 +239,78 @@ impl TranscriptView {
     }
 }
 
-fn display(path: &std::path::Path) -> String {
+fn display(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
 impl SessionArtifacts {
+    /// The answer a codex rollout holds. No other harness's transcript is
+    /// evidence of one.
     pub fn final_answer(&self) -> Option<&str> {
-        match self {
-            Self::Codex(transcript::Lookup::Found(t)) => t.final_answer.as_deref(),
+        match &self.codex {
+            Some(Ok(summary)) => summary.final_answer.as_deref(),
             _ => None,
         }
     }
 
-    pub fn view(&self) -> Option<TranscriptView> {
-        Some(match self {
-            Self::Codex(transcript::Lookup::Found(t)) => TranscriptView {
-                path: Some(display(&t.path)),
-                ..TranscriptView::status("found")
-            },
-            Self::Claude(transcript::ClaudeTranscript::Found(path)) => TranscriptView {
+    pub fn view(&self) -> TranscriptView {
+        if let Some(Err(e)) = &self.codex {
+            return TranscriptView {
+                error: Some(e.to_string()),
+                ..TranscriptView::status("unreadable")
+            };
+        }
+        match &self.located {
+            Located::Found(path) => TranscriptView {
                 path: Some(display(path)),
                 ..TranscriptView::status("found")
             },
-            Self::Claude(transcript::ClaudeTranscript::Ambiguous(paths)) => TranscriptView {
+            Located::Ambiguous(paths) => TranscriptView {
                 paths: paths.iter().map(|p| display(p)).collect(),
                 ..TranscriptView::status("ambiguous")
             },
-            Self::Codex(transcript::Lookup::Absent)
-            | Self::Claude(transcript::ClaudeTranscript::Absent) => {
-                TranscriptView::status("absent")
-            }
-            Self::Codex(transcript::Lookup::Unreadable(e)) => TranscriptView {
-                error: Some(e.to_string()),
+            Located::Absent => TranscriptView::status("absent"),
+            Located::Incomplete { seen, failures } => TranscriptView {
+                paths: seen.iter().map(|p| display(p)).collect(),
+                error: Some(failures.join("; ")),
                 ..TranscriptView::status("unreadable")
             },
-            Self::Claude(transcript::ClaudeTranscript::Incomplete { seen, failures }) => {
-                TranscriptView {
-                    paths: seen.iter().map(|p| display(p)).collect(),
-                    error: Some(failures.join("; ")),
-                    ..TranscriptView::status("unreadable")
-                }
-            }
-            Self::Codex(transcript::Lookup::UnknownHome)
-            | Self::Claude(transcript::ClaudeTranscript::UnknownHome) => {
-                TranscriptView::status("unknown_home")
-            }
-            Self::None => return None,
-        })
+            Located::UnknownHome => TranscriptView::status("unknown_home"),
+        }
     }
 
     pub fn print(&self) {
-        match self {
-            Self::Codex(transcript::Lookup::Found(t)) => {
-                super::codex::forensics::print_transcript(t);
-                if t.task_complete && t.final_answer.is_none() {
+        let home = transcript_home_name(self.harness);
+        match &self.codex {
+            Some(Ok(summary)) => {
+                super::codex::forensics::print_transcript(summary);
+                if summary.task_complete && summary.final_answer.is_none() {
                     outln!("note: rollout has no final answer; the turn produced no conclusion");
                 }
+                return;
             }
-            Self::Codex(transcript::Lookup::Absent) => {
-                outln!("transcript: (not found under the resolved CODEX_HOME)");
+            Some(Err(e)) => {
+                outln!("transcript: (unreadable: {e})");
+                return;
             }
-            Self::Codex(transcript::Lookup::Unreadable(error)) => {
-                outln!("transcript: (unreadable: {error})");
-            }
-            Self::Codex(transcript::Lookup::UnknownHome) => {
-                outln!("transcript: (Codex home could not be resolved)");
-            }
-            Self::Claude(transcript::ClaudeTranscript::Found(path)) => {
-                outln!("transcript: {}", path.display());
-            }
-            Self::Claude(transcript::ClaudeTranscript::Absent) => {
-                outln!("transcript: (not found under the claude config directory)");
-            }
-            Self::Claude(transcript::ClaudeTranscript::Ambiguous(paths)) => {
+            None => {}
+        }
+        match &self.located {
+            Located::Found(path) => outln!("transcript: {}", path.display()),
+            Located::Absent => outln!("transcript: (not found under the {home})"),
+            Located::Ambiguous(paths) => {
                 outln!("transcript: (ambiguous, {} matches)", paths.len());
                 for path in paths {
                     outln!("  {}", path.display());
                 }
             }
-            Self::Claude(transcript::ClaudeTranscript::Incomplete { seen, failures }) => {
+            Located::Incomplete { seen, failures } => {
                 outln!("transcript: (unreadable: {})", failures.join("; "));
                 if let Some(path) = seen {
                     outln!("  seen at {}", path.display());
                 }
             }
-            Self::Claude(transcript::ClaudeTranscript::UnknownHome) => {
-                outln!("transcript: (claude config directory could not be resolved)");
-            }
-            Self::None => {}
+            Located::UnknownHome => outln!("transcript: ({home} could not be resolved)"),
         }
     }
 }
@@ -263,6 +318,14 @@ impl SessionArtifacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn combine(scans: impl IntoIterator<Item = Located>) -> Located {
+        super::combine("claude config directory", scans)
+    }
+
+    fn shown(latest: &SessionRecord, rows: &[&SessionRecord]) -> SessionArtifacts {
+        session_artifacts(latest, rows).expect("a served harness")
+    }
 
     fn scratch(name: &str) -> std::path::PathBuf {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -295,10 +358,7 @@ mod tests {
             "hrafnar_version":"0.1.0", "codex_home":home,
         }))
         .expect("historical row with saved home");
-        assert_eq!(
-            session_artifacts(&record, &[&record]).final_answer(),
-            Some("answer")
-        );
+        assert_eq!(shown(&record, &[&record]).final_answer(), Some("answer"));
         std::fs::write(
             &path,
             format!(
@@ -308,16 +368,11 @@ mod tests {
             ),
         )
         .expect("later real turn");
-        assert!(
-            session_artifacts(&record, &[&record])
-                .final_answer()
-                .is_none()
-        );
+        assert!(shown(&record, &[&record]).final_answer().is_none());
+        // Historical names are still displayed even when their harness was
+        // removed, with no transcript.
         record.harness = "removed-provider".into();
-        assert!(matches!(
-            session_artifacts(&record, &[&record]),
-            SessionArtifacts::None
-        ));
+        assert!(session_artifacts(&record, &[&record]).is_none());
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
@@ -345,16 +400,14 @@ mod tests {
         // The session was created under `old`; a later resume ran under `new`.
         let (first, second) = (row(&old), row(&new));
         let rows = [&first, &second];
-        let view = session_artifacts(&second, &rows)
-            .view()
-            .expect("claude view");
+        let view = shown(&second, &rows).view();
         assert_eq!(view.status, "found");
         assert_eq!(view.path.as_deref(), Some(file.to_string_lossy().as_ref()));
         // Two project directories holding the same session is reported.
         let twin = old.join("projects/-other").join(format!("{sid}.jsonl"));
         std::fs::create_dir_all(twin.parent().expect("dir")).expect("fixture");
         std::fs::write(&twin, "{}\n").expect("twin");
-        let view = session_artifacts(&first, &[&first]).view().expect("view");
+        let view = shown(&first, &[&first]).view();
         assert_eq!(view.status, "ambiguous");
         assert_eq!(view.paths.len(), 2);
         std::fs::remove_dir_all(&root).expect("cleanup");
@@ -362,7 +415,7 @@ mod tests {
 
     #[test]
     fn a_session_whose_main_transcript_is_gone_is_found_by_its_subagents() {
-        use transcript::ClaudeTranscript as T;
+        use Located as T;
         let root = scratch("claude-streams");
         let config = root.join("config");
         let sid = "0b7a4c2e-1111-4222-8333-944455556677";
@@ -378,27 +431,27 @@ mod tests {
         .expect("row");
         // The main stream alone is absent; the streams lookup finds the
         // session where its main transcript was.
-        let only_main = session_artifacts(&row, &[&row]).view().expect("view");
+        let only_main = shown(&row, &[&row]).view();
         assert_eq!(only_main.status, "absent");
-        match claude_session_streams(sid, &[&row]) {
+        match claude_session_streams(&row, &[&row]) {
             T::Found(path) => assert_eq!(path, main),
             other => panic!("not found: {}", matches!(other, T::Absent)),
         }
         // A main path that cannot be read (a symlink loop) beside readable
         // subagents still places the session here.
         std::os::unix::fs::symlink(&main, &main).expect("loop");
-        assert!(matches!(claude_session_streams(sid, &[&row]), T::Found(_)));
+        assert!(matches!(claude_session_streams(&row, &[&row]), T::Found(_)));
         std::fs::remove_file(&main).expect("unloop");
         // The main file back beside its subagents: one session, not two.
         std::fs::write(&main, "{}\n").expect("main");
-        assert!(matches!(claude_session_streams(sid, &[&row]), T::Found(_)));
+        assert!(matches!(claude_session_streams(&row, &[&row]), T::Found(_)));
         // A main file in another project: which copy is not known.
         let other = config.join("projects/-q").join(format!("{sid}.jsonl"));
         std::fs::create_dir_all(other.parent().expect("dir")).expect("q");
         std::fs::write(&other, "{}\n").expect("other");
         std::fs::remove_file(&main).expect("main gone again");
         assert!(matches!(
-            claude_session_streams(sid, &[&row]),
+            claude_session_streams(&row, &[&row]),
             T::Ambiguous(paths) if paths.len() == 2
         ));
         std::fs::remove_dir_all(&root).expect("cleanup");
@@ -406,7 +459,7 @@ mod tests {
 
     #[test]
     fn a_project_that_cannot_be_searched_neither_hides_nor_ends_the_scan() {
-        use transcript::ClaudeTranscript as T;
+        use Located as T;
         let root = scratch("claude-scan");
         let config = root.join("config");
         let sid = "0b7a4c2e-1111-4222-8333-944455556688";
@@ -462,18 +515,16 @@ mod tests {
             "claude_config_dir":config,
         }))
         .expect("row");
-        match session_artifacts(&row, &[&row]) {
-            SessionArtifacts::Claude(transcript::ClaudeTranscript::Found(path)) => {
-                assert_eq!(path, file);
-            }
-            _ => panic!("not found"),
+        match locate_recorded(&row, &[&row]) {
+            Some(Located::Found(path)) => assert_eq!(path, file),
+            other => panic!("not found: {other:?}"),
         }
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 
     #[test]
     fn combine_does_not_call_one_hit_beside_a_failed_scan_unique() {
-        use transcript::ClaudeTranscript as T;
+        use Located as T;
         let failed = || T::Incomplete {
             seen: None,
             failures: vec!["denied".into()],

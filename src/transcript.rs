@@ -256,14 +256,68 @@ pub(crate) fn claude_config_dir(
     }
 }
 
-/// Where a claude session's transcript is, as far as a scan can say.
-pub enum ClaudeTranscript {
+/// agy's data directory as the child sees it: `.gemini/antigravity-cli` under
+/// `HOME`, taken from the profile's env before the inherited one, a relative
+/// one based on the harness working directory. No other variable moves it
+/// (`reference/agy.md`, "Transcript"). What agy does without a `HOME` is not
+/// known, so an unset or empty one leaves the directory unresolved, never
+/// guessed from the user database.
+pub(crate) fn agy_dir(
+    profile_env: Option<&std::collections::BTreeMap<String, String>>,
+    working_dir: &Path,
+) -> Option<PathBuf> {
+    let home = match profile_env.and_then(|env| env.get("HOME")) {
+        Some(home) => std::ffi::OsString::from(home),
+        None => std::env::var_os("HOME")?,
+    };
+    if home.is_empty() {
+        return None;
+    }
+    let dir = Path::new(&home).join(".gemini/antigravity-cli");
+    if dir.is_absolute() {
+        Some(dir)
+    } else if working_dir.is_absolute() {
+        Some(working_dir.join(dir))
+    } else {
+        Some(std::env::current_dir().ok()?.join(working_dir).join(dir))
+    }
+}
+
+/// The transcript of an agy conversation under agy's data directory. agy
+/// keeps two: `transcript.jsonl` beside this one holds the same steps with
+/// long content cut, so only the full one is ever read.
+pub(crate) fn find_agy_transcript(dir: Option<&Path>, session_id: &str) -> Located {
+    let Ok(id) = crate::harness::SessionId::parse(session_id) else {
+        return Located::Absent;
+    };
+    let Some(dir) = dir else {
+        return Located::UnknownHome;
+    };
+    let path = dir
+        .join("brain")
+        .join(id.as_str())
+        .join(".system_generated/logs/transcript_full.jsonl");
+    match std::fs::metadata(&path) {
+        Ok(meta) if meta.is_file() => Located::Found(path),
+        Ok(_) => Located::Absent,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Located::Absent,
+        Err(e) => Located::Incomplete {
+            seen: None,
+            failures: vec![format!("{}: {e}", path.display())],
+        },
+    }
+}
+
+/// Where a session's transcript is, as far as a search can say. Whether the
+/// file found can then be read is the reader's to find out.
+#[derive(Debug)]
+pub enum Located {
     Found(PathBuf),
     Absent,
     /// The session under more than one location: the distinct ones observed,
     /// which a failed part of the search may leave short of all of them.
     Ambiguous(Vec<PathBuf>),
-    /// Part of the search failed, or a config directory it should have
+    /// Part of the search failed, or a harness directory it should have
     /// covered could not be resolved, so neither absence nor uniqueness
     /// holds. `seen` is the one location the rest of the search found, if
     /// any; each failure names the path or directory it concerns.
@@ -274,7 +328,7 @@ pub enum ClaudeTranscript {
     UnknownHome,
 }
 
-impl ClaudeTranscript {
+impl Located {
     /// The verdict from everything a search observed: every distinct
     /// location, and every part of it that failed. Two locations are
     /// ambiguous whatever else failed; otherwise a failure leaves the search
@@ -293,11 +347,27 @@ impl ClaudeTranscript {
     }
 }
 
+/// The codex search's answer: its walk stops at the first file that
+/// identifies itself as the session, so it is never ambiguous.
+impl From<Lookup<PathBuf>> for Located {
+    fn from(lookup: Lookup<PathBuf>) -> Self {
+        match lookup {
+            Lookup::Found(path) => Self::Found(path),
+            Lookup::Absent => Self::Absent,
+            Lookup::Unreadable(e) => Self::Incomplete {
+                seen: None,
+                failures: vec![e.to_string()],
+            },
+            Lookup::UnknownHome => Self::UnknownHome,
+        }
+    }
+}
+
 /// Find `<config>/projects/<any>/<SESSION>.jsonl`. Claude names the project
 /// directory after the launch cwd with its own mangling, which is not ours
 /// to reproduce, so every project directory is checked; the session id is a
 /// uuid, so more than one hit is not expected and is reported as such.
-pub(crate) fn find_claude_transcript(config: Option<&Path>, session_id: &str) -> ClaudeTranscript {
+pub(crate) fn find_claude_transcript(config: Option<&Path>, session_id: &str) -> Located {
     find_claude_session(config, session_id, false)
 }
 
@@ -310,27 +380,24 @@ pub(crate) fn find_claude_transcript(config: Option<&Path>, session_id: &str) ->
 /// when it did. Each project directory counts once, so a main file and its
 /// own subagents are one hit, and a main file in one project with subagents
 /// in another are two.
-pub(crate) fn find_claude_session_streams(
-    config: Option<&Path>,
-    session_id: &str,
-) -> ClaudeTranscript {
+pub(crate) fn find_claude_session_streams(config: Option<&Path>, session_id: &str) -> Located {
     find_claude_session(config, session_id, true)
 }
 
-fn find_claude_session(config: Option<&Path>, session_id: &str, streams: bool) -> ClaudeTranscript {
+fn find_claude_session(config: Option<&Path>, session_id: &str, streams: bool) -> Located {
     let Ok(id) = crate::harness::SessionId::parse(session_id) else {
-        return ClaudeTranscript::Absent;
+        return Located::Absent;
     };
     let Some(config) = config else {
-        return ClaudeTranscript::UnknownHome;
+        return Located::UnknownHome;
     };
     let file = format!("{}.jsonl", id.as_str());
     let projects = config.join("projects");
     let entries = match std::fs::read_dir(&projects) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return ClaudeTranscript::Absent,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Located::Absent,
         Err(e) => {
-            return ClaudeTranscript::Incomplete {
+            return Located::Incomplete {
                 seen: None,
                 failures: vec![format!("{}: {e}", projects.display())],
             };
@@ -376,7 +443,7 @@ fn find_claude_session(config: Option<&Path>, session_id: &str, streams: bool) -
             }
         }
     }
-    ClaudeTranscript::decide(found, failures)
+    Located::decide(found, failures)
 }
 
 /// Claude writes each subagent's transcript to its own file,
@@ -1136,6 +1203,56 @@ mod tests {
         );
         let offset = u64::try_from(rollout.len() + 1000).expect("fits");
         assert!(parse_from(&rollout, Some(offset)).final_answer.is_none());
+    }
+}
+
+#[cfg(test)]
+mod agy_tests {
+    use super::*;
+
+    #[test]
+    fn agys_directory_follows_the_profiles_home_only() {
+        let env = |home: &str| std::collections::BTreeMap::from([("HOME".into(), home.into())]);
+        let work = Path::new("/work/repo");
+        assert_eq!(
+            agy_dir(Some(&env("/h")), work).as_deref(),
+            Some(Path::new("/h/.gemini/antigravity-cli"))
+        );
+        assert_eq!(
+            agy_dir(Some(&env("rel")), work).as_deref(),
+            Some(Path::new("/work/repo/rel/.gemini/antigravity-cli"))
+        );
+        assert!(agy_dir(Some(&env("")), work).is_none(), "empty is unknown");
+    }
+
+    #[test]
+    fn only_the_full_transcript_of_a_safe_id_is_found() {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::config::generate_uuid());
+        let sid = "0bb64ad1-d49f-4ca4-92c4-03636a38478e";
+        let logs = dir.join("brain").join(sid).join(".system_generated/logs");
+        std::fs::create_dir_all(&logs).expect("logs");
+        std::fs::write(logs.join("transcript.jsonl"), "{}\n").expect("cut");
+        assert!(matches!(
+            find_agy_transcript(Some(&dir), sid),
+            Located::Absent
+        ));
+        let full = logs.join("transcript_full.jsonl");
+        std::fs::write(&full, "{}\n").expect("full");
+        assert!(matches!(
+            find_agy_transcript(Some(&dir), sid),
+            Located::Found(path) if path == full
+        ));
+        assert!(matches!(
+            find_agy_transcript(Some(&dir), "../escape"),
+            Located::Absent
+        ));
+        assert!(matches!(
+            find_agy_transcript(None, sid),
+            Located::UnknownHome
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

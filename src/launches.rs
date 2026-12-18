@@ -1921,8 +1921,8 @@ fn view(
             .filter(|s| !s.is_empty())
             .and_then(|s| snapshot.find(s))
         {
-            a.transcript =
-                crate::harness::session_artifacts(session.latest(), &session.rows).view();
+            a.transcript = crate::harness::session_artifacts(session.latest(), &session.rows)
+                .map(|artifacts| artifacts.view());
         }
     }
     // Every attempt must have its outcome: one whose line was never written

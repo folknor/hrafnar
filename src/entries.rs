@@ -1,10 +1,11 @@
 //! Decoding a harness session file into ordered logical entries.
 //!
-//! Owns the translation of a codex rollout or a claude session file (both
-//! JSONL) into one flat, harness-neutral list of `Entry` values, so nothing
-//! downstream of `hrafnar transcript` ever parses a harness format itself.
+//! Owns the translation of a codex rollout, a claude session file or an agy
+//! transcript (all JSONL) into one flat, harness-neutral list of `Entry`
+//! values, so nothing downstream of `hrafnar transcript` ever parses a
+//! harness format itself.
 //!
-//! Rules that hold for both formats:
+//! Rules that hold for every format:
 //!
 //! - Entries come out in physical order and every entry carries the byte
 //!   range (`offset`..`end`) of the record it came from. One record may yield
@@ -54,6 +55,25 @@
 //! listing them would only turn each new one into noise. A record of an
 //! unknown type that does carry a `message` is counted as skipped, as is an
 //! unknown content block.
+//!
+//! Agy. One record is one step, numbered by `step_index`. A `USER_INPUT` of
+//! source `USER_EXPLICIT` is `User`, of any other source `Unconfirmed`; its
+//! text keeps the tags agy wraps the input in, since telling them from typed
+//! text would go by its look. A `SYSTEM_MESSAGE` is `Context`. A
+//! `PLANNER_RESPONSE` yields its `thinking`, its `content` and one
+//! `ToolCall` per call. A `GENERIC` record is a `ToolResult`. A step that
+//! did not end `DONE` (canceled, failed) carries its `status` on every entry
+//! it yields, and a response that would yield none still yields an empty
+//! `Assistant` entry, so the cut shows.
+//!
+//! agy records no call ids. Wherever it was checked, each result stood in
+//! the order of its response's calls (`reference/agy.md`, "Transcript"), so
+//! calls and results are paired by position, but only for a whole batch: the
+//! lines straight after a response with n calls are n results numbered
+//! without a hole, and neither a further result nor an unreadable line
+//! follows. Anything else (a step the transcript lacks, a cut batch) stays
+//! unpaired, because one missing step would shift every later pair. The pairing is an inference, so it says so on both ends
+//! (`Entry::call_id_inferred`).
 
 use std::collections::BTreeMap;
 
@@ -64,6 +84,7 @@ use serde_json::Value;
 pub enum Format {
     Codex,
     Claude,
+    Agy,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -94,10 +115,26 @@ pub struct Entry {
     pub name: Option<String>,
     /// Pairs a tool call with its result.
     pub call_id: Option<String>,
+    /// The harness recorded no call id: `call_id` was inferred from where the
+    /// call and the result stand, and can be wrong.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub call_id_inferred: bool,
     /// Tool call arguments as recorded; a string holding JSON is parsed.
     pub arguments: Option<Value>,
     /// Tool result content as recorded.
     pub content: Option<Value>,
+    /// Agy: how the step ended, as recorded, when not `DONE`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    /// Agy: the error the step recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Agy: the exit code a tool result recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i64>,
+    /// Agy: references to the media a tool result returned, as recorded.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<Value>,
     /// Codex assistant phase: `commentary` or `final_answer`.
     pub phase: Option<String>,
     /// Claude `isSidechain`.
@@ -117,6 +154,7 @@ pub struct Decoded {
 pub fn decode(format: Format, bytes: &[u8]) -> Decoded {
     let mut out = Decoded::default();
     let mut codex = CodexState::default();
+    let mut agy = AgyState::default();
     for (start, stop, line) in complete_lines(bytes) {
         if line.iter().all(u8::is_ascii_whitespace) {
             continue;
@@ -125,21 +163,31 @@ pub fn decode(format: Format, bytes: &[u8]) -> Decoded {
             Ok(record @ Value::Object(_)) => record,
             _ => {
                 out.malformed += 1;
+                agy.unreadable();
                 continue;
             }
         };
         let at = Span {
             offset: to_u64(start),
             end: to_u64(stop),
-            timestamp: str_field(&record, "timestamp"),
+            timestamp: str_field(
+                &record,
+                match format {
+                    Format::Codex | Format::Claude => "timestamp",
+                    Format::Agy => "created_at",
+                },
+            ),
         };
         match format {
             Format::Codex => codex.record(&record, &at, &mut out),
             Format::Claude => claude_record(&record, &at, &mut out),
+            Format::Agy => agy.record(&record, &at, &mut out),
         }
     }
-    if format == Format::Codex {
-        codex.classify(&mut out.entries);
+    match format {
+        Format::Codex => codex.classify(&mut out.entries),
+        Format::Agy => agy.pair(&mut out.entries),
+        Format::Claude => {}
     }
     for (n, entry) in out.entries.iter_mut().enumerate() {
         entry.n = n;
@@ -183,8 +231,13 @@ impl Span {
             text: None,
             name: None,
             call_id: None,
+            call_id_inferred: false,
             arguments: None,
             content: None,
+            status: None,
+            error: None,
+            exit_code: None,
+            media: None,
             phase: None,
             sidechain: false,
             agent_id: None,
@@ -556,10 +609,302 @@ fn claude_record(record: &Value, at: &Span, out: &mut Decoded) {
     }
 }
 
+// ------------------------------------------------------------------ agy
+
+/// Every record in order, for pairing calls with results once the whole view
+/// has been read.
+#[derive(Default)]
+struct AgyState {
+    steps: Vec<AgyStep>,
+}
+
+#[derive(Default)]
+struct AgyStep {
+    index: Option<u64>,
+    /// A line that could not be read: it may have been a result.
+    unreadable: bool,
+    /// Indices into `entries` of the calls a response made.
+    calls: Vec<usize>,
+    /// Index into `entries` of a tool result.
+    result: Option<usize>,
+}
+
+impl AgyState {
+    fn unreadable(&mut self) {
+        self.steps.push(AgyStep {
+            unreadable: true,
+            ..AgyStep::default()
+        });
+    }
+
+    fn record(&mut self, record: &Value, at: &Span, out: &mut Decoded) {
+        let mut step = AgyStep {
+            index: record.get("step_index").and_then(Value::as_u64),
+            ..AgyStep::default()
+        };
+        let status = str_field(record, "status").filter(|s| s != "DONE");
+        let error = match record.get("error") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(other) => Some(other.to_string()),
+        };
+        let base = |kind: Kind| {
+            let mut entry = at.entry(kind);
+            entry.status.clone_from(&status);
+            entry.error.clone_from(&error);
+            entry
+        };
+        let said = |key: &str| str_field(record, key).filter(|text| !text.is_empty());
+        match record.get("type").and_then(Value::as_str) {
+            Some("USER_INPUT") => {
+                let typed = record.get("source").and_then(Value::as_str) == Some("USER_EXPLICIT");
+                let mut entry = base(if typed { Kind::User } else { Kind::Unconfirmed });
+                entry.text = str_field(record, "content");
+                out.entries.push(entry);
+            }
+            Some("SYSTEM_MESSAGE") => {
+                let mut entry = base(Kind::Context);
+                entry.text = str_field(record, "content");
+                out.entries.push(entry);
+            }
+            Some("PLANNER_RESPONSE") => {
+                let before = out.entries.len();
+                for (key, kind) in [("thinking", Kind::Reasoning), ("content", Kind::Assistant)] {
+                    if let Some(text) = said(key) {
+                        let mut entry = base(kind);
+                        entry.text = Some(text);
+                        out.entries.push(entry);
+                    }
+                }
+                let calls = record.get("tool_calls").and_then(Value::as_array);
+                for call in calls.into_iter().flatten() {
+                    let mut entry = base(Kind::ToolCall);
+                    entry.name = str_field(call, "name");
+                    entry.arguments = arguments(call.get("args"));
+                    step.calls.push(out.entries.len());
+                    out.entries.push(entry);
+                }
+                if out.entries.len() == before {
+                    if status.is_some() || error.is_some() {
+                        out.entries.push(base(Kind::Assistant));
+                    } else {
+                        skip(out, "PLANNER_RESPONSE/empty".to_owned());
+                    }
+                }
+            }
+            Some("GENERIC") => {
+                let mut entry = base(Kind::ToolResult);
+                entry.content = record.get("content").cloned();
+                entry.exit_code = record.get("exit_code").and_then(Value::as_i64);
+                entry.media = record.get("media").cloned();
+                step.result = Some(out.entries.len());
+                out.entries.push(entry);
+            }
+            other => skip(out, other.unwrap_or("untyped").to_owned()),
+        }
+        self.steps.push(step);
+    }
+
+    /// Give each whole batch of calls and results its inferred ids; see the
+    /// module comment.
+    fn pair(&self, entries: &mut [Entry]) {
+        for (at, response) in self.steps.iter().enumerate() {
+            let (Some(first), false) = (response.index, response.calls.is_empty()) else {
+                continue;
+            };
+            let after = self.steps.get(at + 1..).unwrap_or_default();
+            let batch: Vec<usize> = after
+                .iter()
+                .zip(1u64..)
+                .map_while(|(step, nth)| {
+                    let expected = first.checked_add(nth)?;
+                    step.result.filter(|_| step.index == Some(expected))
+                })
+                .take(response.calls.len())
+                .collect();
+            let more = after
+                .get(response.calls.len())
+                .is_some_and(|step| step.result.is_some() || step.unreadable);
+            if batch.len() != response.calls.len() || more {
+                continue;
+            }
+            for (nth, (call, result)) in response.calls.iter().zip(batch).enumerate() {
+                // Named by where the response stands in the file: two agy
+                // processes racing on one conversation reuse step numbers.
+                let Some(offset) = entries.get(*call).map(|entry| entry.offset) else {
+                    continue;
+                };
+                for end in [*call, result] {
+                    if let Some(entry) = entries.get_mut(end) {
+                        entry.call_id = Some(format!("call-{offset}-{nth}"));
+                        entry.call_id_inferred = true;
+                    }
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn agy(index: u64, ty: &str, rest: Value) -> String {
+        let mut record =
+            json!({"step_index":index,"source":"MODEL","type":ty,"status":"DONE","created_at":"t"});
+        if let (Some(record), Value::Object(rest)) = (record.as_object_mut(), rest) {
+            record.extend(rest);
+        }
+        record.to_string()
+    }
+
+    fn agy_calls(index: u64, args: &[&str]) -> String {
+        let calls: Vec<Value> = args
+            .iter()
+            .map(|path| json!({"name":"read_file","args":{"Path":path}}))
+            .collect();
+        agy(index, "PLANNER_RESPONSE", json!({"tool_calls":calls}))
+    }
+
+    fn agy_ids(lines: &[String]) -> Vec<Option<String>> {
+        let lines: Vec<&str> = lines.iter().map(String::as_str).collect();
+        decode(Format::Agy, &jsonl(&lines))
+            .entries
+            .into_iter()
+            .map(|e| {
+                assert_eq!(e.call_id.is_some(), e.call_id_inferred);
+                e.call_id
+            })
+            .collect()
+    }
+
+    #[test]
+    fn agy_steps_decode_and_a_whole_batch_is_paired() {
+        let bytes = jsonl(&[
+            &agy(
+                0,
+                "USER_INPUT",
+                json!({"source":"USER_EXPLICIT","content":"<USER_REQUEST>hi"}),
+            ),
+            &agy(
+                1,
+                "PLANNER_RESPONSE",
+                json!({"thinking":"hmm","content":"ok","tool_calls":[
+                    {"name":"read_file","args":{"Path":"a","StartLine":3}},
+                    {"name":"run_command","args":{"CommandLine":"false"}}]}),
+            ),
+            &agy(
+                2,
+                "GENERIC",
+                json!({"content":"data","media":[{"uri":"file:///m"}]}),
+            ),
+            &agy(
+                3,
+                "GENERIC",
+                json!({"status":"ERROR","content":"","error":"denied","exit_code":1}),
+            ),
+            &agy(
+                4,
+                "SYSTEM_MESSAGE",
+                json!({"source":"SYSTEM","content":"restarted"}),
+            ),
+            &agy(
+                5,
+                "PLANNER_RESPONSE",
+                json!({"status":"CANCELED","content":"part"}),
+            ),
+            &agy(6, "PLANNER_RESPONSE", json!({"status":"CANCELED"})),
+            &agy(7, "USER_INPUT", json!({"source":"NOVEL","content":"x"})),
+            &agy(8, "HOLOGRAM", json!({})),
+            &agy(9, "PLANNER_RESPONSE", json!({})),
+        ]);
+        let d = decode(Format::Agy, &bytes);
+        assert_eq!(
+            kinds(&d),
+            vec![
+                Kind::User,
+                Kind::Reasoning,
+                Kind::Assistant,
+                Kind::ToolCall,
+                Kind::ToolCall,
+                Kind::ToolResult,
+                Kind::ToolResult,
+                Kind::Context,
+                Kind::Assistant,
+                Kind::Assistant,
+                Kind::Unconfirmed,
+            ]
+        );
+        let e = &d.entries;
+        assert_eq!(e[0].timestamp.as_deref(), Some("t"));
+        assert_eq!(e[0].text.as_deref(), Some("<USER_REQUEST>hi"));
+        assert_eq!(e[3].arguments, Some(json!({"Path":"a","StartLine":3})));
+        assert_eq!(e[3].call_id, Some(format!("call-{}-0", e[3].offset)));
+        assert_eq!(e[3].call_id, e[5].call_id);
+        assert_eq!(e[4].call_id, e[6].call_id);
+        assert_ne!(e[5].call_id, e[6].call_id);
+        assert!(e[4].call_id_inferred && e[6].call_id_inferred);
+        assert_eq!(e[5].media, Some(json!([{"uri":"file:///m"}])));
+        assert!(e[5].status.is_none() && e[5].error.is_none());
+        assert_eq!(e[6].status.as_deref(), Some("ERROR"));
+        assert_eq!(e[6].error.as_deref(), Some("denied"));
+        assert_eq!(e[6].exit_code, Some(1));
+        assert_eq!(e[8].text.as_deref(), Some("part"));
+        assert_eq!(e[8].status.as_deref(), Some("CANCELED"));
+        assert!(
+            e[9].text.is_none() && e[9].status.is_some(),
+            "the cut shows"
+        );
+        assert_eq!(d.skipped.get("HOLOGRAM"), Some(&1));
+        assert_eq!(d.skipped.get("PLANNER_RESPONSE/empty"), Some(&1));
+    }
+
+    #[test]
+    fn an_agy_batch_that_is_not_whole_is_never_paired() {
+        let result = |index| agy(index, "GENERIC", json!({"content":"r"}));
+        // The step the transcript lacks would shift both pairs by one.
+        let hole = agy_ids(&[agy_calls(20, &["a", "b"]), result(22), result(23)]);
+        assert_eq!(hole, vec![None; 4]);
+        let short = agy_ids(&[agy_calls(1, &["a", "b"]), result(2)]);
+        assert_eq!(short, vec![None; 3]);
+        let long = agy_ids(&[agy_calls(1, &["a"]), result(2), result(3)]);
+        assert_eq!(long, vec![None; 3]);
+        // A hole after a whole batch leaves it, and the next one, intact.
+        let later = agy_ids(&[
+            agy_calls(1, &["a"]),
+            result(2),
+            agy_calls(4, &["b"]),
+            result(5),
+        ]);
+        assert!(later.iter().all(Option::is_some));
+        assert!(later[0] == later[1] && later[2] == later[3] && later[1] != later[2]);
+        // A line that cannot be read may have been a result, between the two
+        // or after them.
+        let bad = || "not json".to_owned();
+        let between = agy_ids(&[agy_calls(1, &["a"]), bad(), result(2)]);
+        assert_eq!(between, vec![None; 2]);
+        let after = agy_ids(&[agy_calls(1, &["a"]), result(2), bad()]);
+        assert_eq!(after, vec![None; 2]);
+        // Racing processes reuse step numbers; their pairs stay apart.
+        let batch = || [agy_calls(20, &["a"]), result(21)];
+        let raced = agy_ids(&[batch(), batch()].concat());
+        assert!(raced[0].is_some() && raced[0] == raced[1]);
+        assert!(raced[2].is_some() && raced[2] == raced[3] && raced[0] != raced[2]);
+        // The last step number there is has no next one.
+        let last = agy_ids(&[agy_calls(u64::MAX, &["a"]), result(0)]);
+        assert_eq!(last, vec![None; 2]);
+    }
+
+    /// Claude and codex pages do not grow keys only agy fills.
+    #[test]
+    fn agy_only_fields_are_left_out_when_unset() {
+        let d = decode(Format::Codex, &jsonl(&[&codex_user("a")]));
+        let v = serde_json::to_value(&d.entries[0]).expect("json");
+        for key in ["status", "error", "exit_code", "media", "call_id_inferred"] {
+            assert!(v.get(key).is_none(), "{key}");
+        }
+    }
 
     fn jsonl(lines: &[&str]) -> Vec<u8> {
         let mut out = String::new();

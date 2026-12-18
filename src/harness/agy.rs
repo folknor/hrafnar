@@ -810,6 +810,25 @@ pub(super) async fn run_agy(
         .and_then(|broker| broker.path().parent());
     let permission_args = plan.permissions.agy_args(&plan.paths, broker_dir)?;
     let project_root = launch.root.as_path();
+    // Where this child keeps its conversations, resolved once: the marker,
+    // the span and the row all name the same directory. One span covers the
+    // whole invocation, continuations included, since they are one run under
+    // one claim: it says the bytes appeared while this run ran (`span`). A
+    // fresh conversation's id is agy's to choose, so its file is taken
+    // to be new, as a fresh codex rollout is; a resume whose file is not found has no known start, and a file
+    // that then appears is attributed to nobody.
+    let home = crate::transcript::agy_dir(launch.settings.env.as_ref(), project_root);
+    let opening = match session {
+        SessionStart::Fresh { .. } => Some(super::span::Opening::fresh()),
+        SessionStart::Resume(id) => {
+            match crate::transcript::find_agy_transcript(home.as_deref(), id.as_str()) {
+                crate::transcript::Located::Found(path) => {
+                    super::span::Opening::existing(&path).ok()
+                }
+                _ => None,
+            }
+        }
+    };
     // A resume's marker goes up before the spawn, so `hrafnar message` finds
     // the turn in flight once the launch signal releases its lock; a fresh
     // run's goes up when `init` names the conversation. Closed when this
@@ -824,7 +843,7 @@ pub(super) async fn run_agy(
             runtime.reservation.clone(),
             runtime.predecessor.as_ref(),
             None,
-            None,
+            home.as_deref(),
         ),
         SessionStart::Fresh { .. } => Lease::learned_in(
             harness,
@@ -833,7 +852,7 @@ pub(super) async fn run_agy(
             &runtime.run_id,
             runtime.reservation.clone(),
             runtime.predecessor.as_ref(),
-            None,
+            home.as_deref(),
         ),
     };
     let lease = Lease::clone(&owner);
@@ -954,7 +973,23 @@ pub(super) async fn run_agy(
         }
     }
     run.denials.continued = continued;
-    Ok(run.finish(harness))
+    // Sealed after the last process's teardown, with the claim still held.
+    let transcript_span = match (&opening, sid.as_deref()) {
+        (Some(opening), Some(sid)) => {
+            match crate::transcript::find_agy_transcript(home.as_deref(), sid) {
+                crate::transcript::Located::Found(path) => super::span::seal(opening, &path)
+                    .ok()
+                    .map(|sealed| sealed.span),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    Ok(RunOutput {
+        harness_home: home,
+        transcript_span,
+        ..run.finish(harness)
+    })
 }
 
 /// One agy process, and once continued, the run so far: the last process's

@@ -5,6 +5,12 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `hrafnar transcript` reads agy sessions, and `hrafnar sessions ID` and the
+  launch views show where their transcript is. agy records no call ids, so
+  an agy `call_id` is inferred from position and marked `call_id_inferred`;
+  a failed or cut step carries its `status` and `error`. Runs recorded
+  before this have no `run_id` on their entries. The errors for a transcript
+  that cannot be found are reworded, the same for every harness.
 - New profile setting `nested = "required"`, beside `comment`: a run of
   the profile whose nested-call socket cannot start fails with the cause
   and exit 1 before its harness starts, and so does any message that

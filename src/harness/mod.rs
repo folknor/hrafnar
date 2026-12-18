@@ -30,8 +30,8 @@ pub(crate) mod span;
 mod stream;
 
 pub(crate) use artifacts::{
-    SessionArtifacts, TranscriptView, claude_session_streams, session_artifacts, transcript_format,
-    transcript_served_names,
+    SessionArtifacts, TranscriptView, claude_session_streams, locate_in_home, locate_recorded,
+    session_artifacts, transcript_format, transcript_home_name, transcript_served_names,
 };
 use claude_compat::{Dialect, run_claude_compat};
 pub use kind::{Harness, UnknownHarness};

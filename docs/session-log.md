@@ -82,7 +82,9 @@ a run's check, at the end of its turn, for a message waiting to continue it.
   recorded before it was (`hrafnar man usage`).
   For claude, the digest's token usage is the main agent's; the ledger also
   counts subagents
-- **`transcript_span`**: claude and codex. The part of the session's
+- **`agy_dir`**: agy only, the directory agy kept the session under, absent
+  when it could not be resolved
+- **`transcript_span`**: claude, codex and agy. The part of the session's
   transcript the invocation appended, `path`, `start`, `end` and `sha256`
   (`hrafnar man transcript`); absent when it could not be established
 - **`warmth`**: `{"at": EPOCH}`, when the invocation last showed the model

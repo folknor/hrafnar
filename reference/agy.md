@@ -1,10 +1,11 @@
 # agy
 
 agy is Google's Antigravity CLI, a closed Go binary: every fact here comes
-from `agy --help`, `agy changelog`, or a probe of agy 1.5.32 on
-`gemini-4-neon-low`. The adapter's own rules are in the module doc of
-`harness::agy`; this page holds the agy facts they rest on, each with the
-probe that re-tests it. Re-run the probes after an agy upgrade:
+from `agy --help`, `agy changelog`, or a probe on `gemini-4-neon-low`, of
+agy 1.5.32 where no other version is named. The adapter's own rules are in
+the module doc of `harness::agy`; this page holds the agy facts they
+rest on, each with the probe that re-tests it. Re-run the
+probes after an agy upgrade:
 
 - `scripts/agy-probe.py`: one invocation on hrafnar's transport, with
   further lines, raw lines, a padded prompt, a resume, two racing resumes,
@@ -14,6 +15,7 @@ probe that re-tests it. Re-run the probes after an agy upgrade:
 - `scripts/agy-probe-signal.py`: a signal mid-turn or before `init`.
 - `scripts/agy-probe-steer.py`: a line sent while a turn streams.
 - `scripts/agy-probe-cache.py`: cache reads after idle gaps.
+- `scripts/agy-probe-transcript.py`: how the transcript file is written.
 
 Captures stay under `target/` and are not committed. Where a fact below
 was observed with the prompt as a `-p` argument rather than on stdin, it
@@ -349,6 +351,42 @@ Probed with `scripts/agy-probe-signal.py`, on hrafnar's transport:
   `agy-probe.py race resume <id> prompt ...` re-tests it, printing how
   long the two processes overlapped; a further `resume <id>` asking for
   every user message so far reads what the conversation kept.
+
+## Transcript
+
+Probed on agy 1.6.0 with `scripts/agy-probe-transcript.py`, which re-tests
+the writing behaviour below.
+
+- agy keeps each conversation's transcript under
+  `$HOME/.gemini/antigravity-cli`, at
+  `brain/<id>/.system_generated/logs/transcript_full.jsonl`.
+  `transcript.jsonl` beside it lists the same steps with long content cut
+  (`truncated_fields`) and tool arguments turned into strings; the full file
+  was never seen cut. Pointing `HOME` at an empty directory moved the whole
+  tree there; `GEMINI_HOME`, `GEMINI_DIR`, `GEMINI_CLI_HOME`,
+  `ANTIGRAVITY_GEMINI_DIR` and `ANTIGRAVITY_APP_DATA_DIR` moved nothing. An
+  unset or empty `HOME` is untested.
+- The file is append-only: polled through a fresh turn, a resume, a resume
+  cut by `SIGINT` and a resume after it, every read began with the bytes of
+  the one before. It exists within a moment of `init`, is complete and ends
+  in a newline when the process exits, and did not change afterwards.
+- One record per step: `step_index`, `source`, `type`, `status`,
+  `created_at`, `content`. The types seen are `USER_INPUT` (source
+  `USER_EXPLICIT`, the prompt wrapped in `<USER_REQUEST>` and followed by
+  metadata tags), `PLANNER_RESPONSE` (`thinking`, `content`, `tool_calls`),
+  `GENERIC` (a tool result, with `exit_code`, `error` or `media` where they
+  apply; media are file references) and `SYSTEM_MESSAGE` (on a resume).
+  `status` is `DONE`, `ERROR` or, for a response cut by `SIGINT`, `CANCELED`.
+- No record carries a call id. Wherever it was checked, a response's
+  results took the next step indices in the order of its calls: asked for
+  `sleep 6; echo SLOW-FIRST` and `echo FAST-SECOND` in one
+  response, agy recorded the slow one first (`agy-probe.py repo prompt ...`
+  with `--mode auto`). In the conversations on disk,
+  checked against the call each step holds in `conversations/<id>.db`,
+  no result stood at another call's position.
+- A step can be missing from the transcript and present in that database:
+  the one opened was a provider error (HTTP 429, quota exhausted). It leaves
+  a hole in `step_index`.
 
 ## Prompt cache
 
