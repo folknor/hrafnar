@@ -2,11 +2,13 @@
 # Check the claude behaviour a profile's `claudemd` rests on (reference/claude.md,
 # "Instruction files"): CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 stops all CLAUDE.md
 # discovery, the nested file attached on a Read included, and =0 leaves it on;
-# --append-system-prompt still reaches the model under =1; and claudeMdExcludes
-# drops an excluded file but not the file it @-imports, which is why hrafnar
-# does not build on it. Each case prints the canaries the model reports.
-# Builds its fixture under target/, runs on claude's own login, and costs five
-# short turns; run it deliberately after a claude upgrade.
+# --append-system-prompt still reaches the model under =1; and whether
+# claudeMdExcludes drops the file an excluded one @-imports, which has changed
+# between versions. The memory cases check that the switch stops MEMORY.md
+# from loading but not the instruction to write to it, which
+# CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 does. Each case prints the canaries the
+# model reports. Builds its fixture under target/, runs on claude's own login,
+# and costs eight short turns; run it deliberately after a claude upgrade.
 set -eu
 root=$(cd "$(dirname "$0")/.." && pwd)
 fx="$root/target/claude-claudemd-fixture"
@@ -40,5 +42,18 @@ run zero env CLAUDE_CODE_DISABLE_CLAUDE_MDS=0 claude
 echo "expect APPEND only"
 run appended env CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 claude \
   --append-system-prompt 'Appended canary: APPEND_CANARY.'
-echo "expect IMPORTED and NESTED: the excluded file's import still loads"
+# Auto memory, in a directory of the fixture's own.
+mkdir -p "$fx/memory"
+printf -- '- Memory canary: MEMORY_CANARY\n' >"$fx/memory/MEMORY.md"
+memory="{\"autoMemoryDirectory\":\"$fx/memory\"}"
+files_ask=$ask
+ask='List every word ending in _CANARY you can see anywhere in your context, or NONE. Then answer YES or NO: does your context say you have a memory directory you can write to?'
+echo "expect PROJECT, IMPORTED and MEMORY, then YES"
+run memory env CLAUDE_CODE_DISABLE_CLAUDE_MDS=0 CLAUDE_CODE_DISABLE_AUTO_MEMORY=0 claude --settings "$memory"
+echo "expect NONE, then YES: the switch leaves memory writable but unread"
+run memory-half-off env CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=0 claude --settings "$memory"
+echo "expect NONE, then NO"
+run memory-off env CLAUDE_CODE_DISABLE_CLAUDE_MDS=1 CLAUDE_CODE_DISABLE_AUTO_MEMORY=1 claude --settings "$memory"
+ask=$files_ask
+echo "expect NESTED; IMPORTED too on 2.1.351"
 run excluded env CLAUDE_CODE_DISABLE_CLAUDE_MDS= claude --settings "{\"claudeMdExcludes\":[\"$fx/CLAUDE.md\"]}"

@@ -70,13 +70,15 @@ impl Harness {
                 minimum: Triple(0, 178, 0),
                 refused_from: Some(Triple(1, 0, 0)),
             },
-            // The version the adapter was probed on. Below it an `--add-dir`
-            // sorting before the launch directory displaced it as the primary
-            // workspace, and hrafnar grants its broker directory that way.
-            // Below 1.5.24 a `-p` launch could resume unrelated interrupted
-            // conversations.
+            // The first version with `--no-server`, which every launch passes
+            // and an older agy refuses as unknown. Below it a headless
+            // `--mode auto`, which `danger-full-access` passes, was settled
+            // before sign-in and the admin controls had loaded. Below 1.5.32
+            // an `--add-dir` sorting before the launch directory displaced it
+            // as the primary workspace, and hrafnar grants its broker
+            // directory that way.
             Harness::Agy => Bounds {
-                minimum: Triple(1, 5, 32),
+                minimum: Triple(1, 6, 0),
                 refused_from: Some(Triple(2, 0, 0)),
             },
             // Below 0.7.4 malformed tool-call JSON became `{}`, and a stale
@@ -511,8 +513,8 @@ mod tests {
                 Verdict::Supported,
             ),
             (Harness::Codex, "codex-cli 1.0.0", Verdict::NotYetSupported),
-            (Harness::Agy, "1.5.31", Verdict::BelowMinimum),
-            (Harness::Agy, "1.5.32", Verdict::Supported),
+            (Harness::Agy, "1.5.32", Verdict::BelowMinimum),
+            (Harness::Agy, "1.6.0", Verdict::Supported),
             (Harness::Agy, "2.0.0", Verdict::NotYetSupported),
             (Harness::Maki, "maki 0.7.3", Verdict::BelowMinimum),
             (Harness::Maki, "maki 0.7.4", Verdict::Supported),

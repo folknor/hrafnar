@@ -39,8 +39,8 @@ pub(crate) use artifacts::{
     SessionArtifacts, TranscriptView, claude_session_streams, locate_in_home, locate_recorded,
     session_artifacts, transcript_format, transcript_home_name, transcript_served_names,
 };
-pub(crate) use claude_compat::refuse_moved_home;
 use claude_compat::{Dialect, run_claude_compat};
+pub(crate) use claude_compat::{FORCE_5M_VAR, refuse_moved_home};
 pub use kind::{Harness, UnknownHarness};
 pub(crate) use kind::{and_names, or_names};
 pub use launch::{

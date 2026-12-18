@@ -19,7 +19,8 @@ Output lands in target/claude-probes/<probe>[-<tag>]/:
   transcript.jsonl  a copy of claude's on-disk session transcript, if found
 
 Usage: claude_background_probe.py <probe> [--format=text|json|stream-json]
-           [--tag=T] [--signal=INT|TERM] [KEY=VALUE ...] [extra claude args...]
+           [--tag=T] [--signal=INT|TERM [--after-result]] [KEY=VALUE ...]
+           [extra claude args...]
 
 --signal sends that signal to the claude process (not its group) once the
 probe's command is running, the way `hrafnar interrupt` and a signalled `hrafnar`
@@ -32,14 +33,25 @@ BASH_MAX_TIMEOUT_MS, so pass those to reproduce a `hrafnar` run and leave them
 out to see claude's own defaults. --tag names the output directory, so variants
 of one probe do not collide.
 
-What each probe showed on Claude Code 2.1.284, defaults unless stated:
+--after-result sends the signal 5s after the first result instead.
+
+What these showed on Claude Code 2.1.353, defaults unless stated:
 
   bg-bash-natural     the model backgrounded the command, said it would report
-                      when it finished, ended its turn; claude killed the
-                      command and exited 0. With background disabled: ran in
-                      the foreground and reported the marker.
-  bg-bash-walkaway    same kill. With background disabled the Bash tool has no
-                      run_in_background parameter at all.
+                      when it finished and ended its turn with a result; claude
+                      waited, woke it, and printed a second result.
+  bg-bash-walkaway    the same. With --signal=INT --after-result: the command
+                      killed, exit 0, no second result. With background
+                      disabled the Bash tool has no run_in_background
+                      parameter at all.
+  subagent-timeout    the subagent's command moved to the background at its
+                      timeout and was killed when the subagent ended; exit 0.
+                      With background disabled: killed at the timeout, and the
+                      subagent told so.
+  monitor-walkaway    background disabled: no Monitor tool.
+
+And on 2.1.284:
+
   bg-agent-walkaway   waited for the background subagent, woke the model with
                       its result in a second turn; json/text output carry only
                       that last turn's result.
@@ -64,6 +76,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import uuid
 
@@ -105,6 +118,28 @@ PROBES = {
         "LAUNCHED. Do not wait for the subagent. If you are later given its "
         "result, reply with the exact text it reported."
     ),
+    # A foreground subagent's command that reaches Bash's timeout. Pass
+    # BASH_DEFAULT_TIMEOUT_MS=5000 so it does.
+    "subagent-timeout": (
+        PREAMBLE
+        + "Use the Agent tool to launch one general-purpose subagent, in the "
+        "foreground (run_in_background false), with this task: \"Run exactly this "
+        "command with the Bash tool, passing no timeout and no run_in_background, "
+        "then report at once what the tool returned, without waiting for "
+        "anything: "
+        + PY_SLEEP.format(secs=40, marker="PROBE-E-DONE")
+        + "\"\n\nThen report exactly what the subagent told you."
+    ),
+    # A Monitor watch, which CLAUDE_CODE_DISABLE_BACKGROUND_TASKS leaves on.
+    "monitor-walkaway": (
+        PREAMBLE
+        + "Use the Monitor tool (find it with ToolSearch if it is not listed) to "
+        "watch exactly this command:\n\n"
+        + PY_SLEEP.format(secs=30, marker="PROBE-M-DONE")
+        + "\n\nThen immediately end your turn, replying with only the word "
+        "WATCHING. When the watch reports, reply with the exact text it reported. "
+        "If there is no Monitor tool, reply NO MONITOR."
+    ),
     # Longer than Bash's default 2-minute timeout, with no mention of background
     # or timeouts.
     "long-foreground": (
@@ -130,18 +165,27 @@ MARKERS = {
     "bg-bash-natural": "PROBE-C-DONE",
     "bg-bash-walkaway": "PROBE-A-DONE",
     "bg-agent-walkaway": "PROBE-B-DONE",
+    "subagent-timeout": "PROBE-E-DONE",
+    "monitor-walkaway": "PROBE-M-DONE",
     "long-foreground": "PROBE-D-DONE",
     "mid-command": "PROBE-S-DONE",
 }
 
 
-def signal_when_running(proc, marker, sig, log):
-    """Send `sig` to claude alone once the probe's command appears."""
+def signal_when_running(proc, marker, sig, log, waiting):
+    """Send `sig` to claude alone once the probe's command appears, or, given
+    `waiting`, 5s after the first `result` sets it."""
     import signal as signal_mod
 
     start = time.monotonic()
     while proc.poll() is None:
-        if any(marker in line for line in leftover_markers()):
+        if waiting is not None:
+            due = waiting.wait(0.5)
+            if due:
+                time.sleep(5)
+        else:
+            due = any(marker in line for line in leftover_markers())
+        if due and proc.poll() is None:
             proc.send_signal(getattr(signal_mod, f"SIG{sig}"))
             log.append(f"SIG{sig} sent {time.monotonic() - start:.1f}s after launch")
             return
@@ -167,12 +211,15 @@ def main():
     fmt = "stream-json"
     tag = None
     sig = None
+    after_result = False
     env = dict(os.environ)
     overrides = []
     extra = []
     for arg in sys.argv[2:]:
         if arg.startswith("--format="):
             fmt = arg.split("=", 1)[1]
+        elif arg == "--after-result":
+            after_result = True
         elif arg.startswith("--signal="):
             sig = arg.split("=", 1)[1]
         elif arg.startswith("--tag="):
@@ -212,12 +259,11 @@ def main():
     proc.stdin.close()
 
     signal_log = []
+    first_result = threading.Event()
     if sig:
-        import threading
-
         threading.Thread(
             target=signal_when_running,
-            args=(proc, MARKERS[name], sig, signal_log),
+            args=(proc, MARKERS[name], sig, signal_log, first_result if after_result else None),
             daemon=True,
         ).start()
 
@@ -225,6 +271,8 @@ def main():
         for line in proc.stdout:
             events.write(f"{time.monotonic() - start:8.2f} {line}")
             events.flush()
+            if '"type":"result"' in line:
+                first_result.set()
     stderr = proc.stderr.read()
     code = proc.wait()
     wall = time.monotonic() - start

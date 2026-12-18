@@ -22,9 +22,14 @@ claudemd = ["AGENTS", "~/.config/agents/review-rules"]
   even when the `hrafnar` that launches it runs inside a session that has a
   list.
 
+A list, empty or not, also turns claude's auto memory off: the session
+neither reads the notes claude saved about the project nor saves any.
+Without a list, claude's own settings decide that.
+
 `claudemd` is claude only; on another harness's entry it is an error. So is
 `CLAUDE_CODE_DISABLE_CLAUDE_MDS` in a claude entry's `env`, because `hrafnar`
-sets that variable on every claude launch: `1` with a list, `0` without.
+sets that variable on every claude launch: `1` with a list, `0` without. So
+is `CLAUDE_CODE_DISABLE_AUTO_MEMORY` beside a list, which sets it to `1`.
 
 ## Where the paths point
 

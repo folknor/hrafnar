@@ -25,13 +25,13 @@ fn scratch() -> std::path::PathBuf {
     }
 }
 
-/// A claude that answers, and appends the TTL and window it was given to
-/// `seen`.
+/// A claude that answers, and appends the TTL, the window and the two
+/// switches it was given to `seen`.
 fn stub(seen: &std::path::Path) -> String {
     format!(
         r#"#!/bin/sh
 cat > /dev/null
-printf '%s %s\n' "${{CLAUDE_CODE_PROMPT_CACHE_TTL:-unset}}" "${{CLAUDE_CODE_AUTO_COMPACT_WINDOW:-unset}}" >> '{}'
+printf '%s %s force=%s memory-off=%s\n' "${{CLAUDE_CODE_PROMPT_CACHE_TTL:-unset}}" "${{CLAUDE_CODE_AUTO_COMPACT_WINDOW:-unset}}" "${{FORCE_PROMPT_CACHING_5M:-unset}}" "${{CLAUDE_CODE_DISABLE_AUTO_MEMORY:-unset}}" >> '{}'
 SID=""
 prev=""
 for a in "$@"; do
@@ -49,6 +49,8 @@ struct Env {
     root: std::path::PathBuf,
     project: std::path::PathBuf,
     path: String,
+    /// The TTL in the environment, the opposite of the profile's.
+    ambient_ttl: &'static str,
 }
 
 impl Env {
@@ -64,8 +66,10 @@ impl Env {
             .env(hrafnar::lock::TEST_PATH_ENV, self.root.join("launch.lock"))
             .env("PATH", &self.path)
             // The opposite of the profile's, which must not win.
-            .env("CLAUDE_CODE_PROMPT_CACHE_TTL", "1h")
+            .env("CLAUDE_CODE_PROMPT_CACHE_TTL", self.ambient_ttl)
             .env("CLAUDE_CODE_AUTO_COMPACT_WINDOW", "1000000")
+            .env("FORCE_PROMPT_CACHING_5M", "1")
+            .env_remove("CLAUDE_CODE_DISABLE_AUTO_MEMORY")
             .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("HRAFNAR_BROKER")
@@ -85,15 +89,35 @@ impl Env {
 
 #[test]
 fn a_profiles_cache_ttl_and_context_window_reach_every_message_over_the_environment() {
+    assert_every_turn_saw("5m", "1h", "", "5m 400000 force=1 memory-off=unset");
+}
+
+/// The inherited 5-minute force outranks the TTL in claude, so `1h` has to
+/// switch it off; a `claudemd` list switches auto memory off.
+#[test]
+fn a_one_hour_ttl_beats_an_inherited_force_and_a_claudemd_list_stops_auto_memory() {
+    assert_every_turn_saw(
+        "1h",
+        "5m",
+        ", claudemd = []",
+        "1h 400000 force=0 memory-off=1",
+    );
+}
+
+/// Run a fresh session on an entry with `ttl` and `extra`, then two messages
+/// to it, and compare what claude was given on each of the three.
+fn assert_every_turn_saw(ttl: &str, ambient_ttl: &'static str, extra: &str, given: &str) {
     let root = scratch();
     for dir in ["home", "config/hrafnar", "bin", "project", "tmp"] {
         std::fs::create_dir_all(root.join(dir)).expect("scratch dir");
     }
     std::fs::write(
         root.join("config/hrafnar/config.toml"),
-        "[_defaults]\nprofile = \"p\"\n\
-         [profiles.p]\nclaude = { model = \"sonnet\", prompt_cache_ttl = \"5m\", \
-         context_window = 400000 }\n",
+        format!(
+            "[_defaults]\nprofile = \"p\"\n\
+             [profiles.p]\nclaude = {{ model = \"sonnet\", prompt_cache_ttl = \"{ttl}\", \
+             context_window = 400000{extra} }}\n"
+        ),
     )
     .expect("global config");
     let project = root.join("project");
@@ -113,6 +137,7 @@ fn a_profiles_cache_ttl_and_context_window_reach_every_message_over_the_environm
         ),
         root: root.clone(),
         project,
+        ambient_ttl,
     };
 
     let fresh = env.hrafnar(&["--harness", "claude"]);
@@ -134,7 +159,9 @@ fn a_profiles_cache_ttl_and_context_window_reach_every_message_over_the_environm
             String::from_utf8_lossy(&message.stdout)
         );
         assert!(
-            stderr.contains("prompt cache ttl: 5m (inherited from the session record)"),
+            stderr.contains(&format!(
+                "prompt cache ttl: {ttl} (inherited from the session record)"
+            )),
             "{stderr}"
         );
         assert!(
@@ -145,7 +172,7 @@ fn a_profiles_cache_ttl_and_context_window_reach_every_message_over_the_environm
     let seen = std::fs::read_to_string(&seen).expect("the stub ran");
     assert_eq!(
         seen.lines().collect::<Vec<_>>(),
-        ["5m 400000", "5m 400000", "5m 400000"],
+        [given; 3],
         "the fresh run and both messages ran on the profile's TTL and window"
     );
     let _ = std::fs::remove_dir_all(root);

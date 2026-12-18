@@ -5,6 +5,18 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `prompt_cache_ttl = "1h"` holds when `FORCE_PROMPT_CACHING_5M` is set where
+  `hrafnar` runs; before, claude wrote 5-minute entries and the run was
+  recorded as `1h`. That variable in a claude entry's `env` is an error: set
+  `prompt_cache_ttl`.
+- A claude entry with a `claudemd` list runs with claude's auto memory off.
+  Such a session could save notes about the project without seeing the ones
+  already there. `CLAUDE_CODE_DISABLE_AUTO_MEMORY` beside a list is an error.
+- agy's minimum is 1.6.0. `hrafnar` passes `--no-server`, so a run never
+  works through agy's shared server, and turns agy's self-update off in the
+  runs it starts: run `agy update` yourself (`hrafnar man versions`).
+- An answer recorded from a claude older than 2.1.352 can lack its beginning,
+  or be empty. `hrafnar transcript` has it whole.
 - A session-log row that cannot be read no longer passes for one that does
   not exist. `hrafnar message` refuses its session before interrupting
   anything, where it went on from the rows that did read; `transcript` and
@@ -68,7 +80,7 @@ output. Each entry says what to do if you relied on the old behaviour.
 - `hrafnar` refuses a harness whose version it does not support, before it
   starts one and, for a message, before it interrupts anything. Supported:
   claude 2.1.352 up to 2.2.0, codex 0.178.0 up to 1.0.0, grok 1.0.40 up to
-  2.0.0, agy 1.5.32 up to 2.0.0, maki from 0.7.4. Update or pin a harness
+  2.0.0, agy 1.6.0 up to 2.0.0, maki from 0.7.4. Update or pin a harness
   outside that; there is no override. A wrapper around a harness must pass
   `--version` through. `--dry-run` warns. The refusal is typed in the
   launch's end, and the check is recorded as `harness_version`, beside

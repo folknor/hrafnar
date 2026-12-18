@@ -1,7 +1,7 @@
 # Profiles
 
-A profile is a named tier of work, such as a standard review, an
-implementation that must build, or a cheap mechanical edit. You select one
+A profile is a named tier of work, such as a standard review or a cheap
+mechanical edit. You select one
 with `-p NAME`, and `hrafnar` launches one of its harness entries. This page
 explains how a run picks the profile and the entry, how profiles layer across
 config files, and every field an entry takes, under "Profile fields". The
@@ -45,10 +45,10 @@ defaults.
 
 ## Finding the profiles you can use
 
-Run `hrafnar list` before choosing a profile for a role. It lists the profiles
-a run here can use, each with its installed harnesses, and marks with `*` the
-harness a plain `-p NAME` picks. It also names each profile it hides because
-none of that profile's harnesses is installed. `hrafnar list --all` adds the
+Run `hrafnar list` before choosing a profile. It lists the profiles a run here
+can use, each with its installed harnesses, and marks with `*` the harness a
+plain `-p NAME` picks. It also names each profile it hides because none of
+its harnesses is installed. `hrafnar list --all` adds the
 file each profile comes from and every entry's settings.
 
 ## How a run picks the profile and harness
@@ -83,11 +83,9 @@ add profiles of its own, but it can't define a profile name the global config
 already defines: loading fails, naming both files. Give the project's profile
 another name.
 
-We refuse the redefinition so that a checked-out repository can't change what
-`-p review` means for whoever runs `hrafnar` in it, for example by swapping
-the model, widening the sandbox or adding env. Nothing is overridden, so
-nothing is merged: every field of a run comes from the one entry
-`hrafnar list --all` shows.
+So a checked-out repository can't change what `-p review` means for whoever
+runs `hrafnar` in it, by widening the sandbox for example. Nothing is merged:
+every field of a run comes from the one entry `hrafnar list --all` shows.
 
 ## Profile fields
 
@@ -138,15 +136,16 @@ every harness:
 - **`env`**: environment variables set for the harness process. They override
   the defaults `hrafnar` sets, except `PWD`, which is always the project root
   the harness runs in. `hrafnar list --all` shows only their names, since
-  values can be secrets. A message to the session runs without them.
+  values can be secrets. A message runs without them.
 - **`prompt_cache_ttl`**: claude only, `"5m"` or `"1h"`: how long claude's
   prompt cache keeps what this run writes to it. A 1-hour write costs more
   than a 5-minute one, and pays off only when the session is read again
   after more than five minutes. `hrafnar` sets it for the run and for every
-  message to the session, over any value in its own environment, and
-  records it. `env.CLAUDE_CODE_PROMPT_CACHE_TTL` set to one of the same
-  values counts as this setting; setting both is an error. Unset, claude
-  uses whatever its environment says, or its own default. What it changed
+  message to the session, over any value in its own environment (with
+  `"1h"`, over `FORCE_PROMPT_CACHING_5M` too), and records it.
+  `env.CLAUDE_CODE_PROMPT_CACHE_TTL` set to one of the same values counts
+  as this setting; setting both is an error. Unset, claude uses whatever its
+  environment says, or its own default. What it changed
   shows in `hrafnar sessions --usage`.
 - **`context_window`**: claude and codex only, a number of tokens: how full
   the conversation may get before the harness compacts it into a summary
@@ -199,7 +198,8 @@ Each row below is an error a profile can produce at load or launch:
 | `'context_window' for claude must be at least 100000` | A claude window below claude's minimum | Raise it |
 | `set the context window once` | Both `context_window` and `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW`, or a raw codex `model_context_window` | Keep one |
 | `'claudemd' is a claude setting` | `claudemd` on another harness's entry | Remove it from that entry |
-| `hrafnar sets CLAUDE_CODE_DISABLE_CLAUDE_MDS itself` | That variable in a claude entry's `env` | Remove it; `claudemd = []` reads none |
+| `hrafnar sets VARIABLE itself` | A variable `claudemd` sets, in a claude entry's `env` | Remove it; `claudemd = []` reads none |
+| `would not reach a message` | `FORCE_PROMPT_CACHING_5M` in a claude entry's `env` | Set `prompt_cache_ttl` instead |
 | `claudemd entry` or `claudemd file` | A `claudemd` path that does not expand, or a file that cannot be read | Fix the path or the file |
 | `the claudemd files come to more than` | The files and their imports exceed one argument | Name fewer files |
 | `config override 'KEY' must be a string` | The last raw `model` or `model_reasoning_effort` isn't a string | Quote its value or remove it |

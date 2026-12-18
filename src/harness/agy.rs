@@ -1,7 +1,8 @@
 //! The agy adapter: Google's Antigravity CLI, `agy`, run headless with
 //! stream-json in both directions. agy is a closed binary, so everything here
-//! rests on its help, its release notes and probes of agy 1.5.32; the facts
-//! and the probes that re-test them are in `reference/agy.md`.
+//! rests on its help, its release notes and probes; the facts, the version
+//! each was seen on and the probes that re-test them are in
+//! `reference/agy.md`.
 //!
 //! The rules this adapter runs under:
 //!
@@ -665,9 +666,24 @@ fn cut_turn(stream: &AgyStream, agy_error: bool) -> Option<Cut> {
     })
 }
 
+/// Environment the adapter sets before the profile's, so a profile can
+/// restate it. A headless agy spawns its self-updater beside the turn, as a
+/// process in a session of its own. The run's teardown kills one that is
+/// still working, and one that finishes replaces the binary that a
+/// continuation or the next message starts, past the version checked. Only
+/// `true` is read: agy ignores `1`.
+fn default_env() -> [(&'static str, String); 1] {
+    [("AGY_CLI_DISABLE_AUTO_UPDATE", "true".to_owned())]
+}
+
 /// The argv after the harness command's own leading args. `-p=` comes last:
 /// `-p` takes the next argument as its prompt, and the empty prompt sends
 /// agy to stdin for its turns.
+///
+/// `--no-server` is passed on every launch, one without `sandbox` included:
+/// agy can run conversations in a shared server, a daemon whose shells are
+/// no descendants of this process, so the keeper could not end them. It is a
+/// saved setting of the operator's that the stream does not report.
 fn launch_args(
     session: &SessionStart,
     selection: &ModelSpec,
@@ -679,6 +695,7 @@ fn launch_args(
         args.push(id.as_str().to_owned());
     }
     for flag in [
+        "--no-server",
         "--output-format",
         "stream-json",
         "--input-format",
@@ -1108,7 +1125,7 @@ async fn run_agy_process(
         admission,
         launch_args(start, &launch.settings.selection, permission_args),
         launch.root.as_path(),
-        &[],
+        &default_env(),
         launch.settings.env.as_ref(),
         &[],
         Stdin::Pipe(prompt_line(prompt)),
@@ -1794,6 +1811,7 @@ mod tests {
         assert_eq!(
             launch_args(&SessionStart::Fresh { id: None }, &model, Vec::new()),
             [
+                "--no-server",
                 "--output-format",
                 "stream-json",
                 "--input-format",

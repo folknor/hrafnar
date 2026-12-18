@@ -14,6 +14,21 @@ impl Profile {
                 }
                 if let Some(env) = &self.env {
                     crate::harness::refuse_moved_home(env)?;
+                    if env.contains_key(crate::harness::FORCE_5M_VAR) {
+                        bail!(
+                            "{} in env would not reach a message to the session; remove it and \
+                             set prompt_cache_ttl = \"5m\" or \"1h\"",
+                            crate::harness::FORCE_5M_VAR
+                        );
+                    }
+                    if self.claudemd.is_some()
+                        && env.contains_key(crate::harness::claudemd::DISABLE_MEMORY_VAR)
+                    {
+                        bail!(
+                            "hrafnar sets {} itself for an entry with claudemd; remove it from env",
+                            crate::harness::claudemd::DISABLE_MEMORY_VAR
+                        );
+                    }
                 }
             }
             Harness::Maki => {
@@ -235,6 +250,14 @@ mod tests {
             Some(crate::harness::PromptCacheTtl::FiveMinutes),
             "and is read as the setting, so messages carry it"
         );
+        let force = |harness: &str| {
+            format!("[profiles.t.{harness}]\nenv = {{ FORCE_PROMPT_CACHING_5M = '1' }}")
+        };
+        let error = parse_file(&force("claude"), "s.toml", Layer::Global)
+            .expect_err("a message would lose it")
+            .to_string();
+        assert!(error.contains("prompt_cache_ttl"), "{error}");
+        parse_file(&force("maki"), "s.toml", Layer::Global).expect("claude's alone");
     }
 
     #[test]
@@ -282,6 +305,12 @@ mod tests {
             .to_string();
             assert!(error.contains("remove it from env"), "{error}");
         }
+        let memory = "env = { CLAUDE_CODE_DISABLE_AUTO_MEMORY = '1' }";
+        let error = parse(&format!("[profiles.t.claude]\nclaudemd = []\n{memory}"))
+            .expect_err("set with a list")
+            .to_string();
+        assert!(error.contains("remove it from env"), "{error}");
+        parse(&format!("[profiles.t.claude]\n{memory}")).expect("the entry's own without one");
     }
 
     #[test]

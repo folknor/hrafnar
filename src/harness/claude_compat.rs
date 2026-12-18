@@ -78,6 +78,14 @@ impl Observer for ClaudeObserver {
 /// matters.
 pub(crate) const CLAUDE_COMMAND_WAIT_SECS: u64 = 20 * 60;
 
+/// Claude's switch that forces the 5-minute prompt cache over every other
+/// setting, `PromptCacheTtl::VAR` included. An inherited one would leave a
+/// session recorded as `1h` writing 5-minute entries, so a run with that TTL
+/// sets it to `0`, which claude reads as off. A claude entry's `env` may not
+/// set it (`Profile::validate`): a message would lose it, where
+/// `prompt_cache_ttl` is recorded and kept.
+pub(crate) const FORCE_5M_VAR: &str = "FORCE_PROMPT_CACHING_5M";
+
 /// The flags maki accepts for Claude Code compatibility and then ignores with
 /// a warning (`Cli::warn_ignored_flags` in maki's `src/cli.rs`). Passing one
 /// would silently drop the setting it names, so `launch_args` must never
@@ -153,7 +161,7 @@ fn launch_args(
     } else {
         vec!["--resume".to_string(), id]
     };
-    // The stream ends in one result object per run, whatever the outcome,
+    // The stream ends in a result object, whatever the outcome,
     // carrying `is_error`, so the turn classifies itself, as grok's does, and a
     // failed run still names its session. Text output gives neither: only a
     // non-zero exit, and no session id to keep.
@@ -163,9 +171,9 @@ fn launch_args(
     // that makes the harness safe to signal (see the wait below).
     let flags: &[&str] = match dialect {
         // `--verbose` is required with stream-json under `--print`. When claude
-        // wakes the model for a background subagent's result, the stream
-        // carries a result per turn and the last is the answer; moot while
-        // background tasks are disabled (`forced_env`). `dontAsk` uses the
+        // wakes the model for something it waited on, the stream carries a
+        // result per turn and the last is the answer. `forced_env` keeps
+        // shell commands from being waited on that way. `dontAsk` uses the
         // pre-approved permissions and rejects any interactive prompt, which a
         // headless run could never answer.
         Dialect::Claude => &[
@@ -208,18 +216,24 @@ fn launch_args(
 /// restate any of it.
 fn forced_env(dialect: Dialect) -> Vec<(&'static str, String)> {
     match dialect {
-        // Keep the model's shell commands in the foreground, where their output
-        // reaches it. `--print` does not wait for a background Bash command when
-        // the model ends its turn: it *kills* it and exits 0. Probed on Claude
-        // Code 2.1.284, asked only to run a 60s command in the background and
-        // report its output, the model replied "I'll report exactly what it
-        // prints when it finishes", ended its turn, and the command was killed
-        // seconds later: a clean-looking run with no report, the loss grok's
-        // wake loop exists for. Claude's switch removes the `run_in_background`
-        // parameter altogether, so the same prompt ran the command in the
-        // foreground and reported its output, and no wake loop is needed. A
-        // background *subagent* is waited for even without the switch, its
-        // result handed back in a second turn.
+        // Keep the model's shell commands in the foreground. `--print` does
+        // wait for a background command of the main conversation and wakes the
+        // model with its outcome, but two cases would make hrafnar report a
+        // run wrongly (`reference/claude.md`, "Shell commands stay in the
+        // foreground"):
+        //
+        // - The turn has already ended with a successful result ("I'll report
+        //   when it finishes") while claude waits. A SIGINT in that wait, which
+        //   is what `hrafnar message` and `hrafnar interrupt` send, kills the
+        //   command and exits 0 with no further result, so the interim text
+        //   would pass for the run's answer.
+        // - A subagent's command that reaches its timeout moves to the
+        //   background and is killed when the subagent ends, under a run that
+        //   exits 0.
+        //
+        // Claude's switch removes the `run_in_background` parameter and the
+        // move at a timeout: the output comes back in the call, and a command
+        // that takes too long fails where the model sees it.
         //
         // The cost of the switch is Bash's 2-minute default timeout, which
         // kills a longer foreground command outright. The model can pass its
@@ -291,8 +305,17 @@ pub(super) async fn run_claude_compat(
                 super::claudemd::DISABLE_VAR.to_string(),
                 disable.to_string(),
             );
+            if claudemd.is_some() {
+                env.insert(
+                    super::claudemd::DISABLE_MEMORY_VAR.to_string(),
+                    "1".to_string(),
+                );
+            }
             if let Some(ttl) = ttl {
                 env.insert(super::PromptCacheTtl::VAR.to_string(), ttl.to_string());
+                if ttl == super::PromptCacheTtl::OneHour {
+                    env.insert(FORCE_5M_VAR.to_string(), "0".to_string());
+                }
             }
             if let Some(window) = window {
                 env.insert(

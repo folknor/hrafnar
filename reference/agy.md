@@ -16,6 +16,8 @@ probes after an agy upgrade:
 - `scripts/agy-probe-steer.py`: a line sent while a turn streams.
 - `scripts/agy-probe-cache.py`: cache reads after idle gaps.
 - `scripts/agy-probe-transcript.py`: how the transcript file is written.
+- `scripts/agy-probe-processes.py`: what a run leaves outside its own
+  process tree, the shared server and the self-updater.
 
 Captures stay under `target/` and are not committed. Where a fact below
 was observed with the prompt as a `-p` argument rather than on stdin, it
@@ -87,6 +89,16 @@ fails.' -- --model gemini-4-neon-low --mode accept-edits --settings
 below was observed that way unless it says it was observed with the
 prompt as a `-p` argument.
 
+Re-run on agy 1.6.0, with `--no-server`, and unchanged: under the
+`workspace-write` flags the sandbox refused the `touch` and the bypass retry
+was denied in the cut shape, and a commit went through with the `.git`
+grant; under `--mode auto --sandbox` the retry ran outside; under the
+`danger-full-access` flags the shell and the file tool both wrote in `../out`.
+The 1.6.0 changelog says that a headless `--mode auto` was until then settled
+before sign-in, feature flags and admin controls had loaded, and that Auto
+skips its reviewer where existing grants, deny rules or the sandbox fallback
+already decide.
+
 ### What each mode does headless
 
 - `plan` is a planning behaviour, not a read-only sandbox: under the
@@ -149,7 +161,10 @@ set of tool directories under the home, some read-only (`~/.cargo`,
 package caches, `~/.npm/_logs`). Paths it denies are covered by an
 empty read-only directory: `~/.ssh` (a commit signed with an SSH key
 there reports the key missing), `~/.gnupg`, `~/.docker`, `~/.config`
-with a few tool paths mounted back in, and `/run/user`. A host path
+with a few tool paths mounted back in, and `/run/user`. On 1.6.0 agy's
+sign-in file in `~/.gemini/antigravity-cli` was absent from the sandbox's
+view of that directory; the changelog says the file tools are kept from it
+as well, under any grant. A host path
 outside every mount is not visible at all, so a shell write outside
 the writable mounts fails, in the cases probed, one of two ways:
 `touch ../out/x` into the workspace's hidden sibling `out` got `No such
@@ -315,6 +330,25 @@ there ("Skipping permissions"). The recipe is the one above with `wait
 900`, that command, and `-- --model gemini-4-neon-low --mode accept-edits
 --sandbox --settings '{"toolPermission":"proceed-in-sandbox"}' --add-dir
 @WS`.
+
+## Processes outside the run
+
+Probed on agy 1.6.0 with `scripts/agy-probe-processes.py`.
+
+- **The shared server** is a daemon that runs conversations for several
+  terminals, off by default (`sharedServer` in `/config`: `off`, `attach`,
+  `auto-start`). A shell it ran would be no descendant of the run. Headless
+  agy did not use it: `--server` with `-p` fails with `--server is only
+  supported for interactive local sessions`, and under `--settings
+  '{"sharedServer":"auto-start"}'` no server started and the shell command
+  ran below the agy process. Not probed: the setting saved rather than
+  passed, and a server already running. `--no-server` makes hrafnar's launch
+  independent of both by agy's own account of the flag; with it a fresh run
+  and a `--conversation` resume worked as before.
+- **The self-updater**: a headless agy whose last check is more than 15
+  minutes old spawns `agy --bg-updater`, its child but in a session of its
+  own. `AGY_CLI_DISABLE_AUTO_UPDATE=true` stops it, and agy's log says so;
+  `1` does not. `agy --version` spawned none.
 
 ## Stopping and steering
 

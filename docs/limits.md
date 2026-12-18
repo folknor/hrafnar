@@ -15,9 +15,10 @@ it (`hrafnar man message`).
 
 The limits on one command, a nested `hrafnar` call included, are:
 
-- **Claude: 20 minutes, then the command is killed.** Every command runs in
-  the foreground: background commands are off, because headless claude kills
-  them when the model ends its turn and still reports success. An agent can't
+- **Claude: 20 minutes, then the command is killed.** Every shell command
+  runs in the foreground. Background commands are off: a model can end its
+  turn while one runs, and an interrupt then would pass its interim reply
+  off as the run's answer. An agent can't
   ask for longer: under a `dontAsk` allowlist that names commands, a call
   carrying its own `timeout` is refused, and the maximum is the same 20
   minutes anyway.

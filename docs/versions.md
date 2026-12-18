@@ -15,7 +15,7 @@ past the second:
 | `codex` | `0.178.0` | `1.0.0` |
 | `grok` | `1.0.40` | `2.0.0` |
 | `maki` | `0.7.4` | none |
-| `agy` | `1.5.32` | `2.0.0` |
+| `agy` | `1.6.0` | `2.0.0` |
 
 Only the three numbers count. A prerelease is judged as the version it
 leads to, so `2.2.0-beta.1` is refused as `2.2.0` is. The range belongs to
@@ -35,6 +35,12 @@ agy turn continued past a denial, and every message the run takes. So a
 harness that updates itself while a run is going never has the run, or a
 message it accepted, refused on its version. What the new version does is
 another matter: a harness replaced mid-run can still fail.
+
+Agy updates itself from any run, so `hrafnar` turns that off for the agy it
+starts, with `AGY_CLI_DISABLE_AUTO_UPDATE=true`. Run `agy update` yourself.
+An agy you start yourself still updates, and can replace the binary while a
+run is going. To let `hrafnar`'s runs update it too, set the variable to
+`false` in the profile entry's `env`.
 
 `hrafnar message` checks before it interrupts anything, for the turn it may
 have to start itself, so a refusal interrupts and sends nothing. With

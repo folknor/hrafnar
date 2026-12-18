@@ -1,9 +1,10 @@
 # The Claude token
 
 This page covers the OAuth token claude can run on: the
-`claude_token_command` that fetches one when claude's own login fails, which
-sessions get a `CLAUDE_CODE_OAUTH_TOKEN` you export, and where the token is
-removed from what `hrafnar` prints and records.
+`claude_token_command` that fetches one when claude's own login fails, what
+happens when a message runs on another account, which sessions get a
+`CLAUDE_CODE_OAUTH_TOKEN` you export, and where the token is removed
+from what `hrafnar` prints and records.
 
 ## Fetching a token
 
@@ -52,6 +53,21 @@ failed attempt; stopping `hrafnar` itself still prevents the retry.
 `hrafnar` passes the command's token only to that claude process. The session
 records only that the command was used, and only when claude accepted the
 token. The command's own stderr goes to your terminal unfiltered.
+
+## Messages under another account
+
+A message can reach claude with another credential than the session started
+with: a token or API key from the profile's `env` is not carried to messages,
+one you export can have come or gone, and you can have logged in elsewhere.
+Claude can refuse to continue a session under another account or API key,
+since that sends the whole conversation to it. `hrafnar` doesn't override the
+refusal: the message fails with what claude said, and a turn it interrupted
+stays interrupted.
+
+Send the message again with the credential the session started with. To
+continue on the new one instead, set `CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1`
+in the environment of the `hrafnar` you send it from, or, inside a session
+`hrafnar` launched, of the outermost one.
 
 ## Which sessions get the variable
 

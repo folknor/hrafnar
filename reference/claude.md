@@ -7,7 +7,8 @@ evidence is in [maki.md](maki.md).
 
 ## Turns classify themselves
 
-Every run's stream ends in one result object. `is_error: true` is never an
+Every run's stream ends in a result object; when claude wakes the model
+after a result, a later one supersedes it. `is_error: true` is never an
 answer, whatever else the result says: on Claude Code 2.1.284 an unknown
 `--model` came back `subtype: "success"`, `is_error: true`,
 `terminal_reason: "api_error"`, `api_error_status: 404`, exit 1. That failed
@@ -23,16 +24,27 @@ that dies after `init` keeps its session id.
 
 ## Shell commands stay in the foreground
 
-`--print` kills a background Bash command when the model ends its turn.
-Probed on Claude Code 2.1.284 (`scripts/claude_background_probe.py`): asked
-to run a 60-second command in the background and report its output, the
-model said it would report when the command finished and ended its turn.
-About five seconds later claude marked the command `killed` and exited 0,
-with `is_error: false` and `terminal_reason: "completed"`.
+Probed on Claude Code 2.1.353 with `scripts/claude_background_probe.py`,
+background tasks left on:
+
+- A command the main conversation put in the background is waited for. The
+  model ended its turn with a successful result, claude stayed until the
+  60-second command finished, woke the model, and printed a second result
+  (`bg-bash-walkaway`, `bg-bash-natural`).
+- A `SIGINT` in that wait killed the command and ended claude with exit 0 and
+  `system` events only, no further result (`bg-bash-walkaway --signal=INT
+  --after-result`). The stream's last result is then the interim reply, a
+  success, and nothing in it says that claude was interrupted.
+- A subagent's command that reached its timeout was moved to the background
+  and killed when the subagent ended, under a run that exited 0 with a
+  successful result (`subagent-timeout BASH_DEFAULT_TIMEOUT_MS=5000`, whose
+  prompt tells the subagent not to wait). With the switch below, the subagent
+  got `Command timed out after 5s` instead.
 
 `CLAUDE_CODE_DISABLE_BACKGROUND_TASKS=1` removes the `run_in_background`
-parameter from the Bash tool, and under it the same prompt ran in the
-foreground and reported. Bash's default timeout of 2 minutes then applies.
+parameter from the Bash tool. A headless model asked for the Monitor tool
+under it found none (`monitor-walkaway`). What follows was probed on 2.1.284.
+Bash's default timeout of 2 minutes applies to a foreground command.
 Under `dontAsk`, a permission allowlist naming commands (`Bash(python3 *)`)
 denied every call that passed its own `timeout` (the probe's model tried
 200s), so the default is the limit that binds. With both timeout variables
@@ -151,6 +163,23 @@ each is spread over `app::launch`, the session log and the adapter:
   session keeps its recorded source. Nothing proves claude will accept the
   token: a rejection after the interrupt is reported, never replayed.
 
+### A session of another account
+
+Claude's changelog (2.1.341, "rolling out", and 2.1.348) says `claude -p`
+stops before it continues a session of another account or API key. Its docs
+give the message as `This session was started with <sign-in>, and this run
+would send its history using ...`, and `--allow-account-switch` or
+`CLAUDE_CODE_DISABLE_ACCOUNT_DIALOG=1` lets it continue. The stop has not been
+seen here: on 2.1.353 a login session resumed with a made-up
+`ANTHROPIC_API_KEY`, or a made-up `CLAUDE_CODE_OAUTH_TOKEN`, got an ordinary
+401, and the session resumed on the login afterwards. So neither the stop's
+output nor its exit status is known.
+
+`hrafnar` passes neither. A message can change the credential without anyone
+choosing to, since it carries no profile env and an ambient token comes and
+goes, and the stop is what keeps the whole conversation from going to
+another organization then.
+
 ### Usage and cost
 
 Each `result` event of a `claude -p` stream carries three overlapping
@@ -202,6 +231,10 @@ bucket. A profile's `prompt_cache_ttl` (or that variable in its env, read as
 the same setting) becomes `RunSettings::prompt_cache_ttl`, set in the child
 env over the profile env and the inherited environment, recorded on the row,
 and restored by `InheritedSettings`, since a message carries no profile env.
+`FORCE_PROMPT_CACHING_5M=1` outranks the variable: a `1h` turn under it wrote
+the 5-minute bucket, and the 1-hour one again with `0` (the same script, on
+2.1.353). So a run at `1h` sets it to `0`. That also lifts the force from
+subagents, which claude's docs give 5 minutes by default anyway.
 The message age gate stays at 55 minutes whatever the TTL; a message to a
 5-minute session past five minutes is warned that its prefix may be written
 again, not refused.
@@ -212,10 +245,10 @@ A profile's `claudemd` names the files a session reads (`harness::claudemd`).
 Claude's own controls cannot express that, as probed on Claude Code 2.1.351
 with `scripts/claude_claudemd.sh` and one-off variants of it:
 
-- `claudeMdExcludes` (through `--settings`) drops the excluded file, but a
-  file it `@`-imports still loads. Excluding the imported file by path does
-  drop it. Patterns cannot be negated (`!path` changes nothing), and a
-  catch-all such as `**/*` also drops what `--add-dir` adds.
+- `claudeMdExcludes` (through `--settings`) drops the excluded file. A file
+  it `@`-imports still loaded on 2.1.351, unless excluded by path as well,
+  and did not on 2.1.353. Patterns cannot be negated (`!path` changes
+  nothing), and a catch-all such as `**/*` also drops what `--add-dir` adds.
 - `--add-dir DIR` loads `DIR/CLAUDE.md` only with
   `CLAUDE_CODE_ADDITIONAL_DIRECTORIES_CLAUDE_MD=1`, and an `@` import in it
   pointing outside the working directory was not followed under `-p`.
@@ -225,10 +258,17 @@ with `scripts/claude_claudemd.sh` and one-off variants of it:
   project's and its parents', their imports, `--add-dir` ones, and the
   nested CLAUDE.md claude attaches to a Read below it. `0` leaves discovery
   on. `--append-system-prompt` still reaches the model under `1`.
+- Under that `1`, auto memory is half off (2.1.353): the model did not see
+  the project's `MEMORY.md`, not even with
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=0`, but was still told it had a memory
+  directory to write to.
+  `CLAUDE_CODE_DISABLE_AUTO_MEMORY=1` removed that too. Claude's docs say its
+  `0` turns memory on over `autoMemoryEnabled: false`.
 
 So hrafnar sets the switch (`1` with a list, `0` without, so a pinned
 session's value never reaches an unpinned launch that inherits its
-environment) and passes the assembled files as `--append-system-prompt` on
+environment), turns auto memory off with a list and leaves it alone without
+one, and passes the assembled files as `--append-system-prompt` on
 every launch and resume. Claude reuses its recorded system prompt on a
 resume until compaction (`--system-prompt-snapshot`, on by default), so a
 resume's re-read text matters only from then. A row records the resolved

@@ -3700,6 +3700,7 @@ printf '{"text":"fixture answer","stopReason":"end_turn","sessionId":"%s","numTu
         Harness::Agy => {
             r#"
 [ -n "$sid" ] || sid=01920000-0000-7000-8000-000000000001
+printf '%s\n' "$AGY_CLI_DISABLE_AUTO_UPDATE" > "$STUB_DIR/auto-update-off"
 # A continuation starts slowly: a SIGINT before its init, with the default
 # disposition, kills it silently, as one in agy's first moments does.
 if [ "$STUB_MODE" = denied-then-await ] && [ -f "$STUB_DIR/denied-once" ]; then sleep 0.3; fi
@@ -4430,6 +4431,7 @@ async fn agy_launch_argv_table_learns_fresh_ids_and_sends_the_prompt_on_stdin() 
             }
             expected.extend(
                 [
+                    "--no-server",
                     "--output-format",
                     "stream-json",
                     "--input-format",
@@ -4442,6 +4444,8 @@ async fn agy_launch_argv_table_learns_fresh_ids_and_sends_the_prompt_on_stdin() 
                 .map(str::to_owned),
             );
             assert_eq!(normalized_args(&scratch, &result), expected);
+            let update = std::fs::read_to_string(scratch.root.join("auto-update-off"));
+            assert_eq!(update.expect("agy ran"), "true\n", "agy reads only `true`");
             let line: serde_json::Value = serde_json::from_str(
                 &std::fs::read_to_string(scratch.root.join("prompt")).expect("prompt"),
             )

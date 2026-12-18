@@ -4,7 +4,7 @@
 //! policy; what differs in *reading* the stream is the `Dialect`.
 //!
 //! The stream opens with a `system`/`init` event naming the session and ends
-//! in one `result` object per run, whatever the outcome; that result alone
+//! in a `result` object, whatever the outcome; that last result alone
 //! decides the answer (`ClaudeMetrics::conclude`). How the outcome maps onto
 //! `HarnessResult`:
 //!

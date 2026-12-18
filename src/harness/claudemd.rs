@@ -2,9 +2,9 @@
 //! named explicitly instead of discovered by claude.
 //!
 //! Claude's own controls cannot express "exactly these files" (the probes are
-//! in `reference/claude.md`): an excluded file's `@` imports still load, a
-//! catch-all exclude also drops directories added with `--add-dir`, excludes
-//! cannot be negated, and imports inside an added directory's CLAUDE.md are
+//! in `reference/claude.md`): whether an excluded file's `@` imports load
+//! changes between its versions, a catch-all exclude also drops directories
+//! added with `--add-dir`, excludes cannot be negated, and imports inside an added directory's CLAUDE.md are
 //! not followed in a headless run. So hrafnar switches claude's discovery off
 //! (`DISABLE_VAR`, which also stops the nested CLAUDE.md claude attaches when
 //! the model reads a file below one) and hands the session the named files
@@ -35,6 +35,14 @@ use std::path::{Path, PathBuf};
 /// launched from inside a pinned one, which inherits its environment,
 /// still discovers its own files as a run typed by hand would.
 pub const DISABLE_VAR: &str = "CLAUDE_CODE_DISABLE_CLAUDE_MDS";
+
+/// The variable that switches claude's auto memory off, set to `1` for a run
+/// with `claudemd`. `DISABLE_VAR` alone stops claude loading what it
+/// remembered but still tells the model it has a memory directory to write
+/// to, so the run would save notes it never reads and other sessions do. Left
+/// alone without a list: `0` is no neutral value, it turns memory on over the
+/// operator's `autoMemoryEnabled: false`.
+pub const DISABLE_MEMORY_VAR: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
 
 /// How many hops of `@` imports are followed from a named file.
 const MAX_IMPORT_HOPS: usize = 5;
