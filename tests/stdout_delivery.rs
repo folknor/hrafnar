@@ -4,6 +4,9 @@
 //! the launch sealed at that same status. Run as child processes, the real
 //! command end to end, in a home, config, data and temp directory of its own.
 
+#[path = "support/version.rs"]
+mod version;
+
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -55,7 +58,8 @@ impl Env {
         let project = root.join("project");
         std::fs::write(project.join(".hrafnar.toml"), "").expect("project config");
         let claude = root.join("bin/claude");
-        std::fs::write(&claude, STUB).expect("stub");
+        let script = version::answering(hrafnar::harness::Harness::Claude, STUB);
+        std::fs::write(&claude, script).expect("stub");
         let mut perms = std::fs::metadata(&claude).expect("stub").permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
         std::fs::set_permissions(&claude, perms).expect("chmod");

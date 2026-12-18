@@ -5,6 +5,10 @@
 //! each with its own environment, in a home, config, data and temp directory
 //! of their own.
 
+#[path = "support/version.rs"]
+mod version;
+
+use hrafnar::harness::Harness;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -71,7 +75,7 @@ impl Env {
         .expect("global config");
         std::fs::write(project.join(".hrafnar.toml"), "").expect("project config");
         let stub = root.join("bin/claude");
-        std::fs::write(&stub, STUB).expect("stub");
+        std::fs::write(&stub, version::answering(Harness::Claude, STUB)).expect("stub");
         let mut perms = std::fs::metadata(&stub).expect("stub").permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
         std::fs::set_permissions(&stub, perms).expect("chmod");

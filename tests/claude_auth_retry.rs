@@ -5,6 +5,9 @@
 //! take of that lock, and that it prints nothing about the recovery) in a home, config, data directory
 //! and temp directory (where the lock lives) of its own.
 
+#[path = "support/version.rs"]
+mod version;
+
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -45,6 +48,110 @@ else
 fi
 "#;
 
+/// The token command leaves a daemon behind on both paths that run it: the
+/// fresh run's retry, and the message that then continues the session. Each
+/// gets its token, ends the daemon and settles its launch.
+#[test]
+fn the_token_command_leaves_nothing_behind_a_retry_or_a_message() {
+    let root = scratch();
+    for dir in ["home", "config/hrafnar", "bin", "project", "tmp", "daemons"] {
+        std::fs::create_dir_all(root.join(dir)).expect("scratch dir");
+    }
+    let command = root.join("token.sh");
+    let daemons = root.join("daemons");
+    std::fs::write(
+        &command,
+        format!(
+            "pid=\"{}/$$\"\n\
+             setsid sh -c 'echo $$ > \"$0\"; exec sleep 300' \"$pid\" >/dev/null 2>&1 &\n\
+             while [ ! -s \"$pid\" ]; do sleep 0.01; done\n\
+             echo 'asking for the token' >&2\n\
+             echo sk-ant-oat01-0123456789abcdefghijklmnop\n",
+            daemons.display()
+        ),
+    )
+    .expect("token command");
+    std::fs::write(
+        root.join("config/hrafnar/config.toml"),
+        format!(
+            "[_defaults]\nprofile = \"p\"\nclaude_token_command = \"sh {}\"\n\
+             [profiles.p]\nclaude = {{ model = \"opus\" }}\n",
+            command.display()
+        ),
+    )
+    .expect("global config");
+    std::fs::write(root.join("project/.hrafnar.toml"), "").expect("project config");
+    let stub = root.join("bin/claude");
+    let script = version::answering(hrafnar::harness::Harness::Claude, STUB);
+    std::fs::write(&stub, script).expect("stub");
+    let mut perms = std::fs::metadata(&stub).expect("stub").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&stub, perms).expect("chmod");
+    let path = format!(
+        "{}:{}",
+        root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let hrafnar = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hrafnar"))
+            .args(args)
+            .current_dir(root.join("project"))
+            .env("HOME", root.join("home"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("TMPDIR", root.join("tmp"))
+            .env("PATH", &path)
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("HRAFNAR_BROKER")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("hrafnar runs");
+        use std::io::Write;
+        let _ = child.stdin.take().expect("stdin").write_all(b"go on");
+        let out = child.wait_with_output().expect("hrafnar exits");
+        (
+            out.status.success(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let settled = |launch: &str| {
+        let (_, stdout, _) = hrafnar(&["sessions", "--launch", launch, "--json"]);
+        let view: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+        view["end"]["settled"] == true && view["complete"] == true
+    };
+    let (ok, stdout, stderr) = hrafnar(&["--launch-id", "fresh"]);
+    assert!(ok && stdout.contains("RECOVERED"), "{stdout}\n{stderr}");
+    assert!(
+        stderr.contains("asking for the token"),
+        "the command speaks on hrafnar's own stderr: {stderr}"
+    );
+    let sid = stdout
+        .lines()
+        .find_map(|line| line.strip_prefix("session: "))
+        .expect("a session")
+        .to_owned();
+    let (ok, stdout, stderr) = hrafnar(&["message", &sid, "--launch-id", "follow"]);
+    assert!(ok && stdout.contains("RECOVERED"), "{stdout}\n{stderr}");
+    assert!(settled("fresh") && settled("follow"));
+    let started: Vec<String> = std::fs::read_dir(&daemons)
+        .expect("daemons")
+        .map(|entry| std::fs::read_to_string(entry.expect("entry").path()).expect("pid"))
+        .collect();
+    assert_eq!(started.len(), 2, "{started:?}");
+    for pid in &started {
+        assert!(
+            !std::path::Path::new("/proc").join(pid.trim()).exists(),
+            "daemon {pid} outlived the command that started it"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 #[test]
 fn a_claude_auth_retry_does_not_wait_on_its_own_launch_lock() {
     let root = scratch();
@@ -66,7 +173,8 @@ fn a_claude_auth_retry_does_not_wait_on_its_own_launch_lock() {
     std::fs::write(project.join(".hrafnar.toml"), "").expect("project config");
     let stub = bin.join("claude");
     let starts = home.join("claude-starts.log");
-    std::fs::write(&stub, STUB).expect("stub");
+    let script = version::answering(hrafnar::harness::Harness::Claude, STUB);
+    std::fs::write(&stub, script).expect("stub");
     let mut perms = std::fs::metadata(&stub).expect("stub").permissions();
     std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
     std::fs::set_permissions(&stub, perms).expect("chmod");

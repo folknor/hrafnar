@@ -68,10 +68,10 @@ error names every file searched and the profiles that exist.
 4. A profile with a single entry and nothing installed resolves to that
    entry, so the run can name the missing harness.
 
-Anything else fails: several installed entries with no preference asks for
-`--harness` or `[_defaults].prefer`, and several entries with none installed
-asks you to install one or pick another profile. A chosen harness that isn't
-installed fails the run before anything launches; `--dry-run` only warns.
+Installed means found on the `PATH` the run will have, so an entry's
+`env.PATH` counts. Anything else fails: several installed entries with no
+preference asks for `--harness` or `[_defaults].prefer`. A chosen harness
+that isn't installed fails the run before it launches; `--dry-run` warns.
 
 `hrafnar message` takes no profile. To learn what a resumed session keeps from
 its entry, see `hrafnar man message`.

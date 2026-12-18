@@ -21,18 +21,20 @@ both files with the same rules a run uses, so it is the authoritative answer;
 reading `.hrafnar.toml` alone misses profiles and archetypes defined in the
 global file.
 
-The command has three views:
+The command has four views:
 
-- **`hrafnar list`**: the archetypes, and the profiles with at least one
-  harness installed on this host. Each profile lists its installed harnesses
-  and marks with `*` the one a plain `-p NAME` picks (no mark when the choice
-  is ambiguous). The default profile is marked, and profiles with no
-  installed harness are named.
+- **`hrafnar list`**: the archetypes, the installed harnesses with their
+  versions, and the profiles with at least one harness installed here. Each
+  profile lists its installed harnesses and marks with `*` the one a plain
+  `-p NAME` picks (no mark when the choice is ambiguous). The default profile
+  is marked, and profiles with no installed harness are named.
 - **`hrafnar list --all`**: every effective value with the file and table it
   came from, the files consulted, harness availability, and every harness
   entry's settings. Environment variables appear by name only.
 - **`hrafnar list --projects`**: the `-C` registry for this host (see
   `hrafnar man projects`).
+- **`hrafnar list --json`**: what this host can run, as one JSON object (see
+  `hrafnar man versions`).
 
 `hrafnar ls` is the same command. Outside a project, `hrafnar list` shows the
 global layer alone.
@@ -150,9 +152,10 @@ could not be refreshed". `hrafnar` says when this happens.
 
 `claude_token_command` fixes this. `hrafnar` runs it through `/bin/sh -c`,
 from `$HOME`, with stdin closed and 60s to finish, at most once per `hrafnar`
-process, and reads the token from its stdout. A fresh run tries claude's own
-login first, so one synced global file serves hosts that log claude in other
-ways.
+process, and reads the token from its stdout. It must ask nothing on the
+terminal, and what it leaves running, a daemon included, is ended with it.
+A fresh run tries claude's own login first, so one synced global file serves
+hosts that log claude in other ways.
 
 `hrafnar` runs the command in two cases:
 

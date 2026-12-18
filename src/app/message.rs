@@ -208,6 +208,9 @@ fn token_command_session(
 /// flight and deliver nothing.
 struct Prepared {
     harness: harness::Harness,
+    /// For every turn this command goes on to start. A run in flight that
+    /// takes the message has its own.
+    admission: harness::Admission,
     /// Claude only: the session is a token-command session.
     token_command: bool,
     /// The token fetched for it; `None` when the environment already has one.
@@ -231,6 +234,7 @@ impl Prepared {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare(
     session_id: &str,
     marker: Option<&inflight::Marker>,
@@ -238,6 +242,8 @@ async fn prepare(
     record: Option<&sessions::SessionRecord>,
     project_root: &std::path::Path,
     cfg: &config::HrafnarConfig,
+    lifecycle: &crate::supervisor::Lifecycle,
+    launch: &crate::launches::Launch,
 ) -> Result<Prepared> {
     const NOTHING: &str = "Nothing was interrupted or sent.";
     let named = marker
@@ -254,12 +260,8 @@ async fn prepare(
         .map_err(|e| anyhow::anyhow!("{e}\n  {NOTHING}"))?;
     // The saved codex home must be selectable before the turn is signalled;
     // `RunSettings::from_inherited` checks again on the row as it is then.
-    if harness_name == harness::Harness::Codex
-        && let Some(home) = record.and_then(|r| r.codex_home.as_deref())
-    {
-        harness::codex_home_selector(home, project_root)
-            .map_err(|e| anyhow::anyhow!("{e}\n  {NOTHING}"))?;
-    }
+    let env = codex_env(harness_name, marker, record, project_root)
+        .map_err(|e| anyhow::anyhow!("{e}\n  {NOTHING}"))?;
     let claude = harness_name == harness::Harness::Claude;
     // The marker decides, but a run row already on record can contradict a
     // marker declaring the session's own login, and the session's source
@@ -276,6 +278,19 @@ async fn prepare(
              session was created with a claude_token_command token\n  {NOTHING}"
         );
     }
+    // For the turn this command may start itself, checked here and never
+    // again: refused now, it has interrupted and taken nothing.
+    let admission = super::admission::admit(
+        &super::admission::Target {
+            harness: harness_name,
+            project: project_root,
+            env: Some(&env),
+            lifecycle,
+        },
+        Some(launch),
+        NOTHING,
+    )
+    .await?;
     let token_command = claude && token_command_session(marker, snapshot, record, project_root);
     let refuse_undeclared = claude
         && record.is_none()
@@ -300,10 +315,8 @@ async fn prepare(
             );
         };
         let source = harness::claude_token::TokenSource::new(command);
-        let fetched = tokio::task::spawn_blocking(move || source.fetch())
-            .await
-            .map_err(|e| anyhow::anyhow!("claude_token_command task failed: {e}"))?;
-        match fetched {
+        let teardown = crate::contained::Settings::default();
+        match source.fetch(lifecycle, &teardown, Some(launch)).await {
             Ok(token) => {
                 errln!("credential: claude_token_command (inherited from the session record)");
                 Some(token)
@@ -317,10 +330,72 @@ async fn prepare(
     };
     Ok(Prepared {
         harness: harness_name,
+        admission,
         token_command,
         token,
         refuse_undeclared,
     })
+}
+
+/// The variables a continuation of the session adds to this process's: for
+/// codex, the `CODEX_HOME` it is stored under, from its row or, while its
+/// first turn is in flight and has none, from that turn's marker, which the
+/// row will repeat. A home that cannot be selected is an error, as it is once
+/// the row exists (`RunSettings::from_inherited`).
+fn codex_env(
+    harness: harness::Harness,
+    marker: Option<&inflight::Marker>,
+    record: Option<&sessions::SessionRecord>,
+    project: &std::path::Path,
+) -> Result<std::collections::BTreeMap<String, String>> {
+    let mut env = std::collections::BTreeMap::new();
+    let home = match record {
+        Some(record) => record.codex_home.as_deref(),
+        None => marker.and_then(|m| m.home.as_deref()),
+    };
+    if harness == harness::Harness::Codex
+        && let Some(home) = home
+    {
+        env.insert(
+            "CODEX_HOME".to_owned(),
+            harness::codex_home_selector(home, project)?,
+        );
+    }
+    Ok(env)
+}
+
+/// A dry run's warning that the message it previews would be refused on the
+/// harness's version, or on a codex home it cannot select, when this command
+/// had to start the turn itself. A harness that is not installed is left to
+/// the real message.
+async fn warn_unsupported(
+    marker: Option<&inflight::Marker>,
+    record: Option<&sessions::SessionRecord>,
+    project: &std::path::Path,
+    lifecycle: &crate::supervisor::Lifecycle,
+) {
+    let named = marker
+        .map(|m| m.harness.as_str())
+        .or(record.map(|r| r.harness.as_str()));
+    let Some(Ok(harness)) = named.map(str::parse::<harness::Harness>) else {
+        return;
+    };
+    let env = match codex_env(harness, marker, record, project) {
+        Ok(env) => env,
+        Err(e) => {
+            errln!("warning: {e}\n  The real command would be refused.");
+            return;
+        }
+    };
+    if harness::is_available_to(harness, project, Some(&env)) {
+        super::admission::warn_unsupported(&super::admission::Target {
+            harness,
+            project,
+            env: Some(&env),
+            lifecycle,
+        })
+        .await;
+    }
 }
 
 /// When `id` names no session but is a launch on this host: the session it
@@ -701,6 +776,15 @@ pub(super) async fn run_message(
             "project: {}",
             target.config.require_project_root()?.as_path().display()
         );
+        if !no_continue {
+            warn_unsupported(
+                marker.as_ref().map(|live| &live.marker),
+                None,
+                target.config.require_project_root()?.as_path(),
+                lifecycle,
+            )
+            .await;
+        }
         outln!("{instructions}");
         return Ok(crate::exit::CommandExit::Success);
     }
@@ -738,6 +822,8 @@ pub(super) async fn run_message(
                 record.as_ref(),
                 expected.root.as_path(),
                 &target.config,
+                lifecycle,
+                launch,
             )
             .await?;
             // The session's instruction files are read again for the resume;
@@ -919,6 +1005,9 @@ pub(super) async fn run_message(
     if dry_run {
         errln!("session: {session_id}");
         errln!("archetype: {archetype}");
+        if !no_continue {
+            warn_unsupported(None, Some(&record), &project_root, lifecycle).await;
+        }
         outln!("{stdin_instructions}");
         return Ok(crate::exit::CommandExit::Success);
     }
@@ -938,6 +1027,7 @@ pub(super) async fn run_message(
              was prepared before steering it\n  Nothing was sent."
         )));
     }
+    let admission = prepared.admission;
 
     // Continuation limit. The session's rows say when the model last answered
     // in it (`Session::cache_clock`); past the harness's cutoff
@@ -1111,8 +1201,10 @@ pub(super) async fn run_message(
     // On a task of its own, so a panic in it is caught here and reconciled
     // (`crate::launches`) rather than unwinding past what it still owes.
     let invoke = {
-        let runtime = harness_runtime.clone();
-        tokio::spawn(async move { harness::invoke(spec, Some(launched_tx), &runtime, None).await })
+        let (runtime, admission) = (harness_runtime.clone(), admission.clone());
+        tokio::spawn(async move {
+            harness::invoke(spec, Some(launched_tx), &runtime, &admission, None).await
+        })
     };
     tokio::pin!(invoke);
 
@@ -1175,10 +1267,10 @@ pub(super) async fn run_message(
                     prompt: message.clone(),
                     ..continuation.clone()
                 };
-                let runtime = harness_runtime.clone();
+                let (runtime, admission) = (harness_runtime.clone(), admission.clone());
                 let previous = result.run_id.clone();
                 joined = tokio::spawn(async move {
-                    let next = harness::invoke(spec, None, &runtime, previous).await;
+                    let next = harness::invoke(spec, None, &runtime, &admission, previous).await;
                     super::launch::continued_by_message(next, sid.as_str())
                 })
                 .await;
@@ -1905,6 +1997,36 @@ mod tests {
             wire["credential"] = c.into();
         }
         serde_json::from_value(wire).expect("marker")
+    }
+
+    /// A codex turn in flight with no row yet: its marker alone says which
+    /// home the session is stored under, and the row it will write says the
+    /// same. Once there is a row, the row does.
+    #[test]
+    fn a_codex_continuation_uses_the_markers_home_until_there_is_a_row() {
+        let project = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let marker: inflight::Marker = serde_json::from_value(serde_json::json!({
+            "session_id": "s", "provider": "codex", "project": "/p",
+            "started_epoch": 1, "pid": std::process::id(), "home": "/from/marker",
+        }))
+        .expect("marker");
+        let codex = harness::Harness::Codex;
+        let home = |marker, record| {
+            codex_env(codex, marker, record, project)
+                .expect("selectable")
+                .remove("CODEX_HOME")
+        };
+        assert_eq!(home(Some(&marker), None).as_deref(), Some("/from/marker"));
+        let mut row = minimal_row("codex");
+        row.codex_home = Some(std::path::Path::new("/from/row").into());
+        assert_eq!(
+            home(Some(&marker), Some(&row)).as_deref(),
+            Some("/from/row")
+        );
+        assert_eq!(home(None, None), None);
+        // Another harness's home is not codex's to select.
+        let claude = codex_env(harness::Harness::Claude, Some(&marker), None, project);
+        assert!(claude.expect("nothing to select").is_empty());
     }
 
     #[test]

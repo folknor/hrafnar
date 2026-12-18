@@ -68,6 +68,11 @@ a run's check, at the end of its turn, for a message waiting to continue it.
   resolved, so also on an attempt that failed afterwards, before claude
   started or after. `[]` when the profile named none; absent when the run
   had no `claudemd` setting, or its paths did not resolve
+- **`harness_version`**: the version check the run's harness passed before
+  it was started, the same on every invocation of one launch. Its fields are
+  in `hrafnar man versions`
+- **`reported_version`**: claude only, the version claude stated when it
+  started, absent when it stated none
 - **`labels`**: the launch's `--label`s, as given
 - **`claude_code_session`**: the Claude Code session that started this
   `hrafnar` tree (`hrafnar man usage`)

@@ -47,16 +47,22 @@
 //! descriptor until its own exec. Directly exec'ing the freshly-written stub in
 //! that window fails with `ETXTBSY`. Exec'ing the system shell avoids the race
 //! by construction while preserving the real child/process-group behaviour.
-//! Suspicious runs consequently probe `/bin/sh --version`, not the script;
-//! `incident::version_probe` must keep its stdin set to null so a shell that
-//! handles an unknown option by reading stdin cannot hang the bundle write.
+//!
+//! # Versions
+//!
+//! A harness is run only once its version was admitted, stubs included, so
+//! every stub answers `--version` first (`support/version.rs`) and `invoke`
+//! here admits before it runs, as the commands do.
 
 #[path = "support/codex.rs"]
 mod fixtures;
+#[path = "support/version.rs"]
+mod version;
 
 use anyhow::Result;
 use hrafnar::harness::{
-    Digest, Harness, HarnessCommand, HarnessCommands, HarnessResult, HarnessRuntime, invoke,
+    Admission, Candidate, Cause, Checked, Digest, Harness, HarnessCommand, HarnessCommands,
+    HarnessResult, HarnessRuntime, LaunchSpec, NotAdmitted, Verdict, VersionCheck,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -263,8 +269,19 @@ rollout_started
 /// Fast timings: the whole watchdog cycle completes in well under a second,
 /// while preserving the ordering the production values encode (poll interval
 /// comfortably shorter than the quiet grace).
-fn fast_runtime(scratch: &Scratch) -> HarnessRuntime {
-    HarnessRuntime {
+fn fast_runtime(scratch: &Scratch) -> Rig {
+    // Execute the stable system shell, not the fixture file another test
+    // thread may still have open for writing. The script path is argv[0]
+    // from the shell's perspective; see `run_stub_with`.
+    let mut commands = HarnessCommands::default();
+    commands.set(
+        Harness::Codex,
+        HarnessCommand {
+            program: "/bin/sh".to_string(),
+            leading_args: Vec::new(),
+        },
+    );
+    let runtime = HarnessRuntime {
         claude_token: None,
         broker: None,
         depth: 0,
@@ -274,20 +291,6 @@ fn fast_runtime(scratch: &Scratch) -> HarnessRuntime {
         run_id: hrafnar::sessions::handoff::RunId::default(),
         reservation: None,
         predecessor: None,
-        // Execute the stable system shell, not the fixture file another test
-        // thread may still have open for writing. The script path is argv[0]
-        // from the shell's perspective; see `run_stub_with`.
-        commands: {
-            let mut commands = HarnessCommands::default();
-            commands.set(
-                Harness::Codex,
-                HarnessCommand {
-                    program: "/bin/sh".to_string(),
-                    leading_args: Vec::new(),
-                },
-            );
-            commands
-        },
         timings: hrafnar::watchdog::Timings {
             poll_interval: std::time::Duration::from_millis(50),
             quiet_grace: std::time::Duration::from_millis(250),
@@ -301,10 +304,60 @@ fn fast_runtime(scratch: &Scratch) -> HarnessRuntime {
         drain_grace: std::time::Duration::from_millis(300),
         data: hrafnar::data::DataDir::at(scratch.data_root()),
         log_family: hrafnar::data::LogFamily::Public,
-        // One domain per fixture, shared by its turns and version probes.
+        // One domain per fixture, shared by its turns.
         lifecycle: hrafnar::supervisor::Lifecycle::default(),
         teardown: fast_teardown(),
+    };
+    Rig { runtime, commands }
+}
+
+/// What a run here needs: the runtime, and the stub each harness is.
+#[derive(Clone)]
+struct Rig {
+    runtime: HarnessRuntime,
+    commands: HarnessCommands,
+}
+
+impl std::ops::Deref for Rig {
+    type Target = HarnessRuntime;
+    fn deref(&self) -> &HarnessRuntime {
+        &self.runtime
     }
+}
+
+impl std::ops::DerefMut for Rig {
+    fn deref_mut(&mut self) -> &mut HarnessRuntime {
+        &mut self.runtime
+    }
+}
+
+/// Admit the stub `launch` would run, as a command does before its run.
+async fn admit(launch: &LaunchSpec, rig: &Rig) -> Result<Admission, NotAdmitted> {
+    let candidate = Candidate {
+        harness: launch.harness,
+        command: rig.commands.get(launch.harness),
+        cwd: &launch.root,
+        env: launch.settings.env(),
+        // Its own domain: some runs here are stopped before they start, after
+        // their admission.
+        lifecycle: &hrafnar::supervisor::Lifecycle::default(),
+        teardown: &rig.teardown,
+    };
+    hrafnar::harness::admit(&candidate, None).await
+}
+
+/// `hrafnar::harness::invoke` on the admitted stub.
+async fn invoke(
+    launch: LaunchSpec,
+    launched: Option<hrafnar::harness::LaunchSignal>,
+    rig: &Rig,
+    predecessor: Option<hrafnar::sessions::handoff::RunId>,
+) -> HarnessResult {
+    let admission = match admit(&launch, rig).await {
+        Ok(admission) => admission,
+        Err(why) => panic!("the stub was not admitted: {why:?}"),
+    };
+    hrafnar::harness::invoke(launch, launched, rig, &admission, predecessor).await
 }
 
 /// The real keeper, paced for tests: graces short enough to keep the suite
@@ -322,6 +375,7 @@ fn fast_teardown() -> hrafnar::contained::Settings {
         },
         startup: std::time::Duration::from_secs(10),
         probe_timeout: std::time::Duration::from_secs(10),
+        token_timeout: std::time::Duration::from_secs(10),
     }
 }
 
@@ -334,11 +388,7 @@ async fn run_stub(scratch: &Scratch, script: String) -> Result<FixtureRun> {
 
 /// As `run_stub`, but with an explicit runtime, for tests that vary the
 /// timings themselves.
-async fn run_stub_with(
-    scratch: &Scratch,
-    script: &str,
-    runtime: &HarnessRuntime,
-) -> Result<FixtureRun> {
+async fn run_stub_with(scratch: &Scratch, script: &str, runtime: &Rig) -> Result<FixtureRun> {
     run_codex_stub(scratch, script, runtime, None, None).await
 }
 
@@ -365,17 +415,21 @@ export LAST_MSG
 async fn run_codex_stub(
     scratch: &Scratch,
     script: &str,
-    runtime: &HarnessRuntime,
+    runtime: &Rig,
     resume: Option<&str>,
     launched: Option<hrafnar::harness::LaunchSignal>,
 ) -> Result<FixtureRun> {
     let shim = scratch.root.join("codex-argv.sh");
-    std::fs::write(&shim, format!("{CODEX_STUB_ARGS}\n. \"$STUB_BODY\"\n"))
-        .expect("write argv shim");
+    let answer = version::answer(Harness::Codex);
+    std::fs::write(
+        &shim,
+        format!("{answer}{CODEX_STUB_ARGS}\n. \"$STUB_BODY\"\n"),
+    )
+    .expect("write argv shim");
     let mut runtime = runtime.clone();
     let mut command = runtime.commands.get(Harness::Codex).clone();
-    // This scenario helper accepts a bare shell, or an invalid executable for
-    // refusal tests. Arbitrary prefixes are exercised separately through invoke.
+    // This scenario helper accepts a bare shell. Arbitrary prefixes are
+    // exercised separately through invoke.
     assert!(
         command.leading_args.is_empty(),
         "scenario helper needs a bare interpreter"
@@ -1234,7 +1288,7 @@ while :; do sleep 0.05; done
 /// `hrafnar interrupt` would from another process. The owner's sidecar row
 /// (which `invoke` does not write itself) is appended when its run
 /// returns, as the fan-out task does.
-fn publish_stub_handoff(runtime: &HarnessRuntime, run: &FixtureRun) {
+fn publish_stub_handoff(runtime: &Rig, run: &FixtureRun) {
     // These tests drive invoke without the app recording layer. Model the app's durable append
     // before publishing the exact invocation handoff, rather than fake a log
     // polling closure; app recording itself has an injected-domain test.
@@ -1521,7 +1575,7 @@ fn stub_await_sigint(harness: Harness) -> String {
 async fn run_claude_stub(
     scratch: &Scratch,
     body: &str,
-    runtime: &HarnessRuntime,
+    runtime: &Rig,
     resume: Option<&str>,
 ) -> Result<FixtureRun> {
     run_compat_stub(Harness::Claude, scratch, body, runtime, resume).await
@@ -1532,7 +1586,7 @@ async fn run_compat_stub(
     harness: Harness,
     scratch: &Scratch,
     body: &str,
-    runtime: &HarnessRuntime,
+    runtime: &Rig,
     resume: Option<&str>,
 ) -> Result<FixtureRun> {
     run_compat_stub_as(harness, scratch, body, runtime, resume, false).await
@@ -1543,7 +1597,7 @@ async fn run_compat_stub_as(
     harness: Harness,
     scratch: &Scratch,
     body: &str,
-    runtime: &HarnessRuntime,
+    runtime: &Rig,
     resume: Option<&str>,
     token_command: bool,
 ) -> Result<FixtureRun> {
@@ -1562,7 +1616,8 @@ async fn run_compat_stub_as(
     } else {
         settings
     };
-    let script = scratch.write_stub(&format!("{CLAUDE_STUB_PREAMBLE}\n{body}"));
+    let answer = version::answer(harness);
+    let script = scratch.write_stub(&format!("{answer}{CLAUDE_STUB_PREAMBLE}\n{body}"));
     let mut runtime = runtime.clone();
     runtime.commands.set(
         harness,
@@ -2133,7 +2188,8 @@ async fn a_claude_resume_is_marked_in_flight_before_it_launches() {
     let scratch = Scratch::new();
     let sid = "0c1a0000-0000-4000-8000-000000000002";
     let body = format!(
-        "{CLAUDE_STUB_PREAMBLE}\n{CLAUDE_STUB_INIT}\n{}",
+        "{}{CLAUDE_STUB_PREAMBLE}\n{CLAUDE_STUB_INIT}\n{}",
+        version::answer(Harness::Claude),
         claude_stub_result(false, r#",\"result\":\"ok\""#)
     );
     let mut runtime = fast_runtime(&scratch);
@@ -2316,27 +2372,200 @@ sleep 1
     );
 }
 
-/// A harness that cannot be executed fails the launch, with the reason.
+/// A harness that cannot be executed is not admitted; one gone since its
+/// admission fails the launch, with the reason.
 #[tokio::test]
 async fn a_harness_that_cannot_exec_fails_the_launch() {
     let scratch = Scratch::new();
     let mut runtime = fast_runtime(&scratch);
+    let codex = scratch.root.join("codex");
+    let stub = scratch.write_stub(&version::answer(Harness::Codex));
     runtime.commands.set(
         Harness::Codex,
         HarnessCommand {
-            program: scratch
-                .root
-                .join("no-such-codex")
-                .to_string_lossy()
-                .into_owned(),
-            leading_args: Vec::new(),
+            program: codex.to_string_lossy().into_owned(),
+            leading_args: vec![stub],
         },
     );
-    let err = match run_stub_with(&scratch, "unused", &runtime).await {
-        Ok(_) => panic!("a missing binary must fail the launch"),
-        Err(e) => e.to_string(),
+    let launch = || LaunchSpec {
+        harness: Harness::Codex,
+        start: hrafnar::harness::SessionStart::Fresh { id: None },
+        settings: fixture_settings(Harness::Codex, hrafnar::config::Profile::default()),
+        prompt: "unused".into(),
+        root: scratch.project(),
     };
+    assert_eq!(
+        refused(admit(&launch(), &runtime).await).cause,
+        Some(Cause::CouldNotStart)
+    );
+    std::os::unix::fs::symlink("/bin/sh", &codex).expect("the harness, for now");
+    let admission = admit(&launch(), &runtime).await.expect("admitted");
+    std::fs::remove_file(&codex).expect("gone again");
+    let result = hrafnar::harness::invoke(launch(), None, &runtime, &admission, None).await;
+    let err = result.output.expect_err("a missing binary").to_string();
     assert!(err.contains("failed to launch"), "{err}");
+}
+
+/// The check a refused admission carries.
+fn refused(admitted: Result<Admission, NotAdmitted>) -> VersionCheck {
+    refused_saying(admitted).check
+}
+
+/// The same, with what the probe printed.
+fn refused_saying(admitted: Result<Admission, NotAdmitted>) -> Checked {
+    match admitted {
+        Err(NotAdmitted::Refused(checked)) => *checked,
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// Every way a probe can fail to give a version is refused as unavailable,
+/// with its own cause. `tests/preflight.rs` covers what a probe leaves
+/// running.
+#[tokio::test]
+async fn a_version_that_cannot_be_established_is_refused_with_its_cause() {
+    let supported = version::line(Harness::Claude, &version::supported(Harness::Claude));
+    let launch = |root: PathBuf| LaunchSpec {
+        harness: Harness::Claude,
+        start: hrafnar::harness::SessionStart::Fresh { id: None },
+        settings: fixture_settings(Harness::Claude, hrafnar::config::Profile::default()),
+        prompt: "unused".into(),
+        root,
+    };
+    for (body, cause, code) in [
+        (
+            format!("echo '{supported}'; echo 'no such library' >&2; exit 1"),
+            Cause::NonzeroExit,
+            Some(1),
+        ),
+        ("kill -9 $$".to_owned(), Cause::NonzeroExit, None),
+        (
+            "echo fixture-version".to_owned(),
+            Cause::MalformedOutput,
+            None,
+        ),
+        (
+            format!("echo 'node v22.11.0'; echo '{supported}'"),
+            Cause::MalformedOutput,
+            None,
+        ),
+        ("exit 0".to_owned(), Cause::MalformedOutput, None),
+        (
+            "i=0; while [ $i -lt 400 ]; do echo 0123456789abcdef; i=$((i+1)); done".to_owned(),
+            Cause::OutputTooLong,
+            None,
+        ),
+        ("sleep 300".to_owned(), Cause::Timeout, None),
+        // Its keeper is killed under it: nobody can say what is left.
+        (
+            format!("echo '{supported}'; kill -9 $PPID; sleep 1"),
+            Cause::TeardownUnknown,
+            None,
+        ),
+    ] {
+        let scratch = Scratch::new();
+        let mut rig = fast_runtime(&scratch);
+        rig.teardown.probe_timeout = std::time::Duration::from_secs(2);
+        let script = scratch.write_stub(&body);
+        rig.commands.set(
+            Harness::Claude,
+            HarnessCommand {
+                program: "/bin/sh".into(),
+                leading_args: vec![script],
+            },
+        );
+        let Checked { check, printed } =
+            refused_saying(admit(&launch(scratch.project()), &rig).await);
+        assert_eq!(check.verdict, Verdict::Unavailable, "{body}");
+        assert_eq!(check.cause, Some(cause), "{body}");
+        assert_eq!(check.exit_code, code, "{body}");
+        assert_eq!(check.version, None, "{body}");
+        if code == Some(1) {
+            assert_eq!(printed.as_deref(), Some("no such library"));
+        }
+    }
+}
+
+/// What a failed probe printed is shown without the secrets hrafnar can
+/// tell by their name, and is in no record, which is what holds for the
+/// rest: a short one, or one under a name that says nothing.
+#[tokio::test]
+async fn what_a_failed_probe_printed_is_redacted_where_it_can_be_and_never_recorded() {
+    let scratch = Scratch::new();
+    let mut rig = fast_runtime(&scratch);
+    let script = scratch.write_stub("echo \"key is $SOME_API_KEY, pin is $DOOR\"; exit 3");
+    rig.commands.set(
+        Harness::Claude,
+        HarnessCommand {
+            program: "/bin/sh".into(),
+            leading_args: vec![script],
+        },
+    );
+    let secret = "made-up-0123456789abcdef";
+    let launch = LaunchSpec {
+        harness: Harness::Claude,
+        start: hrafnar::harness::SessionStart::Fresh { id: None },
+        settings: fixture_settings(
+            Harness::Claude,
+            hrafnar::config::Profile {
+                env: Some(BTreeMap::from([
+                    ("SOME_API_KEY".into(), secret.into()),
+                    ("DOOR".into(), "4711".into()),
+                ])),
+                ..Default::default()
+            },
+        ),
+        prompt: "unused".into(),
+        root: scratch.project(),
+    };
+    let Checked { check, printed } = refused_saying(admit(&launch, &rig).await);
+    assert_eq!(
+        printed.as_deref(),
+        Some("key is <redacted>, pin is 4711"),
+        "shown to the operator only"
+    );
+    let recorded = serde_json::to_string(&check).expect("json") + &check.describe();
+    for private in [secret, "4711", "key is"] {
+        assert!(!recorded.contains(private), "{private}: {recorded}");
+    }
+}
+
+/// A harness that updates itself after it was admitted still runs, as
+/// what it was admitted on and not as what it now is.
+#[tokio::test]
+async fn an_admission_outlives_a_version_change() {
+    let scratch = Scratch::new();
+    let (launch, rig) = protocol_fixture(&scratch, Harness::Agy, false, None, "denied");
+    let admission = admit(&launch, &rig).await.expect("admitted");
+    let supported = version::supported(Harness::Agy);
+    let stub = scratch.root.join("codex-stub.sh");
+    let now = std::fs::read_to_string(&stub)
+        .expect("stub")
+        .replace(&supported, &version::too_old(Harness::Agy));
+    std::fs::write(&stub, now).expect("downgraded");
+    assert_eq!(
+        refused(admit(&launch, &rig).await).verdict,
+        Verdict::BelowMinimum
+    );
+    let before = version_probes(&scratch);
+    let result = hrafnar::harness::invoke(launch, None, &rig, &admission, None).await;
+    let digest = result.digest.as_ref().expect("digest");
+    assert_eq!(digest.denials.continued, 1, "two processes of one run");
+    assert_eq!(
+        version_probes(&scratch),
+        before,
+        "neither the run nor its continuation probes again"
+    );
+    let check = result.harness_version.as_ref().expect("the check");
+    assert_eq!(check.version.as_deref(), Some(supported.as_str()));
+}
+
+/// How often the protocol stub was asked for its version.
+fn version_probes(scratch: &Scratch) -> usize {
+    std::fs::read_to_string(scratch.root.join("version-probes"))
+        .unwrap_or_default()
+        .lines()
+        .count()
 }
 
 #[tokio::test]
@@ -2376,7 +2605,8 @@ async fn model_selection_arguments_and_record_share_the_prepared_spec() {
     use hrafnar::harness::{Harness, SessionStart};
     let scratch = Scratch::new();
     let script = scratch.write_stub(&format!(
-        "{CLAUDE_STUB_PREAMBLE}\n{CLAUDE_STUB_INIT}\n{}",
+        "{}{CLAUDE_STUB_PREAMBLE}\n{CLAUDE_STUB_INIT}\n{}",
+        version::answer(Harness::Claude),
         claude_stub_result(false, r#",\"result\":\"ok\""#)
     ));
     let mut runtime = fast_runtime(&scratch);
@@ -2391,7 +2621,7 @@ async fn model_selection_arguments_and_record_share_the_prepared_spec() {
         "STUB_DIR".into(),
         scratch.root.to_string_lossy().into_owned(),
     )]);
-    let result = hrafnar::harness::invoke(
+    let result = invoke(
         hrafnar::harness::LaunchSpec {
             harness: Harness::Claude,
             start: SessionStart::Fresh { id: None },
@@ -2426,7 +2656,11 @@ async fn model_selection_arguments_and_record_share_the_prepared_spec() {
 async fn invalid_model_selection_is_refused_before_a_session_launches() {
     use hrafnar::harness::{Harness, SessionStart};
     let scratch = Scratch::new();
-    let result = hrafnar::harness::invoke(
+    let mut runtime = fast_runtime(&scratch);
+    runtime
+        .commands
+        .set(Harness::Codex, version_only(&scratch, Harness::Codex));
+    let result = invoke(
         hrafnar::harness::LaunchSpec {
             harness: Harness::Codex,
             start: SessionStart::Fresh { id: None },
@@ -2445,7 +2679,7 @@ async fn invalid_model_selection_is_refused_before_a_session_launches() {
             root: scratch.project(),
         },
         None,
-        &fast_runtime(&scratch),
+        &runtime,
         None,
     )
     .await;
@@ -2492,12 +2726,13 @@ fn command_prefix_defaults_and_replacement_cover_every_harness() {
 async fn codex_prefix_is_preserved_in_spawn_probe_and_replay_metadata() {
     let scratch = Scratch::new();
     let script = scratch.root.join("provider with spaces.sh");
+    let version = version::line(Harness::Codex, "0.180.0-alpha.7");
     std::fs::write(&script, r#"
 [ "$1" = 'prefix with spaces' ] || exit 61
 shift
 if [ "$1" = --version ]; then
     [ "$#" = 1 ] || exit 62
-    printf 'fixture-version\n'
+    printf 'VERSION_LINE\n'
     exit 0
 fi
 [ "$1" = exec ] || exit 63
@@ -2505,7 +2740,7 @@ printf '%s\n' "$@" > "$CODEX_HOME/args"
 cat >/dev/null
 printf '%s\n' '{"type":"error","message":"fixture refusal"}' '{"type":"turn.failed","error":{"message":"fixture refusal"}}'
 exit 1
-"#).expect("write prefix fixture");
+"#.replace("VERSION_LINE", &version)).expect("write prefix fixture");
     let prefix = vec![
         script.to_string_lossy().into_owned(),
         "prefix with spaces".into(),
@@ -2560,7 +2795,10 @@ exit 1
         &std::fs::read_to_string(dirs[0].join("meta.json")).expect("metadata"),
     )
     .expect("metadata json");
-    assert_eq!(meta["codex_version"], "fixture-version");
+    assert_eq!(
+        meta["codex_version"], "0.180.0-alpha.7",
+        "the version the run was admitted on"
+    );
     let expected: Vec<String> = std::iter::once("/bin/sh".to_string())
         .chain(prefix)
         .chain(args)
@@ -2575,7 +2813,7 @@ exit 1
 }
 
 #[tokio::test]
-async fn empty_command_program_fails_to_launch() {
+async fn empty_command_program_is_never_admitted() {
     let scratch = Scratch::new();
     let mut runtime = fast_runtime(&scratch);
     runtime.commands.set(
@@ -2585,13 +2823,16 @@ async fn empty_command_program_fails_to_launch() {
             leading_args: Vec::new(),
         },
     );
-    let err = match run_stub_with(&scratch, "unused", &runtime).await {
-        Ok(_) => panic!("empty executable must fail"),
-        Err(error) => error,
+    let launch = LaunchSpec {
+        harness: Harness::Codex,
+        start: hrafnar::harness::SessionStart::Fresh { id: None },
+        settings: fixture_settings(Harness::Codex, hrafnar::config::Profile::default()),
+        prompt: "unused".into(),
+        root: scratch.project(),
     };
-    assert!(
-        err.to_string().contains("invalid keeper launch bytes"),
-        "{err:#}"
+    assert_eq!(
+        refused(admit(&launch, &runtime).await).cause,
+        Some(Cause::CouldNotStart)
     );
 }
 
@@ -2599,9 +2840,10 @@ async fn empty_command_program_fails_to_launch() {
 async fn grok_prefix_drives_fresh_resume_and_stated_failure_through_invoke() {
     use hrafnar::harness::{SessionId, SessionStart};
     let scratch = Scratch::new();
-    let script = scratch.write_stub(r#"
+    let script = scratch.write_stub(&r#"
 [ "$1" = 'prefix with spaces' ] || exit 71
 shift
+ANSWER_VERSION
 printf '%s\n' "$@" > "$STUB_DIR/args"
 prompt= sid= mode=
 while [ "$#" -gt 0 ]; do
@@ -2629,7 +2871,7 @@ if [ "$STUB_WAKE" = 1 ] && [ "$mode" = --session-id ]; then
       > "$GROK_HOME/sessions/fixture/$sid/updates.jsonl"
 fi
 printf '{"text":"fixture answer","stopReason":"%s","sessionId":"%s","numTurns":1}\n' "$STUB_STOP" "$sid"
-"#);
+"#.replace("ANSWER_VERSION", &version::answer(Harness::Grok)));
     let mut runtime = fast_runtime(&scratch);
     runtime.commands.set(
         Harness::Grok,
@@ -2724,7 +2966,7 @@ printf '{"text":"fixture answer","stopReason":"%s","sessionId":"%s","numTurns":1
         ),
     ] {
         env.insert("STUB_STOP".into(), stop.into());
-        let result = hrafnar::harness::invoke(
+        let result = invoke(
             hrafnar::harness::LaunchSpec {
                 harness: Harness::Grok,
                 start,
@@ -2796,7 +3038,7 @@ printf '{"text":"fixture answer","stopReason":"%s","sessionId":"%s","numTurns":1
     env.insert("STUB_WAKE".into(), "1".into());
     env.insert("STUB_STOP".into(), "end_turn".into());
     let wake_sid = "grok-wake-session";
-    let result = hrafnar::harness::invoke(
+    let result = invoke(
         hrafnar::harness::LaunchSpec {
             harness: Harness::Grok,
             start: SessionStart::Fresh {
@@ -2840,6 +3082,14 @@ printf '{"text":"fixture answer","stopReason":"%s","sessionId":"%s","numTurns":1
     assert_args("--resume", wake_sid);
 }
 
+/// A harness that answers `--version` and would fail at anything else.
+fn version_only(scratch: &Scratch, harness: Harness) -> HarnessCommand {
+    HarnessCommand {
+        program: "/bin/sh".into(),
+        leading_args: vec![scratch.write_stub(&format!("{}exit 90", version::answer(harness)))],
+    }
+}
+
 // Fixture settings go through the same profile constructor as production.
 fn fixture_settings(
     harness: Harness,
@@ -2860,13 +3110,14 @@ fn fixture_settings(
 /// a pre-turn error. A merely requested or process-local grant is never a fact.
 #[tokio::test]
 async fn grok_prepared_trust_is_verified_even_after_returned_error() {
-    use hrafnar::harness::{LaunchSpec, SessionStart};
+    use hrafnar::harness::SessionStart;
     for durable in [false, true] {
         let scratch = Scratch::new();
         let base = std::fs::canonicalize(&scratch.root).expect("canonical scratch");
         let home = base.join("grok-home");
         let script = scratch.write_stub(
-            r#"
+            &r#"
+ANSWER_VERSION
 seen_trust=0
 for arg in "$@"; do
     [ "$arg" != --trust ] || seen_trust=1
@@ -2877,7 +3128,8 @@ if [ "$DURABLE" = 1 ]; then
     printf '[folders."%s"]\ntrusted = true\n' "$TRUST_KEY" > "$GROK_HOME/trusted_folders.toml"
 fi
 printf '%s\n' '{"type":"error","message":"fixture auth failure after trust"}'
-"#,
+"#
+            .replace("ANSWER_VERSION", &version::answer(Harness::Grok)),
         );
         let mut runtime = fast_runtime(&scratch);
         runtime.commands.set(
@@ -2898,7 +3150,7 @@ printf '%s\n' '{"type":"error","message":"fixture auth failure after trust"}'
             ("TRUST_KEY".into(), key.to_string_lossy().into_owned()),
             ("DURABLE".into(), if durable { "1" } else { "0" }.into()),
         ]);
-        let result = hrafnar::harness::invoke(
+        let result = invoke(
             LaunchSpec {
                 harness: Harness::Grok,
                 start: SessionStart::Fresh { id: None },
@@ -2942,9 +3194,13 @@ printf '%s\n' '{"type":"error","message":"fixture auth failure after trust"}'
 
 #[tokio::test]
 async fn grok_invalid_home_is_refused_before_even_a_read_only_launch() {
-    use hrafnar::harness::{LaunchSpec, SessionStart};
+    use hrafnar::harness::SessionStart;
     let scratch = Scratch::new();
-    let result = hrafnar::harness::invoke(
+    let mut runtime = fast_runtime(&scratch);
+    runtime
+        .commands
+        .set(Harness::Grok, version_only(&scratch, Harness::Grok));
+    let result = invoke(
         LaunchSpec {
             harness: Harness::Grok,
             start: SessionStart::Fresh { id: None },
@@ -2962,7 +3218,7 @@ async fn grok_invalid_home_is_refused_before_even_a_read_only_launch() {
             root: scratch.project(),
         },
         None,
-        &fast_runtime(&scratch),
+        &runtime,
         None,
     )
     .await;
@@ -2992,7 +3248,7 @@ fn protocol_fixture(
     resume: bool,
     level: Option<hrafnar::config::SandboxLevel>,
     mode: &str,
-) -> (hrafnar::harness::LaunchSpec, HarnessRuntime) {
+) -> (hrafnar::harness::LaunchSpec, Rig) {
     let protocol = match harness {
         Harness::Codex => {
             r#"
@@ -3067,11 +3323,13 @@ printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","r
 "#
         }
     };
+    let answer = version::answer(harness);
     let script = scratch.write_stub(&format!(
         r#"
 [ "$1" = 'prefix with spaces' ] || exit 81
 shift
-if [ "$1" = --version ]; then printf 'fixture-version\n'; exit 0; fi
+[ "$1" != --version ] || echo probed >> "$STUB_DIR/version-probes"
+{answer}
 printf '%s\n' "$@" > "$STUB_DIR/argv"
 printf '%s\n' "$PWD" > "$STUB_DIR/pwd"
 pwd > "$STUB_DIR/cwd"

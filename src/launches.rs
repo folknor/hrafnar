@@ -23,7 +23,8 @@
 //!   receipt never committed is ignored, never cleaned: cleaning it could
 //!   race the writer about to commit it.
 //! - `launches/journal/ID.jsonl` (`journal-private/` for a private project):
-//!   the project-bearing lines, in order: the resolved target, any turn this
+//!   the project-bearing lines, in order: the resolved target, anything it
+//!   ran outside an attempt (`Preflight`) before that spawns, any turn this
 //!   launch interrupted, each attempt before it spawns, each attempt's
 //!   outcome before its session and audit rows are written, and what became
 //!   of each of those writes. No prompt or response text goes here.
@@ -211,11 +212,36 @@ pub struct Seal {
 /// without its prose. Additive within `SEAL_SCHEMA`: an older reader that
 /// meets a value it does not know decodes it as `Unknown`, so a newer reason
 /// never makes a seal unreadable or stops it certifying its launch.
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Refusal {
     pub reason: RefusalReason,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub detail: Option<RefusalDetail>,
+    /// The version check a `harness_version_*` reason rests on, whole: a
+    /// reader on any host shows the refusal from it
+    /// (`VersionCheck::describe`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<crate::harness::VersionCheck>,
+}
+
+impl Refusal {
+    /// The refusal of a harness whose version check did not pass.
+    pub fn of_version(check: crate::harness::VersionCheck) -> Self {
+        use crate::harness::Verdict;
+        Self {
+            reason: match check.verdict {
+                Verdict::BelowMinimum => RefusalReason::HarnessVersionBelowMinimum,
+                Verdict::NotYetSupported => RefusalReason::HarnessVersionNotYetSupported,
+                // A supported harness is admitted, and `Unknown` is never
+                // written, so neither is refused here.
+                Verdict::Unavailable | Verdict::Supported | Verdict::Unknown => {
+                    RefusalReason::HarnessVersionUnavailable
+                }
+            },
+            detail: None,
+            harness_version: Some(check),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -224,6 +250,12 @@ pub enum RefusalReason {
     /// The profile has `nested = "required"` and the broker that relays the
     /// session's nested `hrafnar` calls could not start.
     RequiredNestedBrokerUnavailable,
+    /// The harness is older than hrafnar supports.
+    HarnessVersionBelowMinimum,
+    /// The harness is newer than this hrafnar supports.
+    HarnessVersionNotYetSupported,
+    /// The harness's version could not be established.
+    HarnessVersionUnavailable,
     /// Read only: a value written by a newer hrafnar. Never written.
     #[serde(other)]
     Unknown,
@@ -272,7 +304,34 @@ pub enum Obligation {
     Handoff,
 }
 
-/// One journal line.
+/// What a launch runs outside any attempt.
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preflight {
+    /// `--version` of the harness, before it is admitted
+    /// (`harness::admission`).
+    VersionCheck,
+    /// The operator's `claude_token_command`.
+    ClaudeTokenCommand,
+    /// Read only: a value written by a newer hrafnar. Never written.
+    #[serde(other)]
+    Unknown,
+}
+
+impl Preflight {
+    fn name(self) -> &'static str {
+        match self {
+            Self::VersionCheck => "the harness version check",
+            Self::ClaudeTokenCommand => "claude_token_command",
+            Self::Unknown => "a preflight",
+        }
+    }
+}
+
+/// One journal line. A build that does not know an event reads its line as
+/// unreadable: the launch then never certifies a dead child as empty
+/// (`journal_spawned_nothing`) and never shows complete, so adding one is
+/// safe, if noisy, for an older hrafnar on the same store.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
@@ -297,6 +356,13 @@ pub enum Event {
     Interrupted {
         session: String,
         effective: bool,
+    },
+    /// About to spawn something that belongs to no attempt. Written before
+    /// it spawns, which does not happen when this cannot be written. Nothing
+    /// says it ended: only a seal does.
+    PreflightStarted {
+        what: Preflight,
+        epoch: u64,
     },
     /// Admitted before anything of it can run: reserved, not yet spawned.
     Attempt {
@@ -486,6 +552,8 @@ struct Inner {
     tags: Tags,
     family: Mutex<Option<LogFamily>>,
     attempts: Mutex<Vec<Attempt>>,
+    /// Every preflight begun (`begin_preflight`).
+    preflights: Mutex<Vec<PreflightState>>,
     settled: Mutex<Settlement>,
     /// Every session this launch claimed (`crate::claims`).
     claims: Mutex<Vec<crate::harness::SessionId>>,
@@ -525,6 +593,30 @@ enum Settlement {
 /// The handle a launch is recorded through. Cloned into every invocation.
 #[derive(Clone)]
 pub struct Launch(Arc<Inner>);
+
+struct PreflightState {
+    what: Preflight,
+    /// What its teardown established; `None` until it has reported.
+    teardown: Option<Result<(), String>>,
+}
+
+/// A preflight its launch answers for, from before it spawns. Dropped
+/// without `over`, nobody saw what it started end, and the launch never
+/// settles.
+#[must_use = "a preflight whose end is never reported keeps its launch unsettled"]
+pub struct BegunPreflight {
+    launch: Launch,
+    index: usize,
+}
+
+impl BegunPreflight {
+    /// What its teardown established.
+    pub fn over(self, teardown: Result<(), String>) {
+        if let Some(slot) = lock(&self.launch.0.preflights).get_mut(self.index) {
+            slot.teardown = Some(teardown);
+        }
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -616,6 +708,7 @@ impl Launch {
             tags,
             family: Mutex::new(None),
             attempts: Mutex::new(Vec::new()),
+            preflights: Mutex::new(Vec::new()),
             settled: Mutex::new(Settlement::NoBroker),
             claims: Mutex::new(Vec::new()),
             unbindable: Mutex::new(std::collections::HashSet::new()),
@@ -746,9 +839,42 @@ impl Launch {
         });
     }
 
-    /// Whether everything this launch started is confirmed over: every
-    /// attempt's keepers, and its nested runs as they stand now.
+    /// Record that something outside any attempt is about to spawn, whose
+    /// teardown this launch then answers for. The caller does not spawn it on
+    /// an error: a launch that died could otherwise be taken to have run
+    /// nothing (`children_settled`).
+    pub fn begin_preflight(&self, what: Preflight) -> std::io::Result<BegunPreflight> {
+        self.append(&Event::PreflightStarted {
+            what,
+            epoch: crate::harness::now_epoch_secs(),
+        })?;
+        let mut preflights = lock(&self.0.preflights);
+        preflights.push(PreflightState {
+            what,
+            teardown: None,
+        });
+        Ok(BegunPreflight {
+            launch: self.clone(),
+            index: preflights.len() - 1,
+        })
+    }
+
+    /// Whether everything this launch started is confirmed over: its
+    /// preflights, every attempt's keepers, and its nested runs as they stand
+    /// now.
     fn processes_over(&self) -> Result<(), String> {
+        for preflight in lock(&self.0.preflights).iter() {
+            match &preflight.teardown {
+                Some(Ok(())) => {}
+                Some(Err(why)) => return Err(why.clone()),
+                None => {
+                    return Err(format!(
+                        "{} ended before its teardown was confirmed",
+                        preflight.what.name()
+                    ));
+                }
+            }
+        }
         let attempts = lock(&self.0.attempts);
         for a in attempts.iter() {
             let Some(verdict) = &a.verdict else {
@@ -1419,9 +1545,10 @@ fn journal_row(row: &crate::sessions::SessionRow) -> crate::sessions::SessionRow
 
 /// Whether every launch relayed from one of `runs` is confirmed over: sealed
 /// with a certified subtree, or its owner gone and its journal, read cleanly,
-/// holding no attempt (an attempt is journaled before anything of it can
-/// spawn, so none means it ran nothing). A relayed command that admitted no
-/// launch at all ran nothing either. Anything unreadable is not over.
+/// holding neither an attempt nor a preflight (each is journaled before
+/// anything of it can spawn, so none of either means it ran nothing). A
+/// relayed command that admitted no launch at all ran nothing either.
+/// Anything unreadable is not over.
 pub fn children_settled(data: &DataDir, runs: &[RunId]) -> bool {
     runs.iter().all(|run| {
         let Some(dir) = children_dir(data, run.as_str()) else {
@@ -1451,7 +1578,7 @@ pub fn children_settled(data: &DataDir, runs: &[RunId]) -> bool {
                     Ok(Some(seal)) => seal.certifies(),
                     Ok(None) => {
                         r.owner.presence() == crate::process::Presence::Gone
-                            && journal_attempts(data, &child) == Some(0)
+                            && journal_spawned_nothing(data, &child)
                     }
                     Err(_) => false,
                 },
@@ -1461,27 +1588,35 @@ pub fn children_settled(data: &DataDir, runs: &[RunId]) -> bool {
     })
 }
 
-/// How many attempts a launch journaled, or `None` when its journal cannot
-/// be read cleanly.
-fn journal_attempts(data: &DataDir, id: &LaunchId) -> Option<usize> {
-    let mut attempts = 0;
-    for family in [LogFamily::Public, LogFamily::Private] {
-        let path = journal_path(data, family, id)?;
-        match crate::fsutil::read_jsonl(&path) {
-            Ok(bytes) => {
-                for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                    match serde_json::from_slice::<Event>(line) {
-                        Ok(Event::Attempt { .. }) => attempts += 1,
-                        Ok(_) => {}
-                        Err(_) => return None,
-                    }
-                }
+/// Whether a launch's journal, read cleanly, shows it never got to spawning
+/// anything. An event this build does not know could be a spawn, so it
+/// counts as one.
+fn journal_spawned_nothing(data: &DataDir, id: &LaunchId) -> bool {
+    [LogFamily::Public, LogFamily::Private]
+        .into_iter()
+        .all(|family| {
+            let Some(path) = journal_path(data, family, id) else {
+                return false;
+            };
+            match crate::fsutil::read_jsonl(&path) {
+                Ok(bytes) => bytes
+                    .split(|b| *b == b'\n')
+                    .filter(|l| !l.is_empty())
+                    .all(|line| match serde_json::from_slice::<Event>(line) {
+                        Ok(
+                            Event::Resolved { .. }
+                            | Event::Interrupting { .. }
+                            | Event::Interrupted { .. }
+                            | Event::Outcome { .. }
+                            | Event::Disposition { .. },
+                        ) => true,
+                        Ok(Event::Attempt { .. } | Event::PreflightStarted { .. }) | Err(_) => {
+                            false
+                        }
+                    }),
+                Err(e) => e.kind() == std::io::ErrorKind::NotFound,
             }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return None,
-        }
-    }
-    Some(attempts)
+        })
 }
 
 // ---- The query ----------------------------------------------------------
@@ -1554,6 +1689,10 @@ pub struct AttemptView {
     pub usage_ledger: Option<crate::harness::UsageLedger>,
     /// `SessionRow::claudemd` of this attempt.
     pub claudemd: Option<Vec<String>>,
+    /// `SessionRow::harness_version` and `SessionRow::reported_version` of
+    /// this attempt; null in journals written before they were recorded.
+    pub harness_version: Option<crate::harness::VersionCheck>,
+    pub reported_version: Option<String>,
     pub error: Option<String>,
     /// The launch died before this attempt ended.
     pub panicked: bool,
@@ -1777,6 +1916,7 @@ pub fn open(data: &DataDir) -> OpenScan {
                 }
                 Event::Interrupting { .. }
                 | Event::Interrupted { .. }
+                | Event::PreflightStarted { .. }
                 | Event::Disposition { .. } => {}
             }
         }
@@ -1845,6 +1985,8 @@ fn view(
                     i.effective = Some(effective);
                 }
             }
+            // No invocation: a check that refused shows as `end.refusal`.
+            Event::PreflightStarted { .. } => {}
             Event::Attempt {
                 run_id,
                 predecessor,
@@ -1866,6 +2008,8 @@ fn view(
                 digest: None,
                 usage_ledger: None,
                 claudemd: None,
+                harness_version: None,
+                reported_version: None,
                 error: None,
                 panicked: false,
                 recorded: false,
@@ -1893,6 +2037,8 @@ fn view(
                     a.digest = row.digest.clone();
                     a.usage_ledger = row.usage_ledger.clone();
                     a.claudemd = row.claudemd.clone();
+                    a.harness_version = row.harness_version.clone();
+                    a.reported_version = row.reported_version.clone();
                     a.error = row.error.clone();
                     a.panicked = panicked;
                     a.recorded = true;

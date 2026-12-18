@@ -4,6 +4,9 @@
 //! child processes, the real command end to end, in a home, config, data and
 //! temp directory of its own.
 
+#[path = "support/version.rs"]
+mod version;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -84,7 +87,8 @@ impl Env {
         let seen = root.join("seen");
         let nest = root.join("nest");
         let claude = root.join("bin/claude");
-        std::fs::write(&claude, stub(&seen, &nest)).expect("stub");
+        let script = version::answering(hrafnar::harness::Harness::Claude, &stub(&seen, &nest));
+        std::fs::write(&claude, script).expect("stub");
         let mut perms = std::fs::metadata(&claude).expect("stub").permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
         std::fs::set_permissions(&claude, perms).expect("chmod");

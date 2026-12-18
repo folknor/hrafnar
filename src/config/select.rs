@@ -1,7 +1,8 @@
 //! Which of a profile's harness entries a run uses. Pure: availability is a
 //! closure, so every branch is testable without `PATH`. The run and
 //! `hrafnar list` both call this, so the harness `hrafnar list` marks is the one
-//! a plain `-p <name>` launches.
+//! a plain `-p <name>` launches, unless an entry's `env` sets a PATH: the run
+//! looks on that one, while the listing is of this process's own.
 
 use super::{Harness, ProfileDef};
 use anyhow::{Result, bail};

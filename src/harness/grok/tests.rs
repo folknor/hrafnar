@@ -509,8 +509,18 @@ async fn grok_preparation_retains_request_and_rechecks_distrust_before_spawn() {
         data: crate::data::DataDir::at(home.join("data")),
         ..Default::default()
     };
+    let admission = Admission::unchecked(
+        Harness::Grok,
+        HarnessCommands::default().get(Harness::Grok).clone(),
+    );
     let error = match prepared
-        .run(&launch, plan.permissions.selector(), None, &runtime)
+        .run(
+            &launch,
+            plan.permissions.selector(),
+            None,
+            &runtime,
+            &admission,
+        )
         .await
     {
         Err(e) => e,

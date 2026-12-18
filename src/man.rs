@@ -52,6 +52,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/profiles.md"),
     },
     Topic {
+        name: "versions",
+        summary: "supported harness versions, the check before a run, list --json",
+        path: "docs/versions.md",
+        content: include_str!("../docs/versions.md"),
+    },
+    Topic {
         name: "instructions",
         summary: "claudemd: exactly which instruction files a claude session reads",
         path: "docs/instructions.md",
@@ -348,6 +354,32 @@ mod tests {
             })
             .collect();
         assert_eq!(documented, actual);
+    }
+
+    #[test]
+    fn the_versions_table_states_every_harnesses_bounds() {
+        let rows = table(
+            topic("versions"),
+            "| Harness | First supported | Refused from |",
+        );
+        let documented: BTreeSet<Vec<String>> = rows.iter().cloned().collect();
+        assert_eq!(documented.len(), rows.len(), "duplicate harness rows");
+        let actual: BTreeSet<Vec<String>> = crate::harness::Harness::all()
+            .iter()
+            .map(|h| {
+                let bounds = h.version_bounds();
+                vec![
+                    h.as_str().to_owned(),
+                    bounds.minimum.to_string(),
+                    bounds
+                        .refused_from
+                        .map_or_else(|| "none".to_owned(), |v| v.to_string()),
+                ]
+            })
+            .collect();
+        assert_eq!(documented, actual);
+        let secs = crate::timings::VERSION_PROBE.as_secs();
+        assert!(topic("versions").contains(&format!("within {secs} seconds")));
     }
 
     /// Pins the translation each harness receives and that claude records no

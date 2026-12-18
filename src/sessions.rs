@@ -240,6 +240,17 @@ pub struct SessionRow {
     /// the profile named none; absent when the run had no `claudemd`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub claudemd: Option<Vec<String>>,
+    /// The check this invocation's harness was admitted on
+    /// (`harness::Admission`): one per `hrafnar` process, so every
+    /// invocation of a launch carries the same. Absent on older rows.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness_version: Option<crate::harness::VersionCheck>,
+    /// Claude: the version claude stated when it started
+    /// (`harness::Served::reported_version`). Kept apart from the check, which
+    /// it can differ from: claude was replaced in between, or a wrapper
+    /// answers `--version` for another one than it starts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_version: Option<String>,
     /// The session's profile has `nested = "required"`: every row of it
     /// says so, and a message to it holds to it if any row or marker of
     /// the session does, so a row an older hrafnar wrote cannot lift it.
@@ -339,6 +350,8 @@ impl SessionRow {
             prompt_cache_ttl: None,
             context_window: None,
             claudemd: None,
+            harness_version: None,
+            reported_version: None,
             nested_required: crate::broker::nested_required(),
             labels: std::collections::BTreeMap::new(),
             claude_code_session: None,

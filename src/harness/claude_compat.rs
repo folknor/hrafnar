@@ -255,6 +255,7 @@ pub(super) async fn run_claude_compat(
     launch: &super::LaunchSpec,
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
+    admission: &Admission,
 ) -> Result<RunOutput> {
     let harness = dialect.harness();
     let session = &launch.start;
@@ -360,7 +361,7 @@ pub(super) async fn run_claude_compat(
     // its own process group and tears down every shell it started when the
     // run ends.
     let spec = ProcessSpec::new(
-        runtime.commands.get(harness),
+        admission,
         args,
         project_root,
         &forced_env(dialect),

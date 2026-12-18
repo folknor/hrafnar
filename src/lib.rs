@@ -33,9 +33,9 @@
 //! # A fresh run
 //!
 //! `app::run` parses, resolves the project and config, and checks the profile
-//! and its chosen harness before anything launches. Under the host launch lock
-//! it fixes the audit id, assembles the prompt and spawns `app::launch` with a
-//! `LaunchSpec`. `harness::invoke` prepares the adapter, and the adapter's
+//! and its chosen harness, version included, before anything launches. Under
+//! the host launch lock it fixes the audit id, assembles the prompt and
+//! spawns `app::launch` with a `LaunchSpec`. `harness::invoke` prepares the adapter, and the adapter's
 //! runner drives `lifecycle::Run`: keeper, launch, prompt, stream, wait,
 //! teardown verdict. The run task records its audit and session rows as soon
 //! as the run ends, and `app::run` prints the result and exits with a
@@ -45,8 +45,11 @@
 //!
 //! - **Every harness process runs under its own keeper**, launched through
 //!   `contained::spawn`: runs, auto-resumes, grok wakes, messages and the
-//!   incident version probe alike. A run is over only once its keeper has
-//!   proved its process tree empty.
+//!   version probe alike. A run is over only once its keeper has proved its
+//!   process tree empty.
+//! - **One executing launch, one harness admission** (`harness::admission`):
+//!   the harness's version is checked before the process first runs it, and
+//!   never again, so nothing it started or accepted is refused later.
 //! - **A session is continued only under its launch's claim** (`claims`),
 //!   taken before anything can advance it and lifted only on positive
 //!   evidence that everything the launch started is over and recorded.
@@ -59,9 +62,10 @@
 //!   harness's name elsewhere.
 //! - **Config loads strictly** wherever its result decides something (see
 //!   `config::load`).
-//! - **Configuration is shown as plain text only**, never JSON, for the
-//!   reason in `config_cmd`. The record views (`sessions`, `transcript`)
-//!   print JSON on request: their readers are programs that join records.
+//! - **The resolved configuration is shown as plain text only**, for the
+//!   reason in `config_cmd`. What programs join on prints JSON on request:
+//!   the record views (`sessions`, `transcript`), and what this host can run
+//!   (`hrafnar list --json`).
 //! - **Every run starts a fresh session**: the archetype's prime, if any, then
 //!   stdin. Reviving a long-lived session on a cold cache reprocesses its whole
 //!   history, while a fresh one costs about one review's tokens and cannot act

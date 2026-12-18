@@ -230,7 +230,8 @@ These errors fail the run before any session exists, and nothing is sent:
 - an unknown archetype
 - no profile given and no `[_defaults].profile` set, or an unknown profile
 - a profile with no entry for the harness `--harness` names
-- a chosen harness that isn't installed on this host
+- a chosen harness that isn't installed on this host, or whose version
+  `hrafnar` doesn't support (`hrafnar man versions`)
 - a project that `-C` can't resolve
 
 The error says which one, and what to change.

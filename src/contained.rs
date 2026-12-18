@@ -19,7 +19,10 @@ pub struct Settings {
     pub keeper: PathBuf,
     pub schedule: keeper::TeardownSchedule,
     pub startup: Duration,
+    /// How long a harness's `--version` gets.
     pub probe_timeout: Duration,
+    /// How long `claude_token_command` gets.
+    pub token_timeout: Duration,
 }
 
 impl Default for Settings {
@@ -35,6 +38,7 @@ impl Default for Settings {
             schedule: keeper::TeardownSchedule::default(),
             startup: crate::timings::KEEPER_STARTUP,
             probe_timeout: crate::timings::VERSION_PROBE,
+            token_timeout: crate::timings::TOKEN_COMMAND,
         }
     }
 }
@@ -128,8 +132,8 @@ impl Leftovers {
         self.is_clean() && self.killed.is_empty() && self.killed_dropped == 0
     }
 
-    /// Fold another invocation's leftovers into this record (grok wakes, the
-    /// version probe), never losing a non-clean verdict.
+    /// Fold another process's leftovers into this record (grok wakes, agy
+    /// continuations), never losing a non-clean verdict.
     pub fn merge(&mut self, other: Leftovers) {
         let mut teardown = self.clone().teardown();
         teardown.merge(other.teardown());
@@ -438,6 +442,31 @@ pub fn spawn(
     orphan_log: Option<PathBuf>,
     evidence: Option<&Evidence>,
 ) -> Result<Contained> {
+    spawn_with_stderr(
+        lifecycle,
+        launch,
+        stdin,
+        std::process::Stdio::piped(),
+        settings,
+        label,
+        orphan_log,
+        evidence,
+    )
+}
+
+/// `spawn`, choosing where stderr goes too: a helper that speaks to the
+/// operator gets this process's own.
+#[allow(clippy::too_many_arguments)]
+pub fn spawn_with_stderr(
+    lifecycle: &Lifecycle,
+    launch: keeper::Launch,
+    stdin: std::process::Stdio,
+    stderr: std::process::Stdio,
+    settings: &Settings,
+    label: &str,
+    orphan_log: Option<PathBuf>,
+    evidence: Option<&Evidence>,
+) -> Result<Contained> {
     let launcher = keeper::Launcher::new(
         &settings.keeper,
         launch,
@@ -448,11 +477,12 @@ pub fn spawn(
         stdin,
     )?;
     let keeper::Launcher {
-        command,
+        mut command,
         control: control_w,
         events: events_r,
         inherited,
     } = launcher;
+    command.stderr(stderr);
     let mut cmd = tokio::process::Command::from(command);
     let control = Arc::new(Control(control_w));
     let child = lifecycle.spawn(&mut cmd, &control, settings.terminate_bound())?;

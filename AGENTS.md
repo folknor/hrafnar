@@ -73,6 +73,8 @@ bz close 12 -m "fixed by ..."
 - A project path that is not UTF-8 is not supported, and support for it is
   not wanted. Don't add it. Paths hrafnar reopens from a record, such as a
   harness home or a transcript, are still recorded exactly.
+- When fixing or implementing anything in hrafnar, you are free to raise the
+  minimum required version of any harness as you see fit, without asking.
 - The user can exempt you from any rule at any time.
 
 ### Every agent is the same agent

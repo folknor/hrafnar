@@ -4,8 +4,7 @@ This page covers a run: `hrafnar` with no subcommand, which sends your
 instructions to one new session on one harness. It explains the input, the
 archetype and profile flags, how concurrent runs are spaced, the dry run,
 the output, auto-resume, the exit status, and running `hrafnar` from
-inside a session. `hrafnar --help` has the short
-form of each rule.
+inside a session.
 
 ```sh
 echo "instructions" | hrafnar -a ARCHETYPE -p PROFILE --harness HARNESS
@@ -58,9 +57,10 @@ else `[_defaults].profile` from the config. With neither, or with a profile
 no config file defines, the run errors before launching.
 
 The run then picks one of the profile's harness entries: `--harness NAME`
-when given, otherwise the order `hrafnar man profiles` sets out. A chosen
-harness that isn't installed fails the run before anything launches.
-`hrafnar list` marks the harness a plain `-p NAME` would pick on this host.
+when given, otherwise the order `hrafnar man profiles` sets out. One that
+isn't installed, or whose version isn't supported (`hrafnar man versions`),
+fails the run before anything launches. `hrafnar list` marks the harness a
+plain `-p NAME` would pick on this host.
 
 ## The harness's environment
 
@@ -113,8 +113,8 @@ names:
 - this host's name
 - the chosen harness and its profile table
 
-A chosen harness that isn't installed gets a warning, not an error. A dry
-run exits 0.
+A harness a real run would refuse gets a warning, not an error. A dry run
+exits 0.
 
 ## Reading the output
 

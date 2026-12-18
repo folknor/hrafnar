@@ -4,6 +4,9 @@
 //! env, so the values travel on the session record. Run as child processes, the real
 //! command end to end, in a home, config, data and temp directory of its own.
 
+#[path = "support/version.rs"]
+mod version;
+
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -96,7 +99,8 @@ fn a_profiles_cache_ttl_and_context_window_reach_every_message_over_the_environm
     std::fs::write(project.join(".hrafnar.toml"), "").expect("project config");
     let seen = root.join("seen");
     let claude = root.join("bin/claude");
-    std::fs::write(&claude, stub(&seen)).expect("stub");
+    let script = version::answering(hrafnar::harness::Harness::Claude, &stub(&seen));
+    std::fs::write(&claude, script).expect("stub");
     let mut perms = std::fs::metadata(&claude).expect("stub").permissions();
     std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
     std::fs::set_permissions(&claude, perms).expect("chmod");

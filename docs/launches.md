@@ -97,9 +97,10 @@ when you ask), `caller` (when known), `interrupted` and `attempts`. Each
 attempt has `run_id`, `predecessor`, `start` (`fresh` or `resume`),
 `started_epoch`, `session`, `harness`, `kind`, `model`, `effort`,
 `served_model`, `cost_usd`, `digest`, `usage_ledger`, `claudemd` (the
-instruction files set for it, see `hrafnar man tree`), `error`,
-`panicked`, `recorded`, `audit`, `sidecar`, `handoff`, `transcript` and
-`children`, the launches it ran.
+instruction files set for it, see `hrafnar man tree`), `harness_version`
+and `reported_version` (`hrafnar man versions`), `error`, `panicked`,
+`recorded`, `audit`, `sidecar`, `handoff`, `transcript` and `children`, the
+launches it ran.
 
 An attempt's `usage_ledger` is what that attempt alone spent, per model
 (`hrafnar man usage`), and null when none was recorded. A codex digest's
@@ -134,7 +135,15 @@ classified, a `detail`. Its exit status is 1, as for any failure;
   interrupted one, which `interrupted` shows. `detail` is
   `socket_path_too_long` when the data directory's path is too long for the
   socket, and absent otherwise.
+- **`harness_version_below_minimum`**,
+  **`harness_version_not_yet_supported`**,
+  **`harness_version_unavailable`**: the harness is too old or too new for
+  this `hrafnar`, or did not say its version. A run started no harness; a
+  message sent nothing and interrupted nothing. `refusal` then also has
+  `harness_version`, the whole check: what was found and the range it was
+  held to (`hrafnar man versions`).
 
-Either field reads `unknown` when a newer `hrafnar` wrote a value this one
-does not know. A refusal is recorded only when the launch ends on it: a
-launch stopped by a signal, or whose end could not be recorded, has none.
+`reason` and `detail` read `unknown` when a newer `hrafnar` wrote a value
+this one does not know. A refusal is recorded only when the launch ends on
+it: a launch stopped by a signal, or whose end could not be recorded, has
+none.

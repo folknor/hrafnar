@@ -80,8 +80,9 @@ Without -p the run uses [_defaults].profile. The harness is --harness if given
 (the profile must have an entry for it); else the first harness in
 [_defaults].prefer that the profile defines and this host has installed; else
 the profile's only installed entry. Otherwise the run fails asking for
---harness. A chosen harness that is not installed fails the run before
-anything launches. A project's .hrafnar.toml may add profiles but never
+--harness. A chosen harness that is not installed, or whose version hrafnar
+does not support, fails the run before anything launches; no other is tried
+(`hrafnar man versions`). A project's .hrafnar.toml may add profiles but never
 redefine a global one: the same name in both files is an error. `sandbox`
 defaults to read-only, so an entry has to
 ask for workspace-write before a {READ_ONLY_DEFAULT} run may modify files. An
@@ -263,7 +264,8 @@ recorded as interrupted. A {UNINTERRUPTIBLE} turn in flight, a run started by a
 hrafnar build that cannot confirm taking a message, and a run whose hrafnar is
 stopping or has taken as many messages as one takes exit 4 too, before
 anything is interrupted. It skips the
-checks for a turn this command would start (harness binary, credential), and
+checks for a turn this command would start (harness binary and version,
+credential), and
 4 or 5 says nothing about whether the session can be continued.
 
 --launch LAUNCH addresses the message to a launch (the id given to
@@ -277,7 +279,8 @@ flight now, or an id with no launch recorded yet, prints `not yet:` and exits
 A {UNINTERRUPTIBLE} turn in flight cannot be
 interrupted; the message is refused until it ends. A run already recording
 waits for its handoff. A run started by a hrafnar build that cannot hand off
-its result must finish first. The project, the harness binary, a claude
+its result must finish first. The project, the harness binary and that
+hrafnar supports its version (`hrafnar man versions`), a claude
 session's claude_token_command token and a HOME claude can represent (UTF-8),
 a recorded claude session's claudemd files being readable (not under
 --no-continue or --launch, where the run that takes the message reads
@@ -384,7 +387,9 @@ merges the project's .hrafnar.toml with the global config, so reading
 .hrafnar.toml alone gives an incomplete and often wrong answer: profiles and
 archetypes may live in the global file.
 
-By default it lists the archetypes, and the profiles with at least one
+By default it lists the archetypes; the installed harnesses with their
+versions, one a run would be refused on marked NOT SUPPORTED (`hrafnar man
+versions`); and the profiles with at least one
 harness installed on this host: each with its installed harnesses, the one a
 plain `-p <name>` would pick marked `*` (none when the choice is ambiguous),
 and the default profile marked; profiles with no installed harness are named.
@@ -573,6 +578,12 @@ pub enum Command {
         /// Show the whole resolved configuration, every value with its source
         #[arg(long)]
         all: bool,
+
+        /// Print one JSON object instead: the harnesses with their version
+        /// checks, the archetypes, the profiles and the registered projects
+        /// (`hrafnar man versions`). Takes neither --all nor --projects
+        #[arg(long, conflicts_with_all = ["all", "projects"])]
+        json: bool,
     },
 
     /// List recent sessions, or show one session's artifacts by ID
@@ -997,9 +1008,17 @@ mod tests {
                 parsed(&[name]).command,
                 Some(Command::List {
                     projects: false,
-                    all: false
+                    all: false,
+                    json: false
                 })
             ));
+        }
+        assert!(matches!(
+            parsed(&["list", "--json"]).command,
+            Some(Command::List { json: true, .. })
+        ));
+        for other in ["--all", "--projects"] {
+            assert!(parse(&["list", "--json", other]).is_err(), "{other}");
         }
         assert!(matches!(
             parsed(&["list", "--all"]).command,

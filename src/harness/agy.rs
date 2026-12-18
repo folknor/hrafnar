@@ -796,6 +796,7 @@ pub(super) async fn run_agy(
     plan: &permissions::PermissionPlan,
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
+    admission: &Admission,
 ) -> Result<RunOutput> {
     let harness = Harness::Agy;
     let session = &launch.start;
@@ -864,6 +865,7 @@ pub(super) async fn run_agy(
         &lease,
         launched,
         runtime,
+        admission,
     )
     .await?;
     let sid = first.session.clone();
@@ -951,6 +953,7 @@ pub(super) async fn run_agy(
             &lease,
             None,
             runtime,
+            admission,
         )
         .await
         {
@@ -1089,6 +1092,7 @@ impl AgyProcess {
 
 /// One agy process: one prompt line on stdin, the stream read to its end.
 /// Every process shares the run's lease, so the marker outlives each one.
+#[allow(clippy::too_many_arguments)]
 async fn run_agy_process(
     launch: &super::LaunchSpec,
     start: &SessionStart,
@@ -1097,10 +1101,11 @@ async fn run_agy_process(
     lease: &Lease,
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
+    admission: &Admission,
 ) -> Result<AgyProcess> {
     let harness = Harness::Agy;
     let spec = ProcessSpec::new(
-        runtime.commands.get(harness),
+        admission,
         launch_args(start, &launch.settings.selection, permission_args),
         launch.root.as_path(),
         &[],

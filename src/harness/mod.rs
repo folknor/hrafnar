@@ -1,4 +1,5 @@
-//! Running one harness invocation. `invoke` takes a `LaunchSpec`, prepares
+//! Running one harness invocation. `admit` checks the harness's version once
+//! per process. `invoke` takes that `Admission` and a `LaunchSpec`, prepares
 //! the adapter (`prepare::Prepared`: permissions, writable roots, model
 //! arguments, a caller-minted session id where the harness accepts one),
 //! dispatches to that adapter's runner, and returns a `HarnessResult`.
@@ -7,6 +8,7 @@
 //! Everything that depends on the harness is an exhaustive match on
 //! `Harness` in this module tree.
 
+mod admission;
 mod agy;
 mod artifacts;
 mod claude_compat;
@@ -22,13 +24,16 @@ mod model;
 mod outcome;
 mod output;
 mod permissions;
+mod preflight;
 mod prepare;
 mod result;
 mod runtime;
 mod session;
 pub(crate) mod span;
 mod stream;
+mod version;
 
+pub use admission::{Admission, Candidate, Checked, NotAdmitted, admit, check, check_all};
 pub(crate) use artifacts::{
     SessionArtifacts, TranscriptView, claude_session_streams, locate_in_home, locate_recorded,
     session_artifacts, transcript_format, transcript_home_name, transcript_served_names,
@@ -56,6 +61,7 @@ pub use result::{
 pub use runtime::{HarnessCommand, HarnessCommands, HarnessRuntime};
 pub use session::{SessionId, SessionStart};
 pub use span::TranscriptSpan;
+pub use version::{Bounds, Cause, HarnessVersion, Triple, Verdict, VersionCheck};
 
 use codex::run_codex;
 use result::{RunOutput, answered_status_digest, result_served, status_digest};
@@ -66,9 +72,30 @@ mod tests;
 use anyhow::{Context, Result};
 use tokio::io::AsyncWriteExt;
 
-/// Check whether a harness binary is available on PATH.
+/// Whether a harness's binary is on this process's own PATH: what
+/// `hrafnar list` shows. A run asks `is_available_to`.
 pub fn is_available(harness: Harness) -> bool {
     which::which(harness.binary()).is_ok()
+}
+
+/// Whether a run in `project` with `env` over this process's environment
+/// would find the harness's binary: the lookup its keeper will make, on the
+/// PATH the run will have, which a profile's `env` can set.
+pub fn is_available_to(
+    harness: Harness,
+    project: &std::path::Path,
+    env: Option<&std::collections::BTreeMap<String, String>>,
+) -> bool {
+    let path = match env.and_then(|env| env.get("PATH")) {
+        Some(path) => Some(path.into()),
+        None => std::env::var_os("PATH"),
+    };
+    crate::process::resolve_program(
+        std::ffi::OsStr::new(&HarnessCommands::default().get(harness).program),
+        project,
+        path.as_deref(),
+    )
+    .is_ok()
 }
 
 /// The vetoes `invoke` would raise against continuing a session of `harness`
@@ -260,10 +287,13 @@ impl Drop for RemoveOnDrop {
 /// is what tells the caller it is safe to release.
 pub type LaunchSignal = tokio::sync::oneshot::Sender<()>;
 
+/// Run one invocation of the harness `admission` admitted, on the command it
+/// was admitted with.
 pub async fn invoke(
     mut launch: LaunchSpec,
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
+    admission: &Admission,
     predecessor: Option<crate::sessions::handoff::RunId>,
 ) -> HarnessResult {
     let mut invocation_runtime = runtime.clone();
@@ -307,6 +337,8 @@ pub async fn invoke(
     let project_root = launch.root.as_path();
     let profile_roots = &launch.settings.writable_roots;
     let selection_check = selection.validate(harness);
+    let harness_version = Some(admission.check().clone());
+    let admitted_harness = admission.harness();
     // The session's policy, not this attempt's evidence: rows leave the
     // default (the session's own login) absent, as they always have.
     let credential = launch
@@ -330,7 +362,11 @@ pub async fn invoke(
         .as_ref()
         .filter(|_| harness == Harness::Claude)
         .and_then(|files| files.resolve(project_root).ok());
-    if permissions.harness() != harness || selection_check.is_err() || reservation_error.is_some() {
+    if permissions.harness() != harness
+        || admitted_harness != harness
+        || selection_check.is_err()
+        || reservation_error.is_some()
+    {
         if reservation_error.is_none()
             && let Some(owner) = &runtime.launch
         {
@@ -345,11 +381,19 @@ pub async fn invoke(
             prompt_cache_ttl: None,
             context_window: None,
             claudemd: None,
+            harness_version,
             run_id: reservation_error.is_none().then(|| runtime.run_id.clone()),
             _reservation: runtime.reservation.clone(),
             harness,
             output: Err(reservation_error
                 .or_else(|| selection_check.err())
+                .or_else(|| {
+                    (admitted_harness != harness).then(|| {
+                        anyhow::anyhow!(
+                            "this process admitted {admitted_harness}, not {harness}, to run"
+                        )
+                    })
+                })
                 .unwrap_or_else(|| {
                     anyhow::anyhow!(
                         "permission plan belongs to {}, not {harness}",
@@ -452,7 +496,9 @@ pub async fn invoke(
             let git = tokio::task::spawn_blocking(move || crate::git_watch::Snapshot::take(&root))
                 .await
                 .ok();
-            let result = state.run(&launch, &plan, launched, runtime).await;
+            let result = state
+                .run(&launch, &plan, launched, runtime, admission)
+                .await;
             match git {
                 Some(git) => {
                     let changes = tokio::task::spawn_blocking(move || git.changes())
@@ -473,6 +519,7 @@ pub async fn invoke(
             prompt_cache_ttl,
             context_window,
             claudemd: claudemd.clone(),
+            harness_version,
             run_id: Some(runtime.run_id.clone()),
             _reservation: runtime.reservation.clone(),
             harness,
@@ -500,6 +547,7 @@ pub async fn invoke(
             prompt_cache_ttl,
             context_window,
             claudemd: claudemd.clone(),
+            harness_version,
             run_id: Some(runtime.run_id.clone()),
             _reservation: runtime.reservation.clone(),
             harness,

@@ -83,10 +83,19 @@ pub const KILL_PHASE: Duration = Duration::from_secs(3);
 /// process a moment to reap a killed child before its own turn.
 pub const TEARDOWN_BEAT: Duration = Duration::from_millis(50);
 
-/// How long a harness may take to exec under its keeper before the launch is
-/// failed, so a stuck exec cannot hold the global launch lock.
+/// How long a harness's `--version` may take before it is ended and the
+/// harness refused (`harness::admission`). It answers in milliseconds; this
+/// is generous because a loaded host must not cost a run, and only a harness
+/// that hangs ever waits it out.
 pub const VERSION_PROBE: Duration = Duration::from_secs(30);
 
+/// How long `claude_token_command` may take: long enough for a password
+/// manager to answer. A helper that waits for input it can never get (its
+/// stdin is closed) is ended past it.
+pub const TOKEN_COMMAND: Duration = Duration::from_secs(60);
+
+/// How long a harness may take to exec under its keeper before the launch is
+/// failed, so a stuck exec cannot hold the global launch lock.
 pub const KEEPER_STARTUP: Duration = Duration::from_secs(30);
 
 /// How long a keeper's final report may take to drain to `hrafnar`.

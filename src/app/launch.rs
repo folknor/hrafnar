@@ -147,6 +147,8 @@ impl RecordCtx {
             prompt_cache_ttl: result.prompt_cache_ttl,
             context_window: result.context_window,
             claudemd: result.claudemd.clone(),
+            harness_version: result.harness_version.clone(),
+            reported_version: result.served.reported_version.clone(),
             nested_required: crate::broker::nested_required(),
             // The launch's provenance, below, through `Tags::stamp`.
             labels: std::collections::BTreeMap::new(),
@@ -441,6 +443,9 @@ fn done(written: bool) -> crate::launches::State {
 pub(super) struct Launch {
     pub(super) spec: harness::LaunchSpec,
     pub(super) runtime: harness::HarnessRuntime,
+    /// What every invocation of this launch runs on: its recovery, its token
+    /// retry and the messages it takes are never checked again.
+    pub(super) admission: harness::Admission,
     /// The host launch lock the first attempt was started under, held for
     /// the launch spacing (`app::run`) unless something takes it sooner. The
     /// claude auth retry takes it before taking the lock again: the lock is
@@ -476,7 +481,7 @@ impl Launch {
         };
         // The run holds the launch lock for its spacing rather than until spawn,
         // and internal retries hold none, so no launch handshake is needed.
-        harness::invoke(spec, None, &self.runtime, predecessor).await
+        harness::invoke(spec, None, &self.runtime, &self.admission, predecessor).await
     }
 }
 
@@ -782,6 +787,7 @@ async fn claude_auth_retry(
         spec,
         Some(launched_tx),
         &launch.runtime,
+        &launch.admission,
         first.run_id.clone(),
     );
     tokio::pin!(invoke);
@@ -920,7 +926,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             settings: continuation_settings(&launch, on_token).await,
             ..launch.spec.clone()
         };
-        let next = harness::invoke(spec, None, &launch.runtime, previous).await;
+        let next = harness::invoke(spec, None, &launch.runtime, &launch.admission, previous).await;
         outcome = TaskOutcome {
             invocations: vec![RecordedInvocation {
                 result: continued_by_message(next, sid.as_str()),
@@ -1147,6 +1153,7 @@ mod tests {
             prompt_cache_ttl: None,
             context_window: None,
             claudemd: None,
+            harness_version: None,
             run_id: None,
             _reservation: None,
             harness: harness::Harness::Codex,

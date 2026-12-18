@@ -15,21 +15,32 @@
 //! a second reader is a second opinion that can disagree with the one that
 //! actually launches harnesses.
 //!
-//! Plain text only, for people and agents alike. There is deliberately no JSON
-//! mode: agents read text as reliably as people do, and in practice they switch
-//! a JSON default off when given one.
+//! Plain text by default, for people and agents alike: agents read text as
+//! reliably as people do. `--json` is for a program that has to decide
+//! something from what this host has (which harness versions a run here would
+//! be refused on, above all, asked of another host too), and holds what that
+//! needs and no more: the resolved configuration with its sources stays
+//! `--all`'s, as text.
 //!
-//! Rendering is pure (`render_text` takes the resolved config and an
-//! availability map), so it is testable without `PATH` or files; `run` only
-//! loads, probes and prints.
+//! Every view but `--projects` also checks the version of each installed
+//! harness (`harness::check_all`), all at once. That is a snapshot of the
+//! commands found from here: a run checks again, with its profile's `env`.
+//!
+//! Rendering is pure (`render_text` takes the resolved config, an
+//! availability map and the version checks), so it is testable without `PATH`
+//! or files; `run` only loads, probes and prints.
 
 use crate::config::{self, Harness, HrafnarConfig, Profile, ProfileDef};
+use crate::harness::VersionCheck;
 use anyhow::Result;
 use std::fmt::Write as _;
 
 /// Whether a harness's binary is on `PATH` on this host. A function rather
 /// than a map, so no harness can be missing from it and read as absent.
 pub type Availability<'a> = &'a dyn Fn(Harness) -> bool;
+
+/// The version check of every installed harness.
+pub type Checks = std::collections::BTreeMap<Harness, VersionCheck>;
 
 /// How much of an archetype's first prompt line the human view shows.
 const PRIME_PREVIEW_CHARS: usize = 72;
@@ -43,40 +54,180 @@ pub enum View {
     Projects,
     /// The whole resolved configuration, every value with its source.
     All,
+    /// What can be run here, as one JSON object.
+    Json,
 }
 
 /// Works outside a project too: with no `.hrafnar.toml` it shows the global
 /// layer, which is what an orchestrator needs before it has picked a project.
-pub fn run(sel: &config::Selection, view: View) -> Result<()> {
+pub async fn run(
+    sel: &config::Selection,
+    view: View,
+    lifecycle: &crate::supervisor::Lifecycle,
+) -> Result<()> {
     if let (config::Selection::Pinned(_), View::Projects) = (sel, &view) {
         out!("{}", registry_off());
         return Ok(());
     }
     let cfg = config::load_optional(sel)?;
-    let avail = &crate::harness::is_available;
-    out!(
-        "{}",
-        match view {
-            View::Terse => render_list(&cfg, avail),
-            View::Projects => render_projects(&cfg),
-            View::All => render_text(&cfg, avail),
-        }
-    );
+    if view == View::Projects {
+        out!("{}", render_projects(&cfg));
+        return Ok(());
+    }
+    // Where a run would start them: the project, or, with none, here.
+    let cwd = match cfg.project_root() {
+        Some(root) => root.as_path().to_path_buf(),
+        None => std::env::current_dir()?,
+    };
+    let installed: Vec<Harness> = Harness::all()
+        .iter()
+        .copied()
+        .filter(|h| crate::harness::is_available(*h))
+        .collect();
+    let checks = crate::harness::check_all(&installed, &cwd, lifecycle).await;
+    if lifecycle.stop_requested() {
+        anyhow::bail!("hrafnar was signalled to stop");
+    }
+    let avail = &|h: Harness| installed.contains(&h);
+    match view {
+        View::Terse | View::Projects => out!("{}", render_list(&cfg, avail, &checks)),
+        View::All => out!("{}", render_text(&cfg, avail, &checks)),
+        View::Json => outln!(
+            "{}",
+            serde_json::to_string_pretty(&listing(&cfg, avail, &checks))?
+        ),
+    }
     Ok(())
 }
 
-/// The default view: what a run here can be primed with and run as. Each
+/// `hrafnar list --json`. No env names, raw `config` entries or token
+/// command: those are the configuration, which stays `--all`'s.
+#[derive(serde::Serialize)]
+struct Listing<'a> {
+    hostname: &'a str,
+    project: Option<String>,
+    /// Every harness hrafnar can drive, installed or not.
+    harnesses: Vec<HarnessView<'a>>,
+    archetypes: Vec<ArchetypeView<'a>>,
+    default_profile: Option<&'a str>,
+    prefer: &'a [Harness],
+    profiles: Vec<ProfileView<'a>>,
+    /// The `-C` registry of this host; null when the config is pinned.
+    projects: Option<&'a std::collections::BTreeMap<String, String>>,
+}
+
+#[derive(serde::Serialize)]
+struct HarnessView<'a> {
+    harness: Harness,
+    installed: bool,
+    /// Null when it is not installed.
+    version: Option<&'a VersionCheck>,
+}
+
+#[derive(serde::Serialize)]
+struct ArchetypeView<'a> {
+    name: &'a str,
+    /// The first line of its prompt, cut as in the text view.
+    preview: String,
+}
+
+#[derive(serde::Serialize)]
+struct ProfileView<'a> {
+    name: &'a str,
+    comment: Option<&'a str>,
+    nested_required: bool,
+    /// The installed harness a plain `-p NAME` picks; null when that is
+    /// ambiguous or none is installed.
+    pick: Option<Harness>,
+    entries: Vec<EntryView<'a>>,
+}
+
+#[derive(serde::Serialize)]
+struct EntryView<'a> {
+    harness: Harness,
+    installed: bool,
+    model: Option<&'a str>,
+    effort: Option<&'a str>,
+    sandbox: Option<&'a str>,
+}
+
+fn listing<'a>(cfg: &'a HrafnarConfig, avail: Availability, checks: &'a Checks) -> Listing<'a> {
+    Listing {
+        hostname: &cfg.hostname,
+        project: cfg
+            .project_root()
+            .map(|root| root.as_path().display().to_string()),
+        harnesses: Harness::all()
+            .iter()
+            .map(|&harness| HarnessView {
+                harness,
+                installed: avail(harness),
+                version: checks.get(&harness),
+            })
+            .collect(),
+        archetypes: cfg
+            .archetypes
+            .iter()
+            .map(|(name, s)| ArchetypeView {
+                name,
+                preview: prime_preview(&s.value),
+            })
+            .collect(),
+        default_profile: cfg.default_profile(),
+        prefer: cfg.prefer(),
+        profiles: cfg
+            .profiles
+            .iter()
+            .map(|(name, def)| ProfileView {
+                name,
+                comment: def.comment.as_deref(),
+                nested_required: def.nested.required(),
+                pick: plain_pick(cfg, name, def, avail),
+                entries: def
+                    .entries
+                    .iter()
+                    .map(|(&harness, p)| EntryView {
+                        harness,
+                        installed: avail(harness),
+                        model: p.model.as_deref(),
+                        effort: p.effort.as_deref(),
+                        sandbox: p.sandbox.as_ref().map(crate::config::SandboxLevel::as_str),
+                    })
+                    .collect(),
+            })
+            .collect(),
+        projects: (!cfg.files().pinned).then_some(&cfg.projects),
+    }
+}
+
+/// A harness's version as the text views show it, marked when a run would
+/// be refused on it.
+fn version_note(check: &VersionCheck) -> String {
+    match (&check.version, check.mark()) {
+        (Some(version), None) => version.clone(),
+        (Some(version), Some(mark)) => format!("{version}  {mark}"),
+        (None, mark) => mark.unwrap_or_default(),
+    }
+}
+
+/// The default view: what a run here can be primed with and run as, and the
+/// installed harnesses with their versions. Each
 /// profile shows its installed harnesses, the one a plain `-p <name>` picks
 /// marked `*`, and the first line of its comment; settings are left to
 /// `--all`. Profiles with no installed harness are hidden but named, so one an
 /// agent was told to use does not just vanish.
-pub fn render_list(cfg: &HrafnarConfig, avail: Availability) -> String {
+pub fn render_list(cfg: &HrafnarConfig, avail: Availability, checks: &Checks) -> String {
     let mut out = String::new();
-    let _ = write_list(&mut out, cfg, avail);
+    let _ = write_list(&mut out, cfg, avail, checks);
     out
 }
 
-fn write_list(out: &mut String, cfg: &HrafnarConfig, avail: Availability) -> std::fmt::Result {
+fn write_list(
+    out: &mut String,
+    cfg: &HrafnarConfig,
+    avail: Availability,
+    checks: &Checks,
+) -> std::fmt::Result {
     writeln!(out, "archetypes:")?;
     if cfg.archetypes.is_empty() {
         writeln!(out, "  (none)")?;
@@ -84,6 +235,16 @@ fn write_list(out: &mut String, cfg: &HrafnarConfig, avail: Availability) -> std
     let aw = cfg.archetypes.keys().map(String::len).max().unwrap_or(0);
     for (name, s) in &cfg.archetypes {
         writeln!(out, "  {name:<aw$}  {}", prime_preview(&s.value))?;
+    }
+
+    writeln!(out)?;
+    writeln!(out, "installed harnesses:")?;
+    if checks.is_empty() {
+        writeln!(out, "  (none)")?;
+    }
+    let vw = checks.keys().map(|h| h.as_str().len()).max().unwrap_or(0);
+    for (harness, check) in checks {
+        writeln!(out, "  {:<vw$}  {}", harness.as_str(), version_note(check))?;
     }
 
     writeln!(out)?;
@@ -160,7 +321,17 @@ fn write_list(out: &mut String, cfg: &HrafnarConfig, avail: Availability) -> std
                 "  warning: default profile '{name}' has several installed harnesses and \
                  [_defaults].prefer picks none: a run without -p needs --harness"
             )?,
-            Some(_) => {}
+            Some(def) => {
+                if let Some(pick) = plain_pick(cfg, name, def, avail)
+                    && checks.get(&pick).is_some_and(|check| !check.supported())
+                {
+                    writeln!(
+                        out,
+                        "  warning: default profile '{name}' picks {pick}, whose version is \
+                         refused (above): a run without -p will fail"
+                    )?;
+                }
+            }
         },
     }
 
@@ -239,15 +410,20 @@ fn env_keys(p: &Profile) -> Vec<&str> {
 }
 
 /// The terminal view: compact, no colours, one block per section.
-pub fn render_text(cfg: &HrafnarConfig, avail: Availability) -> String {
+pub fn render_text(cfg: &HrafnarConfig, avail: Availability, checks: &Checks) -> String {
     let mut out = String::new();
     // Writing into a `String` cannot fail; the `fmt::Result` plumbing exists
     // only so the body can use `?` instead of discarding each `writeln!`.
-    let _ = write_text(&mut out, cfg, avail);
+    let _ = write_text(&mut out, cfg, avail, checks);
     out
 }
 
-fn write_text(out: &mut String, cfg: &HrafnarConfig, avail: Availability) -> std::fmt::Result {
+fn write_text(
+    out: &mut String,
+    cfg: &HrafnarConfig,
+    avail: Availability,
+    checks: &Checks,
+) -> std::fmt::Result {
     writeln!(out, "files:")?;
     match cfg.files().local {
         Some(ref l) => writeln!(out, "  local:   {}", l.display())?,
@@ -295,10 +471,11 @@ fn write_text(out: &mut String, cfg: &HrafnarConfig, avail: Availability) -> std
         if is_default && !ok {
             missing_default = Some(harness);
         }
+        let version = checks.get(&harness).map(version_note).unwrap_or_default();
         let harness = harness.as_str();
         let status = if ok { "installed" } else { "NOT INSTALLED" };
         let mark = if is_default { "  default" } else { "" };
-        let line = format!("  {harness:<pw$}  {status:<13}{mark}");
+        let line = format!("  {harness:<pw$}  {status:<13}{mark:<9}  {version}");
         writeln!(out, "{}", line.trim_end())?;
     }
     if let Some(harness) = missing_default {
@@ -528,6 +705,79 @@ fn prime_preview(prime: &str) -> String {
 mod tests {
     use super::*;
     use crate::config::{Layer, parse_file, resolve};
+
+    fn render_list(cfg: &HrafnarConfig, avail: Availability) -> String {
+        super::render_list(cfg, avail, &Checks::new())
+    }
+
+    fn render_text(cfg: &HrafnarConfig, avail: Availability) -> String {
+        super::render_text(cfg, avail, &Checks::new())
+    }
+
+    fn checked(harness: Harness, printed: &str) -> (Harness, VersionCheck) {
+        let found = crate::harness::HarnessVersion::read(harness, printed).unwrap();
+        (harness, VersionCheck::of(harness, &found, 7))
+    }
+
+    #[test]
+    fn versions_are_listed_and_a_refused_one_stands_out() {
+        let checks = Checks::from([
+            checked(Harness::Claude, "2.1.352 (Claude Code)"),
+            checked(Harness::Codex, "codex-cli 0.150.0"),
+        ]);
+        let t = super::render_list(&cfg(), &avail(true), &checks);
+        assert!(
+            t.contains(
+                "installed harnesses:\n  claude  2.1.352\n  \
+                 codex   0.150.0  NOT SUPPORTED: needs 0.178.0 or later, before 1.0.0\n"
+            ),
+            "{t}"
+        );
+        // `deep`, the default, picks codex: refused, never moved to claude.
+        assert!(t.contains("codex*, claude"), "{t}");
+        assert!(
+            t.contains("default profile 'deep' picks codex, whose version is refused"),
+            "{t}"
+        );
+        let t = super::render_text(&cfg(), &avail(true), &checks);
+        assert!(
+            t.contains("codex   installed      default  0.150.0  NOT SUPPORTED"),
+            "{t}"
+        );
+        assert!(
+            t.contains("claude  installed               2.1.352\n"),
+            "{t}"
+        );
+    }
+
+    #[test]
+    fn the_json_listing_holds_the_checks_and_no_secrets() {
+        let (claude, check) = checked(Harness::Claude, "2.1.352 (Claude Code)");
+        let checks = Checks::from([(claude, check.clone())]);
+        let c = cfg();
+        let json = serde_json::to_value(listing(&c, &avail(false), &checks)).unwrap();
+        assert_eq!(json["project"], "/proj");
+        assert_eq!(
+            json["harnesses"].as_array().unwrap().len(),
+            Harness::all().len()
+        );
+        assert_eq!(json["harnesses"][0]["harness"], "claude");
+        assert_eq!(
+            json["harnesses"][0]["version"],
+            serde_json::to_value(&check).unwrap()
+        );
+        assert_eq!(json["harnesses"][1]["installed"], false);
+        assert_eq!(json["harnesses"][1]["version"], serde_json::Value::Null);
+        assert_eq!(json["default_profile"], "deep");
+        let deep = &json["profiles"][0];
+        assert_eq!(deep["name"], "deep");
+        assert_eq!(deep["pick"], "claude");
+        assert_eq!(deep["entries"][1]["model"], "fresh-model");
+        let text = json.to_string();
+        for absent in ["hunter2", "SECRET_TOKEN", "model_provider"] {
+            assert!(!text.contains(absent), "{absent}: {text}");
+        }
+    }
 
     const LOCAL: &str = "\
 [archetypes]

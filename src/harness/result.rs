@@ -390,6 +390,9 @@ pub struct HarnessResult {
     pub context_window: Option<super::ContextWindow>,
     /// Claude: the resolved instruction files hrafnar gave the run.
     pub claudemd: Option<Vec<String>>,
+    /// The check the run's harness was admitted on (`Admission`). `None`
+    /// only for a result nobody's harness made, such as a panicked launch's.
+    pub harness_version: Option<super::VersionCheck>,
     pub run_id: Option<crate::sessions::handoff::RunId>,
     /// Holds namespace ownership through recovery, durable recording and IPC.
     pub(crate) _reservation: Option<std::sync::Arc<crate::inflight::Reservation>>,
@@ -483,6 +486,10 @@ pub struct Served {
     pub cost_usd: Option<f64>,
     /// Claude and codex: what this invocation spent, per model.
     pub ledger: Option<UsageLedger>,
+    /// Claude: the version it stated in its `init` event. What ran, beside
+    /// `HarnessResult::harness_version`, which is what was checked; the two
+    /// are never merged.
+    pub reported_version: Option<String>,
 }
 
 /// What one invocation spent, per model that incurred it. Claude: summed from
@@ -696,7 +703,7 @@ impl Served {
         Self {
             models: models.into_iter().collect(),
             cost_usd,
-            ledger: None,
+            ..Self::default()
         }
     }
 
@@ -734,6 +741,7 @@ impl Served {
                 }
                 UsageLedger { models, ..ledger }
             }),
+            reported_version: self.reported_version.map(|v| redactor.redact(v)),
         }
     }
 
@@ -770,6 +778,7 @@ impl Served {
             }
             (a, b) => a.or(b),
         };
+        self.reported_version = other.reported_version.or(self.reported_version.take());
     }
 }
 

@@ -143,6 +143,7 @@ pub(super) async fn run_grok(
     prepared: &Prepared,
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
+    admission: &Admission,
 ) -> Result<RunOutput> {
     let session = &launch.start;
     let selection = &launch.settings.selection;
@@ -177,6 +178,7 @@ pub(super) async fn run_grok(
         prepared.trust_grant.is_some(),
         launched,
         runtime,
+        admission,
         &lease,
     )
     .await?;
@@ -288,6 +290,7 @@ pub(super) async fn run_grok(
             false,
             None,
             runtime,
+            admission,
             &lease,
         )
         .await
@@ -388,6 +391,7 @@ impl GrokTurn {
 }
 
 /// One grok process: a single headless turn.
+#[allow(clippy::too_many_arguments)]
 async fn run_grok_turn(
     launch: &super::LaunchSpec,
     // Prepared selector: never reconstruct this from requested permissions,
@@ -397,6 +401,7 @@ async fn run_grok_turn(
     trust: bool,
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
+    admission: &Admission,
     lease: &Lease,
 ) -> Result<GrokTurn> {
     // Grok prints one result at the end, with no time for the model's last
@@ -475,8 +480,6 @@ async fn run_grok_turn(
     args.push("--background-wait-timeout".to_string());
     args.push(GROK_COMMAND_WAIT_SECS.to_string());
 
-    let mut cmd = runtime.commands.get(Harness::Grok).build();
-    cmd.args(&args).current_dir(project_root);
     // Keep shell commands in the foreground until they finish. Grok moves any
     // command that blocks longer than 15s to the background, and headless `-p`
     // then only waits for it to *finish* before exiting; it never gives the
@@ -497,7 +500,7 @@ async fn run_grok_turn(
     // either.
     let wait_ms = (GROK_COMMAND_WAIT_SECS * 1000).to_string();
     let spec = ProcessSpec::new(
-        runtime.commands.get(Harness::Grok),
+        admission,
         args,
         project_root,
         &[
@@ -1021,8 +1024,9 @@ impl Prepared {
         sandbox: Option<&str>,
         launched: Option<LaunchSignal>,
         runtime: &HarnessRuntime,
+        admission: &Admission,
     ) -> Result<RunOutput> {
-        let result = run_grok(launch, sandbox, self, launched, runtime).await;
+        let result = run_grok(launch, sandbox, self, launched, runtime, admission).await;
         self.verify_trust(&launch.root);
         result
     }

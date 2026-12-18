@@ -15,9 +15,6 @@
 //! them without derailing the run. Only suspicious runs write a bundle, so
 //! clean runs stay uncluttered.
 
-mod probe;
-pub(crate) use probe::version_probe;
-
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
@@ -35,12 +32,9 @@ pub struct Incident<'a> {
     /// overrides are recorded), and the contents of runner-created temp files
     /// named in argv (codex's `-o` file, grok's prompt file).
     pub process: &'a crate::harness::ProcessSpec,
-    /// `<binary> <leading args> --version`, best-effort; deaths may be version-specific. It
-    /// probes the binary that actually ran, not the harness name: those differ
-    /// whenever the binary is overridden (the test harness runs a stub), and
-    /// probing the name recorded the host's real codex for a stub run. Taken by
-    /// the caller (`incident::version_probe`), so the probe is contained like
-    /// any harness process.
+    /// The version the run's harness was admitted on
+    /// (`harness::Admission`): deaths may be version-specific. A harness that
+    /// updated itself since ran as something newer.
     pub harness_version: Option<String>,
     pub session_id: Option<&'a str>,
     /// The prompt piped on the child's stdin: part of the invocation, so a
@@ -86,6 +80,8 @@ pub struct Meta {
     pub session_id: Option<String>,
     pub hrafnar_version: String,
     // Historical schema-1 key: keep it even though Incident uses harness_version.
+    // Older bundles hold everything `codex --version` printed, not the version
+    // alone.
     pub codex_version: Option<String>,
     /// Full argv including argv[0] (the binary).
     pub argv: Vec<String>,

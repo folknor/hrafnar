@@ -59,6 +59,7 @@ pub(super) fn start(
                 refusal: crate::launches::Refusal {
                     reason: crate::launches::RefusalReason::RequiredNestedBrokerUnavailable,
                     detail,
+                    harness_version: None,
                 },
                 message: "this session's profile has nested = \"required\", and the broker \
                           that serves nested hrafnar calls could not start; nothing was \
@@ -85,6 +86,17 @@ pub(super) struct Refused {
     message: String,
 }
 
+impl Refused {
+    /// A harness refused on its version: the check's own account of itself,
+    /// then `nothing`, which says what this command therefore did not do.
+    pub(super) fn version(check: crate::harness::VersionCheck, nothing: &str) -> Self {
+        Self {
+            message: format!("{}\n  {nothing}", check.describe()),
+            refusal: crate::launches::Refusal::of_version(check),
+        }
+    }
+}
+
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
@@ -97,7 +109,7 @@ impl std::error::Error for Refused {}
 pub(super) fn reword(why: &anyhow::Error, text: String) -> anyhow::Error {
     match why.downcast_ref::<Refused>() {
         Some(refused) => Refused {
-            refusal: refused.refusal,
+            refusal: refused.refusal.clone(),
             message: text,
         }
         .into(),
@@ -420,17 +432,18 @@ mod tests {
         let refusal = crate::launches::Refusal {
             reason: crate::launches::RefusalReason::RequiredNestedBrokerUnavailable,
             detail: None,
+            harness_version: None,
         };
         let refused: anyhow::Error = Refused {
-            refusal,
+            refusal: refusal.clone(),
             message: "no broker".into(),
         }
         .into();
         let noted = reword(&refused, format!("{refused:#}\n  Nothing was sent."));
         assert_eq!(format!("{noted:#}"), "no broker\n  Nothing was sent.");
         assert_eq!(
-            noted.downcast_ref::<Refused>().map(|r| r.refusal),
-            Some(refusal)
+            noted.downcast_ref::<Refused>().map(|r| &r.refusal),
+            Some(&refusal)
         );
         let plain = reword(&anyhow::anyhow!("other"), "other, noted".into());
         assert!(plain.downcast_ref::<Refused>().is_none());

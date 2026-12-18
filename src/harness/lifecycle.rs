@@ -26,7 +26,7 @@
 //! update: a fact arriving after the marker closed still counts for
 //! classification, but never puts a marker back up.
 
-use super::{Harness, HarnessCommand, HarnessRuntime, LaunchSignal, SessionStart};
+use super::{Admission, Harness, HarnessRuntime, LaunchSignal, SessionStart};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -62,8 +62,10 @@ pub struct ProcessSpec {
 }
 
 impl ProcessSpec {
+    /// The program and its leading arguments come from `admission` alone:
+    /// what runs is the command whose version was checked.
     pub fn new(
-        command: &HarnessCommand,
+        admission: &Admission,
         args: impl IntoIterator<Item = String>,
         cwd: &Path,
         defaults: &[(&str, String)],
@@ -71,6 +73,7 @@ impl ProcessSpec {
         forced: &[(&str, String)],
         stdin: Stdin,
     ) -> Self {
+        let command = admission.command();
         let mut env = BTreeMap::new();
         for (key, value) in defaults {
             env.insert((*key).to_string(), value.clone());
@@ -1180,17 +1183,20 @@ mod tests {
 
     #[test]
     fn the_spec_layers_env_and_sets_pwd_last() {
-        let command = HarnessCommand {
-            program: "prog".into(),
-            leading_args: vec!["lead".into()],
-        };
+        let admission = Admission::unchecked(
+            Harness::Codex,
+            crate::harness::HarnessCommand {
+                program: "prog".into(),
+                leading_args: vec!["lead".into()],
+            },
+        );
         let profile = BTreeMap::from([
             ("A".to_string(), "profile".to_string()),
             ("PWD".to_string(), "/elsewhere".to_string()),
             ("F".to_string(), "profile".to_string()),
         ]);
         let spec = ProcessSpec::new(
-            &command,
+            &admission,
             ["x".to_string()],
             Path::new("/proj"),
             &[("A", "default".into()), ("B", "default".into())],

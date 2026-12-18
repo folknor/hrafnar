@@ -148,6 +148,30 @@ fn claude_stream(events: &[&str]) -> String {
 }
 
 #[test]
+fn the_version_claude_states_at_startup_is_kept_when_it_is_plain_text() {
+    let init = |version: &str| {
+        serde_json::json!({
+            "type": "system", "subtype": "init", "session_id": "s",
+            "claude_code_version": version,
+        })
+        .to_string()
+    };
+    let reported = |lines: &[&str]| claude_served(&lines.join("\n")).reported_version;
+    assert_eq!(
+        reported(&[&init("2.1.353"), &init("2.1.354")]).as_deref(),
+        Some("2.1.353"),
+        "the first init's"
+    );
+    assert_eq!(reported(&[CLAUDE_INIT]), None);
+    for unfit in ["", "2.1\u{1b}[2J", &"9".repeat(65)] {
+        assert_eq!(reported(&[&init(unfit)]), None, "{unfit:?}");
+    }
+    // Another event carrying the key says nothing of claude.
+    let other = r#"{"type":"system","subtype":"status","claude_code_version":"9.9.9"}"#;
+    assert_eq!(reported(&[other]), None);
+}
+
+#[test]
 fn claude_clean_result_is_an_answer() {
     let stdout = claude_stream(&[CLAUDE_INIT, CLAUDE_OK]);
     let outcome =

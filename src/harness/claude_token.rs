@@ -15,6 +15,10 @@
 //! key is read from the global layer only, because a project file naming a
 //! command would run code from any checkout.
 //!
+//! The command runs contained, as a preflight of its launch (`preflight`): a
+//! daemon it starts is ended with it, and a launch does not settle while
+//! anything it started may still run.
+//!
 //! The token goes only into the environment of that claude process, after
 //! the profile's `env`, and is not kept past the `hrafnar` process. The
 //! helper's own stderr reaches the terminal unfiltered, so the helper can
@@ -27,10 +31,7 @@
 //! It works on decoded values, never on the raw stream: replacing text in
 //! JSON can break an escape and lose a valid result.
 
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use super::preflight::{Preflight, Ran, Void};
 
 /// The environment variable claude reads an OAuth token from.
 pub const TOKEN_VAR: &str = "CLAUDE_CODE_OAUTH_TOKEN";
@@ -46,10 +47,6 @@ pub const CREDENTIAL_TOKEN_COMMAND: &str = "token_command";
 /// marker that declares the default from one written before markers carried
 /// the policy. Rows leave the field absent for it, as they always have.
 pub const CREDENTIAL_LOGIN: &str = "login";
-
-/// Long enough for a password manager to answer; a helper that waits for
-/// input it can never get (stdin is closed) is killed past it.
-const HELPER_DEADLINE: Duration = Duration::from_secs(60);
 
 /// Shorter than any Claude OAuth token.
 const MIN_TOKEN_LEN: usize = 32;
@@ -75,78 +72,101 @@ impl std::fmt::Debug for ClaudeToken {
 #[derive(Debug)]
 pub struct TokenSource {
     command: String,
-    fetched: OnceLock<Result<ClaudeToken, String>>,
+    fetched: tokio::sync::OnceCell<Result<ClaudeToken, String>>,
 }
 
 impl TokenSource {
     pub fn new(command: String) -> Self {
         Self {
             command,
-            fetched: OnceLock::new(),
+            fetched: tokio::sync::OnceCell::new(),
         }
     }
 
-    /// Run the command once (blocking) and return its token, or why there is
-    /// none. Later calls return the first result.
-    pub fn fetch(&self) -> Result<ClaudeToken, String> {
+    /// Run the command once, as a preflight of `launch` (`preflight`), and
+    /// return its token, or why there is none. Later calls return the first
+    /// result.
+    pub async fn fetch(
+        &self,
+        lifecycle: &crate::supervisor::Lifecycle,
+        teardown: &crate::contained::Settings,
+        launch: Option<&crate::launches::Launch>,
+    ) -> Result<ClaudeToken, String> {
         self.fetched
-            .get_or_init(|| run_helper(&self.command))
+            .get_or_init(|| run_helper(&self.command, lifecycle, teardown, launch))
+            .await
             .clone()
     }
 }
 
+/// The most the command may print: far more than a token.
+const OUTPUT_MAX: usize = 64 << 10;
+
 /// `sh -c <command>` from `$HOME` (never the project, whose files the command
 /// is not meant to see), stdin closed, stderr passed through so a helper can
 /// explain itself to the operator, stdout read as the token.
-fn run_helper(command: &str) -> Result<ClaudeToken, String> {
+async fn run_helper(
+    command: &str,
+    lifecycle: &crate::supervisor::Lifecycle,
+    teardown: &crate::contained::Settings,
+    launch: Option<&crate::launches::Launch>,
+) -> Result<ClaudeToken, String> {
     let home = std::env::var_os("HOME").unwrap_or_else(|| "/".into());
-    let mut child = Command::new("/bin/sh")
-        .arg("-c")
-        .arg(command)
-        .current_dir(&home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .map_err(|e| format!("could not run claude_token_command: {e}"))?;
-    let mut stdout = child
-        .stdout
-        .take()
-        .ok_or("claude_token_command stdout unavailable")?;
-    let (sent, received) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let mut out = Vec::new();
-        let _ = sent.send(stdout.read_to_end(&mut out).map(|_| out));
-    });
-    let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) if started.elapsed() < HELPER_DEADLINE => {
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Ok(None) => {
-                let _ = child.kill();
-                std::thread::spawn(move || {
-                    let _ = child.wait();
-                });
-                return Err(format!(
-                    "claude_token_command did not finish in {}s",
-                    HELPER_DEADLINE.as_secs()
-                ));
-            }
-            Err(e) => return Err(format!("claude_token_command failed: {e}")),
+    let process = crate::keeper::Launch::new(
+        std::ffi::OsStr::new("/bin/sh"),
+        ["-c".into(), command.into()],
+        std::path::Path::new(&home),
+        crate::keeper::Environment::Inherit(Vec::new()),
+    )
+    .map_err(|e| format!("could not run claude_token_command: {e}"))?;
+    let preflight = Preflight {
+        what: crate::launches::Preflight::ClaudeTokenCommand,
+        process,
+        label: "claude_token_command",
+        deadline: teardown.token_timeout,
+        output_max: OUTPUT_MAX,
+        stderr_inherited: true,
+        lifecycle,
+        teardown,
+    };
+    let (status, stdout) = match super::preflight::run(preflight, launch).await {
+        Err(Void::Stopped) => return Err("hrafnar was signalled to stop".into()),
+        Err(Void::Unrecorded(why)) => {
+            return Err(format!(
+                "claude_token_command was not run: could not record it in its launch: {why}"
+            ));
         }
+        Err(Void::TeardownUnknown) => {
+            return Err(
+                "what claude_token_command started could not be confirmed over, and may still \
+                 be running"
+                    .into(),
+            );
+        }
+        Ok(Ran::NotStarted) => return Err("could not run claude_token_command".into()),
+        Ok(Ran::Timeout) => {
+            return Err(format!(
+                "claude_token_command did not finish in {}s",
+                teardown.token_timeout.as_secs()
+            ));
+        }
+        Ok(Ran::Exited { status, stdout, .. }) => (status, stdout),
     };
     if !status.success() {
-        return Err(format!("claude_token_command exited with {status}"));
+        let how = match (status.code(), status.signal_name()) {
+            (Some(code), _) => format!("exited with status {code}"),
+            (None, Some(signal)) => format!("exited on {signal}"),
+            (None, None) => "did not report how it exited".to_owned(),
+        };
+        return Err(format!("claude_token_command {how}"));
     }
-    let out = match received.recv_timeout(HELPER_DEADLINE.saturating_sub(started.elapsed())) {
-        Ok(Ok(out)) => out,
-        Ok(Err(e)) => return Err(format!("reading claude_token_command output failed: {e}")),
-        Err(_) => return Err("claude_token_command output did not end".into()),
-    };
-    parse_token(&out)
+    if stdout.over {
+        return Err("claude_token_command printed far more than a token".into());
+    }
+    if !stdout.whole {
+        return Err("claude_token_command output could not be read to its end".into());
+    }
+    parse_token(&stdout.kept)
 }
 
 /// The command's stdout, trimmed. One line of printable text, or an error
@@ -319,22 +339,6 @@ mod tests {
             let err = parse_token(out).expect_err("refused");
             assert!(!err.contains("sekrit"), "{err}");
         }
-    }
-
-    #[test]
-    fn the_helper_runs_once_and_its_result_is_cached() {
-        let tok = "tok-0123456789abcdefghijklmnopqrstuvwxyz";
-        let source = TokenSource::new(format!("echo {tok}"));
-        assert_eq!(source.fetch().expect("token").value(), tok);
-        assert_eq!(source.fetch().expect("token").value(), tok);
-    }
-
-    #[test]
-    fn a_failing_helper_reports_its_status() {
-        let err = TokenSource::new("exit 3".into())
-            .fetch()
-            .expect_err("failed");
-        assert!(err.contains("exited"), "{err}");
     }
 
     #[test]

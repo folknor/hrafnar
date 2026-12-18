@@ -288,6 +288,7 @@ pub(super) async fn run_codex(
     root_paths: &[String],
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
+    admission: &Admission,
 ) -> Result<RunOutput> {
     let session = &launch.start;
     let selection = &launch.settings.selection;
@@ -464,6 +465,7 @@ pub(super) async fn run_codex(
         known_session_id,
         launched,
         runtime,
+        admission,
     )
     .await
 }
@@ -481,18 +483,18 @@ async fn run_codex_json(
     known_session_id: Option<SessionId>,
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
+    admission: &Admission,
 ) -> Result<RunOutput> {
     let env = launch.settings.env.as_ref();
     let prompt = launch.prompt.as_str();
     let project_root = launch.root.as_path();
-    let command = runtime.commands.get(Harness::Codex);
     // Launched under a keeper (`contained::spawn`), which puts codex in a
     // process group of its own, out of reach of a terminal SIGINT (the signal
     // supervisor stops runs instead), and tears down everything codex started
     // (exec-server, unified-exec cells, sandboxed shells in sessions of their
     // own, MCP servers) when the run ends, however it ends.
     let spec = ProcessSpec::new(
-        command,
+        admission,
         args,
         project_root,
         // Make a codex panic legible: without this it exits 1 with no trace,
@@ -735,7 +737,7 @@ async fn run_codex_json(
     let ended_at = std::time::Instant::now();
     let interrupt_requested = ended.interrupt_requested;
     let stopped_by_signal = ended.stopped_by_signal;
-    let mut leftovers = ended.leftovers;
+    let leftovers = ended.leftovers;
     // `None` when the keeper could not report it: the digest then shows no
     // exit code, the run reads as suspicious (bundled, transcript read), and
     // its session and any answer survive; the ledger already fails the
@@ -965,19 +967,8 @@ async fn run_codex_json(
     // becomes the bundle's verdict, so it does not read as a hang.
     // An operator interrupt is not an incident: the missing answer is explained.
     let incident_path = if suspicious && !interrupted {
-        // The version probe runs a harness binary too, so it is contained
-        // like the run, and what it leaves joins the run's leftovers.
-        let (codex_version, probe_leftovers) = crate::incident::version_probe(
-            &runtime.lifecycle,
-            &command.program,
-            &command.leading_args,
-            &runtime.teardown,
-            Some(&runtime.evidence),
-        )
-        .await;
-        leftovers.merge(probe_leftovers);
         match crate::incident::write_bundle(&crate::incident::Incident {
-            harness_version: codex_version,
+            harness_version: admission.check().version.clone(),
             harness: Harness::Codex,
             // The process exactly as it was spawned (program, argv, cwd and
             // every env override, the runner's own included), so the replay

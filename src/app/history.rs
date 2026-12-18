@@ -140,6 +140,8 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
                     served_model: node.served_model.as_deref(),
                     digest: node.digest.as_ref(),
                     claudemd: node.claudemd.as_deref(),
+                    harness_version: node.harness_version.as_ref(),
+                    reported_version: node.reported_version.as_deref(),
                     caller: node.caller.as_ref(),
                     started_epoch: node.started_epoch,
                     operator_prompt: Preview::of(node.operator_prompt.as_deref()),
@@ -359,6 +361,15 @@ fn print_launch(view: &crate::launches::LaunchView, depth: usize) {
     outln!("{pad}launch: {} ({verb}, {state})", view.launch);
     if let Some(end) = &view.end {
         outln!("{pad}  exit: {}", end.exit_code);
+        if let Some(check) = end
+            .refusal
+            .as_ref()
+            .and_then(|r| r.harness_version.as_ref())
+        {
+            for line in format!("refused: {}", check.describe()).lines() {
+                outln!("{pad}  {line}");
+            }
+        }
     }
     if let Some(project) = &view.project {
         outln!("{pad}  project: {project}");
@@ -424,6 +435,9 @@ fn print_launch(view: &crate::launches::LaunchView, depth: usize) {
         }
         if let Some(started) = a.started_epoch {
             outln!("{pad}    started: {}", crate::audit::chrono_utc(started));
+        }
+        if let Some(version) = a.harness_version.as_ref().and_then(|c| c.version.as_ref()) {
+            outln!("{pad}    harness version: {version}");
         }
         if let Some(model) = &a.model {
             outln!("{pad}    model: {model}");
@@ -564,6 +578,10 @@ struct InvocationView<'a> {
     digest: Option<&'a harness::DigestSummary>,
     /// The instruction files this invocation asked claude to read, by path.
     claudemd: Option<&'a [String]>,
+    /// The version check its harness was admitted on, and what claude said
+    /// of itself; null on records older than them.
+    harness_version: Option<&'a harness::VersionCheck>,
+    reported_version: Option<&'a str>,
     /// Which Claude Code agent sent this invocation's launch; null when not
     /// known.
     caller: Option<&'a crate::callers::Caller>,
@@ -924,6 +942,10 @@ struct Listed<'a> {
     usage_ledger: Option<&'a harness::UsageLedger>,
     /// The instruction files this row's invocation asked claude to read.
     claudemd: Option<&'a [String]>,
+    /// The version check this row's harness was admitted on, and what claude
+    /// said of itself; null on rows older than them.
+    harness_version: Option<&'a harness::VersionCheck>,
+    reported_version: Option<&'a str>,
     /// Which Claude Code agent sent this row's launch (`crate::callers`):
     /// this row's own, never inherited from its session's opener. Null when
     /// not known.
@@ -948,6 +970,8 @@ impl<'a> Listed<'a> {
             claude_code_session: row.claude_code_session.as_deref(),
             usage_ledger: row.usage_ledger.as_ref(),
             claudemd: row.claudemd.as_deref(),
+            harness_version: row.harness_version.as_ref(),
+            reported_version: row.reported_version.as_deref(),
             caller: row.caller.as_ref(),
             started_epoch: row.started_epoch,
         }

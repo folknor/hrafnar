@@ -44,13 +44,14 @@ text:
   `parent`, `transcript`, and the latest row's `digest`, `response` and
   `error` as recorded. `invocations` lists each invocation with its
   `run_id`, `parent_run`, `kind`, `timestamp`, `started_epoch`, `source`,
-  `launch`, `served_model`, `digest`, `claudemd`, `caller`,
-  `operator_prompt` and `assembled_prompt`, and its `children`
+  `launch`, `served_model`, `digest`, `claudemd`, `harness_version`,
+  `reported_version`, `caller`, `operator_prompt` and `assembled_prompt`,
+  and its `children`
 - **a run**: the invocation's `run_id`, `parent_run`, `session`, `harness`,
   `project`, `kind`, `timestamp`, `started_epoch`, `source`, `launch`,
-  `served_model`, `digest`, `usage_ledger`, `claudemd`, `caller`,
-  `response`, `error`, `operator_prompt` and `assembled_prompt`, with its
-  `parent` and `children`
+  `served_model`, `digest`, `usage_ledger`, `claudemd`, `harness_version`,
+  `reported_version`, `caller`, `response`, `error`, `operator_prompt` and
+  `assembled_prompt`, with its `parent` and `children`
 - **the invocations a listing selects**: under "Listing invocations" below
 - **a launch**: `hrafnar man launches`
 
@@ -76,6 +77,11 @@ is `[]` when the profile named none, and null when the run had no
 `claudemd` or its paths did not resolve. These views also show null for an
 invocation only the audit log holds, where `--launch`, which reads the
 launch's own record, can still have the paths.
+
+`harness_version` is the version check the invocation's harness passed, and
+`reported_version` what claude said of itself (`hrafnar man versions`). Both
+are null on records older than them, and like `claudemd` for an invocation
+only the audit log holds.
 
 `parent` has the parent's `run_id`, its `session`, and `resolved`, which is
 false when that run was not recorded. Each child has its `run_id`, `session`
@@ -103,7 +109,7 @@ empty list.
 Each has `run_id` (null on rows recorded before run ids were), `session`,
 `harness`, `kind`, `timestamp`, `epoch_secs`, `started_epoch`, `project`,
 `launch`, `parent_run`, `labels`, `claude_code_session`, `usage_ledger`,
-`claudemd` and `caller`.
+`claudemd`, `harness_version`, `reported_version` and `caller`.
 `labels` are those a query counts the invocation under, inherited ones
 included; `caller` is always the row's own, never its session opener's.
 `usage_ledger` is that row's own spend, null where none was recorded, so

@@ -33,7 +33,8 @@ cargo install hrafnar
 Or, from a checkout, `cargo install --path .`.
 
 It drives whichever harnesses are on your `PATH`: `claude`, `codex`, `grok`,
-`maki` or `agy`. `hrafnar list --all` shows which ones this host has.
+`maki` or `agy`. `hrafnar list` shows which ones this host has, and whether
+their versions are supported (`hrafnar man versions`).
 
 ## Quick start
 

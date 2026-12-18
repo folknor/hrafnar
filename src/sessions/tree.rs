@@ -51,6 +51,10 @@ pub struct Node {
     pub usage_ledger: Option<crate::harness::UsageLedger>,
     /// `SessionRow::claudemd`; the audit log does not hold it.
     pub claudemd: Option<Vec<String>>,
+    /// `SessionRow::harness_version` and `SessionRow::reported_version`; the
+    /// audit log does not hold them.
+    pub harness_version: Option<crate::harness::VersionCheck>,
+    pub reported_version: Option<String>,
     /// Which Claude Code agent sent the invocation's launch, when known.
     pub caller: Option<crate::callers::Caller>,
     /// When the invocation began; `timestamp` is when it ended.
@@ -104,6 +108,8 @@ impl Index {
                 digest: row.digest.clone(),
                 usage_ledger: row.usage_ledger.clone(),
                 claudemd: row.claudemd.clone(),
+                harness_version: row.harness_version.clone(),
+                reported_version: row.reported_version.clone(),
                 caller: row.caller.clone(),
                 started_epoch: row.started_epoch,
                 response: row.response.clone(),
@@ -130,6 +136,8 @@ impl Index {
                 digest: entry.digest,
                 usage_ledger: None,
                 claudemd: None,
+                harness_version: None,
+                reported_version: None,
                 caller: entry.caller,
                 started_epoch: entry.started_epoch,
                 response: entry.response,
@@ -233,6 +241,8 @@ mod tests {
             digest: None,
             usage_ledger: None,
             claudemd: None,
+            harness_version: None,
+            reported_version: None,
             caller: None,
             started_epoch: None,
             response: None,

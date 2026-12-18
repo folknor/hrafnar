@@ -10,6 +10,7 @@ use crate::{
     prompt,
 };
 
+mod admission;
 mod brokered;
 mod history;
 mod hook;
@@ -216,7 +217,8 @@ pub async fn run() -> Result<CommandExit> {
             Ok(exit) => (exit.code(), None),
             Err(e) => (
                 CommandExit::Failed.code(),
-                e.downcast_ref::<brokered::Refused>().map(|r| r.refusal),
+                e.downcast_ref::<brokered::Refused>()
+                    .map(|r| r.refusal.clone()),
             ),
         };
         seal.finish(code, refusal);
@@ -307,13 +309,18 @@ async fn dispatch(
             config_write::init(&project::select(selector)?)?;
             return Ok(CommandExit::Success);
         }
-        Some(cli::Command::List { projects, all }) => {
-            let view = match (projects, all) {
-                (true, _) => config_cmd::View::Projects,
-                (false, true) => config_cmd::View::All,
-                (false, false) => config_cmd::View::Terse,
+        Some(cli::Command::List {
+            projects,
+            all,
+            json,
+        }) => {
+            let view = match (projects, all, json) {
+                (true, _, _) => config_cmd::View::Projects,
+                (false, true, _) => config_cmd::View::All,
+                (false, false, true) => config_cmd::View::Json,
+                (false, false, false) => config_cmd::View::Terse,
             };
-            config_cmd::run(&project::select(selector)?, view)?;
+            config_cmd::run(&project::select(selector)?, view, &lifecycle).await?;
             return Ok(CommandExit::Success);
         }
         Some(cli::Command::Message {
@@ -478,20 +485,33 @@ async fn dispatch(
         profile_def,
         cli.harness,
         cfg.prefer(),
-        &harness::is_available,
+        // On the PATH each entry's run would have.
+        &|h| {
+            let env = profile_def.entries.get(&h).and_then(|p| p.env.as_ref());
+            harness::is_available_to(h, &project_root, env)
+        },
     )?;
     let definition = profile_def
         .entry(prov_name)
         .expect("choose_harness returns a harness the profile defines");
 
-    let installed = harness::is_available(prov_name);
     let assembled = prompt::assemble(&prime, &stdin_instructions);
+    let settings = harness::RunSettings::from_profile(prov_name, Some(&definition));
+    let installed = harness::is_available_to(prov_name, &project_root, settings.env());
+    let target = admission::Target {
+        harness: prov_name,
+        project: &project_root,
+        env: settings.env(),
+        lifecycle: &lifecycle,
+    };
 
     // Dry run: print what would be sent and exit. It launches nothing, so a
-    // missing harness only warns.
+    // missing or unsupported harness only warns.
     if cli.dry_run {
         errln!("harness: {prov_name} ({})", definition.table);
-        if !installed {
+        if installed {
+            admission::warn_unsupported(&target).await;
+        } else {
             errln!("warning: {prov_name} is not installed on this host; a real run would fail");
         }
         outln!("{assembled}");
@@ -504,13 +524,12 @@ async fn dispatch(
     // list` reports availability so an orchestrator can learn it up front.
     if !installed {
         bail!(
-            "{prov_name} is not installed on this host (not found on PATH)\n  \
+            "{prov_name} is not installed on this host (not found on the run's PATH)\n  \
              Nothing was launched. Install it, or pick another of the profile's \
              harnesses with --harness, or another profile with -p."
         );
     }
 
-    let settings = harness::RunSettings::from_profile(prov_name, Some(&definition));
     // The project, family and selection are known now and nothing has
     // launched: journaled before the lock wait, so `hrafnar ps` shows a run
     // queued behind it with its project, harness and profile. The family is
@@ -529,6 +548,10 @@ async fn dispatch(
             Some((prov_name, settings.origin())),
         )?;
     }
+
+    // Once the launch can record it, and before the launch lock: a harness
+    // slow to answer holds up this run alone.
+    let admission = admission::admit(&target, launch, "Nothing was launched.").await?;
 
     // Harness execution and recording live in launch; views live in history.
     // The host-wide launch lock spaces out `hrafnar` calls fired together.
@@ -598,6 +621,7 @@ async fn dispatch(
             root: project_root,
         },
         runtime: harness_runtime,
+        admission,
         host_lock: std::sync::Arc::clone(&host_lock),
         host_lock_path: lock_path.clone(),
     };
@@ -672,6 +696,7 @@ fn panicked_result(harness: harness::Harness, why: &str) -> harness::HarnessResu
         prompt_cache_ttl: None,
         context_window: None,
         claudemd: None,
+        harness_version: None,
         run_id: None,
         _reservation: None,
         harness,

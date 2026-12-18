@@ -5,6 +5,25 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `hrafnar` refuses a harness whose version it does not support, before it
+  starts one and, for a message, before it interrupts anything. Supported:
+  claude 2.1.352 up to 2.2.0, codex 0.178.0 up to 1.0.0, grok 1.0.40 up to
+  2.0.0, agy 1.5.32 up to 2.0.0, maki from 0.7.4. Update or pin a harness
+  outside that; there is no override. A wrapper around a harness must pass
+  `--version` through. `--dry-run` warns. The refusal is typed in the
+  launch's end, and the check is recorded as `harness_version`, beside
+  claude's own `reported_version` (`hrafnar man versions`).
+- `hrafnar list` shows the installed harnesses with their versions, and
+  `hrafnar list --json` prints the harnesses, archetypes, profiles and
+  projects of this host as one object.
+- `claude_token_command` runs contained: what it leaves running when it ends
+  or times out is ended, a daemon it started included, and it can no longer
+  prompt on the terminal. Start a password agent yourself if the command
+  relied on starting one.
+- A run finds its harness on the `PATH` its profile's `env` sets, if it sets
+  one. Before, a harness only there was called not installed.
+- An incident bundle's `codex_version` holds the version alone, the one the
+  run was admitted on, instead of everything `codex --version` printed.
 - A claude run's `CLAUDE_CODE_OAUTH_TOKEN` is removed from its answer,
   errors, refused calls and records wherever it came from: before, only a
   `claude_token_command` token was, not an inherited one or one from the

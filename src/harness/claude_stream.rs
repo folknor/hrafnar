@@ -100,6 +100,29 @@ pub(super) struct ClaudeMetrics {
     /// was written then (`ModelEvidence`). Stamped on receipt, which is as
     /// close to the model's response as the stream gets.
     pub(super) model_evidence: crate::harness::ModelEvidence,
+    /// The version claude's first `init` stated (`Served::reported_version`).
+    reported_version: Option<String>,
+}
+
+/// The longest version claude may state of itself that is recorded.
+const REPORTED_VERSION_MAX: usize = 64;
+
+/// The version a claude `init` event states as `claude_code_version`, when
+/// it is fit to record: short, printable text.
+fn reported_version(line: &[u8]) -> Option<String> {
+    #[derive(serde::Deserialize)]
+    struct Init {
+        #[serde(rename = "type")]
+        kind: String,
+        subtype: String,
+        claude_code_version: String,
+    }
+    let init: Init = serde_json::from_slice(line).ok()?;
+    let version = init.claude_code_version;
+    let fit = !version.is_empty()
+        && version.len() <= REPORTED_VERSION_MAX
+        && version.chars().all(|c| c == ' ' || c.is_ascii_graphic());
+    (init.kind == "system" && init.subtype == "init" && fit).then_some(version)
 }
 
 /// The text maki returns to the model for a call its permission gate refused
@@ -596,6 +619,11 @@ impl ClaudeMetrics {
         self.record_denials(line);
         if self.dialect == Dialect::Claude {
             self.record_ledger(line);
+            // Read from the first line that carries one: a run has one init,
+            // and later lines are not parsed for it.
+            if self.reported_version.is_none() && self.turn_results == 0 {
+                self.reported_version = reported_version(line);
+            }
         }
         // The count is read apart from the metric fields, so a `result`
         // whose usage does not decode still states its turns, and one whose
@@ -786,6 +814,7 @@ impl ClaudeMetrics {
         };
         let mut served = Served::new(self.models.iter().cloned(), cost);
         served.ledger = ledger;
+        served.reported_version = self.reported_version.clone();
         served
     }
 }

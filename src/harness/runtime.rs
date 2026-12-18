@@ -1,8 +1,9 @@
 //! The runtime an invocation runs in, as opposed to what it asks for: the
 //! command `Lifecycle`, the data directory and log family, the run's identity
-//! and reservation, watchdog and teardown timings, and the executable each
-//! harness is launched with (`HarnessCommand`, which tests point at stub
-//! scripts).
+//! and reservation, and watchdog and teardown timings. Also the executable
+//! each harness is launched with (`HarnessCommand`, which tests point at stub
+//! scripts): that is not part of the runtime, because what runs is what was
+//! admitted (`Admission`).
 
 /// A trusted executable and its leading arguments. Adapters append their own
 /// arguments and retain ownership of cwd, environment, stdio and containment.
@@ -11,14 +12,6 @@
 pub struct HarnessCommand {
     pub program: String,
     pub leading_args: Vec<String>,
-}
-
-impl HarnessCommand {
-    pub fn build(&self) -> tokio::process::Command {
-        let mut command = tokio::process::Command::new(&self.program);
-        command.args(&self.leading_args);
-        command
-    }
 }
 
 /// Total command configuration for the closed harness set. Private storage
@@ -66,10 +59,9 @@ impl HarnessCommands {
 }
 
 /// Execution context for all harness runners. Production supplies its command
-/// lifecycle; tests construct isolated domains and inject commands/timings.
+/// lifecycle; tests construct isolated domains and inject timings.
 #[derive(Clone)]
 pub struct HarnessRuntime {
-    pub commands: HarnessCommands,
     pub run_id: crate::sessions::handoff::RunId,
     pub predecessor: Option<crate::sessions::handoff::RunId>,
     pub reservation: Option<std::sync::Arc<crate::inflight::Reservation>>,
@@ -129,16 +121,15 @@ impl HarnessRuntime {
         rt
     }
 
-    /// The configured command's token, run off the async workers. `None` when
-    /// no command is configured.
+    /// The configured command's token. `None` when no command is configured.
     pub async fn fetch_claude_token(
         &self,
     ) -> Option<Result<super::claude_token::ClaudeToken, String>> {
-        let source = std::sync::Arc::clone(self.claude_token.as_ref()?);
+        let source = self.claude_token.as_ref()?;
         Some(
-            tokio::task::spawn_blocking(move || source.fetch())
-                .await
-                .unwrap_or_else(|e| Err(format!("claude_token_command task failed: {e}"))),
+            source
+                .fetch(&self.lifecycle, &self.teardown, self.launch.as_ref())
+                .await,
         )
     }
 }
@@ -150,7 +141,6 @@ impl HarnessRuntime {
         log_family: crate::data::LogFamily,
     ) -> Self {
         Self {
-            commands: HarnessCommands::default(),
             run_id: crate::sessions::handoff::RunId::default(),
             predecessor: None,
             reservation: None,

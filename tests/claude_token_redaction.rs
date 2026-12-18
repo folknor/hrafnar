@@ -4,6 +4,9 @@
 //! child processes, since what is tested is everything that leaves the
 //! command: its output, its data directory and the later `sessions` views.
 
+#[path = "support/version.rs"]
+mod version;
+
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
@@ -51,7 +54,8 @@ impl Fixture {
         std::fs::write(root.join("project/.hrafnar.toml"), "").expect("project config");
         std::fs::write(root.join("project/RULES.md"), "be brief\n").expect("rules");
         let stub = root.join("bin/claude");
-        std::fs::write(&stub, STUB).expect("stub");
+        let script = version::answering(hrafnar::harness::Harness::Claude, STUB);
+        std::fs::write(&stub, script).expect("stub");
         let mut perms = std::fs::metadata(&stub).expect("stub").permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
         std::fs::set_permissions(&stub, perms).expect("chmod");

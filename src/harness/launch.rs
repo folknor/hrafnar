@@ -241,6 +241,12 @@ impl RunSettings {
         self.context_window
     }
 
+    /// The profile's variables, values included: for the process, never for
+    /// a record (`env_keys`).
+    pub fn env(&self) -> Option<&BTreeMap<String, String>> {
+        self.env.as_ref()
+    }
+
     pub fn env_keys(&self) -> Vec<String> {
         self.env
             .as_ref()

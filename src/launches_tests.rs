@@ -26,6 +26,7 @@ fn result(run: &RunId, session: &str) -> crate::harness::HarnessResult {
         prompt_cache_ttl: None,
         context_window: None,
         claudemd: None,
+        harness_version: None,
         run_id: Some(run.clone()),
         _reservation: None,
         harness: crate::harness::Harness::Codex,
@@ -611,8 +612,9 @@ fn a_refusal_is_recorded_on_the_seal() {
     let refusal = Refusal {
         reason: RefusalReason::RequiredNestedBrokerUnavailable,
         detail: Some(RefusalDetail::SocketPathTooLong),
+        harness_version: None,
     };
-    launch.seal_with(1, Some(refusal));
+    launch.seal_with(1, Some(refusal.clone()));
     let seal = read_seal(&data, launch.id())
         .expect("read")
         .expect("sealed");
@@ -626,6 +628,107 @@ fn a_refusal_is_recorded_on_the_seal() {
             "detail": "socket_path_too_long",
         })
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+fn check(harness: crate::harness::Harness, printed: &str) -> crate::harness::VersionCheck {
+    let found = crate::harness::HarnessVersion::read(harness, printed).expect("a version");
+    crate::harness::VersionCheck::of(harness, &found, 7)
+}
+
+/// A version refusal carries its whole check, so a reader needs nothing but
+/// the seal to explain it.
+#[test]
+fn a_version_refusal_carries_its_check() {
+    use crate::harness::Harness;
+    let (root, data) = scratch();
+    for (printed, reason) in [
+        ("2.1.351 (Claude Code)", "harness_version_below_minimum"),
+        ("2.2.0 (Claude Code)", "harness_version_not_yet_supported"),
+    ] {
+        let launch = Launch::admit(&data, None, Verb::Run, None).expect("launch");
+        let found = check(Harness::Claude, printed);
+        launch.seal_with(1, Some(Refusal::of_version(found.clone())));
+        let view = serde_json::to_value(tree(&data, launch.id()).expect("tree")).expect("json");
+        let refusal = &view["end"]["refusal"];
+        assert_eq!(refusal["reason"], reason);
+        let carried: crate::harness::VersionCheck =
+            serde_json::from_value(refusal["harness_version"].clone()).expect("the check");
+        assert_eq!(carried, found);
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn an_attempt_carries_its_version_check_from_the_outcome() {
+    let (root, data) = scratch();
+    let launch = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    launch
+        .resolve(LogFamily::Public, Path::new("/p"), None)
+        .expect("resolve");
+    let run = RunId::default();
+    launch
+        .attempt(&run, None, &fresh(), None, 7)
+        .expect("attempt");
+    let mut with_version = row(&run, "s1");
+    let found = check(crate::harness::Harness::Claude, "2.1.352 (Claude Code)");
+    with_version.harness_version = Some(found.clone());
+    with_version.reported_version = Some("2.1.353".into());
+    launch.outcome(&with_version, &result(&run, "s1"));
+    let view = tree(&data, launch.id()).expect("tree");
+    assert_eq!(view.attempts[0].harness_version.as_ref(), Some(&found));
+    assert_eq!(
+        view.attempts[0].reported_version.as_deref(),
+        Some("2.1.353"),
+        "what claude said of itself stays apart"
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// A preflight belongs to its launch from before it spawns: until its
+/// teardown is known to be clean, the launch cannot certify.
+#[test]
+fn a_launch_answers_for_its_preflights() {
+    let (root, data) = scratch();
+    let admitted = || {
+        let launch = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+        launch
+            .resolve(LogFamily::Public, Path::new("/p"), None)
+            .expect("resolve");
+        launch
+    };
+    let certified = |launch: &Launch| {
+        launch.seal(1);
+        read_seal(&data, launch.id())
+            .expect("read")
+            .expect("sealed")
+            .certifies()
+    };
+    let clean = admitted();
+    for what in [Preflight::VersionCheck, Preflight::ClaudeTokenCommand] {
+        clean.begin_preflight(what).expect("journaled").over(Ok(()));
+    }
+    assert!(certified(&clean));
+    let unclean = admitted();
+    unclean
+        .begin_preflight(Preflight::ClaudeTokenCommand)
+        .expect("journaled")
+        .over(Err("it left survivors".into()));
+    assert!(!certified(&unclean));
+    let unseen = admitted();
+    drop(
+        unseen
+            .begin_preflight(Preflight::VersionCheck)
+            .expect("journaled"),
+    );
+    assert!(!certified(&unseen), "nobody saw it end");
+    // A preflight is neither an attempt nor something a reader trips over.
+    let view = tree(&data, clean.id()).expect("tree");
+    assert!(view.complete && view.attempts.is_empty() && view.unreadable.is_empty());
+    // With nowhere to record it, it is not begun.
+    let unresolved = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    assert!(unresolved.begin_preflight(Preflight::VersionCheck).is_err());
+    assert!(certified(&unresolved), "and nothing is owed for it");
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -658,6 +761,7 @@ fn a_seal_with_an_unknown_refusal_still_certifies() {
         Some(Refusal {
             reason: RefusalReason::Unknown,
             detail: Some(RefusalDetail::Unknown),
+            harness_version: None,
         })
     );
     assert!(children_settled(&data, std::slice::from_ref(&parent)));
@@ -700,7 +804,7 @@ fn a_child_launch_settles_its_parent_only_when_certified_or_empty() {
     let (root, data) = scratch();
     let me = std::process::id();
     let start = crate::process::stat_ppid_start(me).map(|(_, s)| s);
-    let gone = |data: &DataDir, journal: bool| {
+    let gone = |data: &DataDir, journal: Option<&str>| {
         let id = LaunchId::mint();
         let edge = children_dir(data, parent.as_str()).expect("dir");
         std::fs::create_dir_all(&edge).expect("mkdir");
@@ -722,30 +826,56 @@ fn a_child_launch_settles_its_parent_only_when_certified_or_empty() {
             &serde_json::to_vec(&receipt).expect("encode"),
         )
         .expect("receipt");
-        if journal {
+        if let Some(line) = journal {
             let path = journal_path(data, LogFamily::Public, &id).expect("path");
-            let event = Event::Attempt {
-                run_id: RunId::default().as_str().to_owned(),
-                predecessor: None,
-                start: "resume".into(),
-                session: None,
-                started_epoch: None,
-            };
-            crate::fsutil::append_jsonl(&path, &serde_json::to_vec(&event).expect("encode"))
-                .expect("journal");
+            crate::fsutil::append_jsonl(&path, line.as_bytes()).expect("journal");
         }
     };
-    gone(&data, false);
+    let encoded = |event: &Event| serde_json::to_string(event).expect("encode");
+    let resolved = encoded(&Event::Resolved {
+        project: "/p".into(),
+        session: None,
+        harness: None,
+        profile: None,
+    });
+    let preflight = |what| encoded(&Event::PreflightStarted { what, epoch: 0 });
+    let attempt = encoded(&Event::Attempt {
+        run_id: RunId::default().as_str().to_owned(),
+        predecessor: None,
+        start: "resume".into(),
+        session: None,
+        started_epoch: None,
+    });
+    gone(&data, None);
+    gone(&data, Some(&resolved));
     assert!(
         children_settled(&data, std::slice::from_ref(&parent)),
-        "reaped having run no attempt: settled"
-    );
-    gone(&data, true);
-    assert!(
-        !children_settled(&data, std::slice::from_ref(&parent)),
-        "reaped mid-attempt without a seal: not settled"
+        "reaped having started nothing: settled"
     );
     let _ = std::fs::remove_dir_all(root);
+    for (line, why) in [
+        (attempt, "reaped mid-attempt without a seal"),
+        (
+            preflight(Preflight::VersionCheck),
+            "its version probe may still be running",
+        ),
+        (
+            preflight(Preflight::ClaudeTokenCommand),
+            "its token command may still be running",
+        ),
+        (
+            r#"{"event":"some_future_event"}"#.to_owned(),
+            "an event this build does not know could be a spawn",
+        ),
+    ] {
+        let (root, data) = scratch();
+        gone(&data, Some(&line));
+        assert!(
+            !children_settled(&data, std::slice::from_ref(&parent)),
+            "not settled: {why}"
+        );
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 #[test]
