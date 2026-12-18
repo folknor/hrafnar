@@ -38,7 +38,9 @@ pub(super) async fn admit(
             say_printed(&checked);
             Err(Refused::version(checked.check, nothing).into())
         }
-        Err(NotAdmitted::Stopped) => bail!("hrafnar was signalled to stop.\n  {nothing}"),
+        Err(NotAdmitted::Stopped) => Err(target
+            .lifecycle
+            .stopped(|cause| format!("{cause}.\n  {nothing}"))),
         Err(NotAdmitted::Unrecorded(why)) => bail!(
             "could not record the version check of {} in its launch: {why}\n  {nothing}",
             target.harness

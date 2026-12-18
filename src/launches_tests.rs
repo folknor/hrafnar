@@ -77,6 +77,36 @@ fn a_caller_id_is_single_use() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+/// What the exit status goes by: nothing relayed, a broker still serving, one
+/// whose requests did not settle, and an attempt nobody saw end.
+#[test]
+fn a_launch_says_why_it_cannot_confirm_it_is_over() {
+    let (root, data) = scratch();
+    let admit = || Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    let launch = admit();
+    assert_eq!(launch.unsettled(), None);
+    launch.serving();
+    assert!(launch.unsettled().is_some());
+    launch.set_settled(true);
+    assert_eq!(launch.unsettled(), None);
+    launch.set_settled(false);
+    let why = launch.unsettled().expect("unsettled");
+    assert!(why.contains("nested runs"), "{why}");
+
+    let launch = admit();
+    launch
+        .resolve(LogFamily::Public, &root, None)
+        .expect("resolve");
+    let run = RunId::default();
+    launch
+        .attempt(&run, None, &fresh(), None, 1)
+        .expect("attempt");
+    assert!(launch.unsettled().is_some());
+    launch.launched_nothing(&run);
+    assert_eq!(launch.unsettled(), None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn labels_are_key_value_with_a_checked_key_each_given_once() {
     let ok = parse_labels(&["item=BUG-717".into(), "role=implementer".into()]).expect("ok");

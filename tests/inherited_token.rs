@@ -139,7 +139,7 @@ impl Env {
             .env("XDG_DATA_HOME", &self.data)
             .env("XDG_STATE_HOME", self.root.join("state"))
             .env("TMPDIR", self.root.join("tmp"))
-            .env("HRAFNAR_TEST_LAUNCH_LOCK", self.root.join("launch.lock"))
+            .env(hrafnar::lock::TEST_PATH_ENV, self.root.join("launch.lock"))
             .env(
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.root.join("bin").display()),

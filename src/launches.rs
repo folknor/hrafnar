@@ -1260,13 +1260,21 @@ impl Launch {
         if !self.take_terminal(false) {
             return;
         }
-        let broker = match *lock(&self.0.settled) {
-            Settlement::NoBroker => true,
-            Settlement::Serving => false,
-            Settlement::Shutdown(settled) => settled,
-        };
-        self.publish_seal(exit_code, broker && self.processes_over().is_ok(), refusal);
+        self.publish_seal(exit_code, self.unsettled().is_none(), refusal);
         self.end_terminal();
+    }
+
+    /// Why this launch cannot confirm that everything it started is over, as
+    /// it stands now; `None` when it can. What its seal says of `settled`,
+    /// and, asked once the broker has shut down, what its exit status does.
+    pub fn unsettled(&self) -> Option<String> {
+        match *lock(&self.0.settled) {
+            Settlement::NoBroker | Settlement::Shutdown(true) => self.processes_over().err(),
+            Settlement::Serving => Some("nested runs may still be running".into()),
+            Settlement::Shutdown(false) => {
+                Some("nested runs it started were not confirmed settled".into())
+            }
+        }
     }
 
     /// A forced exit: seal as unsettled if nobody has begun to, and report

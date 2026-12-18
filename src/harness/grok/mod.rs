@@ -195,7 +195,8 @@ pub(super) async fn run_grok(
         // it does not authorize a launch. Run::spawn still uses the lifecycle's
         // admission gate if stop arrives after this check.
         if runtime.lifecycle.stop_requested() {
-            let reason = "grok wake-up not launched: hrafnar was signalled to stop".to_string();
+            let cause = runtime.lifecycle.stop_cause();
+            let reason = format!("grok wake-up not launched: {cause}");
             errln!("grok: {reason}");
             run.out.digest = Some(wake_failure(&mut run.out, reason));
             break;
@@ -628,7 +629,9 @@ async fn run_grok_turn(
             }
         }
         GrokOutcome::NoResult(NoResult::Silent(_)) if runtime.lifecycle.stop_requested() => {
-            anyhow::bail!("not started: hrafnar was signalled to stop before grok's turn began")
+            return Err(runtime
+                .lifecycle
+                .stopped(|cause| format!("not started: {cause} before grok's turn began")));
         }
         GrokOutcome::NoResult(no_result) => return Err(no_result.into_error()),
     };

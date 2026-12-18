@@ -20,6 +20,7 @@
 //! `hrafnar message`'s cold-cache clock reads.
 
 use super::{Digest, DigestSummary};
+use crate::supervisor::StopCause;
 
 /// Where the run's answer came from, if it has one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,10 +39,13 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndedBy {
     Natural,
-    /// An interrupt request (`hrafnar interrupt`, `hrafnar message`, or a signal
-    /// to `hrafnar`) ended a turn that had no answer. The cause says which.
+    /// An interrupt request (`hrafnar interrupt`, `hrafnar message`, or
+    /// `hrafnar` being told to stop) ended a turn that had no answer. The
+    /// cause says which.
     Interrupted(Termination),
-    /// `hrafnar` killed the process for its own reason (the codex watchdog).
+    /// `hrafnar` killed the process for its own reason (the codex watchdog),
+    /// or was told to stop and did not start the further process the run
+    /// still needed (a grok wake, an agy continuation).
     Killed(Termination),
 }
 
@@ -50,8 +54,9 @@ pub enum EndedBy {
 /// the text of each cause is fixed: rows and greps depend on it exactly.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Termination {
-    /// `hrafnar` itself was signalled to stop.
-    Signal,
+    /// `hrafnar` itself was told to stop. An adapter sees only that, and says
+    /// `Signal`; the invocation names the cause (`Outcome::stopped_by`).
+    Stop(StopCause),
     /// `hrafnar interrupt` or `hrafnar message`.
     OperatorInterrupt,
     Watchdog(WatchdogTermination),
@@ -70,14 +75,13 @@ pub enum WatchdogTermination {
     Stalled { quiet_secs: u64 },
 }
 
-const SIGNAL_TEXT: &str = "hrafnar was signalled to stop";
 const OPERATOR_TEXT: &str = "operator interrupt (`hrafnar interrupt`)";
 const STRANDED_TEXT: &str = "watchdog: stranded completion";
 
 impl std::fmt::Display for Termination {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Signal => f.write_str(SIGNAL_TEXT),
+            Self::Stop(cause) => cause.fmt(f),
             Self::OperatorInterrupt => f.write_str(OPERATOR_TEXT),
             Self::Watchdog(WatchdogTermination::Stranded) => f.write_str(STRANDED_TEXT),
             // Named a stall *timeout* on purpose: it is one, and saying so
@@ -104,11 +108,16 @@ impl Termination {
             .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
             .and_then(|digits| digits.parse::<u64>().ok())
             .map(|quiet_secs| Self::Watchdog(WatchdogTermination::Stalled { quiet_secs }));
+        let deadline = text
+            .strip_prefix("hrafnar's deadline of ")
+            .and_then(|rest| rest.strip_suffix("s passed"))
+            .and_then(|digits| digits.parse::<u32>().ok())
+            .map(|secs| Self::Stop(StopCause::Deadline { secs }));
         match text {
-            SIGNAL_TEXT => Self::Signal,
+            StopCause::SIGNAL_TEXT => Self::Stop(StopCause::Signal),
             OPERATOR_TEXT => Self::OperatorInterrupt,
             STRANDED_TEXT => Self::Watchdog(WatchdogTermination::Stranded),
-            _ => match stalled {
+            _ => match stalled.or(deadline) {
                 // Exactness: the parsed form must render back to the text.
                 Some(t) if t.to_string() == text => t,
                 _ => Self::Recorded(text.to_string()),
@@ -269,7 +278,7 @@ impl Outcome {
             // cancellation it caused would only restate it.
             self.stopped = None;
             EndedBy::Interrupted(killed.unwrap_or(if stopped_by_signal {
-                Termination::Signal
+                Termination::Stop(StopCause::Signal)
             } else {
                 Termination::OperatorInterrupt
             }))
@@ -280,6 +289,30 @@ impl Outcome {
             }
         };
         self
+    }
+
+    /// `hrafnar` was told to stop for `cause` while the run went on: name that
+    /// where the run says a stop ended it, or kept it from going on.
+    pub fn stopped_by(mut self, cause: StopCause) -> Self {
+        if self.ended_by == EndedBy::Interrupted(Termination::Stop(StopCause::Signal)) {
+            self.ended_by = EndedBy::Interrupted(Termination::Stop(cause));
+        }
+        let named = cause.to_string();
+        if let Some(why) = &mut self.unverified
+            && (why.contains(StopCause::SIGNAL_TEXT) || why.contains(&named))
+        {
+            *why = why.replace(StopCause::SIGNAL_TEXT, &named);
+            self.ended_by = EndedBy::Killed(Termination::Stop(cause));
+        }
+        self
+    }
+
+    /// The command's deadline is why this run has no accepted result.
+    pub fn deadline_passed(&self) -> bool {
+        matches!(
+            self.termination(),
+            Some(Termination::Stop(StopCause::Deadline { .. }))
+        )
     }
 
     pub fn has_answer(&self) -> bool {
@@ -368,7 +401,7 @@ impl Outcome {
         if let Some(reason) = &self.stated {
             format!("({harness} ended the turn: {reason})")
         } else if self.interrupted() {
-            "(interrupted by the operator before a final answer)".into()
+            "(interrupted before a final answer)".into()
         } else if self.termination().is_some() {
             format!("({harness} was terminated without a final answer)")
         } else if let Some(reason) = &self.unverified {
@@ -513,13 +546,43 @@ mod tests {
         let o = Outcome::no_answer().ended(true, false, Some(stranded.clone()));
         assert_eq!(o.ended_by, EndedBy::Interrupted(stranded));
         let o = Outcome::no_answer().ended(true, true, None);
-        assert_eq!(o.termination(), Some(&Termination::Signal));
+        assert_eq!(o.termination(), Some(&Termination::Stop(StopCause::Signal)));
+    }
+
+    /// The cause is named where a stop ended the run or kept it from going
+    /// on, and nowhere else.
+    #[test]
+    fn a_stop_is_named_by_its_cause() {
+        let cause = StopCause::Deadline { secs: 60 };
+        let ended = Outcome::no_answer().ended(true, true, None);
+        assert!(!ended.deadline_passed());
+        let ended = ended.stopped_by(cause);
+        assert!(ended.deadline_passed() && ended.interrupted());
+
+        let unwoken = Outcome::answered(Answer::Captured)
+            .unverified(format!("not woken: {}", StopCause::SIGNAL_TEXT))
+            .stopped_by(cause);
+        assert!(unwoken.deadline_passed() && unwoken.failed() && unwoken.has_answer());
+        assert_eq!(
+            unwoken.unverified.as_deref(),
+            Some("not woken: hrafnar's deadline of 60s passed")
+        );
+
+        for other in [
+            Outcome::answered(Answer::Captured),
+            Outcome::no_answer().ended(true, false, None),
+            Outcome::no_answer().stated("refused".into()),
+            Outcome::no_answer().unverified("cannot read log".into()),
+        ] {
+            assert_eq!(other.clone().stopped_by(cause), other);
+        }
     }
 
     #[test]
     fn terminations_render_and_parse_their_canonical_texts_exactly() {
         for t in [
-            Termination::Signal,
+            Termination::Stop(StopCause::Signal),
+            Termination::Stop(StopCause::Deadline { secs: 3600 }),
             Termination::OperatorInterrupt,
             Termination::Watchdog(WatchdogTermination::Stranded),
             Termination::Watchdog(WatchdogTermination::Stalled { quiet_secs: 181 }),
@@ -538,6 +601,7 @@ mod tests {
             "watchdog: stall timeout (5s silent)",
             "watchdog",
             "watchdog: stranded completion ",
+            "hrafnar's deadline of 05s passed",
         ] {
             assert_eq!(Termination::parse(text), Termination::Recorded(text.into()));
             assert_eq!(Termination::parse(text).to_string(), text);

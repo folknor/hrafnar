@@ -1,5 +1,7 @@
 //! A run's invocations, automatic recovery, and recording.
 
+use crate::exit::CommandExit;
+use crate::supervisor::{StopCause, Stopped};
 use crate::{audit, harness, sessions};
 
 /// The persisted summary of a run: its turn's outcome over its forensics,
@@ -398,6 +400,10 @@ pub(super) struct TaskOutcome {
     /// Leading invocations already recorded and published before the task
     /// went on (an abandoned attempt settled before its replacement launched).
     prerecorded: usize,
+    /// The recovery that was to replace the displayed result was given up
+    /// because `hrafnar` was told to stop, and why that was: then the stop,
+    /// not the failure it was recovering from, is why there is no answer.
+    recovery_stopped: Option<StopCause>,
 }
 
 impl TaskOutcome {
@@ -406,6 +412,17 @@ impl TaskOutcome {
             invocations: vec![result],
             selected: 0,
             prerecorded: 0,
+            recovery_stopped: None,
+        }
+    }
+    /// The status of the run, leftovers aside.
+    pub(super) fn exit(&self) -> CommandExit {
+        match (
+            super::run_exit(&self.invocations[self.selected]),
+            self.recovery_stopped,
+        ) {
+            (CommandExit::Failed, Some(StopCause::Deadline { .. })) => CommandExit::DeadlinePassed,
+            (exit, _) => exit,
         }
     }
     #[cfg(test)]
@@ -528,10 +545,15 @@ fn after_auto_resume(
             turn.text = format!("({note} {how})\n\n{}", turn.text);
         }
     }
+    let stopped = second.output.as_ref().err();
+    let recovery_stopped = stopped
+        .and_then(|e| e.downcast_ref::<Stopped>())
+        .map(Stopped::cause);
     TaskOutcome {
         invocations: vec![first, second],
         selected,
         prerecorded: 0,
+        recovery_stopped,
     }
 }
 
@@ -571,7 +593,7 @@ async fn claude_auth_retry(
              CLAUDE_CODE_OAUTH_TOKEN in your login shell: Claude Code does not pass that \
              variable to the commands it runs, so a hrafnar started from inside a Claude Code \
              session lacks it. Launch from a terminal, or set [_defaults].claude_token_command \
-             in the global hrafnar config (`hrafnar man config`).",
+             in the global hrafnar config (`hrafnar man claude-token`).",
         )
     } else if launch.spec.settings.has_own_claude_token() {
         Some(
@@ -599,10 +621,12 @@ async fn claude_auth_retry(
         errln!("{hint}");
         return Err(Box::new(first));
     }
+    let lifecycle = &launch.runtime.lifecycle;
     let settled = |first| TaskOutcome {
         invocations: vec![first],
         selected: 0,
         prerecorded: 1,
+        recovery_stopped: lifecycle.stop_requested().then(|| lifecycle.stop_cause()),
     };
     // Audited either way; only a published receipt lets the retry go on.
     if !ctx.settle_abandoned(&first) {
@@ -665,6 +689,7 @@ async fn claude_auth_retry(
         invocations: vec![first, second],
         selected: 1,
         prerecorded: 1,
+        recovery_stopped: None,
     })
 }
 
@@ -779,6 +804,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             invocations: vec![continued_by_message(next, sid.as_str())],
             selected: 0,
             prerecorded: 0,
+            recovery_stopped: None,
         };
     }
     outcome
@@ -1422,6 +1448,24 @@ mod tests {
             reported,
             "(its one auto-resume ended without a final answer)\n\ntext of first"
         );
+    }
+
+    /// The death is what is reported, for its digest, but the deadline is why
+    /// nothing came of it.
+    #[test]
+    fn an_auto_resume_the_deadline_kept_from_starting_is_the_deadlines() {
+        for (cause, expected) in [
+            (StopCause::Deadline { secs: 9 }, CommandExit::DeadlinePassed),
+            (StopCause::Signal, CommandExit::Failed),
+        ] {
+            let mut second = codex_run("s", false, false);
+            second.output = Err(Stopped::new(cause, "not launched".into()).into());
+            let outcome = after_auto_resume(codex_run("s", false, false), second);
+            assert_eq!(outcome.selected, 0);
+            assert_eq!(outcome.exit(), expected);
+        }
+        let died = after_auto_resume(codex_run("s", false, false), codex_run("s", false, false));
+        assert_eq!(died.exit(), CommandExit::Failed);
     }
 
     #[test]

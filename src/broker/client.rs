@@ -16,6 +16,10 @@
 //! stderr unwaited (`out::post`), so a stderr nobody reads holds up neither a
 //! signal nor that deadline; once the command's status is in, that text is
 //! waited for, only briefly if a signal came, and no longer at the next one.
+//! A `--deadline-secs` goes along with the request and is the command's to
+//! keep. Only until the request is in does this process hold itself to it
+//! (nothing was started), and after that only as a backstop (`Limit`).
+//!
 //! SIGKILL cannot be passed on: the
 //! client dies, its socket closes, and the broker stops the command, which
 //! ends its turn and records it.
@@ -82,6 +86,17 @@ async fn send(
     }
 }
 
+/// What a nested call's deadline means for the call itself.
+#[derive(Clone, Copy)]
+pub struct Limit {
+    /// The deadline.
+    pub at: tokio::time::Instant,
+    /// When the command, which ends itself by the deadline and then reports,
+    /// is given up on: later than it can take to force its own exit, or this
+    /// would cut off the report it is about to make.
+    pub backstop: tokio::time::Instant,
+}
+
 /// Connect without blocking: a broker whose backlog is full is retried, and
 /// a signal meanwhile ends the wait.
 async fn connect_to(
@@ -107,7 +122,8 @@ async fn connect_to(
 
 /// Run `hello` through the broker at `path` with `stdio` (stdin, stdout,
 /// stderr) as the command's own, passing on each signal `signals` yields.
-/// `sent` runs once the broker holds its own copies of `stdio`. Returns the
+/// `sent` runs once the broker holds its own copies of `stdio`, and `limit`
+/// is the call's deadline, which `hello` carries. Returns the
 /// exit status to end with, at once: whatever stderr was owed has been waited
 /// for here.
 pub async fn run(
@@ -117,21 +133,38 @@ pub async fn run(
     signals: &mut tokio::sync::mpsc::UnboundedReceiver<i32>,
     sent: impl FnOnce(),
     force_wait: Duration,
+    limit: Option<Limit>,
 ) -> anyhow::Result<i32> {
     let signalled = |sig| CommandExit::Signalled(sig).code();
-    // Signalled before the request is in: nothing was started, and this
-    // ends as a direct call signalled during its startup would.
-    let conn = match connect_to(path, signals).await? {
-        Ok(conn) => conn,
-        Err(sig) => return Ok(signalled(sig)),
-    };
     let hello = wire::encode(&ClientPacket::Hello(hello.clone()));
-    tokio::select! {
+    // Signalled before the request is in: nothing was started, and this
+    // ends as a direct call signalled during its startup would. So it does at
+    // the deadline.
+    let request = async {
+        let conn = match connect_to(path, signals).await? {
+            Ok(conn) => conn,
+            Err(sig) => return Ok(Err(signalled(sig))),
+        };
+        tokio::select! {
+            biased;
+            // A signal already in cancels before anything is started.
+            Some(sig) = signals.recv() => return Ok(Err(signalled(sig))),
+            result = send(&conn, &hello, &stdio) => result?,
+        }
+        anyhow::Ok(Ok(conn))
+    };
+    let conn = tokio::select! {
         biased;
-        // A signal already in cancels before anything is started.
-        Some(sig) = signals.recv() => return Ok(signalled(sig)),
-        result = send(&conn, &hello, &stdio) => result?,
-    }
+        requested = request => match requested? {
+            Ok(conn) => conn,
+            Err(code) => return Ok(code),
+        },
+        () = sleep_until(limit.map(|l| l.at)) => {
+            say("error: the deadline passed before the hrafnar that launched this session \
+                 took the command.\n  Nothing was started.\n").await;
+            return Ok(CommandExit::DeadlinePassed.code());
+        }
+    };
     sent();
 
     let mut first = None;
@@ -163,8 +196,10 @@ pub async fn run(
                             CommandExit::Failed.code()
                         }
                     };
-                    deadline = (seen > 0)
-                        .then(|| tokio::time::Instant::now() + crate::timings::STDERR_WAIT);
+                    let now = tokio::time::Instant::now();
+                    let late = limit.map(|l| l.at.max(now));
+                    deadline = if seen > 0 { Some(now) } else { late }
+                        .map(|from| from + crate::timings::STDERR_WAIT);
                     exit = Some(code);
                 }
             },
@@ -201,8 +236,24 @@ pub async fn run(
             () = sleep_until(deadline), if deadline.is_some() => {
                 return Ok(exit.unwrap_or_else(|| signalled(first.unwrap_or(libc::SIGTERM))));
             }
+            () = sleep_until(limit.map(|l| l.backstop)), if limit.is_some() => {
+                // A status already in stands, and a signal has its own.
+                if let Some(code) = exit.or(first.map(signalled)) {
+                    return Ok(code);
+                }
+                say("error: the deadline passed and the hrafnar that launched this session has \
+                     not said how the command ended; what it started may still be running\n").await;
+                return Ok(CommandExit::LeftRunning.code());
+            }
         }
     }
+}
+
+/// Post `text` and give stderr its usual moment to take it: the last word
+/// before this process ends.
+async fn say(text: &str) {
+    crate::out::post(text);
+    let _ = tokio::time::timeout(crate::timings::STDERR_WAIT, crate::out::drained()).await;
 }
 
 async fn sleep_until(deadline: Option<tokio::time::Instant>) {

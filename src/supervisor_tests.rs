@@ -286,6 +286,63 @@ fn concurrent_guard_registration_and_stop_leave_no_late_obligations() {
     }
 }
 
+/// A deadline the command does not finish by: whoever fixed the status first
+/// has it, and the seal says the same.
+#[tokio::test]
+async fn an_overdue_command_ends_with_the_status_fixed_first() {
+    use crate::exit::CommandExit;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("target/test-scratch")
+        .join(crate::ids::generate_uuid());
+    let data = crate::data::DataDir::at(root.clone());
+    let cause = StopCause::Deadline { secs: 1 };
+    let overdue = std::time::Duration::from_millis(50);
+    let signalled = CommandExit::Signalled(libc::SIGTERM);
+    for (end, expected) in [
+        (None, CommandExit::LeftRunning),
+        (Some(End::Signal(signalled)), signalled),
+        (
+            Some(End::Command(CommandExit::DeadlinePassed)),
+            CommandExit::DeadlinePassed,
+        ),
+    ] {
+        let launch = crate::launches::Launch::admit(&data, None, crate::launches::Verb::Run, None)
+            .expect("admit");
+        let lifecycle = Lifecycle::default();
+        if let Some(end) = end {
+            assert!(lifecycle.0.signal.end.set(end).is_ok());
+        }
+        let settled = matches!(end, Some(End::Command(_)));
+        if settled {
+            launch.seal(expected.code());
+        }
+        let exit = run_out(&lifecycle, &launch, cause, overdue).await;
+        assert_eq!(exit, expected);
+        assert!(lifecycle.stop_requested());
+        assert_eq!(lifecycle.stop_cause(), cause);
+        let seal = crate::launches::read_seal(&data, launch.id())
+            .expect("read")
+            .expect("sealed");
+        assert_eq!((seal.exit_code, seal.settled), (expected.code(), settled));
+        // The command getting there after all cannot change it.
+        let late = lifecycle.settle(CommandExit::Success);
+        assert_eq!(late, (!settled).then_some(expected));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_stop_keeps_its_first_cause_and_refuses_with_it() {
+    let deadline = StopCause::Deadline { secs: 1 };
+    let lifecycle = Lifecycle::default();
+    lifecycle.stop_for(deadline);
+    lifecycle.stop_for(StopCause::Signal);
+    assert_eq!(lifecycle.stop_cause(), deadline);
+    let refused = lifecycle.admit_go(|| Ok(())).expect_err("closed");
+    let stopped = refused.downcast_ref::<Stopped>().expect("typed");
+    assert_eq!(stopped.cause(), deadline);
+}
+
 #[test]
 fn graceful_stop_notifies_without_sending_forced_termination() {
     use std::io::Read;

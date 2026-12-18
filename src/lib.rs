@@ -12,7 +12,8 @@
 //! line down to the process a harness runs in:
 //!
 //! - **Command**: `cli`, `app` (`launch`, `message`, `history`, `usage`,
-//!   `transcript`), `interrupt_cmd`, `config_cmd`, `man`, `exit`
+//!   `transcript`), `interrupt_cmd`, `config_cmd`, `man`, `exit`,
+//!   `deadline`
 //! - **Config**: `config`, `project`, `config_write`
 //! - **Harness**: `harness`, which turns a `LaunchSpec` into a classified
 //!   `HarnessResult`, with one adapter per wire protocol (`claude_compat` for
@@ -95,6 +96,7 @@ pub mod config_cmd;
 pub mod config_write;
 pub mod contained;
 pub mod data;
+pub mod deadline;
 pub mod entries;
 pub mod exit;
 mod fsutil;

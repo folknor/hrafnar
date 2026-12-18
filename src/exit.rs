@@ -2,13 +2,17 @@
 //! the scripts and agents that launch it (see `hrafnar --help`). One type, so
 //! the codes are stated once and a whole command's status can be asserted on.
 
+use crate::supervisor::{StopCause, Stopped};
+
 /// How a `hrafnar` command ended. `app::run` returns it, having reported any
-/// error the command ended on, and `main` exits with it. The signal
-/// supervisor is the one other exit site, and the only one a signalled
-/// launch has: it ends the process from its own task once every turn
+/// error the command ended on, and `main` exits with it. The other exit sites
+/// are in `supervisor`. A signalled launch has only the signal supervisor: it
+/// ends the process from its own task once every turn
 /// it could end has been recorded and the command has had its say, because
 /// routing it through `main` would mean dropping the run's future, running
 /// the in-flight leases' and keepers' destructors in the middle of a teardown.
+/// A command still not settled `timings::DEADLINE_SETTLE` after its deadline
+/// is ended by the deadline's task.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CommandExit {
     Success,
@@ -34,6 +38,10 @@ pub enum CommandExit {
     /// now and nothing was sent; it may have one later. Also an id with no
     /// launch recorded yet, which cannot be told from one about to be.
     NotYet,
+    /// The command's own `--deadline-secs` ended it before it had a result,
+    /// and everything it started is confirmed over: a command that cannot
+    /// confirm that exits `LeftRunning`.
+    DeadlinePassed,
     /// `hrafnar` was stopped by this signal: 128 plus its number.
     Signalled(i32),
 }
@@ -48,6 +56,7 @@ impl CommandExit {
             Self::NotDelivered => 4,
             Self::InterruptedNotDelivered => 5,
             Self::NotYet => 6,
+            Self::DeadlinePassed => 7,
             Self::Signalled(sig) => 128 + sig,
         }
     }
@@ -63,21 +72,30 @@ impl CommandExit {
             4 => Self::NotDelivered,
             5 => Self::InterruptedNotDelivered,
             6 => Self::NotYet,
+            7 => Self::DeadlinePassed,
             129..=255 => Self::Signalled(code - 128),
             _ => Self::Failed,
         }
     }
 
-    /// The status of a finished run or message. Leftovers win: a failed run is
-    /// retried or resumed, but with its processes possibly still changing the
-    /// tree, the first thing to do is check them, whatever the answers were.
-    pub fn of_runs(failed: bool, left_running: bool) -> Self {
+    /// The status of an error, which is a failure unless the command's own
+    /// deadline is what ended it.
+    pub fn of_error(e: &anyhow::Error) -> Self {
+        match e.downcast_ref::<Stopped>().map(Stopped::cause) {
+            Some(StopCause::Deadline { .. }) => Self::DeadlinePassed,
+            Some(StopCause::Signal) | None => Self::Failed,
+        }
+    }
+
+    /// The status of a finished run or message that would exit with `self`.
+    /// Leftovers win: a failed run is retried or resumed, but with its
+    /// processes possibly still changing the tree, the first thing to do is
+    /// check them, whatever the answers were.
+    pub fn unless_left_running(self, left_running: bool) -> Self {
         if left_running {
             Self::LeftRunning
-        } else if failed {
-            Self::Failed
         } else {
-            Self::Success
+            self
         }
     }
 }
@@ -100,11 +118,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn leftovers_outrank_a_failed_run() {
-        assert_eq!(CommandExit::of_runs(false, false), CommandExit::Success);
-        assert_eq!(CommandExit::of_runs(true, false).code(), 1);
-        assert_eq!(CommandExit::of_runs(false, true).code(), 3);
-        assert_eq!(CommandExit::of_runs(true, true).code(), 3);
+    fn leftovers_outrank_every_result() {
+        for exit in [
+            CommandExit::Success,
+            CommandExit::Failed,
+            CommandExit::DeadlinePassed,
+        ] {
+            assert_eq!(exit.unless_left_running(false), exit);
+            assert_eq!(exit.unless_left_running(true).code(), 3);
+        }
+    }
+
+    #[test]
+    fn only_an_error_the_deadline_caused_is_the_deadlines() {
+        let stopped = |cause| anyhow::Error::from(Stopped::new(cause, "x".into()));
+        let deadline = stopped(StopCause::Deadline { secs: 5 });
+        assert_eq!(CommandExit::of_error(&deadline).code(), 7);
+        for other in [stopped(StopCause::Signal), anyhow::anyhow!("x")] {
+            assert_eq!(CommandExit::of_error(&other), CommandExit::Failed);
+        }
     }
 
     #[test]
@@ -117,6 +149,7 @@ mod tests {
             CommandExit::NotDelivered,
             CommandExit::InterruptedNotDelivered,
             CommandExit::NotYet,
+            CommandExit::DeadlinePassed,
             CommandExit::Signalled(libc::SIGTERM),
         ] {
             assert_eq!(CommandExit::from_code(exit.code()), exit);

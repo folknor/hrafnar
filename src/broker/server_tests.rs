@@ -90,6 +90,7 @@ fn hello() -> Hello {
     Hello {
         args: vec!["-p".into(), "review".into()],
         cwd: "/project".into(),
+        deadline: None,
     }
 }
 
@@ -128,6 +129,17 @@ async fn ask_full(
     force_wait: Duration,
     sent: impl FnOnce() + Send + 'static,
 ) -> anyhow::Result<i32> {
+    ask_until(path, stdio, &mut signals, force_wait, sent, None).await
+}
+
+async fn ask_until(
+    path: PathBuf,
+    stdio: [OwnedFd; wire::STDIO],
+    signals: &mut Signals,
+    force_wait: Duration,
+    sent: impl FnOnce() + Send + 'static,
+    limit: Option<client::Limit>,
+) -> anyhow::Result<i32> {
     let raw = stdio.each_ref().map(AsRawFd::as_raw_fd);
     // SAFETY: the descriptors stay open until `sent` runs, and the client
     // uses the borrows only to send the hello, before that.
@@ -137,12 +149,13 @@ async fn ask_full(
         &path,
         &hello(),
         borrowed,
-        &mut signals,
+        signals,
         move || {
             drop(held.take());
             sent();
         },
         force_wait,
+        limit,
     )
     .await
 }
@@ -564,6 +577,67 @@ async fn a_second_signal_waits_only_so_long_and_a_third_not_at_all() {
         .await;
         broker.shutdown().await;
     }
+}
+
+/// A call past its deadline starts nothing. One whose command does not end by
+/// the backstop is given up on as unconfirmed, or with the status of a signal
+/// it passed on, and its disconnect stops the command.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_deadline_bounds_the_call_before_and_after_its_request() {
+    let now = tokio::time::Instant::now();
+    let nobody = scratch();
+    std::fs::create_dir_all(&nobody).expect("scratch");
+    let full = nobody.join("full.sock");
+    // Listening with a backlog of one that nothing takes from.
+    let _listener = bound(&full, true);
+    let _queued: Vec<OwnedFd> = std::iter::from_fn(|| {
+        let fd = seqpacket(true).expect("socket");
+        connect(&fd, &full).is_ok().then_some(fd)
+    })
+    .collect();
+    let mut silent = tokio::sync::mpsc::unbounded_channel().1;
+    let limit = client::Limit {
+        at: now + Duration::from_millis(200),
+        backstop: now + Duration::from_secs(60),
+    };
+    let stdio = || [null(), null(), null()];
+    let wait = Duration::from_secs(60);
+    let code = ask_until(full, stdio(), &mut silent, wait, || {}, Some(limit)).await;
+    assert_eq!(code.expect("answered"), 7);
+
+    for signal in [None, Some(libc::SIGINT)] {
+        let stopped = Arc::new(AtomicBool::new(false));
+        let started = Arc::new(tokio::sync::Notify::new());
+        let exec = recording(
+            Arc::default(),
+            Arc::clone(&started),
+            Arc::clone(&stopped),
+            usize::MAX,
+            0,
+        );
+        let (broker, _root, _admission, _settlement) = start(exec, 0);
+        let (signals, mut received) = tokio::sync::mpsc::unbounded_channel();
+        if let Some(sig) = signal {
+            let started = Arc::clone(&started);
+            let signals = signals.clone();
+            tokio::spawn(async move {
+                started.notified().await;
+                signals.send(sig).expect("client alive");
+            });
+        }
+        let at = tokio::time::Instant::now() + Duration::from_secs(1);
+        let limit = client::Limit { at, backstop: at };
+        let path = broker.handle().path().to_path_buf();
+        let code = ask_until(path, stdio(), &mut received, wait, || {}, Some(limit)).await;
+        let expected = signal.map_or(3, |sig| 128 + sig);
+        assert_eq!(code.expect("answered"), expected);
+        eventually("the disconnect stopped the run", || {
+            stopped.load(Ordering::SeqCst)
+        })
+        .await;
+        broker.shutdown().await;
+    }
+    let _ = std::fs::remove_dir_all(&nobody);
 }
 
 /// The invocation that registered a caller waits, through its settlement,

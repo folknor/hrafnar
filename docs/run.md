@@ -102,7 +102,7 @@ says, so calls you start together reach their harnesses 30s apart. Each run
 holds it for 30s after it launches, or until it ends if that comes sooner,
 so a long run delays no other by more than that. A run that waits prints
 `Waiting for the hrafnar launch lock` and then how long it waited. SIGINT
-or SIGTERM ends the wait at once and launches nothing.
+or SIGTERM ends this wait, or the one for stdin, and launches nothing.
 
 ## Previewing with a dry run
 
@@ -172,6 +172,7 @@ it:
 - **3**: something the run started was left running, or its teardown could
   not be confirmed. This outranks 1, because those processes may still be
   changing the tree, so check them before retrying.
+- **7**: its `--deadline-secs` passed first (`hrafnar man deadline`).
 - **128 plus the signal number**: `hrafnar` was stopped by a signal.
 
 A failed run still prints its session ID when the harness created one, so
@@ -247,10 +248,8 @@ call past either limit fails at once with the reason.
 
 ## Long runs
 
-A run can take hours. A `hrafnar` call is a shell command like any other, so
-the harness you call it from may stop it at a time limit, and inside a
-session `hrafnar` launched that limit can be short:
-`hrafnar man limits` gives each harness's. A stopped call signals
+A run can take hours, and the harness you call `hrafnar` from may stop the
+call at a time limit, which `hrafnar man limits` gives for each. That signals
 `hrafnar`, which ends the turn and records the session so you can continue
 it. `hrafnar man message` covers what a signal does and how to steer a
 running agent without stopping `hrafnar`.

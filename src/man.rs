@@ -40,6 +40,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/limits.md"),
     },
     Topic {
+        name: "deadline",
+        summary: "--deadline-secs: a run or message that stops by itself, and exit 7",
+        path: "docs/deadline.md",
+        content: include_str!("../docs/deadline.md"),
+    },
+    Topic {
         name: "config",
         summary: "the config files, how they layer, every section, reserved words",
         path: "docs/config.md",

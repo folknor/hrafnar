@@ -32,6 +32,10 @@ pub struct Hello {
     pub args: Vec<String>,
     /// Where it was run, so project discovery finds what a direct call would.
     pub cwd: String,
+    /// When its `--deadline-secs` runs out (`deadline::Deadline::at_ns`):
+    /// counted from the nested call's start, which the command cannot know.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deadline: Option<u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]

@@ -4,7 +4,10 @@
 use anyhow::{Result, bail};
 
 use crate::cli::{self, Cli};
+use crate::deadline::Deadline;
 use crate::exit::CommandExit;
+use crate::supervisor::StopCause;
+use crate::timings::STDERR_WAIT;
 use crate::{
     config, config_cmd, config_write, contained, harness, input, interrupt_cmd, man, project,
     prompt,
@@ -42,11 +45,17 @@ fn format_runtime(d: std::time::Duration) -> String {
 }
 
 /// The exit-status verdict for one result: no turn, no answer, or an answer
-/// `hrafnar` could not verify (`Outcome::failed`). Retries are decided
+/// `hrafnar` could not verify (`Outcome::failed`) is a failure, its own kind
+/// when the command's deadline is the reason. Retries are decided
 /// separately: an unverified answer is a failure, but resending the request
 /// would not verify it.
-fn run_failed(r: &harness::HarnessResult) -> bool {
-    !r.output.as_ref().is_ok_and(|turn| !turn.outcome.failed())
+fn run_exit(r: &harness::HarnessResult) -> CommandExit {
+    match &r.output {
+        Err(e) => CommandExit::of_error(e),
+        Ok(turn) if !turn.outcome.failed() => CommandExit::Success,
+        Ok(turn) if turn.outcome.deadline_passed() => CommandExit::DeadlinePassed,
+        Ok(_) => CommandExit::Failed,
+    }
 }
 
 /// A `hrafnar` started inside a session hrafnar launched, which cannot run a
@@ -54,7 +63,7 @@ fn run_failed(r: &harness::HarnessResult) -> bool {
 /// hrafnar that launched the session, which runs it exactly as typed and
 /// relays the result. `None` outside such a session. Whatever it returns has
 /// been said: the caller exits with it at once.
-async fn nested() -> Option<CommandExit> {
+async fn nested(deadline: Option<Deadline>) -> Option<CommandExit> {
     let path = std::env::var_os(crate::broker::client::ENV).filter(|p| !p.is_empty())?;
     // First, so from here on a SIGINT or SIGTERM is passed on rather than
     // killing this process.
@@ -66,13 +75,20 @@ async fn nested() -> Option<CommandExit> {
         }
     };
     Some(
-        match relay(std::path::Path::new(&path), &mut signals).await {
+        match relay(std::path::Path::new(&path), &mut signals, deadline).await {
             Ok(code) => CommandExit::from_code(code),
             Err(e) => {
                 crate::out::post(&format!("{}\n", crate::exit::error_text(&e)));
+                let expired = async {
+                    match deadline {
+                        Some(d) => tokio::time::sleep_until(d.at() + STDERR_WAIT).await,
+                        None => std::future::pending().await,
+                    }
+                };
                 tokio::select! {
                     () = crate::out::drained() => {}
                     Some(_) = signals.recv() => {}
+                    () = expired => {}
                 }
                 CommandExit::Failed
             }
@@ -84,6 +100,7 @@ async fn nested() -> Option<CommandExit> {
 async fn relay(
     path: &std::path::Path,
     signals: &mut tokio::sync::mpsc::UnboundedReceiver<i32>,
+    deadline: Option<Deadline>,
 ) -> Result<i32> {
     let hello = crate::broker::wire::Hello {
         args: std::env::args_os()
@@ -91,6 +108,7 @@ async fn relay(
             .map(|a| a.to_string_lossy().into_owned())
             .collect(),
         cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
+        deadline: deadline.map(Deadline::at_ns),
     };
     // The relayed command gets this process's own stdio and reads, writes
     // and fails on it exactly as a direct call would. Borrowed by number:
@@ -101,7 +119,15 @@ async fn relay(
     // take: its teardown allowance, then its seal, then what it has to say.
     let force_wait = crate::contained::Settings::default().terminate_bound()
         + crate::timings::SEAL_WRITE
-        + crate::timings::STDERR_WAIT;
+        + STDERR_WAIT;
+    // Past the command's own forced exit at its deadline, with as much again
+    // for the status to get here.
+    let limit = deadline.map(|d| crate::broker::client::Limit {
+        at: d.at(),
+        backstop: d.at()
+            + crate::timings::DEADLINE_SETTLE
+            + 2 * (crate::timings::SEAL_WRITE + STDERR_WAIT),
+    });
     crate::broker::client::run(
         path,
         &hello,
@@ -112,6 +138,7 @@ async fn relay(
         // seeing EPIPE.
         release_stdin,
         force_wait,
+        limit,
     )
     .await
 }
@@ -155,6 +182,12 @@ fn admit(cli: &Cli) -> Result<Option<SealOnDrop>> {
         if requested.is_some() {
             bail!(
                 "--launch-id names a run or a message that is sent; this command launches nothing"
+            );
+        }
+        if cli.deadline_secs.is_some() {
+            bail!(
+                "--deadline-secs bounds a run or a message that is sent; this command launches \
+                 nothing"
             );
         }
         // On `hrafnar sessions` and `hrafnar ps` a label selects; anywhere
@@ -208,11 +241,17 @@ pub async fn run() -> CommandExit {
     // the client passes its signals on to the command, which has its own.
     // Nor is anything sealed here: the launch belongs to the hrafnar that
     // relays this.
-    if let Some(exit) = nested().await {
+    //
+    // A deadline on a command that launches nothing is left for `admit` to
+    // refuse, wherever the command runs.
+    let deadline = launch_verb(&cli)
+        .and(cli.deadline_secs)
+        .map(|secs| Deadline::new(secs, started, crate::broker::relay_context().deadline));
+    if let Some(exit) = nested(deadline).await {
         return exit;
     }
     let lifecycle = crate::supervisor::Lifecycle::default();
-    let exit = match supervised(&cli, started, &lifecycle).await {
+    let exit = match supervised(&cli, started, deadline, &lifecycle).await {
         Ok(exit) => exit,
         Err(e) => {
             crate::out::post(&format!("{}\n", crate::exit::error_text(&e)));
@@ -220,21 +259,32 @@ pub async fn run() -> CommandExit {
         }
     };
     // All of stderr, however slow its reader (a pager, say), or until a
-    // signal. Here, not in `main`: once the runtime is gone nobody acts on a
-    // signal, and tokio's handlers stay installed, so it would be swallowed.
+    // signal or the deadline. Here, not in `main`: once the runtime is gone
+    // nobody acts on a signal, and tokio's handlers stay installed, so it
+    // would be swallowed.
     let mut stop = lifecycle.subscribe();
+    let given_up = async {
+        let _ = stop.wait_for(|stopped| *stopped).await;
+        // A command its deadline ended gets here already told to stop, with
+        // its last words still queued.
+        if lifecycle.stop_cause() != StopCause::Signal {
+            tokio::time::sleep(STDERR_WAIT).await;
+        }
+    };
     tokio::select! {
         () = crate::out::drained() => {}
-        _ = stop.wait_for(|stopped| *stopped) => {}
+        () = given_up => {}
     }
     exit
 }
 
 /// The command as a direct call runs it, sealed if it is a launch. Never
-/// returns once a signal has stopped it: the supervisor ends the process.
+/// returns once something else is ending the process (`Lifecycle::settle`):
+/// the signal supervisor, or the task of an overdue deadline.
 async fn supervised(
     cli: &Cli,
     started: std::time::Instant,
+    deadline: Option<Deadline>,
     lifecycle: &crate::supervisor::Lifecycle,
 ) -> Result<CommandExit> {
     if !matches!(cli.command, Some(cli::Command::Man { .. })) {
@@ -263,6 +313,9 @@ async fn supervised(
         lifecycle.clone(),
         seal.as_ref().map(|s| s.0.clone()),
     );
+    if let (Some(deadline), Some(seal)) = (deadline, &seal) {
+        crate::supervisor::install_deadline(lifecycle.clone(), seal.0.clone(), deadline);
+    }
     let result = dispatch(cli, started, seal.as_ref().map(|s| &s.0), lifecycle).await;
     // What reached stdout is part of the status the launch is sealed with: a
     // success whose output was lost seals as the failure it exits with.
@@ -273,40 +326,50 @@ async fn supervised(
     if let Some(seal) = &seal {
         seal.0.release_claims();
     }
-    // From here the status is fixed, so the seal and the exit agree.
-    let signalled = lifecycle.settle(match &result {
+    let mut own = match &result {
         Ok(exit) => *exit,
-        Err(_) => CommandExit::Failed,
-    });
+        Err(e) => CommandExit::of_error(e),
+    };
+    // A run that ended has looked already; a launch that ends on an error
+    // may have left a version check or a token command behind.
+    let mut left = Vec::new();
+    if let (Some(seal), Err(_)) = (&seal, &result) {
+        left = left_running(lifecycle, Some(&seal.0));
+        own = own.unless_left_running(!left.is_empty());
+    }
+    // From here the status is fixed, so the seal and the exit agree.
+    let ended = lifecycle.settle(own);
     if let Some(seal) = seal {
         // A refusal is read from the error the command ends on, never from
         // one it superseded, so the seal says what this command ended on.
         // A signalled command exits with the signal's status, whatever it
         // ended on, so that is what its seal says.
-        let (code, refusal) = match (&signalled, &result) {
-            (Some(exit), _) | (None, Ok(exit)) => (exit.code(), None),
-            (None, Err(e)) => (
-                CommandExit::Failed.code(),
-                e.downcast_ref::<brokered::Refused>()
-                    .map(|r| r.refusal.clone()),
-            ),
+        let refusal = match (ended, &result) {
+            (None, Err(e)) => e
+                .downcast_ref::<brokered::Refused>()
+                .map(|r| r.refusal.clone()),
+            (Some(_), _) | (None, Ok(_)) => None,
         };
         // A forced exit may have sealed it already; that one stands.
-        seal.finish(code, refusal);
+        seal.finish(ended.unwrap_or(own).code(), refusal);
     }
-    if signalled.is_some() {
-        // The supervisor ends the process. For a launch it waits for this to
-        // be said, forced exits aside; an error returned from here would
-        // race that exit to be printed.
-        report_undelivered(undelivered);
-        if let Err(e) = result {
-            crate::out::post(&format!("{}\n", crate::exit::error_text(&e)));
-        }
+    // Said here and not by the caller: where something else ends the
+    // process, an error returned from here would race that exit to be
+    // printed. The supervisor waits for a launch to have said it, forced
+    // exits aside.
+    report_undelivered(undelivered);
+    if let Err(e) = result {
+        crate::out::post(&format!("{}\n", crate::exit::error_text(&e)));
+    }
+    if ended.is_some() {
+        // Which says what is left running, too.
         lifecycle.reported();
         return std::future::pending().await;
     }
-    report_undelivered(undelivered);
-    result
+    for line in left {
+        crate::out::post(&format!("{line}\n"));
+    }
+    Ok(own)
 }
 
 /// After the seal, so a stderr nobody drains does not delay the record.
@@ -337,6 +400,9 @@ impl Drop for SealOnDrop {
         }
     }
 }
+
+/// What a run that ends before its harness starts leaves undone.
+const NOT_LAUNCHED: &str = "Nothing was launched.";
 
 async fn dispatch(
     cli: &Cli,
@@ -512,7 +578,7 @@ async fn dispatch(
     // answering with help that silently ignores the flags. Argv presence, not
     // parsed fields, so any argument at all requests a run.
     let early_stdin = if archetype_arg.is_none() && std::env::args_os().len() == 1 {
-        match input::read_stdin_optional()? {
+        match input::read_stdin_optional(lifecycle, NOT_LAUNCHED).await? {
             Some(s) => Some(s),
             None => {
                 Cli::print_help();
@@ -527,7 +593,7 @@ async fn dispatch(
     let project_root = cfg.require_project_root()?.to_path_buf();
     let stdin_instructions = match early_stdin {
         Some(s) => s,
-        None => input::read_stdin()?,
+        None => input::read_stdin(lifecycle, NOT_LAUNCHED).await?,
     };
 
     if cli.dry_run {
@@ -620,12 +686,12 @@ async fn dispatch(
 
     // Once the launch can record it, and before the launch lock: a harness
     // slow to answer holds up this run alone.
-    let admission = admission::admit(&target, launch, "Nothing was launched.").await?;
+    let admission = admission::admit(&target, launch, NOT_LAUNCHED).await?;
 
     // Harness execution and recording live in launch; views live in history.
     // The host-wide launch lock spaces out `hrafnar` calls fired together.
     let Some(held) = crate::lock::HostLock::take(lifecycle).await? else {
-        bail!("hrafnar was signalled to stop.\n  Nothing was launched.");
+        return Err(lifecycle.stopped(|cause| format!("{cause}.\n  {NOT_LAUNCHED}")));
     };
     let host_lock: launch::HostLockSlot = std::sync::Arc::new(std::sync::Mutex::new(Some(held)));
 
@@ -710,8 +776,8 @@ async fn dispatch(
 
     // A finished task has already recorded its runs; only a panicked one
     // (which never got the chance) is recorded here.
-    let result = match joined {
-        Ok(outcome) => outcome.into_result(),
+    let (exit, result) = match joined {
+        Ok(outcome) => (outcome.exit(), outcome.into_result()),
         Err(err) => {
             let why = format!("task panicked: {err}");
             // Each attempt it admitted keeps its real run id, and what it
@@ -719,7 +785,7 @@ async fn dispatch(
             ctx.reconcile_panic(&why);
             let mut result = panicked_result(prov_name, &why);
             result.run_id = launch.and_then(|l| l.run_ids().pop());
-            result
+            (CommandExit::Failed, result)
         }
     };
 
@@ -736,7 +802,7 @@ async fn dispatch(
     // so the result says whether the session can be continued.
     let blocked = launch.and_then(crate::launches::Launch::release_claims);
     harness::print_result(&result, blocked.as_deref());
-    let left_running = print_left_running(lifecycle);
+    let left_running = print_left_running(lifecycle, launch);
 
     outln!("\nruntime: {}", format_runtime(started.elapsed()));
 
@@ -744,7 +810,7 @@ async fn dispatch(
     // id + digest survive), but it is a failure for exit-code purposes: a dead
     // hrafnar that exits 0 lies to scripts and CI. Leftovers are a separate
     // verdict that outranks it.
-    Ok(CommandExit::of_runs(run_failed(&result), left_running))
+    Ok(exit.unless_left_running(left_running))
 }
 
 /// The result reported for a launch task that panicked.
@@ -784,12 +850,33 @@ fn panicked_result(harness: harness::Harness, why: &str) -> harness::HarnessResu
     }
 }
 
-/// Print what is still running, or may be, from every invocation this
-/// `hrafnar` made (see `contained`), whichever results were reported. Returns
-/// whether there was anything: exit 0 promises nothing the run started is
-/// alive.
-fn print_left_running(lifecycle: &crate::supervisor::Lifecycle) -> bool {
-    let lines = crate::report::report_lines(&lifecycle.unresolved());
+/// What is still running, or may be, a line each: from every invocation this
+/// `hrafnar` made (see `contained`), whichever results were reported, and
+/// from the commands its sessions relayed, whose processes are other
+/// `hrafnar`s' and which only the launch knows of. Ask once the broker has
+/// shut down.
+fn left_running(
+    lifecycle: &crate::supervisor::Lifecycle,
+    launch: Option<&crate::launches::Launch>,
+) -> Vec<String> {
+    let mut lines = crate::report::report_lines(&lifecycle.unresolved());
+    if lines.is_empty()
+        && let Some(why) = launch.and_then(crate::launches::Launch::unsettled)
+    {
+        lines.push(format!(
+            "teardown outcome unknown: {why}; processes it started may still be running"
+        ));
+    }
+    lines
+}
+
+/// Print `left_running`. Returns whether there was anything: exit 0 promises
+/// nothing the run started is alive.
+fn print_left_running(
+    lifecycle: &crate::supervisor::Lifecycle,
+    launch: Option<&crate::launches::Launch>,
+) -> bool {
+    let lines = left_running(lifecycle, launch);
     if lines.is_empty() {
         return false;
     }

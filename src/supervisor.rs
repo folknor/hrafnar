@@ -80,14 +80,19 @@ struct State {
     ancestors: Vec<u64>,
 }
 
-/// Between the signal supervisor and the command it is ending.
+/// Between the command and the tasks that can end it: the signal supervisor
+/// and the deadline.
 #[derive(Default)]
 struct Signal {
-    /// What decides the status the process exits with, set once: whichever
-    /// of the two comes first has it, and the other goes by that.
+    /// What decides the status the process exits with, set once: whoever
+    /// comes first has it, and the others go by that.
     end: std::sync::OnceLock<End>,
+    /// Why the whole command was told to stop, by whoever did so first.
+    cause: std::sync::OnceLock<StopCause>,
     /// The command has printed all it will.
     reported: tokio::sync::watch::Sender<bool>,
+    /// What was left running has been said on the way out.
+    accounted: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Clone, Copy)]
@@ -96,7 +101,62 @@ enum End {
     Signal(crate::exit::CommandExit),
     /// The command finished by itself and exits with this.
     Command(crate::exit::CommandExit),
+    /// The command had not finished `DEADLINE_SETTLE` after its deadline, and
+    /// the deadline's task ends the process.
+    Overdue(crate::exit::CommandExit),
 }
+
+/// Why `hrafnar` was told to stop. Its text is also what a turn it ended is
+/// recorded with (`harness::Termination`), so it is fixed: rows depend on it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StopCause {
+    Signal,
+    /// The `--deadline-secs` the command was given.
+    Deadline {
+        secs: u32,
+    },
+}
+
+impl StopCause {
+    pub const SIGNAL_TEXT: &'static str = "hrafnar was signalled to stop";
+}
+
+impl std::fmt::Display for StopCause {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Signal => f.write_str(Self::SIGNAL_TEXT),
+            Self::Deadline { secs } => write!(f, "hrafnar's deadline of {secs}s passed"),
+        }
+    }
+}
+
+/// The error of something given up because `hrafnar` was told to stop. Typed,
+/// since a command that ends on it exits by its cause
+/// (`CommandExit::of_error`); what rebuilds an error from its text keeps the
+/// type (`app::brokered::reword`).
+#[derive(Clone, Debug)]
+pub struct Stopped {
+    cause: StopCause,
+    text: String,
+}
+
+impl Stopped {
+    pub fn new(cause: StopCause, text: String) -> Self {
+        Self { cause, text }
+    }
+
+    pub fn cause(&self) -> StopCause {
+        self.cause
+    }
+}
+
+impl std::fmt::Display for Stopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.text)
+    }
+}
+
+impl std::error::Error for Stopped {}
 
 impl Default for Lifecycle {
     fn default() -> Self {
@@ -219,26 +279,40 @@ impl Lifecycle {
         *self.0.stop.borrow()
     }
 
-    /// The status a signal is ending this process with, if one is. Set before
-    /// the stop is, so whoever saw the stop of a signal sees it.
-    pub fn signalled(&self) -> Option<crate::exit::CommandExit> {
-        match self.0.signal.end.get() {
-            Some(End::Signal(exit)) => Some(*exit),
-            Some(End::Command(_)) | None => None,
-        }
+    /// Why the command was told to stop, once it was. Latched before the
+    /// stop is, so whoever saw the stop sees its cause. The root's, for a
+    /// scope too.
+    pub fn stop_cause(&self) -> StopCause {
+        let cause = self.0.signal.cause.get();
+        cause.copied().unwrap_or(StopCause::Signal)
+    }
+
+    /// The error of giving up on the stop, worded from its cause.
+    pub fn stopped(&self, text: impl FnOnce(StopCause) -> String) -> anyhow::Error {
+        let cause = self.stop_cause();
+        Stopped::new(cause, text(cause)).into()
     }
 
     /// The command is finished and would exit with `own`: fix that as the
-    /// process's status, unless a signal came first. Then its status is
-    /// returned, and the supervisor ends the process.
+    /// process's status, unless a signal or an overdue deadline came first.
+    /// Then the status that has is returned, and its task ends the process.
     pub fn settle(&self, own: crate::exit::CommandExit) -> Option<crate::exit::CommandExit> {
-        let _ = self.0.signal.end.set(End::Command(own));
-        self.signalled()
+        match self.0.signal.end.get_or_init(|| End::Command(own)) {
+            End::Signal(exit) | End::Overdue(exit) => Some(*exit),
+            End::Command(_) => None,
+        }
     }
 
     /// The command has said all it will: the supervisor may exit.
     pub fn reported(&self) {
         self.0.signal.reported.send_replace(true);
+    }
+
+    /// `request_stop` on the whole command, for `cause` unless it was already
+    /// told to stop for another.
+    pub fn stop_for(&self, cause: StopCause) {
+        let _ = self.0.signal.cause.set(cause);
+        self.request_stop();
     }
 
     /// Close admission and notify turns without terminating their keepers.
@@ -259,6 +333,11 @@ impl Lifecycle {
         self.0.stop.send_replace(true);
     }
 
+    /// The error of a launch refused because of a stop.
+    pub(crate) fn not_launched(&self) -> anyhow::Error {
+        self.stopped(|cause| format!("not launched: {cause}"))
+    }
+
     /// Run `go` (the keeper's launch byte) only while this domain still
     /// admits, under the lock that closes it: either the launch wins and the
     /// stop that follows tears it down, or the stop wins and the harness never
@@ -270,7 +349,7 @@ impl Lifecycle {
             .lock()
             .map_err(|_| anyhow::anyhow!("keeper registry unavailable"))?;
         if self.closed_for(&registry) {
-            anyhow::bail!("not launched: hrafnar was signalled to stop");
+            return Err(self.not_launched());
         }
         go().context("could not tell the keeper to launch")
     }
@@ -290,7 +369,7 @@ impl Lifecycle {
             .lock()
             .map_err(|_| anyhow::anyhow!("keeper registry unavailable"))?;
         if self.closed_for(&registry) {
-            anyhow::bail!("not launched: hrafnar was signalled to stop");
+            return Err(self.not_launched());
         }
         let child = cmd.spawn().context("failed to spawn the keeper")?;
         if let Some(pid) = child.id() {
@@ -392,6 +471,38 @@ impl Lifecycle {
     fn unrecorded(&self) -> usize {
         self.0.unrecorded.load(Ordering::SeqCst)
     }
+
+    /// Wait until every turn that owes a recording has it, at most
+    /// `GRACEFUL_STOP`.
+    async fn turns_recorded(&self) {
+        let recorded = async {
+            while self.unrecorded() > 0 {
+                tokio::time::sleep(crate::timings::GRACEFUL_STOP_POLL).await;
+            }
+        };
+        if tokio::time::timeout(crate::timings::GRACEFUL_STOP, recorded)
+            .await
+            .is_err()
+        {
+            crate::out::post("a turn did not end in time; tearing down what is left\n");
+        }
+    }
+
+    /// Say what is left running, or may be, once for the process.
+    fn account(&self) {
+        if self.0.signal.accounted.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        for line in crate::report::report_lines(&self.unresolved()) {
+            crate::out::post(&format!("{line}\n"));
+        }
+        for pid in self.live_keepers() {
+            crate::out::post(&format!(
+                "teardown still in progress under keeper pid {pid}; its outcome is unknown, \
+                 and processes it started may still be running\n"
+            ));
+        }
+    }
 }
 
 /// Held through sidecar recording, beyond harness teardown. Not clonable:
@@ -477,8 +588,8 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
             libc::SIGTERM
         });
         let end = *lifecycle.0.signal.end.get_or_init(|| End::Signal(exit));
-        lifecycle.request_stop();
-        if let End::Command(own) = end {
+        lifecycle.stop_for(StopCause::Signal);
+        if let End::Command(own) | End::Overdue(own) = end {
             next_signal().await;
             std::process::exit(own.code());
         }
@@ -490,16 +601,8 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
                  (signal again to kill instead)\n",
                 unrecorded()
             ));
-            let graceful = async {
-                while unrecorded() > 0 {
-                    tokio::time::sleep(crate::timings::GRACEFUL_STOP_POLL).await;
-                }
-            };
             tokio::select! {
-                () = graceful => {}
-                () = tokio::time::sleep(crate::timings::GRACEFUL_STOP) => {
-                    crate::out::post("a turn did not end in time; tearing down what is left\n");
-                }
+                () = lifecycle.turns_recorded() => {}
                 _ = next_signal() => forced = true,
             }
         }
@@ -533,42 +636,13 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
             _ = next_signal() => forced = true,
         }
         if let Some(launch) = &launch {
-            let forced_seal = || async {
-                // Either this writes the unsettled seal, or the main flow is
-                // already writing its own; one small file either way, so it
-                // gets `SEAL_WRITE` and no longer: a stuck filesystem must
-                // not defeat a forced exit. A seal that never lands reads as
-                // unsettled.
-                // A detached thread, not a blocking task: runtime shutdown
-                // waits for blocking tasks, so a stalled write there would
-                // hold the exit it was meant to bound.
-                // Reserved here, synchronously, so the main flow can release
-                // nothing from this moment; only the write is detached.
-                let reserved = launch.reserve_forced();
-                let forced = launch.clone();
-                let code = exit.code();
-                let (tx, rx) = tokio::sync::oneshot::channel();
-                let _ = std::thread::Builder::new()
-                    .name("forced-seal".into())
-                    .spawn(move || {
-                        if reserved {
-                            forced.write_forced_seal(code);
-                        }
-                        let _ = tx.send(());
-                    });
-                let landed = async {
-                    let _ = rx.await;
-                    launch.wait_sealed().await;
-                };
-                let _ = tokio::time::timeout(crate::timings::SEAL_WRITE, landed).await;
-            };
             if forced {
-                forced_seal().await;
+                forced_seal(launch, exit.code()).await;
             } else {
                 let sealed = tokio::select! {
                     () = launch.wait_sealed() => true,
                     _ = next_signal() => {
-                        forced_seal().await;
+                        forced_seal(launch, exit.code()).await;
                         false
                     }
                 };
@@ -584,15 +658,7 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
                 }
             }
         }
-        for line in crate::report::report_lines(&lifecycle.unresolved()) {
-            crate::out::post(&format!("{line}\n"));
-        }
-        for pid in lifecycle.live_keepers() {
-            crate::out::post(&format!(
-                "teardown still in progress under keeper pid {pid}; its outcome is unknown, \
-                 and processes it started may still be running\n"
-            ));
-        }
+        lifecycle.account();
         tokio::select! {
             () = crate::out::drained() => {}
             () = tokio::time::sleep(crate::timings::STDERR_WAIT) => {}
@@ -601,6 +667,112 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
         // Not through `main`; see `CommandExit` for why.
         std::process::exit(exit.code());
     });
+}
+
+/// Seal `launch` as a forced exit does: unsettled, unless the command is
+/// already sealing it itself. One small file either way, so it gets
+/// `SEAL_WRITE` and no longer: a stuck filesystem must not defeat a forced
+/// exit. A seal that never lands reads as unsettled.
+async fn forced_seal(launch: &crate::launches::Launch, code: i32) {
+    // Reserved here, synchronously, so the main flow can release nothing from
+    // this moment; only the write is detached. To a thread, not a blocking
+    // task: runtime shutdown waits for blocking tasks, so a stalled write
+    // there would hold the exit it was meant to bound.
+    let reserved = launch.reserve_forced();
+    let forced = launch.clone();
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let _ = std::thread::Builder::new()
+        .name("forced-seal".into())
+        .spawn(move || {
+            if reserved {
+                forced.write_forced_seal(code);
+            }
+            let _ = tx.send(());
+        });
+    let landed = async {
+        let _ = rx.await;
+        launch.wait_sealed().await;
+    };
+    let _ = tokio::time::timeout(crate::timings::SEAL_WRITE, landed).await;
+}
+
+/// Hold the command `launch` records to `deadline`.
+///
+/// At the deadline it is told to stop as a first signal tells it, so every
+/// wait a signal ends, the deadline ends too, and its turns are ended and
+/// recorded the same way. Unlike a signalled command it then ends through
+/// `main` with a status of its own: an answer that came first stands, and
+/// whether everything it started is over decides between `DeadlinePassed` and
+/// `LeftRunning`. So this is a task of its own rather than one more signal to
+/// the supervisor, which would also take a caller's own SIGTERM, sent about
+/// the same time, for the second one, and lose the record.
+///
+/// A command not finished `timings::DEADLINE_SETTLE` later, whatever holds it
+/// up, is ended as a second signal would end it, saying that what it started
+/// could not be confirmed over. With a signal's status if one came: whenever
+/// that was, its turns have been told to end for that long.
+pub fn install_deadline(
+    lifecycle: Lifecycle,
+    launch: crate::launches::Launch,
+    deadline: crate::deadline::Deadline,
+) {
+    tokio::spawn(async move {
+        tokio::time::sleep_until(deadline.at()).await;
+        let overdue = crate::timings::DEADLINE_SETTLE;
+        let exit = run_out(&lifecycle, &launch, deadline.cause(), overdue).await;
+        let _ = tokio::time::timeout(crate::timings::STDERR_WAIT, crate::out::drained()).await;
+        std::process::exit(exit.code());
+    });
+}
+
+/// End the command for `cause`, and return the status to end the process with
+/// if it has not ended itself within `overdue`.
+async fn run_out(
+    lifecycle: &Lifecycle,
+    launch: &crate::launches::Launch,
+    cause: StopCause,
+    overdue: std::time::Duration,
+) -> crate::exit::CommandExit {
+    let overdue = tokio::time::Instant::now() + overdue;
+    lifecycle.stop_for(cause);
+    let turns = lifecycle.unrecorded();
+    // After a signal the supervisor is already saying what it does.
+    let first = lifecycle.0.signal.end.get().is_none();
+    if turns > 0 {
+        if first {
+            crate::out::post(&format!(
+                "\n{cause}: ending {turns} turn(s) so their sessions stay resumable\n"
+            ));
+        }
+        tokio::select! {
+            () = lifecycle.turns_recorded() => {}
+            () = tokio::time::sleep_until(overdue) => {}
+        }
+    }
+    let told = lifecycle.terminate_all();
+    if told > 0 && first {
+        crate::out::post(&format!(
+            "\n{cause}: tearing down {told} running harness(es)\n"
+        ));
+    }
+    tokio::time::sleep_until(overdue).await;
+    let left = || End::Overdue(crate::exit::CommandExit::LeftRunning);
+    match *lifecycle.0.signal.end.get_or_init(left) {
+        // It settled and is stuck writing its seal, or on its way out.
+        End::Command(own) => {
+            let _ = tokio::time::timeout(crate::timings::SEAL_WRITE, launch.wait_sealed()).await;
+            own
+        }
+        End::Signal(exit) | End::Overdue(exit) => {
+            forced_seal(launch, exit.code()).await;
+            crate::out::post(&format!(
+                "{cause}, and what this command started could not be confirmed over in time; \
+                 it may still be running\n"
+            ));
+            lifecycle.account();
+            exit
+        }
+    }
 }
 
 #[cfg(test)]

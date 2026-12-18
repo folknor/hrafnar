@@ -29,7 +29,7 @@ use tokio::io::unix::AsyncFd;
 
 use crate::broker::wire::{Reply, Request};
 use crate::broker::{self, Caller, Executor};
-use crate::supervisor::Lifecycle;
+use crate::supervisor::{Lifecycle, Stopped};
 
 /// How long a relayed command gets after each signal before the next.
 const SIGNAL_GRACE: Duration = Duration::from_secs(30);
@@ -105,15 +105,19 @@ impl std::fmt::Display for Refused {
 
 impl std::error::Error for Refused {}
 
-/// `text` as the error, keeping the refusal `why` carries, if it does.
+/// `text` as the error, keeping what `why` is typed as, if it decides how
+/// the command ends: a refusal, or a stop.
 pub(super) fn reword(why: &anyhow::Error, text: String) -> anyhow::Error {
-    match why.downcast_ref::<Refused>() {
-        Some(refused) => Refused {
+    if let Some(refused) = why.downcast_ref::<Refused>() {
+        Refused {
             refusal: refused.refusal.clone(),
             message: text,
         }
-        .into(),
-        None => anyhow::anyhow!(text),
+        .into()
+    } else if let Some(stopped) = why.downcast_ref::<Stopped>() {
+        Stopped::new(stopped.cause(), text).into()
+    } else {
+        anyhow::anyhow!(text)
     }
 }
 
@@ -176,6 +180,10 @@ async fn relay(
     match data_base {
         Some(base) => command.env(broker::DATA_ENV, base),
         None => command.env_remove(broker::DATA_ENV),
+    };
+    match hello.deadline {
+        Some(at) => command.env(broker::DEADLINE_ENV, at.to_string()),
+        None => command.env_remove(broker::DEADLINE_ENV),
     };
     command
         .process_group(0)

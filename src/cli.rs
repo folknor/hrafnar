@@ -38,7 +38,9 @@ timeout your harness allows. Inside a session hrafnar launched, the hard
 deadline hrafnar sets on every shell command, a `hrafnar` call included, is
 {COMMAND_LIMITS}. Claude runs every command in
 the foreground there, and the agent cannot ask for longer (`hrafnar man
-limits`).
+limits`). With --deadline-secs N a run or message stops by itself N seconds
+after it started: its turn is interrupted and recorded the same way, and it
+exits 7 (`hrafnar man deadline`).
 
 Inside a session hrafnar launched, a `hrafnar` command that reaches the
 launching hrafnar's socket is run by it outside the session's sandbox, as if
@@ -126,8 +128,10 @@ grok run omits it when it captured a clean answer and exited 0:
   hrafnar failed     hrafnar could not verify the result (`hrafnar man failures`);
                     the run fails even if an answer was captured
   terminated by hrafnar
-                    the stall watchdog stopped a codex run that made no
-                    progress, retrying a model at capacity included
+                    why hrafnar ended the turn: an interrupt, a signal, its
+                    deadline, or the stall watchdog, which stops a codex run
+                    that makes no progress, retrying a model at capacity
+                    included
   last retry notice on a run with no answer, the latest request codex said
                     it was retrying, and how long before the end; codex may
                     have recovered since. Never a turn failure
@@ -165,7 +169,7 @@ recorded and never printed. Anything that could not be ended is printed above
 the `runtime:` line as `left running:` with its pids and command lines, or
 `teardown outcome unknown:`, and the exit status is 3 whatever the answers were:
 those processes may still be changing the tree, so check them before starting
-more work there.
+more work there. Exit 7, the deadline's, says everything is confirmed over.
 
 Examples:
   echo \"what does foo() do?\" | hrafnar -p deep          Plain prompt, 'deep' profile
@@ -314,7 +318,8 @@ next turn itself.
 The exit status is 1 if the turn produced no answer (or `hrafnar failed` to
 verify it), and 3 if anything it
 started was left running (which outranks 1); 4 and 5 are --no-continue's and
---launch's, 6 is --launch's. A
+--launch's, 6 is --launch's, and 7 is --deadline-secs's, which bounds this
+command and not the run that takes the message. A
 message whose fate cannot be told (the run may have taken it) exits 1. A session whose earlier `hrafnar` is gone while that run's
 processes are still being torn down is refused until they are.";
 
@@ -430,6 +435,19 @@ pub struct Cli {
     /// the live launches given it
     #[arg(long = "label", global = true, value_name = "KEY=VALUE")]
     pub labels: Vec<String>,
+
+    /// Stop this run or message by itself N seconds after it was started,
+    /// waits for stdin and for other launches included: its turn is ended and
+    /// recorded as `hrafnar interrupt` would, and it exits 7, or 3 when it
+    /// cannot confirm that everything it started is over (`hrafnar man
+    /// deadline`)
+    #[arg(
+        long,
+        global = true,
+        value_name = "N",
+        value_parser = clap::value_parser!(u32).range(1..)
+    )]
+    pub deadline_secs: Option<u32>,
 
     #[command(flatten)]
     pub run: RunArgs,

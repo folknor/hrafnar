@@ -9,7 +9,8 @@ which is a shell command like any other.
 Start `hrafnar` with the largest timeout your harness allows. A run can take
 hours, and when your harness stops the call at its limit, it signals
 `hrafnar`, which ends the turn and records the session so you can continue
-it (`hrafnar man message`).
+it (`hrafnar man message`). To have `hrafnar` stop by itself before that, and
+say that it did, give it a deadline (`hrafnar man deadline`).
 
 ## Inside a session hrafnar launched
 

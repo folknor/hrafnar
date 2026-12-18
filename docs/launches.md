@@ -125,7 +125,8 @@ doesn't know.
 
 A launch that refused before its harness started, for one of the reasons
 below, says so in its end: `refusal` has a `reason` and, when the cause is
-classified, a `detail`. Its exit status is 1, as for any failure;
+classified, a `detail`. Its exit status is 1, as for any failure, or 3 when
+a check it ran could not be confirmed over;
 `refusal` is how to tell this one from the rest without reading stderr.
 
 - **`required_nested_broker_unavailable`**: the session's profile has

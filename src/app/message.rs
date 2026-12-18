@@ -2,9 +2,10 @@
 
 use anyhow::{Result, bail};
 
-use super::{format_runtime, print_left_running, run_failed, selected_root};
+use super::{format_runtime, print_left_running, run_exit, selected_root};
 // Interrupt remains a separate verb owner; message composes its signalling
 // and wording without duplicating it or moving storage policy into the app.
+use crate::supervisor::StopCause;
 use crate::{config, config_write, harness, inflight, input, interrupt_cmd, project, sessions};
 
 /// The harness a `hrafnar message` talks to: the one the sidecar recorded for the
@@ -306,7 +307,7 @@ async fn prepare(
         && cfg.claude_token_command.is_some()
         && !harness::claude_token::env_has_token(None);
     // A token in this process's environment still wins, as on any launch
-    // (`hrafnar man config`); the session keeps its recorded source either way.
+    // (`hrafnar man claude-token`); the session keeps its recorded source either way.
     let token = if token_command && !harness::claude_token::env_has_token(None) {
         let Some(command) = cfg.claude_token_command.clone() else {
             if cfg.files().pinned {
@@ -328,6 +329,9 @@ async fn prepare(
             Ok(token) => {
                 errln!("credential: claude_token_command (inherited from the session record)");
                 Some(token)
+            }
+            Err(_) if lifecycle.stop_requested() => {
+                return Err(lifecycle.stopped(|cause| format!("{cause}.\n  {NOTHING}")));
             }
             Err(why) => bail!(
                 "session {session_id} needs a token from claude_token_command: {why}\n  {NOTHING}"
@@ -461,6 +465,13 @@ fn launch_pointer(
              session id from there, or the launch as `hrafnar message --launch {id}`."
         ),
     })
+}
+
+/// What a message that ends before it is sent leaves undone.
+const NOT_SENT: &str = "Nothing was sent.";
+
+fn stopped_unsent(lifecycle: &crate::supervisor::Lifecycle) -> anyhow::Error {
+    lifecycle.stopped(|cause| format!("{cause}.\n  {NOT_SENT}"))
 }
 
 /// What the continuation limit decided for a message that was not refused.
@@ -736,7 +747,7 @@ pub(super) async fn run_message(
     let validated_id = harness::SessionId::parse(session_id)?;
     // Read before interrupting anything: a missing message must not cost the
     // turn in flight.
-    let instructions = input::read_stdin()?;
+    let instructions = input::read_stdin(lifecycle, NOT_SENT).await?;
     // Read on a dry run too: the marker can name the project (a fresh run
     // still in flight has no row yet) or contradict the row, and a preview
     // that skipped it would pass what the real message refuses.
@@ -947,7 +958,10 @@ pub(super) async fn run_message(
                 // message steers, the two sessions steered each other at once
                 // and neither message lands. Resolving that would need a
                 // cross-process wait-for graph; saying so loudly is enough.
-                if crate::broker::relay_context().parent_run.is_some() {
+                // Not when its own deadline stopped it.
+                if crate::broker::relay_context().parent_run.is_some()
+                    && lifecycle.stop_cause() == StopCause::Signal
+                {
                     return Err(note(anyhow::anyhow!(
                         "NOT SENT: the turn this message was sent from ended before it \
                          reached session {session_id}. If {session_id} was steering this \
@@ -955,9 +969,7 @@ pub(super) async fn run_message(
                          neither message was delivered; send it again from one side only."
                     )));
                 }
-                return Err(note(anyhow::anyhow!(
-                    "hrafnar was signalled to stop.\n  Nothing was sent."
-                )));
+                return Err(note(stopped_unsent(lifecycle)));
             }
         }
         // Read only now: whatever ran before was recorded before its claim
@@ -1113,9 +1125,7 @@ pub(super) async fn run_message(
         .await
         .map_err(refuse)?
     else {
-        return Err(refuse(anyhow::anyhow!(
-            "hrafnar was signalled to stop.\n  Nothing was sent."
-        )));
+        return Err(refuse(stopped_unsent(lifecycle)));
     };
     // Persist an id before launching so every concurrent resume records the
     // same project identity, and a write failure cannot leave an unidentifiable
@@ -1335,21 +1345,19 @@ pub(super) async fn run_message(
              credential, check `hrafnar sessions {session_id}`, then send a message that either \
              refers to the pending request or restates it. If claude is logged in through \
              CLAUDE_CODE_OAUTH_TOKEN, Claude Code does not pass it to the commands it runs: send \
-             from a terminal, or set [_defaults].claude_token_command (`hrafnar man config`)."
+             from a terminal, or set [_defaults].claude_token_command (`hrafnar man \
+             claude-token`)."
         );
     }
     harness::print_result(&result, blocked.as_deref());
-    let left_running = print_left_running(lifecycle);
+    let left_running = print_left_running(lifecycle, launch);
     outln!("\nruntime: {}", format_runtime(started.elapsed()));
 
     // A stalled or dead resume comes back as `Ok` (so its session id, digest and
     // incident survive), but it is a failure for exit-code purposes: exiting 0
     // on a wedged run lies to scripts and CI, as it would on a fresh run.
     // Anything left running outranks it.
-    Ok(crate::exit::CommandExit::of_runs(
-        run_failed(&result),
-        left_running,
-    ))
+    Ok(run_exit(&result).unless_left_running(left_running))
 }
 
 #[path = "message_launch.rs"]
@@ -1366,7 +1374,7 @@ pub(super) async fn run_launch_message(
     launch: Option<&crate::launches::Launch>,
 ) -> Result<crate::exit::CommandExit> {
     let target = crate::launches::LaunchId::try_from(target.to_owned())?;
-    let instructions = input::read_stdin()?;
+    let instructions = input::read_stdin(lifecycle, NOT_SENT).await?;
     let data = crate::data::DataDir::process().clone();
     if dry_run {
         return Ok(match by_launch::route(&data, &target)? {
@@ -1432,9 +1440,7 @@ pub(super) async fn run_launch_message(
             }
             by_launch::Steered::NotYet(why) => not_yet(&target, &why, started),
         }),
-        None => Err(note(anyhow::anyhow!(
-            "hrafnar was signalled to stop.\n  Nothing was sent."
-        ))),
+        None => Err(note(stopped_unsent(lifecycle))),
     }
 }
 

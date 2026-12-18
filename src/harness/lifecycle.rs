@@ -699,7 +699,7 @@ impl Run {
         // locked gate, which closes the race. An already admitted keeper may
         // still reach harness `go` after stop; wait/escalation handle that run.
         if runtime.lifecycle.stop_requested() {
-            anyhow::bail!("not launched: hrafnar was signalled to stop");
+            return Err(runtime.lifecycle.not_launched());
         }
         let stdin_cfg = match spec.stdin {
             Stdin::Pipe(_) => std::process::Stdio::piped(),

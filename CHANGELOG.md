@@ -5,6 +5,19 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `--deadline-secs N` on a run or message makes it stop by itself N seconds
+  after it started, waits and nested calls included. It exits with a new
+  status, 7, once everything it started is confirmed over, and 3 when that
+  can't be confirmed (`hrafnar man deadline`).
+- SIGINT or SIGTERM while a run or message reads stdin ends it at once;
+  before, it waited for stdin to end or for a second signal.
+- A run or message whose nested `hrafnar` commands could not be confirmed
+  finished exits 3 and says so above the `runtime:` line, as documented.
+  Before, it could exit 0 or 1, and only the next message was refused. So
+  does one whose own `hrafnar` failed internally while it ran, or that could
+  not confirm its version check or `claude_token_command` over.
+- The text of a turn interrupted before it answered no longer says the
+  operator did it; the `terminated by hrafnar` line says what did.
 - `prompt_cache_ttl = "1h"` holds when `FORCE_PROMPT_CACHING_5M` is set where
   `hrafnar` runs; before, claude wrote 5-minute entries and the run was
   recorded as `1h`. That variable in a claude entry's `env` is an error: set

@@ -1,9 +1,7 @@
 # Steering a session
 
 This page covers how you send a follow-up to a session, interrupt its turn,
-and continue it later with `hrafnar message` and `hrafnar interrupt`. The
-commands come first, then what a message inherits, which sessions accept
-one, and the exit status.
+and continue it later with `hrafnar message` and `hrafnar interrupt`.
 
 ## Sending a message
 
@@ -241,6 +239,7 @@ reported its process waits briefly rather than failing.
   nothing was sent
 - **6**: with `--launch`, the launch has no run to take the message now, or
   no launch of that id is recorded yet; nothing was sent
+- **7**: its `--deadline-secs` passed first (`hrafnar man deadline`)
 
 `hrafnar` never resumes an interrupted run on its own; `hrafnar man failures`
 covers automatic retries.

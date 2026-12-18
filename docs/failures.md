@@ -1,13 +1,11 @@
 # Why a run failed
 
-How to tell why a run produced no usable answer, and what to do next: first
-the exit status and the digest, then one section per kind of failure.
+How to tell why a run produced no usable answer, and what to do next.
 
 ## Exit status and the digest
 
 A failed run exits `1`, or `3` when something it started was left running
-(see "Processes left running" below). `hrafnar man run` lists every exit
-status.
+(see "Processes left running"). `hrafnar man run` lists every status.
 
 Most failures still print a session ID and a digest, because the session
 exists and you can inspect it or message it. Read the digest top down:
@@ -151,8 +149,9 @@ ended without an answer.
 ## An interrupt
 
 An interrupt is a turn ended by `hrafnar interrupt`, by `hrafnar message` on a
-running turn, or by a signal to `hrafnar`. The digest is flagged interrupted
-and the run exits `1`. `hrafnar` never resumes an interrupted run or files an
+running turn, by a signal to `hrafnar` or by its deadline
+(`hrafnar man deadline`). The digest is flagged interrupted.
+The first two exit `1`. `hrafnar` never resumes an interrupted run or files an
 incident for it. If the harness finished before the interrupt arrived, the
 answer stands and the run succeeds.
 

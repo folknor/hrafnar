@@ -78,6 +78,10 @@ pub const ANCESTOR_RUNS_ENV: &str = "HRAFNAR_ANCESTOR_RUNS";
 /// Every launch above a relayed command, comma-separated.
 pub const ANCESTOR_LAUNCHES_ENV: &str = "HRAFNAR_ANCESTOR_LAUNCHES";
 
+/// When the nested call a command is relayed for runs out of its
+/// `--deadline-secs` (`wire::Hello::deadline`); unset when it gave none.
+pub const DEADLINE_ENV: &str = "HRAFNAR_RELAY_DEADLINE";
+
 /// What the broker told a relayed `hrafnar` about where it came from.
 #[derive(Clone, Debug, Default)]
 pub struct RelayContext {
@@ -91,6 +95,8 @@ pub struct RelayContext {
     /// handoff cannot be published, before this command has exited.
     pub ancestor_runs: Vec<crate::sessions::handoff::RunId>,
     pub ancestor_launches: Vec<crate::launches::LaunchId>,
+    /// `DEADLINE_ENV`.
+    pub deadline: Option<u64>,
 }
 
 impl RelayContext {
@@ -187,7 +193,11 @@ pub fn capture_relay_context() {
         .into_iter()
         .filter_map(|v| crate::launches::LaunchId::try_from(v).ok())
         .collect();
+    let deadline = take(DEADLINE_ENV)
+        .and_then(|v| v.into_string().ok())
+        .and_then(|v| v.parse().ok());
     let _ = RELAY.set(RelayContext {
+        deadline,
         parent_run,
         data_base,
         ancestor_runs,

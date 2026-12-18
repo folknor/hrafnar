@@ -113,6 +113,15 @@ pub const GRACEFUL_STOP: Duration = Duration::from_secs(15);
 /// How often the signal supervisor checks whether those runs are recorded.
 pub const GRACEFUL_STOP_POLL: Duration = Duration::from_millis(100);
 
+/// How long after its deadline a command may take to end its turns, tear down
+/// what they started and record it, before it is forced to exit saying it
+/// could not confirm that (`supervisor::install_deadline`). Above the sum of
+/// the bounds on the way for one nested command that will not settle:
+/// `GRACEFUL_STOP`, the keeper's teardown, `DRAIN_GRACE` for each stream, the
+/// git metadata check, and the broker's settlement wait twice (its run's, then
+/// its own shutdown). With several, it can come first, and is right to.
+pub const DEADLINE_SETTLE: Duration = Duration::from_secs(300);
+
 /// Idle time after which `hrafnar message` requires `--cold` to continue
 /// a session, for harnesses without a cutoff of their own.
 ///

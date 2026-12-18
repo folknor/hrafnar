@@ -130,7 +130,7 @@ async fn run_helper(
         teardown,
     };
     let (status, stdout) = match super::preflight::run(preflight, launch).await {
-        Err(Void::Stopped) => return Err("hrafnar was signalled to stop".into()),
+        Err(Void::Stopped) => return Err(lifecycle.stop_cause().to_string()),
         Err(Void::Unrecorded(why)) => {
             return Err(format!(
                 "claude_token_command was not run: could not record it in its launch: {why}"
