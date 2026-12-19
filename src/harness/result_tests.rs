@@ -102,6 +102,7 @@ fn a_no_turn_digest_is_kept_apart_from_a_turn_and_its_stop() {
         no_turn,
         stderr: super::Spawned::excerpt("  refused\n"),
         leftovers: Default::default(),
+        blocked: None,
     };
     let digest = spawned(super::NoTurn::Confirmed).digest();
     assert_eq!(digest.turns, Some(0));

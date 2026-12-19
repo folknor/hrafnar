@@ -1587,3 +1587,269 @@ fn denials_survive_the_persisted_digest() {
     let none = serde_json::to_value(Digest::default().summary(&Outcome::no_answer())).expect("row");
     assert!(none.get("permission_denials").is_none() && none.get("denied").is_none());
 }
+
+/// claude 2.1.353 out of usage (bygg, 2026-12-19), in the order it prints
+/// them: the rate limit event, the synthetic message that carries the reset,
+/// and the result that refuses the turn.
+const QUOTA_EVENT: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1797732000,"rateLimitType":"seven_day","overageStatus":"rejected"},"session_id":"s"}"#;
+const QUOTA_SYNTHETIC: &str = r#"{"type":"assistant","parent_tool_use_id":null,"error":"rate_limit","message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit"}]},"api_error_status":429,"api_error":"usage_limit_reached","api_error_type":"rate_limit_error","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1797732000,"rateLimitType":"seven_day"},"limit_kind":"weekly","plan_limit_line":"resets 3am (Europe/Oslo)"},"session_id":"s"}"#;
+const QUOTA_RESULT: &str = r#"{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","api_error_status":429,"api_error":"usage_limit_reached","api_error_type":"rate_limit_error","result":"You've hit your weekly limit - resets 3am (Europe/Oslo)","session_id":"s","credential_expires_at":1797800000}"#;
+/// A reader skip (an over-long line), in place of a line.
+const SKIP: &str = "<skipped>";
+
+/// The credential verdict and the refusal a stream concludes in.
+fn verdict_of(
+    dialect: Dialect,
+    lines: &[&str],
+    eof: bool,
+) -> (Option<AuthFailure>, Option<crate::harness::Blocked>) {
+    let mut metrics = ClaudeMetrics::new(dialect);
+    for line in lines {
+        if *line == SKIP {
+            metrics.skipped();
+        } else {
+            metrics.record_line(line.as_bytes());
+        }
+    }
+    if eof {
+        metrics.eof();
+    }
+    match metrics.conclude("") {
+        Ok(ClaudeOutcome::NoAnswer { auth, blocked, .. }) => (auth, blocked),
+        Ok(ClaudeOutcome::Answered { .. }) | Err(_) => (None, None),
+    }
+}
+
+fn quota_reset(lines: &[&str]) -> Option<crate::harness::Reset> {
+    let (auth, blocked) = verdict_of(Dialect::Claude, lines, true);
+    assert_eq!(auth, None, "{lines:?}");
+    let blocked = blocked.unwrap_or_else(|| panic!("quota: {lines:?}"));
+    assert_eq!(blocked.kind, crate::harness::BlockKind::Quota);
+    blocked.reset
+}
+
+const EXACT: Option<crate::harness::Reset> = Some(crate::harness::Reset {
+    at: 1_797_732_000,
+    basis: crate::harness::Basis::Exact,
+});
+
+#[test]
+fn a_usage_limit_is_quota_with_the_reset_of_its_one_synthetic_message() {
+    let (auth, blocked) = verdict_of(
+        Dialect::Claude,
+        &[AUTH_INIT, QUOTA_EVENT, QUOTA_SYNTHETIC, QUOTA_RESULT],
+        true,
+    );
+    assert_eq!(auth, None);
+    assert_eq!(
+        blocked,
+        Some(crate::harness::Blocked {
+            kind: crate::harness::BlockKind::Quota,
+            text: "You've hit your weekly limit - resets 3am (Europe/Oslo)".into(),
+            reset: EXACT,
+        })
+    );
+}
+
+#[test]
+fn a_usage_limit_wins_over_a_latched_auth_error_and_clears_it() {
+    // No fallback: `auth` is gone entirely, so the token retry never runs
+    // and the session row is written.
+    assert_eq!(
+        quota_reset(&[
+            AUTH_HOOK,
+            AUTH_INIT,
+            AUTH_ERROR,
+            QUOTA_SYNTHETIC,
+            QUOTA_RESULT
+        ]),
+        EXACT
+    );
+}
+
+#[test]
+fn a_reset_not_attributable_to_the_refusal_is_unknown_and_quota_stands() {
+    let other_main = QUOTA_SYNTHETIC.replace("1797732000", "1797000000");
+    let other_main = other_main.as_str();
+    let no_reset = QUOTA_SYNTHETIC.replace(r#""resetsAt":1797732000,"#, "");
+    let no_reset = no_reset.as_str();
+    let earlier = CLAUDE_OK;
+    let unreadable_earlier = r#"{"type":"result","is_error":"no"}"#;
+    for lines in [
+        // None.
+        vec![AUTH_INIT, QUOTA_RESULT],
+        // Two, even when one states no time.
+        vec![AUTH_INIT, QUOTA_SYNTHETIC, other_main, QUOTA_RESULT],
+        vec![AUTH_INIT, QUOTA_SYNTHETIC, no_reset, QUOTA_RESULT],
+        // One whose time is unreadable.
+        vec![AUTH_INIT, no_reset, QUOTA_RESULT],
+        // Before an earlier result, read or not: another turn's.
+        vec![AUTH_INIT, QUOTA_SYNTHETIC, earlier, QUOTA_RESULT],
+        vec![AUTH_INIT, QUOTA_SYNTHETIC, unreadable_earlier, QUOTA_RESULT],
+        // A line of the interval unread: it could have been another.
+        vec![AUTH_INIT, QUOTA_SYNTHETIC, "{not json", QUOTA_RESULT],
+        vec![AUTH_INIT, QUOTA_SYNTHETIC, "{}", QUOTA_RESULT],
+        vec![AUTH_INIT, QUOTA_SYNTHETIC, r#"{"type":null}"#, QUOTA_RESULT],
+        vec![AUTH_INIT, QUOTA_SYNTHETIC, SKIP, QUOTA_RESULT],
+    ] {
+        assert_eq!(quota_reset(&lines), None, "{lines:?}");
+    }
+    // A stream not read to its end.
+    let (_, blocked) = verdict_of(
+        Dialect::Claude,
+        &[AUTH_INIT, QUOTA_SYNTHETIC, QUOTA_RESULT],
+        false,
+    );
+    assert_eq!(
+        blocked.map(|b| (b.kind, b.reset)),
+        Some((crate::harness::BlockKind::Quota, None))
+    );
+}
+
+#[test]
+fn only_the_main_agents_synthetic_rejection_states_a_reset() {
+    let subagent = QUOTA_SYNTHETIC.replace(
+        r#""parent_tool_use_id":null"#,
+        r#""parent_tool_use_id":"toolu_1""#,
+    );
+    let real_model = QUOTA_SYNTHETIC.replace("<synthetic>", "claude-opus-5-5");
+    let allowed = QUOTA_SYNTHETIC.replace(r#""status":"rejected""#, r#""status":"allowed""#);
+    for extra in [&subagent, &real_model, &allowed] {
+        // Not a candidate, so the one real message still decides.
+        assert_eq!(
+            quota_reset(&[AUTH_INIT, extra, QUOTA_SYNTHETIC, QUOTA_RESULT]),
+            EXACT,
+            "{extra}"
+        );
+    }
+    // Damage before an earlier result does not reach this interval.
+    assert_eq!(
+        quota_reset(&[
+            AUTH_INIT,
+            SKIP,
+            "{}",
+            CLAUDE_OK,
+            QUOTA_SYNTHETIC,
+            QUOTA_RESULT
+        ]),
+        EXACT
+    );
+}
+
+#[test]
+fn usage_limit_reached_is_quota_only_on_a_failed_api_error_result_of_claudes() {
+    let not_error = QUOTA_RESULT.replace(r#""is_error":true"#, r#""is_error":false"#);
+    let other_end = QUOTA_RESULT.replace(
+        r#""terminal_reason":"api_error""#,
+        r#""terminal_reason":"aborted_tools""#,
+    );
+    for result in [&not_error, &other_end] {
+        assert_eq!(
+            verdict_of(Dialect::Claude, &[AUTH_INIT, QUOTA_SYNTHETIC, result], true).1,
+            None,
+            "{result}"
+        );
+    }
+    // maki shares the stream reader, not this classification.
+    assert_eq!(
+        verdict_of(Dialect::Maki, &[QUOTA_SYNTHETIC, QUOTA_RESULT], true),
+        (None, None)
+    );
+    // A turn claude went on with after the refusal is not how the run ended.
+    let tool = r#"{"type":"assistant","parent_tool_use_id":null,"message":{"content":[{"type":"tool_use","id":"t"}]}}"#;
+    assert_eq!(
+        verdict_of(
+            Dialect::Claude,
+            &[AUTH_INIT, QUOTA_SYNTHETIC, QUOTA_RESULT, tool],
+            true
+        ),
+        (None, None)
+    );
+}
+
+#[test]
+fn a_credential_refusal_is_blocked_auth_in_claudes_words() {
+    let (auth, blocked) = verdict_of(
+        Dialect::Claude,
+        &[AUTH_HOOK, AUTH_INIT, AUTH_ERROR, AUTH_RESULT],
+        true,
+    );
+    assert_eq!(auth, Some(AuthFailure::BeforeWork));
+    assert_eq!(
+        blocked,
+        Some(crate::harness::Blocked {
+            kind: crate::harness::BlockKind::Auth,
+            text: "Failed to authenticate: OAuth session expired and could not be refreshed".into(),
+            reset: None,
+        })
+    );
+    // With no text of its own, the stated reason stands in.
+    let silent = AUTH_RESULT.replace(
+        r#""result":"Failed to authenticate: OAuth session expired and could not be refreshed","#,
+        "",
+    );
+    let (_, blocked) = verdict_of(Dialect::Claude, &[AUTH_INIT, AUTH_ERROR, &silent], true);
+    let text = blocked.expect("auth").text;
+    assert!(text.starts_with("claude reported an error"), "{text}");
+}
+
+#[test]
+fn an_auth_error_closed_by_a_non_api_stop_is_neither_auth_nor_blocked() {
+    let stopped = AUTH_RESULT.replace(
+        r#""terminal_reason":"api_error""#,
+        r#""terminal_reason":"max_turns""#,
+    );
+    assert_eq!(
+        verdict_of(Dialect::Claude, &[AUTH_INIT, AUTH_ERROR, &stopped], true),
+        (None, None)
+    );
+}
+
+#[test]
+fn an_api_error_of_another_shape_changes_nothing() {
+    // An answer stays an answer.
+    let answer = CLAUDE_OK.replace(
+        r#""api_error_status":null"#,
+        r#""api_error_status":null,"api_error":{"x":1}"#,
+    );
+    assert!(matches!(
+        interpret_claude_output(&Redactor::default(), Dialect::Claude, &answer, ""),
+        Ok(ClaudeOutcome::Answered { .. })
+    ));
+    // A credential refusal stays one.
+    for odd in ["42", "null", r#"["usage_limit_reached"]"#] {
+        let result = AUTH_RESULT.replace(
+            r#""terminal_reason":"api_error","#,
+            &format!(r#""terminal_reason":"api_error","api_error":{odd},"#),
+        );
+        let (auth, blocked) = verdict_of(
+            Dialect::Claude,
+            &[AUTH_HOOK, AUTH_INIT, AUTH_ERROR, &result],
+            true,
+        );
+        assert_eq!(auth, Some(AuthFailure::BeforeWork), "{odd}");
+        assert_eq!(
+            blocked.map(|b| b.kind),
+            Some(crate::harness::BlockKind::Auth),
+            "{odd}"
+        );
+    }
+}
+
+#[test]
+fn the_refusal_text_leaves_without_the_runs_token() {
+    let token = "sk-ant-oat01-0123456789abcdefghijklmnop";
+    let env = std::collections::BTreeMap::from([(
+        crate::harness::claude_token::TOKEN_VAR.to_owned(),
+        token.to_owned(),
+    )]);
+    let blocked = crate::harness::Blocked {
+        kind: crate::harness::BlockKind::Auth,
+        text: format!("bad token {token}"),
+        reset: None,
+    };
+    let redacted =
+        super::redacted_blocked(Some(blocked), &Redactor::for_child(Some(&env))).expect("kept");
+    assert!(!redacted.text.contains(token), "{}", redacted.text);
+    assert_eq!(redacted.kind, crate::harness::BlockKind::Auth);
+}

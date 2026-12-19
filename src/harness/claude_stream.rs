@@ -102,6 +102,8 @@ pub(super) struct ClaudeMetrics {
     models: std::collections::BTreeSet<String>,
     cost_usd: Option<f64>,
     auth: AuthEvidence,
+    /// claude's events since the last result, for the reset of a usage limit.
+    interval: ResetInterval,
     /// The last line that says it is a `result`: the one the outcome and the
     /// credential verdict are both read from (`conclude`).
     last_result: Option<LastResult>,
@@ -489,6 +491,11 @@ enum LastResult {
         result: ClaudeResult,
         /// A main-agent auth error came since the result before this one.
         auth_error: bool,
+        /// Its `api_error` is the string `usage_limit_reached` (`quota_named`).
+        quota: bool,
+        /// The events since the result before this one, which the reset is
+        /// read from.
+        interval: ResetInterval,
     },
     /// Its `type` says `result`, and a field the outcome needs has a shape
     /// hrafnar does not know.
@@ -497,6 +504,80 @@ enum LastResult {
         excerpt: String,
         session_id: Option<String>,
     },
+}
+
+/// What one turn's events say about when a usage limit lifts. claude 2.1.353
+/// out of usage prints a synthetic `assistant` message (`model:
+/// "<synthetic>"`, `api_error: "usage_limit_reached"`) whose
+/// `api_error_params.rate_limit_info` carries `status: "rejected"` and
+/// `resetsAt` in epoch seconds, then the `result` that refuses the turn. The
+/// reset is read from that message only when it is the one such message
+/// between the previous result and the refusing one, and every line between
+/// them was read: a message that cannot be tied to this refusal states
+/// nothing about it.
+#[derive(Default, Clone, Debug)]
+struct ResetInterval {
+    /// Synthetic refusal messages seen in the interval.
+    candidates: u32,
+    /// The last candidate's `resetsAt`, when it was a whole number.
+    resets_at: Option<u64>,
+    /// A line in the interval was skipped, did not decode as an event, or
+    /// named no type: it could have been another candidate.
+    damaged: bool,
+}
+
+impl ResetInterval {
+    /// Count `line` if it is a synthetic refusal message of the main agent.
+    /// Read through untyped pointers, so an unfamiliar sibling field never
+    /// hides one.
+    fn observe(&mut self, line: &[u8]) {
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
+            return;
+        };
+        let main_agent = event
+            .get("parent_tool_use_id")
+            .is_none_or(serde_json::Value::is_null);
+        let candidate = event.get("type").and_then(|t| t.as_str()) == Some("assistant")
+            && main_agent
+            && event.pointer("/message/model").and_then(|m| m.as_str()) == Some("<synthetic>")
+            && quota_named(event.get("api_error"))
+            && event
+                .pointer("/api_error_params/rate_limit_info/status")
+                .and_then(|s| s.as_str())
+                == Some("rejected");
+        if candidate {
+            self.candidates += 1;
+            self.resets_at = event
+                .pointer("/api_error_params/rate_limit_info/resetsAt")
+                .and_then(serde_json::Value::as_u64);
+        }
+    }
+
+    /// The reset, when exactly one candidate stated one in an interval read
+    /// whole, in a stream read to its end.
+    fn reset(&self, eof: bool) -> Option<Reset> {
+        if !eof || self.damaged || self.candidates != 1 {
+            return None;
+        }
+        self.resets_at.map(|at| Reset {
+            at,
+            basis: Basis::Exact,
+        })
+    }
+}
+
+/// Whether claude named a usage limit: `api_error` is the string
+/// `usage_limit_reached`. Any other value, a non-string included, is not one.
+fn quota_named(api_error: Option<&serde_json::Value>) -> bool {
+    api_error.and_then(serde_json::Value::as_str) == Some("usage_limit_reached")
+}
+
+/// A `result`'s `api_error`, read apart from `ClaudeResult`, so a value of an
+/// unexpected shape changes nothing about how the result is read.
+#[derive(serde::Deserialize)]
+struct ResultApiError {
+    #[serde(default)]
+    api_error: Option<serde_json::Value>,
 }
 
 /// The fields of an event that is not a result which say whether work
@@ -611,6 +692,7 @@ impl ClaudeMetrics {
 
     pub(super) fn skipped(&mut self) {
         self.auth.skipped = true;
+        self.interval.damaged = true;
         self.results_read.unread = true;
         // No notice is that long: it was an event of a turn under way.
         if self.last_result.is_some() {
@@ -709,9 +791,18 @@ impl ClaudeMetrics {
         // An earlier turn ended in this run, which a resend would repeat.
         self.auth.work |= self.last_result.is_some();
         let auth_error = std::mem::take(&mut self.auth.pending);
+        // Closed by this result whether or not it reads: a candidate before
+        // it is never a later refusal's.
+        let interval = std::mem::take(&mut self.interval);
         self.last_line = Vec::new();
         self.last_result = Some(match serde_json::from_slice::<ClaudeResult>(line) {
-            Ok(result) => LastResult::Read { result, auth_error },
+            Ok(result) => LastResult::Read {
+                result,
+                auth_error,
+                quota: serde_json::from_slice::<ResultApiError>(line)
+                    .is_ok_and(|r| quota_named(r.api_error.as_ref())),
+                interval,
+            },
             Err(_) => LastResult::Unreadable {
                 excerpt: self.excerpt(line),
                 session_id: serde_json::from_slice::<serde_json::Value>(line)
@@ -765,6 +856,7 @@ impl ClaudeMetrics {
                 self.results_read.unread = true;
                 // It might have been work.
                 self.auth.skipped = true;
+                self.interval.damaged = true;
             }
             return;
         };
@@ -772,6 +864,12 @@ impl ClaudeMetrics {
             self.record_result(line);
         } else if self.dialect == Dialect::Claude {
             self.record_activity(line);
+            // An object with no type could be a damaged refusal message.
+            if envelope.kind.is_none() {
+                self.interval.damaged = true;
+            } else {
+                self.interval.observe(line);
+            }
         }
         let read = &mut self.results_read;
         if envelope.kind.as_deref() != Some("result") {
@@ -1041,6 +1139,9 @@ pub(super) enum ClaudeOutcome {
         /// The stated failure was claude's credentials being refused. Set
         /// only beside `stated`, from the same result.
         auth: Option<AuthFailure>,
+        /// The refusal claude classified, read before an interrupt can clear
+        /// `stated`. Raw: `invoke` vetoes it beside an accepted answer.
+        blocked: Option<Blocked>,
     },
 }
 
@@ -1097,22 +1198,67 @@ impl ClaudeMetrics {
         let unfinished = self.results_read.work_after_result.then(|| {
             format!("{harness} went on after its last result and never said how that turn ended")
         });
-        let (verdict, auth) = match (unfinished, last) {
-            (Some(reason), _) => (Verdict::unverified(reason), None),
+        // Neither a turn that went on after the result nor a result that
+        // cannot be read says why the run was refused: no verdict for either.
+        let (verdict, auth, blocked) = match (unfinished, last) {
+            (Some(reason), _) => (Verdict::unverified(reason), None, None),
             (None, LastResult::Unreadable { excerpt, .. }) => (
                 Verdict::unverified(format!(
                     "hrafnar could not read {harness}'s last result: {excerpt}"
                 )),
                 None,
+                None,
             ),
-            (None, LastResult::Read { result, auth_error }) => {
+            (
+                None,
+                LastResult::Read {
+                    result,
+                    auth_error,
+                    quota,
+                    interval,
+                },
+            ) => {
                 let verdict = match self.dialect {
                     Dialect::Claude => claude_verdict(result, &text),
                     Dialect::Maki => maki_verdict(result, &text),
                 };
-                let refused = *auth_error
+                let api_error = result.is_error == Some(true)
+                    && result.terminal_reason.as_deref() == Some("api_error");
+                // A usage limit is decided by the refusing result alone. It
+                // wins over an auth error latched in the same turn and clears
+                // the credential verdict entirely, so the token fallback,
+                // which a credential failure before work offers, never runs
+                // for it: a fresh token cannot lift a usage limit.
+                let quota = self.dialect == Dialect::Claude && api_error && *quota;
+                let refused = !quota
+                    && *auth_error
                     && verdict.stated.is_some()
                     && result.terminal_reason.as_deref() == Some("api_error");
+                // claude's own words: the result's text, which carries the
+                // whole refusal, or the stated reason when it printed none.
+                let blocked_text = || {
+                    let own = text.trim();
+                    if own.is_empty() {
+                        verdict.stated.clone().unwrap_or_default()
+                    } else {
+                        own.to_owned()
+                    }
+                };
+                let blocked = if quota {
+                    Some(Blocked {
+                        kind: BlockKind::Quota,
+                        text: blocked_text(),
+                        reset: interval.reset(self.results_read.eof),
+                    })
+                } else if refused {
+                    Some(Blocked {
+                        kind: BlockKind::Auth,
+                        text: blocked_text(),
+                        reset: None,
+                    })
+                } else {
+                    None
+                };
                 // Only an answer is unseated: a failure claude states is how
                 // the run ended, whatever was left running.
                 let verdict =
@@ -1124,7 +1270,7 @@ impl ClaudeMetrics {
                     } else {
                         verdict
                     };
-                (verdict, refused.then(|| self.auth.failure()))
+                (verdict, refused.then(|| self.auth.failure()), blocked)
             }
         };
         if verdict == Verdict::default() {
@@ -1137,6 +1283,7 @@ impl ClaudeMetrics {
             text,
             session_id,
             auth,
+            blocked,
         })
     }
 

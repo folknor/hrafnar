@@ -555,6 +555,7 @@ pub(super) async fn run_claude_compat(
     // refuses a resume of such an id cleanly ("not found", exit 1).
     let started = lease.is_ready();
 
+    let mut blocked = None;
     let (text, outcome, session_id) = match concluded {
         Ok(ClaudeOutcome::Answered { text, session_id }) => {
             (text, Outcome::answered(Answer::Captured), session_id)
@@ -566,7 +567,9 @@ pub(super) async fn run_claude_compat(
             text,
             session_id,
             auth,
+            blocked: verdict,
         }) => {
+            blocked = verdict;
             let mut outcome = Outcome::no_answer().auth(auth);
             if let Some(stop) = stopped {
                 outcome = outcome.stop(stop);
@@ -632,6 +635,9 @@ pub(super) async fn run_claude_compat(
                         &redactor.redact_cut(&super::claude_stream::strip_ansi(&stderr)),
                     ),
                     leftovers: redacted_leftovers(leftovers, &redactor),
+                    // claude refuses inside a turn, so its verdicts arrive
+                    // with a result, never here.
+                    blocked: None,
                 },
             ));
         }
@@ -695,6 +701,19 @@ pub(super) async fn run_claude_compat(
         harness_home: transcript_dir,
         served,
         leftovers,
+        blocked: redacted_blocked(blocked, &redactor),
+    })
+}
+
+/// The refusal without the run's token: its text is printed and recorded
+/// like the outcome's reasons, and is never cut, so it is redacted whole.
+fn redacted_blocked(
+    blocked: Option<super::Blocked>,
+    redactor: &super::claude_token::Redactor,
+) -> Option<super::Blocked> {
+    blocked.map(|b| super::Blocked {
+        text: redactor.redact(b.text),
+        ..b
     })
 }
 

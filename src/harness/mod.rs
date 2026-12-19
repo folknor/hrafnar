@@ -526,7 +526,13 @@ pub async fn invoke(
     };
     let completed_epoch = now_epoch_secs();
     let mut result = match result {
-        Ok(run) => HarnessResult {
+        Ok(mut run) => HarnessResult {
+            // A refusal is the invocation's verdict only when it has no
+            // accepted answer, captured or recovered: an answer that stands
+            // beside it (a grok wake that failed after one) is not blocked.
+            // Judged once here, after the adapter's own answer and stop rules
+            // have run, so no adapter repeats it.
+            blocked: run.blocked.take().filter(|_| !run.outcome.has_answer()),
             sent,
             credential,
             prompt_cache_ttl,
@@ -542,8 +548,6 @@ pub async fn invoke(
                 model_evidence: run.model_evidence,
             }),
             session_id: run.session_id,
-            // No harness classifies a refusal yet.
-            blocked: None,
             harness_home: run.harness_home,
             transcript_span: run.transcript_span,
             digest: run.digest,
@@ -575,7 +579,8 @@ pub async fn invoke(
                 SessionStart::Resume(id) => Some(id.as_str().to_owned()),
                 SessionStart::Fresh { .. } => None,
             },
-            blocked: None,
+            // A refusal before any turn: there is no answer to veto it.
+            blocked: process.as_ref().and_then(|p| p.blocked.clone()),
             harness_home: None,
             transcript_span: None,
             // A process that spawned keeps its evidence, so the record has a

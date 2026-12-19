@@ -148,7 +148,11 @@ On claude 2.1.330 the failed run printed, in order:
 outcome is read from, the stream's last. It is `AuthFailure::BeforeWork` only
 in a fully observed stream with no work and no earlier result in it; anything
 less is `Unknown`, and is never replayed, because a resend could repeat work.
-An auth error no result closes gives no verdict.
+An auth error no result closes gives no verdict. A refusing result whose
+`api_error` is the string `usage_limit_reached` (claude 2.1.353 out of usage,
+API status 429) gives none either, whatever auth error came before it: it is
+a quota refusal, and a fresh token does not lift a usage limit, so the token
+command is never tried for it.
 
 ### How the token command is used
 

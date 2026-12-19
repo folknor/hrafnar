@@ -145,6 +145,9 @@ pub(super) struct Spawned {
     /// printed nothing there.
     pub stderr: Option<String>,
     pub leftovers: crate::contained::Leftovers,
+    /// The harness's own refusal before any turn (a missing login), already
+    /// redacted. `invoke` copies it to `HarnessResult::blocked`.
+    pub blocked: Option<super::Blocked>,
 }
 
 impl NotEstablished {
@@ -940,6 +943,10 @@ pub(super) struct RunOutput {
     pub served: Served,
     /// What the run's processes left behind, across every invocation it made.
     pub leftovers: crate::contained::Leftovers,
+    /// The refusal the harness itself classified, raw: `invoke` promotes it
+    /// to `HarnessResult::blocked` only when `outcome` holds no accepted
+    /// answer, so the adapter reports it whatever its answer rules decided.
+    pub blocked: Option<super::Blocked>,
 }
 
 /// The latest moment an invocation showed the model answering a request,
