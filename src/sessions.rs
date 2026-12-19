@@ -152,6 +152,13 @@ pub struct SessionRow {
     /// Writable roots granted beyond the harness's defaults.
     #[serde(default)]
     pub writable_roots: Vec<String>,
+    /// The two prompts and the response are most of a row's bytes, and the
+    /// audit log (`crate::audit`) holds the same text again. They stay here
+    /// in full anyway: the audit log is the operator's record, with its own
+    /// lifecycle (synced, archived, pruned), and its write can fail where
+    /// this one succeeds, so the session log keeps itself whole rather than
+    /// depending on it after the write. A reader that needs only the
+    /// session id skips them unallocated (`Names::of`).
     pub operator_prompt: String,
     pub assembled_prompt: String,
     pub response: Option<String>,
@@ -504,14 +511,16 @@ enum Names {
 }
 
 impl Names {
+    /// Reads only `session_id`: every other value is skipped unallocated,
+    /// because `may_have_row` runs this over every line of the log, and a
+    /// row's prompts and response are most of its bytes. Classifies as a
+    /// whole-line `serde_json::Value` parse would: a non-object is
+    /// `Nothing`, a repeated key keeps its last value.
     fn of(line: &[u8]) -> Self {
-        match serde_json::from_slice::<serde_json::Value>(line) {
-            Ok(row) => match row.get("session_id").and_then(|v| v.as_str()) {
-                Some(id) => Self::Session(id.to_owned()),
-                None => Self::Nothing,
-            },
-            Err(_) => Self::Any(line.to_vec()),
-        }
+        let mut de = serde_json::Deserializer::from_slice(line);
+        let named = serde::Deserializer::deserialize_any(&mut de, NamesVisitor)
+            .and_then(|named| de.end().map(|()| named));
+        named.unwrap_or_else(|_| Self::Any(line.to_vec()))
     }
 
     fn may_be(&self, id: &str) -> bool {
@@ -523,6 +532,57 @@ impl Names {
                 line.windows(quoted.len()).any(|w| w == quoted.as_bytes())
             }
         }
+    }
+}
+
+struct NamesVisitor;
+
+impl<'de> serde::de::Visitor<'de> for NamesVisitor {
+    type Value = Names;
+
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("a JSON value")
+    }
+
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Names, A::Error> {
+        use serde::de::IgnoredAny;
+        let mut named = Names::Nothing;
+        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
+            if key == "session_id" {
+                // Last wins, as in a `Value` map; a non-string names nothing.
+                named = match map.next_value::<serde_json::Value>()? {
+                    serde_json::Value::String(id) => Names::Session(id),
+                    _ => Names::Nothing,
+                };
+            } else {
+                map.next_value::<IgnoredAny>()?;
+            }
+        }
+        Ok(named)
+    }
+
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Names, A::Error> {
+        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+        Ok(Names::Nothing)
+    }
+
+    fn visit_bool<E>(self, _: bool) -> Result<Names, E> {
+        Ok(Names::Nothing)
+    }
+    fn visit_i64<E>(self, _: i64) -> Result<Names, E> {
+        Ok(Names::Nothing)
+    }
+    fn visit_u64<E>(self, _: u64) -> Result<Names, E> {
+        Ok(Names::Nothing)
+    }
+    fn visit_f64<E>(self, _: f64) -> Result<Names, E> {
+        Ok(Names::Nothing)
+    }
+    fn visit_str<E>(self, _: &str) -> Result<Names, E> {
+        Ok(Names::Nothing)
+    }
+    fn visit_unit<E>(self) -> Result<Names, E> {
+        Ok(Names::Nothing)
     }
 }
 
@@ -896,6 +956,42 @@ mod tests {
             )
         );
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The one-field reader names a line exactly as a whole-line `Value`
+    /// parse would.
+    #[test]
+    fn a_line_names_what_a_whole_value_parse_would() {
+        fn by_value(line: &[u8]) -> Option<Option<String>> {
+            serde_json::from_slice::<serde_json::Value>(line)
+                .ok()
+                .map(|v| {
+                    v.get("session_id")
+                        .and_then(|s| s.as_str())
+                        .map(str::to_owned)
+                })
+        }
+        for line in [
+            r#"{"session_id":"a","operator_prompt":"x \"b\" y","n":[1,{"k":null}]}"#,
+            r#"{"session_id":"\u0061\n"}"#,
+            r#"{"session_id":"a","session_id":"b"}"#,
+            r#"{"session_id":7}"#,
+            r#"{"other":"a"}"#,
+            r#"["a"]"#,
+            r#""a""#,
+            "12",
+            "true",
+            "null",
+            r#"{"session_id":"a"} junk"#,
+            r#"{"session_id":"a","#,
+        ] {
+            let got = match Names::of(line.as_bytes()) {
+                Names::Session(id) => Some(Some(id)),
+                Names::Nothing => Some(None),
+                Names::Any(_) => None,
+            };
+            assert_eq!(got, by_value(line.as_bytes()), "{line}");
+        }
     }
 
     #[test]
