@@ -265,6 +265,17 @@ fn a_required_session_keeps_its_broker_on_every_message_or_refuses() {
     let broker = env.data.join("hrafnar/broker");
     std::fs::remove_dir_all(&broker).expect("broker dir from the runs");
     std::fs::write(&broker, "").expect("a file in its place");
+    // A dry run starts the broker to know, and warns that the real
+    // message would be refused.
+    let previewed = env.hrafnar(&["message", "--dry-run", &session]);
+    assert_eq!(previewed.status.code(), Some(0), "{}", text(&previewed));
+    let stderr = String::from_utf8_lossy(&previewed.stderr);
+    assert!(
+        stderr.contains("nested = \"required\"")
+            && stderr.contains("The real command would be refused."),
+        "{}",
+        text(&previewed)
+    );
     let refused = env.hrafnar(&["message", "--launch-id", "refused-message", &session]);
     assert_eq!(refused.status.code(), Some(1), "{}", text(&refused));
     // Typed through the message path's rewording, with no detail: this

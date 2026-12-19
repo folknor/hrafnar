@@ -53,7 +53,7 @@ fn resume_record(
 /// calls from any, the cache's age from every one. Missing one, each of those
 /// falls back to another answer and nothing would say so. A message only
 /// handed to a run in flight decides none of them, so it is not refused.
-fn whole_record(session_id: &str, snapshot: &sessions::query::Snapshot) -> Result<()> {
+fn whole_record<T>(session_id: &str, snapshot: &sessions::query::Snapshot<T>) -> Result<()> {
     snapshot.hidden(session_id).map_or(Ok(()), Err)
 }
 
@@ -105,9 +105,9 @@ impl MessageTarget {
     }
 }
 
-fn message_target(
+fn message_target<T>(
     session_id: &str,
-    record: Option<&sessions::SessionRecord>,
+    record: Option<&sessions::SessionRow<T>>,
     marker_project: Option<&str>,
     selector: Option<&str>,
 ) -> Result<MessageTarget> {
@@ -169,9 +169,9 @@ fn message_target(
 /// `claude_token_command`. Later rows only report what each attempt used, so
 /// they neither grant nor revoke this; a session whose run row predates the
 /// field carries no such policy.
-fn session_uses_token_command(
-    snapshot: &sessions::query::Snapshot,
-    record: &sessions::SessionRecord,
+fn session_uses_token_command<T>(
+    snapshot: &sessions::query::Snapshot<T>,
+    record: &sessions::SessionRow<T>,
     project_root: &std::path::Path,
 ) -> bool {
     // Bound to the session this message was validated against (its audit
@@ -182,6 +182,11 @@ fn session_uses_token_command(
     if record.audit_id.is_empty() {
         return false;
     }
+    // `same_project` per row, not a memoised `project::ProjectMatch`: only
+    // this session's rows are matched, and a row recording the canonical
+    // root (every new row) matches by raw equality with no filesystem IO.
+    // A memo kept for the command would also answer the checks repeated
+    // after steering from before the interrupt, which they exist to avoid.
     snapshot.find(&record.session_id).is_some_and(|session| {
         session.rows.iter().any(|row| {
             row.kind == sessions::SessionKind::Run
@@ -200,10 +205,10 @@ fn session_uses_token_command(
 /// same answer: a marker that declares it is read first (a first turn in
 /// flight has no row yet), then the session's `run` row. A marker from before
 /// markers declared it says nothing.
-fn token_command_session(
+fn token_command_session<T>(
     marker: Option<&inflight::Marker>,
-    snapshot: &sessions::query::Snapshot,
-    record: Option<&sessions::SessionRecord>,
+    snapshot: &sessions::query::Snapshot<T>,
+    record: Option<&sessions::SessionRow<T>>,
     project_root: &std::path::Path,
 ) -> bool {
     if let Some(declared) = marker.and_then(|m| m.credential.as_deref()) {
@@ -230,6 +235,8 @@ struct Prepared {
     /// source its writer drops when it is interrupted. Only when the token
     /// could matter: the command is configured and the environment has none.
     refuse_undeclared: bool,
+    /// `Plan::nested`.
+    nested: bool,
 }
 
 impl Prepared {
@@ -256,16 +263,19 @@ struct Plan {
     /// environment already has one.
     fetch: Option<String>,
     refuse_undeclared: bool,
+    /// The session needs nested calls (`nested_seen`), so its broker must
+    /// start before anything is interrupted. Starting it is the caller's.
+    nested: bool,
 }
 
 /// The side-effect-free vetoes of `prepare`, in its order; `tail` is the
 /// line each refusal ends on. All of them come before the version probe and
 /// the token command: neither is worth running for a message refused anyway.
-fn plan(
+fn plan<T>(
     session_id: &str,
     marker: Option<&inflight::Marker>,
-    snapshot: &sessions::query::Snapshot,
-    record: Option<&sessions::SessionRecord>,
+    snapshot: &sessions::query::Snapshot<T>,
+    record: Option<&sessions::SessionRow<T>>,
     project_root: &std::path::Path,
     cfg: &config::HrafnarConfig,
     tail: &str,
@@ -307,12 +317,38 @@ fn plan(
         harness::claude_token::env_has_token(None),
         tail,
     )?;
+    // The session's instruction files are read again for the resume: one
+    // gone missing refuses now, before a turn is interrupted. Only for a row
+    // that is claude's as well, so a marker disagreeing with it cannot make
+    // another harness's row speak for the files.
+    if harness_name == harness::Harness::Claude
+        && let Some(files) = record
+            .filter(|r| r.harness == harness::Harness::Claude.as_str())
+            .and_then(|r| r.claudemd.as_ref())
+    {
+        harness::claudemd::assemble(files).map_err(|e| {
+            anyhow::anyhow!(
+                "{e:#}\n  The session's claudemd files are read again on every message. {tail}"
+            )
+        })?;
+    }
+    let nested = nested_seen(
+        snapshot,
+        marker,
+        &SessionAnchor {
+            session_id,
+            audit: cfg.audit.id.as_ref().map(crate::data::AuditId::as_str),
+            harness: harness_name.as_str(),
+            project: project_root,
+        },
+    );
     Ok(Plan {
         harness: harness_name,
         env,
         token_command,
         fetch,
         refuse_undeclared,
+        nested,
     })
 }
 
@@ -338,12 +374,12 @@ struct CredentialPlan {
 /// them so they can be tested without one; `env_token` is whether this
 /// process's environment already supplies a claude token.
 #[allow(clippy::too_many_arguments)]
-fn credential_plan(
+fn credential_plan<T>(
     session_id: &str,
     harness_name: harness::Harness,
     marker: Option<&inflight::Marker>,
-    snapshot: &sessions::query::Snapshot,
-    record: Option<&sessions::SessionRecord>,
+    snapshot: &sessions::query::Snapshot<T>,
+    record: Option<&sessions::SessionRow<T>>,
     project_root: &std::path::Path,
     configured: TokenConfig<'_>,
     env_token: bool,
@@ -400,11 +436,11 @@ fn credential_plan(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn prepare(
+async fn prepare<T>(
     session_id: &str,
     marker: Option<&inflight::Marker>,
-    snapshot: &sessions::query::Snapshot,
-    record: Option<&sessions::SessionRecord>,
+    snapshot: &sessions::query::Snapshot<T>,
+    record: Option<&sessions::SessionRow<T>>,
     project_root: &std::path::Path,
     cfg: &config::HrafnarConfig,
     lifecycle: &crate::supervisor::Lifecycle,
@@ -417,6 +453,7 @@ async fn prepare(
         token_command,
         fetch,
         refuse_undeclared,
+        nested,
     } = plan(
         session_id,
         marker,
@@ -463,16 +500,17 @@ async fn prepare(
         token_command,
         token,
         refuse_undeclared,
+        nested,
     })
 }
 
 /// The directory the session is kept under: from its row or, when that
 /// recorded none (a first turn in flight has no row yet, an older row may not
 /// say), from the marker of the turn in flight, which its row will repeat.
-fn session_home<'a>(
+fn session_home<'a, T>(
     harness: harness::Harness,
     marker: Option<&'a inflight::Marker>,
-    record: Option<&'a sessions::SessionRecord>,
+    record: Option<&'a sessions::SessionRow<T>>,
 ) -> Option<&'a std::path::Path> {
     record
         .and_then(|record| record.harness_home(harness))
@@ -500,12 +538,13 @@ fn refuse_continuation(
 
 /// A dry run's warning that the message it previews would be refused, when
 /// this command had to start the turn itself: `prepare`'s vetoes in its
-/// order, up to the token command, which is not run for a preview.
-async fn warn_unsupported(
+/// order, up to the token command, which is not run for a preview, then the
+/// broker a session that needs nested calls must start.
+async fn warn_unsupported<T>(
     session_id: &str,
     marker: Option<&inflight::Marker>,
-    snapshot: &sessions::query::Snapshot,
-    record: Option<&sessions::SessionRecord>,
+    snapshot: &sessions::query::Snapshot<T>,
+    record: Option<&sessions::SessionRow<T>>,
     project: &std::path::Path,
     cfg: &config::HrafnarConfig,
     lifecycle: &crate::supervisor::Lifecycle,
@@ -514,10 +553,25 @@ async fn warn_unsupported(
     let plan = match plan(session_id, marker, snapshot, record, project, cfg, REFUSED) {
         Ok(plan) => plan,
         Err(e) => {
-            errln!("warning: {e}");
+            errln!("warning: {e:#}");
             return;
         }
     };
+    // Only a start says whether the broker can start, so the preview starts
+    // one and drops it at once: in hrafnar's own data directory, and never
+    // marked required for this process (`broker::require_nested`), as a
+    // message that holds the requirement does.
+    if plan.nested {
+        let started = super::brokered::start(
+            crate::data::DataDir::process(),
+            lifecycle,
+            crate::config::Nested::Required,
+        );
+        if let Err(e) = started {
+            errln!("warning: {e:#}\n  {REFUSED}");
+            return;
+        }
+    }
     super::admission::warn_unsupported(&super::admission::Target {
         harness: plan.harness,
         project,
@@ -534,10 +588,10 @@ async fn warn_unsupported(
 /// only after the run, so the mix-up is an easy one. Only pointed at, never
 /// followed: whether that session can take a message is `hrafnar message`'s
 /// own admission to decide.
-fn launch_pointer(
+fn launch_pointer<T>(
     id: &str,
     observation: &sessions::query::Observation,
-    snapshot: &sessions::query::Snapshot,
+    snapshot: &sessions::query::Snapshot<T>,
 ) -> Option<String> {
     let launch = crate::launches::LaunchId::try_from(id.to_owned()).ok()?;
     let data = crate::data::DataDir::process();
@@ -815,8 +869,8 @@ struct SessionAnchor<'a> {
 /// was verified against (`anchor`: its audit id, harness, this host and its
 /// project), as `session_uses_token_command` binds them, so a row of another
 /// audit trail sharing the session id and checkout cannot impose it.
-fn nested_seen(
-    snapshot: &sessions::query::Snapshot,
+fn nested_seen<T>(
+    snapshot: &sessions::query::Snapshot<T>,
     marker: Option<&inflight::Marker>,
     anchor: &SessionAnchor<'_>,
 ) -> bool {
@@ -827,6 +881,7 @@ fn nested_seen(
         return false;
     };
     let host = crate::config::hostname();
+    // `same_project` per row, as `session_uses_token_command` says why.
     snapshot.find(anchor.session_id).is_some_and(|session| {
         session.rows.iter().any(|row| {
             row.nested_required
@@ -871,7 +926,8 @@ pub(super) async fn run_message(
     // Observe first: pending-marker removal follows durable recording. If we
     // see no marker after that removal, history must be acquired afterwards.
     let observation = sessions::query::Observation::capture(None);
-    let mut snapshot = sessions::query::Snapshot::read();
+    // Without the prompts and response: nothing before steering shows them.
+    let snapshot = sessions::query::Snapshot::read_elided();
     let marker = match observation.state(session_id, &snapshot) {
         sessions::query::State::InFlight(m)
         | sessions::query::State::CleanupPending(m)
@@ -984,33 +1040,10 @@ pub(super) async fn run_message(
             sending,
         )
         .await?;
-        // The session's instruction files are read again for the resume;
-        // one gone missing must refuse here, before a live turn is
-        // interrupted, not after.
-        if let Some(files) = record
-            .as_ref()
-            .filter(|r| r.harness == harness::Harness::Claude.as_str())
-            .and_then(|r| r.claudemd.as_ref())
-        {
-            harness::claudemd::assemble(files).map_err(|e| {
-                anyhow::anyhow!(
-                    "{e:#}\n  The session's claudemd files are read again on every message. \
-                         Nothing was sent, and no turn was interrupted."
-                )
-            })?;
-        }
-        // A session that needs nested calls gets its broker before any
-        // turn is interrupted: one that cannot start refuses here.
-        // The harness `plan` settled on, so this check and the refusals
-        // before it read the session's harness the same way.
-        let live = marker.as_ref().map(|live| &live.marker);
-        let anchor = SessionAnchor {
-            session_id,
-            audit: expected.audit.as_ref().map(crate::data::AuditId::as_str),
-            harness: ready.harness.as_str(),
-            project: expected.root.as_path(),
-        };
-        if nested_seen(&snapshot, live, &anchor) {
+        // A session that needs nested calls (`plan` says which) gets its
+        // broker before any turn is interrupted: one that cannot start
+        // refuses here.
+        if ready.nested {
             nested.require().map_err(|e| {
                 let text = format!("{e:#}\n  Nothing was sent, and no turn was interrupted.");
                 super::brokered::reword(&e, text)
@@ -1101,7 +1134,11 @@ pub(super) async fn run_message(
     }
     // Read only now: whatever ran before was recorded before its claim
     // was lifted, and nothing can advance the session while ours stands.
-    snapshot = sessions::query::Snapshot::read();
+    // With the text, though nothing here shows it: `resume_record` hands
+    // the row to `harness::InheritedSettings::from_record`, which takes a
+    // `SessionRecord`. Once that is generic over the row's text, this reads
+    // `Elided` as the reads before it do.
+    let snapshot = sessions::query::Snapshot::read();
     // Every refusal from here to the spawn follows the claim: when steering
     // interrupted a turn to get it, the refusal says so, since that turn is
     // lost whatever this command does next. The exit stays 1: exit 5 belongs
@@ -1506,7 +1543,7 @@ pub(super) async fn run_launch_message(
             by_launch::Route::Run { session, marker } => {
                 let checked = message_target(
                     &session,
-                    sessions::query::Snapshot::read().latest(&session),
+                    sessions::query::Snapshot::read_elided().latest(&session),
                     Some(marker.project.as_str()),
                     selector,
                 )?;
@@ -1886,7 +1923,7 @@ async fn steer(
                 // ended while this command waited may have recorded it, or
                 // left a row that cannot be read.
                 if !no_continue {
-                    let snapshot = sessions::query::Snapshot::read();
+                    let snapshot = sessions::query::Snapshot::read_elided();
                     whole_record(session_id, &snapshot)
                         .map_err(|e| anyhow::anyhow!("{e}\n  Nothing was interrupted or sent."))?;
                     let anchor = SessionAnchor {
@@ -2183,7 +2220,7 @@ mod tests {
         // Another harness's home is not codex's to select.
         let claude = harness::home_selector(
             harness::Harness::Claude,
-            session_home(harness::Harness::Claude, Some(&marker), None),
+            session_home::<String>(harness::Harness::Claude, Some(&marker), None),
             project,
         );
         assert!(claude.expect("nothing to select").is_empty());

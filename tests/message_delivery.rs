@@ -290,6 +290,55 @@ fn a_missing_harness_is_named_by_a_messages_dry_run_and_refused_by_the_real_one(
     let _ = std::fs::remove_dir_all(&env.root);
 }
 
+/// A claude session's claudemd files are read again for every message, so one
+/// gone missing refuses the message, and a dry run warns that it would.
+#[test]
+fn a_missing_claudemd_file_is_named_by_a_messages_dry_run_and_refused_by_the_real_one() {
+    let env = Env::new();
+    std::fs::write(
+        env.root.join("config/hrafnar/config.toml"),
+        "[_defaults]\nprofile = \"p\"\n[profiles.p]\n\
+         claude = { model = \"opus\", claudemd = [\"RULES.md\"] }\n",
+    )
+    .expect("global config");
+    let rules = env.project.join("RULES.md");
+    std::fs::write(&rules, "rules\n").expect("rules");
+    let owner = env.spawn(&["--harness", "claude"], "owner", b"the task");
+    let sid = env.signalable();
+    let ended = env
+        .spawn(&["interrupt", &sid], "sender", b"")
+        .wait_with_output()
+        .expect("interrupt exits");
+    assert!(
+        ended.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ended.stderr)
+    );
+    let _ = owner.wait_with_output();
+    std::fs::remove_file(&rules).expect("rules gone");
+
+    for (args, code, tail) in [
+        (
+            vec!["message", "--dry-run", &sid],
+            0,
+            "The real command would be refused.",
+        ),
+        (vec!["message", &sid], 1, "Nothing was interrupted or sent."),
+    ] {
+        let sent = env
+            .spawn(&args, "sender", b"the follow-up")
+            .wait_with_output()
+            .expect("message exits");
+        let err = String::from_utf8_lossy(&sent.stderr);
+        assert_eq!(sent.status.code(), Some(code), "{args:?}: {err}");
+        assert!(
+            err.contains("claudemd file") && err.contains(tail),
+            "{args:?}: {err}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
 #[test]
 fn a_message_to_a_launch_reaches_its_run_and_is_refused_once_it_has_ended() {
     let env = Env::new();

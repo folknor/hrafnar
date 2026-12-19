@@ -202,7 +202,7 @@ pub(super) async fn steer(
         // Each new session is validated before anything is signalled on it:
         // the project it runs in, as a session-addressed message checks it.
         if validated.as_deref() != Some(session.as_str()) {
-            let snapshot = sessions::query::Snapshot::read();
+            let snapshot = sessions::query::Snapshot::read_elided();
             let checked = super::message_target(
                 &session,
                 snapshot.latest(&session),

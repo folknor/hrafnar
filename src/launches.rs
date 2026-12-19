@@ -1720,7 +1720,7 @@ pub fn tree(data: &DataDir, id: &LaunchId) -> anyhow::Result<LaunchView> {
     // One snapshot of the session log for the whole tree: each attempt's
     // transcript is then the same session-wide lookup `hrafnar sessions ID`
     // and `hrafnar transcript ID` make.
-    let snapshot = crate::sessions::query::Snapshot::read_in(data);
+    let snapshot = crate::sessions::query::Snapshot::read_elided_in(data);
     Ok(view(data, &snapshot, receipt, 0))
 }
 
@@ -1948,7 +1948,7 @@ const MAX_DEPTH: usize = 32;
 
 fn view(
     data: &DataDir,
-    snapshot: &crate::sessions::query::Snapshot,
+    snapshot: &crate::sessions::query::Snapshot<crate::sessions::Elided>,
     receipt: Receipt,
     depth: usize,
 ) -> LaunchView {

@@ -52,8 +52,11 @@ be messaged. The `launch: ID` line a run prints first is not a session ID: a
 message to it is refused, naming the session that launch recorded, or
 pointing at `hrafnar sessions --launch ID` when it can't tell which.
 
-`hrafnar message --dry-run` checks the session and project, prints the message
-and sends nothing.
+`hrafnar message --dry-run` prints the message and sends nothing. It makes
+the checks under "Where a message runs" but does not run
+`claude_token_command`: a failed project check ends it with exit 1, any other
+is a warning that the real message would be refused, and it exits 0. With
+`--no-continue` it makes only the project checks.
 
 A message is a launch, like a run: `--launch-id ID` names it, and
 `hrafnar sessions --launch ID` shows what it did, including the turn it
@@ -146,6 +149,9 @@ interrupts anything, `hrafnar` checks that:
 - a claude or agy session is one of the `HOME` you send with
 - for a claude session created with a `claude_token_command` token, the
   command gives a token (`hrafnar man claude-token`)
+- a claude session's `claudemd` files can still be read
+- a session that needs nested calls can start its broker
+  (`hrafnar man nested`)
 
 If any check fails, nothing is interrupted and nothing is sent.
 
