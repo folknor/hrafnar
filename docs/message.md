@@ -86,7 +86,8 @@ Interrupt a turn with `hrafnar message` or `hrafnar interrupt`, never by
 stopping or killing the `hrafnar` process. A signal to the process works in
 stages:
 
-1. The first SIGINT or SIGTERM ends its codex, claude, maki and agy turns
+1. The first SIGINT, SIGTERM or SIGHUP (a closed terminal; ignored under
+   `nohup`) ends its codex, claude, maki and agy turns
    the way `hrafnar interrupt` does, records them within a bounded wait,
    tears down what is left, and then lets the command finish and print its
    result.

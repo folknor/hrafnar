@@ -268,10 +268,16 @@ async fn sleep_until(deadline: Option<tokio::time::Instant>) {
 pub fn signals() -> std::io::Result<tokio::sync::mpsc::UnboundedReceiver<i32>> {
     use tokio::signal::unix::{SignalKind, signal};
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
-    for (kind, sig) in [
+    // A closed terminal's SIGHUP is passed on as the SIGTERM it stands for,
+    // since the broker forwards only those two; left alone under `nohup`.
+    let mut kinds = vec![
         (SignalKind::interrupt(), libc::SIGINT),
         (SignalKind::terminate(), libc::SIGTERM),
-    ] {
+    ];
+    if !crate::process::ignored(libc::SIGHUP) {
+        kinds.push((SignalKind::hangup(), libc::SIGTERM));
+    }
+    for (kind, sig) in kinds {
         let mut stream = signal(kind)?;
         let tx = tx.clone();
         tokio::spawn(async move {

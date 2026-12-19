@@ -5,6 +5,10 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A SIGHUP, such as a closed terminal, stops `hrafnar` as a SIGTERM does:
+  its turns are ended and recorded instead of killed with it. It exits 129.
+  Under `nohup` it is still ignored.
+
 - New `[_sandbox]` table: `writable_roots` there is granted to every
   codex, grok or agy `workspace-write` session started from the project,
   whatever its profile. The global config takes it per host, as

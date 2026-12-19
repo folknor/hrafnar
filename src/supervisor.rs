@@ -566,6 +566,11 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
     // still observe control-pipe closure and attempt teardown).
     let mut sigint = signal(SignalKind::interrupt()).ok();
     let mut sigterm = signal(SignalKind::terminate()).ok();
+    // A closed terminal: stopped as a SIGTERM stops it, so its turns are
+    // recorded rather than killed with it. Left alone under `nohup`.
+    let mut sighup = (!crate::process::ignored(libc::SIGHUP))
+        .then(|| signal(SignalKind::hangup()).ok())
+        .flatten();
     async fn received(signal: &mut Option<Signal>) {
         match signal {
             Some(signal) => {
@@ -579,13 +584,14 @@ pub fn install_signal_supervisor(lifecycle: Lifecycle, launch: Option<crate::lau
             tokio::select! {
                 () = received(&mut sigint) => "SIGINT",
                 () = received(&mut sigterm) => "SIGTERM",
+                () = received(&mut sighup) => "SIGHUP",
             }
         };
         let name = next_signal().await;
-        let exit = crate::exit::CommandExit::Signalled(if name == "SIGINT" {
-            libc::SIGINT
-        } else {
-            libc::SIGTERM
+        let exit = crate::exit::CommandExit::Signalled(match name {
+            "SIGINT" => libc::SIGINT,
+            "SIGHUP" => libc::SIGHUP,
+            _ => libc::SIGTERM,
         });
         let end = *lifecycle.0.signal.end.get_or_init(|| End::Signal(exit));
         lifecycle.stop_for(StopCause::Signal);

@@ -75,7 +75,8 @@ pub fn default_actions(signals: impl IntoIterator<Item = libc::c_int>) {
 /// Undo what whoever started this `hrafnar` left set that it cannot work
 /// under. With SIGCHLD ignored the kernel reaps children itself, so no exit
 /// status could be read; a blocked SIGINT or SIGTERM would never reach the
-/// signal supervisor, which installs handlers but unblocks nothing. Any other
+/// signal supervisor, which installs handlers but unblocks nothing (SIGHUP
+/// likewise, which it takes as a SIGTERM unless ignored). Any other
 /// ignored signal is kept: `nohup hrafnar` means it. Called before there is a
 /// second thread, so every thread inherits the mask.
 pub fn own_signals() {
@@ -84,10 +85,22 @@ pub fn own_signals() {
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
-        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGCHLD] {
+        for signal in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGCHLD] {
             libc::sigaddset(&mut set, signal);
         }
         libc::pthread_sigmask(libc::SIG_UNBLOCK, &set, std::ptr::null_mut());
+    }
+}
+
+/// Whether `signal` is set to be ignored. A closed terminal's SIGHUP is a
+/// stop like SIGTERM, but `nohup hrafnar` ignores it on purpose, and a
+/// handler installed over that would undo what `nohup` was asked for.
+pub fn ignored(signal: libc::c_int) -> bool {
+    // SAFETY: a null new action only reads the current one into `old`.
+    unsafe {
+        let mut old: libc::sigaction = std::mem::zeroed();
+        libc::sigaction(signal, std::ptr::null(), &mut old) == 0
+            && old.sa_sigaction == libc::SIG_IGN
     }
 }
 

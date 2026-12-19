@@ -265,7 +265,9 @@ fn a_version_that_cannot_be_told_is_refused_as_unavailable() {
         stderr.contains("claude --version printed: door code 4711"),
         "the operator sees what it printed: {stderr}"
     );
-    assert!(!env.recorded("4711"), "and no record holds it");
+    // Searched by its words: records hold pids and ids, any of which can
+    // contain the digits.
+    assert!(!env.recorded("door code"), "and no record holds it");
     assert!(env.recorded("malformed_output"), "the search reads records");
 }
 

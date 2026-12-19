@@ -271,9 +271,14 @@ fn eventually(what: &str, mut done: impl FnMut() -> bool) {
 
 /// The status `child` exits with after SIGTERM.
 fn terminated(child: &mut std::process::Child) -> Option<i32> {
+    signalled(child, libc::SIGTERM)
+}
+
+/// The status `child` exits with after `signal`.
+fn signalled(child: &mut std::process::Child, signal: libc::c_int) -> Option<i32> {
     let pid = libc::pid_t::try_from(child.id()).expect("pid");
     // SAFETY: signalling a child this test started and has not reaped.
-    unsafe { libc::kill(pid, libc::SIGTERM) };
+    unsafe { libc::kill(pid, signal) };
     let mut status = None;
     eventually("the signal ends it", || {
         status = child.try_wait().expect("wait");
@@ -325,6 +330,44 @@ fn a_stalled_stderr_does_not_hold_up_a_signalled_teardown() {
     let view = env.run(&["sessions", "--launch", "stopped"], Stdio::piped());
     let shown = String::from_utf8_lossy(&view.stdout);
     assert!(shown.contains("exit: 143"), "{shown}\n{}", stderr_of(&view));
+}
+
+/// A closed terminal's SIGHUP stops a run as SIGTERM does: the turn is
+/// ended and recorded, and the exit is 128 plus SIGHUP.
+#[test]
+fn a_hangup_ends_the_turn_and_records_it() {
+    let env = Env::new();
+    std::fs::write(env.root.join("home/hang"), "").expect("hang");
+    let args = ["--harness", "claude", "--launch-id", "hungup"];
+    let mut child = start(env.command(&args).stderr(Stdio::null()));
+    let hanging = env.root.join("home/hanging");
+    eventually("the turn is running", || hanging.exists());
+    assert_eq!(signalled(&mut child, libc::SIGHUP), Some(129));
+    let view = env.run(&["sessions", "--launch", "hungup"], Stdio::piped());
+    let shown = String::from_utf8_lossy(&view.stdout);
+    assert!(shown.contains("exit: 129"), "{shown}\n{}", stderr_of(&view));
+}
+
+/// Under `nohup`, an ignored SIGHUP stays ignored: the run carries on and
+/// answers.
+#[test]
+fn an_ignored_hangup_stays_ignored() {
+    use std::os::unix::process::CommandExt;
+    let env = Env::new();
+    let mut command = env.command(&["--harness", "claude"]);
+    // SAFETY: only async-signal-safe calls.
+    unsafe {
+        command.pre_exec(|| {
+            libc::signal(libc::SIGHUP, libc::SIG_IGN);
+            Ok(())
+        });
+    }
+    let mut child = start(&mut command);
+    let pid = libc::pid_t::try_from(child.id()).expect("pid");
+    // SAFETY: signalling a child this test started and has not reaped.
+    unsafe { libc::kill(pid, libc::SIGHUP) };
+    let status = child.wait().expect("exits");
+    assert!(status.success(), "{status:?}");
 }
 
 /// Started by something that ignores SIGCHLD and blocks SIGTERM, `hrafnar`
