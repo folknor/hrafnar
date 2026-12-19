@@ -238,6 +238,58 @@ fn an_unreadable_row_refuses_a_message_before_the_turn_is_interrupted() {
     let _ = std::fs::remove_dir_all(&env.root);
 }
 
+/// A harness this host cannot find refuses a message before the turn is
+/// interrupted, and a dry run of it says so rather than previewing a message
+/// the real one would refuse.
+#[test]
+fn a_missing_harness_is_named_by_a_messages_dry_run_and_refused_by_the_real_one() {
+    let env = Env::new();
+    let owner = env.spawn(&["--harness", "claude"], "owner", b"the task");
+    let sid = env.signalable();
+    let stub = env.root.join("bin/claude");
+    let hidden = env.root.join("claude.hidden");
+    std::fs::rename(&stub, &hidden).expect("hide the harness");
+    // Only the stub's directory, so a claude installed on the host is not found.
+    let narrow = Env {
+        root: env.root.clone(),
+        project: env.project.clone(),
+        path: env.root.join("bin").display().to_string(),
+    };
+    for (args, code, tail) in [
+        (
+            vec!["message", "--dry-run", &sid],
+            0,
+            "The real command would be refused.",
+        ),
+        (vec!["message", &sid], 1, "Nothing was interrupted or sent."),
+    ] {
+        let sent = narrow
+            .spawn(&args, "sender", b"the follow-up")
+            .wait_with_output()
+            .expect("message exits");
+        let err = String::from_utf8_lossy(&sent.stderr);
+        assert_eq!(sent.status.code(), Some(code), "{args:?}: {err}");
+        assert!(
+            err.contains("'claude' cannot be launched from") && err.contains(tail),
+            "{args:?}: {err}"
+        );
+    }
+    assert_eq!(env.signalable(), sid, "the turn still runs");
+
+    std::fs::rename(&hidden, &stub).expect("restore the harness");
+    let sent = env
+        .spawn(&["message", &sid], "sender", b"the follow-up")
+        .wait_with_output()
+        .expect("message exits");
+    assert!(
+        sent.status.success(),
+        "{}",
+        String::from_utf8_lossy(&sent.stderr)
+    );
+    let _ = owner.wait_with_output();
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
 #[test]
 fn a_message_to_a_launch_reaches_its_run_and_is_refused_once_it_has_ended() {
     let env = Env::new();

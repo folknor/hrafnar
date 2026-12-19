@@ -266,16 +266,7 @@ async fn prepare(
         );
     };
     let home = session_home(harness_name, marker, record);
-    harness::refuse_continuation(harness_name, project_root, session_id, home).map_err(|e| {
-        // The same lookup `refuse_continuation` made, so the note never
-        // lands on its other refusal, a session the harness lost.
-        let note = if harness::is_available_to(harness_name, project_root, None) {
-            String::new()
-        } else {
-            crate::remote::ssh_path_note()
-        };
-        anyhow::anyhow!("{e}\n  {NOTHING}{note}")
-    })?;
+    refuse_continuation(harness_name, project_root, session_id, home, NOTHING)?;
     // The saved home must be selectable before the turn is signalled;
     // `RunSettings::from_inherited` checks again on the row as it is then.
     let env = harness::home_selector(harness_name, home, project_root)
@@ -371,10 +362,30 @@ fn session_home<'a>(
         .or_else(|| marker.and_then(|m| m.home.as_deref()))
 }
 
-/// A dry run's warning that the message it previews would be refused on the
-/// harness's version, or because the session would not be found, when this command
-/// had to start the turn itself. A harness that is not installed is left to
-/// the real message.
+/// The vetoes against continuing `session_id` of `harness` in `project`,
+/// `home` being the directory its run recorded, checked before a turn in
+/// flight is ended: a refusal found only after the interrupt would cost the
+/// turn and deliver nothing. `tail` is the line each refusal ends on. A
+/// missing binary also gets the ssh-command PATH note, and only it: a session
+/// the harness lost is not a PATH problem.
+fn refuse_continuation(
+    harness: harness::Harness,
+    project: &std::path::Path,
+    session_id: &str,
+    home: Option<&std::path::Path>,
+    tail: &str,
+) -> Result<()> {
+    harness::refuse_unlaunchable(harness, project)
+        .map_err(|e| anyhow::anyhow!("{e}\n  {tail}{}", crate::remote::ssh_path_note()))?;
+    harness::refuse_lost(harness, home, session_id, project)
+        .map_err(|e| anyhow::anyhow!("{e}\n  {tail}"))
+}
+
+/// A dry run's warning that the message it previews would be refused, when
+/// this command had to start the turn itself: the session's harness
+/// unsupported or not found, the session lost, its home unselectable, or the
+/// harness's version refused. These are the vetoes `prepare` applies, in its order,
+/// so the preview names the refusal the real message would give.
 async fn warn_unsupported(
     session_id: &str,
     marker: Option<&inflight::Marker>,
@@ -382,31 +393,37 @@ async fn warn_unsupported(
     project: &std::path::Path,
     lifecycle: &crate::supervisor::Lifecycle,
 ) {
+    const REFUSED: &str = "The real command would be refused.";
     let named = marker
         .map(|m| m.harness.as_str())
-        .or(record.map(|r| r.harness.as_str()));
-    let Some(Ok(harness)) = named.map(str::parse::<harness::Harness>) else {
+        .or(record.map(|r| r.harness.as_str()))
+        .unwrap_or_default();
+    let Ok(harness) = named.parse::<harness::Harness>() else {
+        errln!(
+            "warning: session {session_id} runs on harness '{named}', which hrafnar does not \
+             support\n  {REFUSED}"
+        );
         return;
     };
     let home = session_home(harness, marker, record);
-    let env = match harness::refuse_lost(harness, home, session_id, project)
-        .and_then(|()| harness::home_selector(harness, home, project))
-    {
-        Ok(env) => env,
-        Err(e) => {
-            errln!("warning: {e}\n  The real command would be refused.");
-            return;
-        }
-    };
-    if harness::is_available_to(harness, project, Some(&env)) {
-        super::admission::warn_unsupported(&super::admission::Target {
-            harness,
-            project,
-            env: Some(&env),
-            lifecycle,
-        })
-        .await;
-    }
+    let env =
+        match refuse_continuation(harness, project, session_id, home, REFUSED).and_then(|()| {
+            harness::home_selector(harness, home, project)
+                .map_err(|e| anyhow::anyhow!("{e}\n  {REFUSED}"))
+        }) {
+            Ok(env) => env,
+            Err(e) => {
+                errln!("warning: {e}");
+                return;
+            }
+        };
+    super::admission::warn_unsupported(&super::admission::Target {
+        harness,
+        project,
+        env: Some(&env),
+        lifecycle,
+    })
+    .await;
 }
 
 /// When `id` names no session but is a launch on this host: the session it

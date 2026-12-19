@@ -103,18 +103,12 @@ pub fn is_available_to(
     .is_ok()
 }
 
-/// The vetoes against continuing `session_id` of `harness` in `project` from
-/// this process's environment, `home` being the directory its run recorded,
-/// for `hrafnar message` to
-/// check before it ends a turn in flight: a refusal found only after the
-/// interrupt would cost the turn and deliver nothing. The binary is looked up
-/// as the keeper will look it up, from the project directory.
-pub fn refuse_continuation(
-    harness: Harness,
-    project: &std::path::Path,
-    session_id: &str,
-    home: Option<&std::path::Path>,
-) -> Result<()> {
+/// The refusal of a continuation of `harness` in `project` whose binary this
+/// process's PATH does not hold, looked up as the keeper will look it up, from
+/// the project directory. Kept apart from `refuse_lost` so a caller can tell
+/// a missing binary, which may only be missing from an ssh command's PATH,
+/// from a session the harness lost.
+pub fn refuse_unlaunchable(harness: Harness, project: &std::path::Path) -> Result<()> {
     let program = HarnessCommands::default().get(harness).program.clone();
     if let Err(why) = crate::process::resolve_program(
         std::ffi::OsStr::new(&program),
@@ -126,7 +120,7 @@ pub fn refuse_continuation(
             project.display()
         );
     }
-    refuse_lost(harness, home, session_id, project)
+    Ok(())
 }
 
 /// The continuation to send when a fresh run of `r`'s harness ended in a way
