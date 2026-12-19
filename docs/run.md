@@ -112,7 +112,11 @@ names:
 - this host's name
 - the chosen harness and its profile table
 
-A harness a real run would refuse gets a warning, not an error. A dry run
+Whatever a real run would refuse before its harness starts gets a warning,
+not an error: a harness that isn't installed or whose version isn't
+supported, a `claudemd` entry or file that can't be read, the environment
+claude is refused in, and a `nested = "required"` profile whose broker can't
+start (the dry run starts one to find out, and stops it at once). A dry run
 exits 0.
 
 ## Reading the output

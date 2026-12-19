@@ -52,7 +52,6 @@ pub(super) fn route(data: &crate::data::DataDir, launch: &LaunchId) -> Result<Ro
         return Ok(why);
     }
     let observation = sessions::query::Observation::capture(None);
-    let empty = sessions::query::Snapshot::empty();
     let mut sessions_of: Vec<&str> = observation
         .live
         .iter()
@@ -63,7 +62,7 @@ pub(super) fn route(data: &crate::data::DataDir, launch: &LaunchId) -> Result<Ro
     sessions_of.dedup();
     let mut found: Vec<(String, inflight::Live)> = Vec::new();
     for session in sessions_of {
-        match observation.state(session, &empty) {
+        match observation.state(session) {
             sessions::query::State::InFlight(m) | sessions::query::State::HandoffPending(m)
                 if m.launch.as_deref() == Some(launch.as_str()) =>
             {
@@ -154,6 +153,39 @@ fn closed(data: &crate::data::DataDir, launch: &LaunchId) -> Result<Option<Route
     }
 }
 
+/// Why the launch's run in flight, recording no handoff, can never take a
+/// message, from its marker alone: `steer` refuses on it after the cycle
+/// check and the wait for a run being recorded, and the dry run answers it
+/// the same way.
+pub(super) fn run_refusal(marker: &inflight::Live) -> Option<String> {
+    if !interrupt_cmd::interruptible(&marker.harness) {
+        return Some(format!(
+            "the turn in flight runs on {}, which cannot be interrupted",
+            marker.harness
+        ));
+    }
+    (marker.mailbox < inflight::MAILBOX).then(|| {
+        "the run in flight was started by a hrafnar build that cannot confirm taking a message"
+            .into()
+    })
+}
+
+/// Whether delivering to `marker` would interrupt a run this command was
+/// itself started under: refused, as `hrafnar interrupt` refuses it.
+pub(super) fn refuse_cycle(session: &str, marker: &inflight::Live) -> Result<()> {
+    if crate::broker::relay_context().cycle(
+        &marker.run_id,
+        marker
+            .predecessor
+            .as_ref()
+            .map(crate::sessions::handoff::RunId::as_str),
+        marker.launch.as_deref(),
+    ) {
+        bail!("{}", interrupt_cmd::cycle_message(session));
+    }
+    Ok(())
+}
+
 /// How a launch-addressed message ended.
 pub(super) enum Steered {
     /// The launch's run took it.
@@ -186,7 +218,6 @@ pub(super) async fn steer(
     turn: &mut super::Acted,
 ) -> Result<Steered> {
     let data = crate::data::DataDir::process().clone();
-    let lineage = crate::broker::relay_context();
     let mut validated: Option<String> = None;
     loop {
         let (session, marker) = match route(&data, target)? {
@@ -216,16 +247,7 @@ pub(super) async fn steer(
             )?;
             validated = Some(session.clone());
         }
-        if lineage.cycle(
-            &marker.run_id,
-            marker
-                .predecessor
-                .as_ref()
-                .map(crate::sessions::handoff::RunId::as_str),
-            marker.launch.as_deref(),
-        ) {
-            bail!("{}", interrupt_cmd::cycle_message(&session));
-        }
+        refuse_cycle(&session, &marker)?;
         if marker.phase != inflight::Phase::Running {
             // Only a wait, which acts on nothing: the turn the launch starts
             // next, on whatever session, is routed to like any other.
@@ -236,21 +258,10 @@ pub(super) async fn steer(
             }
             continue;
         }
-        if !interrupt_cmd::interruptible(&marker.harness) {
+        if let Some(why) = run_refusal(&marker) {
             return Ok(Steered::Refused {
                 interrupted: false,
-                why: format!(
-                    "the turn in flight runs on {}, which cannot be interrupted",
-                    marker.harness
-                ),
-            });
-        }
-        if marker.mailbox < inflight::MAILBOX {
-            return Ok(Steered::Refused {
-                interrupted: false,
-                why: "the run in flight was started by a hrafnar build that cannot confirm \
-                      taking a message"
-                    .into(),
+                why,
             });
         }
         // The launch is checked again under the session's lock, last before
@@ -333,5 +344,31 @@ pub(super) async fn steer(
             interrupted: outcome.interrupted,
             why: "the run in flight ended its turn without taking it".into(),
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn live(harness: &str, mailbox: u32) -> inflight::Live {
+        let marker: inflight::Marker = serde_json::from_value(serde_json::json!({
+            "session_id": "s", "provider": harness, "project": "/p", "started_epoch": 1,
+            "pid": std::process::id(), "run_id": "run", "protocol": 1, "mailbox": mailbox,
+        }))
+        .expect("marker");
+        inflight::Live {
+            marker,
+            state: inflight::RunState::Running,
+        }
+    }
+
+    #[test]
+    fn a_run_refuses_a_message_it_cannot_be_interrupted_for_or_confirm() {
+        assert!(run_refusal(&live("claude", inflight::MAILBOX)).is_none());
+        let grok = run_refusal(&live("grok", inflight::MAILBOX)).expect("grok refuses");
+        assert!(grok.contains("cannot be interrupted"), "{grok}");
+        let old = run_refusal(&live("claude", 0)).expect("an old build refuses");
+        assert!(old.contains("cannot confirm"), "{old}");
     }
 }

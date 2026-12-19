@@ -928,22 +928,14 @@ pub(super) async fn run_message(
     let observation = sessions::query::Observation::capture(None);
     // Without the prompts and response: nothing before steering shows them.
     let snapshot = sessions::query::Snapshot::read_elided();
-    let marker = match observation.state(session_id, &snapshot) {
+    let marker = match observation.state(session_id) {
         sessions::query::State::InFlight(m)
         | sessions::query::State::CleanupPending(m)
         | sessions::query::State::HandoffPending(m) => Some(m.clone()),
         sessions::query::State::Ambiguous => {
             bail!("{}", observation.ambiguous_reason(session_id))
         }
-        sessions::query::State::Queued(row) => {
-            let _ = row;
-            None
-        }
-        sessions::query::State::Idle(row) => {
-            let _ = row;
-            None
-        }
-        sessions::query::State::Unknown => None,
+        sessions::query::State::Queued | sessions::query::State::Inactive => None,
     };
     let record = snapshot.latest(session_id).cloned();
     if record.is_none()
@@ -1547,8 +1539,30 @@ pub(super) async fn run_launch_message(
                     Some(marker.project.as_str()),
                     selector,
                 )?;
+                // What the real send refuses on before it publishes, in its
+                // order; a run being recorded is only waited for, after which
+                // the send routes again, so nothing more is known of it here.
+                // Not `plan`'s checks (harness, credential, claudemd, broker):
+                // a launch-addressed send never continues a session itself,
+                // so it makes none of them, and neither does its preview.
+                by_launch::refuse_cycle(&session, &marker)?;
+                let recording = marker.phase != inflight::Phase::Running;
+                let refused = (!recording)
+                    .then(|| by_launch::run_refusal(&marker))
+                    .flatten();
+                if let Some(why) = refused {
+                    return Ok(not_delivered(&target, false, &why, started));
+                }
                 errln!("launch: {target}");
-                errln!("session: {session} (its run {} in flight)", marker.run_id);
+                if recording {
+                    errln!(
+                        "session: {session} (its run {} is being recorded; a real send would \
+                         wait for its handoff and route again)",
+                        marker.run_id
+                    );
+                } else {
+                    errln!("session: {session} (its run {} in flight)", marker.run_id);
+                }
                 errln!(
                     "project: {}",
                     checked.config.require_project_root()?.as_path().display()
@@ -1690,9 +1704,8 @@ fn publish(
         return Ok(Published::Moved);
     };
     let observation = sessions::query::Observation::capture(None);
-    let empty = sessions::query::Snapshot::empty();
     let same = matches!(
-        observation.state(session_id, &empty),
+        observation.state(session_id),
         sessions::query::State::InFlight(m)
             if m.run_id == marker.run_id && m.phase == inflight::Phase::Running
     );
@@ -1844,8 +1857,7 @@ async fn steer(
                 continue;
             };
             let observation = sessions::query::Observation::capture(None);
-            let empty = sessions::query::Snapshot::empty();
-            match observation.state(session_id, &empty) {
+            match observation.state(session_id) {
                 sessions::query::State::Ambiguous => {
                     bail!("{}", observation.ambiguous_reason(session_id))
                 }
@@ -2231,7 +2243,7 @@ mod tests {
         // A first turn in flight has no row: only its marker can say the
         // session needs the token before that turn is interrupted.
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let empty = sessions::query::Snapshot::empty();
+        let empty = sessions::query::Snapshot::<sessions::Elided>::of(Vec::new());
         let token = claude_marker(Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND));
         assert!(token_command_session(Some(&token), &empty, None, root));
         let login = claude_marker(Some(harness::claude_token::CREDENTIAL_LOGIN));

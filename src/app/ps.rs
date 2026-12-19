@@ -143,10 +143,9 @@ fn runs(observation: &sessions::query::Observation) -> Vec<Run> {
         .map(|m| m.session_id.as_str())
         .collect();
     // Only live states matter, which the session log plays no part in.
-    let empty = sessions::query::Snapshot::empty();
     let mut out = Vec::new();
     for id in ids {
-        match observation.state(id, &empty) {
+        match observation.state(id) {
             sessions::query::State::InFlight(m) => out.push(run(m, RunState::InFlight)),
             sessions::query::State::HandoffPending(m) => out.push(run(m, RunState::Recording)),
             sessions::query::State::CleanupPending(m) => {
@@ -159,9 +158,7 @@ fn runs(observation: &sessions::query::Observation) -> Vec<Run> {
                     .filter(|m| m.session_id == id)
                     .map(|m| run(m, RunState::Ambiguous)),
             ),
-            sessions::query::State::Queued(_)
-            | sessions::query::State::Idle(_)
-            | sessions::query::State::Unknown => {}
+            sessions::query::State::Queued | sessions::query::State::Inactive => {}
         }
     }
     out
@@ -240,8 +237,7 @@ fn build<T>(
             && let Some(target) = launch.target.clone()
         {
             if launch.harness.is_none() {
-                let empty = sessions::query::Snapshot::empty();
-                launch.harness = match observation.state(&target, &empty) {
+                launch.harness = match observation.state(&target) {
                     sessions::query::State::InFlight(m)
                     | sessions::query::State::HandoffPending(m)
                     | sessions::query::State::CleanupPending(m) => Some(m.harness.clone()),

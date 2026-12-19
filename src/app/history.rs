@@ -739,7 +739,7 @@ pub(super) fn run_sessions(
         if observation.unreadable_for(id).next().is_some() {
             continue;
         }
-        match observation.state(id, &snapshot) {
+        match observation.state(id) {
             sessions::query::State::InFlight(m)
             | sessions::query::State::CleanupPending(m)
             | sessions::query::State::HandoffPending(m) => {
@@ -758,9 +758,7 @@ pub(super) fn run_sessions(
                     );
                 }
             }
-            sessions::query::State::Queued(_)
-            | sessions::query::State::Idle(_)
-            | sessions::query::State::Unknown => {}
+            sessions::query::State::Queued | sessions::query::State::Inactive => {}
         }
     }
     let now = harness::now_epoch_secs();
@@ -797,10 +795,10 @@ pub(super) fn run_sessions(
     // they appear nowhere until they launch. A queued message only holds a
     // session id; its project comes from the session's own record.
     for sid in &observation.queued {
-        let sessions::query::State::Queued(row) = observation.state(sid, &snapshot) else {
+        let sessions::query::State::Queued = observation.state(sid) else {
             continue;
         };
-        let project = row.map(|r| r.project.clone());
+        let project = snapshot.latest(sid).map(|r| r.project.clone());
         if project_filter.is_some() && !project.as_deref().is_some_and(in_filter) {
             continue;
         }

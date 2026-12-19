@@ -5,8 +5,9 @@ use super::*;
 use crate::supervisor::{StopCause, Stopped};
 
 pub(super) enum Prepared {
-    /// claude or maki, which share one runner.
-    ClaudeCompat(Dialect),
+    /// claude or maki, which share one runner, with the text of the run's
+    /// `claudemd` files as `harness::vet` read it.
+    ClaudeCompat(Dialect, Option<String>),
     Codex,
     Grok(grok::Prepared),
     Agy,
@@ -23,8 +24,16 @@ impl Prepared {
     ) -> Result<RunOutput, NotEstablished> {
         let sandbox = plan.permissions.selector();
         let result = match self {
-            Self::ClaudeCompat(dialect) => {
-                run_claude_compat(*dialect, launch, launched, runtime, admission).await
+            Self::ClaudeCompat(dialect, claudemd) => {
+                run_claude_compat(
+                    *dialect,
+                    claudemd.take(),
+                    launch,
+                    launched,
+                    runtime,
+                    admission,
+                )
+                .await
             }
             Self::Codex => {
                 run_codex(
@@ -53,7 +62,7 @@ impl Prepared {
 
     pub fn record(&self, result: &mut HarnessResult) {
         match self {
-            Self::ClaudeCompat(_) | Self::Codex | Self::Agy => {}
+            Self::ClaudeCompat(..) | Self::Codex | Self::Agy => {}
             Self::Grok(prepared) => prepared.record(result),
         }
     }

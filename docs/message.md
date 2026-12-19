@@ -218,7 +218,8 @@ reported its process waits briefly rather than failing.
 `hrafnar message` exits with one of these codes:
 
 - **0**: the turn produced an answer, the run in flight took the message, or
-  the command was a `--dry-run`
+  a `--dry-run` previewed the message (a `--launch` dry run answers 4 and 6
+  as below)
 - **1**: the turn produced no answer, including an interrupted turn, or
   `hrafnar` failed to verify it, or its answer could not be written to
   stdout (`hrafnar man run`); also any refusal not listed below, and a

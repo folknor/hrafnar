@@ -122,7 +122,7 @@ fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
         source.unreadable = unread_rows(&snapshot, id);
         Ok(source)
     };
-    match observation.state(id, &snapshot) {
+    match observation.state(id) {
         sessions::query::State::InFlight(m) => {
             return in_flight(m, "turn in flight");
         }

@@ -198,6 +198,16 @@ fn overlong() -> String {
 #[test]
 fn a_required_run_whose_broker_cannot_start_never_starts_its_harness() {
     let env = Env::new(&overlong());
+    // A dry run starts the broker to know, and warns that the real run
+    // would be refused.
+    let previewed = env.hrafnar(&["-p", "req", "--harness", "claude", "--dry-run"]);
+    assert_eq!(previewed.status.code(), Some(0), "{}", text(&previewed));
+    let stderr = String::from_utf8_lossy(&previewed.stderr);
+    assert!(
+        stderr.contains("nested = \"required\"") && stderr.contains("A real run would be refused."),
+        "{}",
+        text(&previewed)
+    );
     let out = env.hrafnar(&[
         "-p",
         "req",

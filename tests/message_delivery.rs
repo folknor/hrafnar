@@ -317,6 +317,18 @@ fn a_missing_claudemd_file_is_named_by_a_messages_dry_run_and_refused_by_the_rea
     let _ = owner.wait_with_output();
     std::fs::remove_file(&rules).expect("rules gone");
 
+    // A fresh run reads them too, before it launches: its dry run warns.
+    let previewed = env
+        .spawn(&["--harness", "claude", "--dry-run"], "sender", b"a task")
+        .wait_with_output()
+        .expect("dry run exits");
+    let err = String::from_utf8_lossy(&previewed.stderr);
+    assert_eq!(previewed.status.code(), Some(0), "{err}");
+    assert!(
+        err.contains("claudemd file") && err.contains("A real run would be refused."),
+        "{err}"
+    );
+
     for (args, code, tail) in [
         (
             vec!["message", "--dry-run", &sid],

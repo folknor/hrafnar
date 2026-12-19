@@ -132,16 +132,15 @@ pub struct Outcome {
 /// Target one observed invocation, never a row position or a replacement run.
 pub async fn interrupt(session_id: &str, data_root: Option<&Path>) -> Result<Outcome> {
     let observation = query::Observation::capture(data_root);
-    let empty = query::Snapshot::empty();
-    let marker = match observation.state(session_id, &empty) {
+    let marker = match observation.state(session_id) {
         query::State::InFlight(m) => m,
         query::State::HandoffPending(m) => m,
         query::State::CleanupPending(m) => bail!("{}", cleanup_pending_message(session_id, m)),
         query::State::Ambiguous => bail!("{}", observation.ambiguous_reason(session_id)),
-        query::State::Queued(_) => bail!(
+        query::State::Queued => bail!(
             "a message to session {session_id} is waiting to launch, so there is no turn to interrupt yet\n  retry once it has launched, or send your own `hrafnar message`, which waits for it and then interrupts it"
         ),
-        query::State::Idle(_) | query::State::Unknown => bail!(
+        query::State::Inactive => bail!(
             "no run of session {session_id} is in flight on this host\n  `hrafnar ps` lists the ones that are"
         ),
     };
@@ -273,7 +272,6 @@ impl Target<'_> {
             crate::process::ProcessIdentity,
         )>,
     > {
-        let empty = query::Snapshot::empty();
         let owner = self.marker.owner;
         let session_id = self.session_id;
         let harness = self.harness;
@@ -308,7 +306,7 @@ impl Target<'_> {
             // captured target, but that never redirects an existing
             // interrupter to a different invocation.
             let observed = query::Observation::capture(self.data_root);
-            current = match observed.state(session_id, &empty) {
+            current = match observed.state(session_id) {
                 query::State::Ambiguous => bail!("{}", observed.ambiguous_reason(session_id)),
                 query::State::CleanupPending(m) => {
                     bail!("{}", cleanup_pending_message(session_id, m))

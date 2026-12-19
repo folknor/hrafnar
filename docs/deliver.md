@@ -63,5 +63,6 @@ A message whose fate can't be told exits 1, as any message does: don't
 treat that as not delivered.
 
 `--launch` can't be combined with a session ID or `--cold`. With
-`--dry-run` it prints which session the launch's run is on, and sends
-nothing.
+`--dry-run` it sends nothing and answers as the real message would before
+sending: `not delivered:` (exit 4) or `not yet:` (exit 6) for the reasons
+above, or else which session the launch's run is on, and exit 0.

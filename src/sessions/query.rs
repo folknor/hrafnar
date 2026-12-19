@@ -35,9 +35,6 @@ impl Snapshot {
     pub fn read_quiet_in(data: &crate::data::DataDir) -> Self {
         super::read_log_in(data).into()
     }
-    pub fn empty() -> Self {
-        Self::of(Vec::new())
-    }
 }
 impl Snapshot<super::FirstLine> {
     /// As `read`, keeping only the first line of each prompt and response
@@ -220,7 +217,9 @@ pub struct Observation {
     /// lost marker refuses rather than reading as idle.
     pub unreadable: Vec<crate::inflight::Unreadable>,
 }
-pub enum State<'a, T = String> {
+/// What the live records say `id` is doing. They alone: whether the session
+/// log knows the session is the caller's question, asked of its snapshot.
+pub enum State<'a> {
     InFlight(&'a crate::inflight::Live),
     CleanupPending(&'a crate::inflight::Live),
     HandoffPending(&'a crate::inflight::Live),
@@ -230,9 +229,12 @@ pub enum State<'a, T = String> {
     /// unknown, so the session is never taken for idle.
     /// `Observation::unreadable_for` tells the two apart.
     Ambiguous,
-    Queued(Option<&'a SessionRow<T>>),
-    Idle(&'a SessionRow<T>),
-    Unknown,
+    /// No run in flight; a message holds the session's claim, waiting to
+    /// launch on it.
+    Queued,
+    /// No run in flight and no message waiting: idle if the log knows the
+    /// session, else not this host's.
+    Inactive,
 }
 impl Observation {
     /// A marker whose exact run has already published its receipt is no
@@ -300,7 +302,7 @@ impl Observation {
         }
     }
 
-    pub fn state<'a, T>(&'a self, id: &str, snapshot: &'a Snapshot<T>) -> State<'a, T> {
+    pub fn state(&self, id: &str) -> State<'_> {
         if self.unreadable_for(id).next().is_some() {
             return State::Ambiguous;
         }
@@ -321,11 +323,10 @@ impl Observation {
                 State::InFlight(m)
             };
         }
-        let row = snapshot.latest(id);
         if self.queued.iter().any(|s| s == id) {
-            State::Queued(row)
+            State::Queued
         } else {
-            row.map_or(State::Unknown, State::Idle)
+            State::Inactive
         }
     }
 }
@@ -447,7 +448,6 @@ mod tests {
         let mut second = first.clone();
         second.marker.run_id = "second".into();
         second.marker.predecessor = Some("first".to_owned().try_into().expect("run id"));
-        let snapshot = Snapshot::empty();
         for phase in [
             crate::inflight::Phase::Running,
             crate::inflight::Phase::HandoffPending,
@@ -462,7 +462,7 @@ mod tests {
                     queued: Vec::new(),
                     unreadable: Vec::new(),
                 };
-                match observation.state("s", &snapshot) {
+                match observation.state("s") {
                     State::InFlight(m) | State::HandoffPending(m) => assert_eq!(m.run_id, "second"),
                     _ => panic!("explicit recovery should be selected"),
                 }
@@ -475,7 +475,7 @@ mod tests {
                     queued: Vec::new(),
                     unreadable: Vec::new()
                 }
-                .state("s", &snapshot),
+                .state("s"),
                 State::Ambiguous
             ));
         };
@@ -509,7 +509,7 @@ mod tests {
                 queued: Vec::new(),
                 unreadable: Vec::new()
             }
-            .state("s", &snapshot),
+            .state("s"),
             State::Ambiguous
         ));
     }
@@ -549,30 +549,15 @@ mod tests {
             queued: vec![],
             unreadable: vec![],
         };
-        assert!(matches!(observation.state("s", &snapshot), State::Idle(_)));
-        assert!(matches!(
-            observation.state("unknown", &snapshot),
-            State::Unknown
-        ));
+        assert!(matches!(observation.state("s"), State::Inactive));
+        assert!(matches!(observation.state("unknown"), State::Inactive));
         observation.queued.push("s".into());
-        assert!(matches!(
-            observation.state("s", &snapshot),
-            State::Queued(Some(_))
-        ));
+        assert!(matches!(observation.state("s"), State::Queued));
         observation.live.push(live.clone());
-        assert!(matches!(
-            observation.state("s", &snapshot),
-            State::InFlight(_)
-        ));
+        assert!(matches!(observation.state("s"), State::InFlight(_)));
         observation.live[0].state = crate::inflight::RunState::CleanupPending;
-        assert!(matches!(
-            observation.state("s", &snapshot),
-            State::CleanupPending(_)
-        ));
+        assert!(matches!(observation.state("s"), State::CleanupPending(_)));
         observation.live.push(live);
-        assert!(matches!(
-            observation.state("s", &snapshot),
-            State::Ambiguous
-        ));
+        assert!(matches!(observation.state("s"), State::Ambiguous));
     }
 }

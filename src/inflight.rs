@@ -1250,9 +1250,8 @@ mod tests {
         assert_eq!(scan.unreadable[0].run.as_deref(), Some("run1"));
         assert!(dir.join("sick.run1.json").exists(), "never swept");
         let observation = crate::sessions::query::Observation::capture(Some(&root));
-        let snapshot = crate::sessions::query::Snapshot::empty();
         assert!(matches!(
-            observation.state("sick", &snapshot),
+            observation.state("sick"),
             crate::sessions::query::State::Ambiguous
         ));
         assert!(
@@ -1261,8 +1260,8 @@ mod tests {
                 .contains("cannot be read")
         );
         assert!(matches!(
-            observation.state("healthy", &snapshot),
-            crate::sessions::query::State::Unknown
+            observation.state("healthy"),
+            crate::sessions::query::State::Inactive
         ));
         let _ = std::fs::remove_dir_all(&root);
     }
