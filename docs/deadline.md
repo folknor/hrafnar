@@ -25,7 +25,7 @@ It belongs to the one command you give it to:
 - A message that the run in flight took has been delivered, and exits 0. The
   run goes on, under its own deadline if it has one.
 - A `hrafnar` command that the session runs doesn't inherit it. It ends with
-  the turn that ran it, as always (`hrafnar man run`).
+  the turn that ran it, as always (`hrafnar man nested`).
 - Given on a command run from inside a session, it goes along to the `hrafnar`
   that runs the command, and still counts from your call.
 
@@ -34,7 +34,7 @@ nothing, refuses it.
 
 ## When it passes
 
-`hrafnar` stops as on a first SIGTERM (`hrafnar man message`): a wait ends at
+`hrafnar` stops as on a first SIGTERM (`hrafnar man signals`): a wait ends at
 once, a codex, claude, maki or agy turn is interrupted and recorded, so you
 can continue its session, and what the command started is torn down. Grok has
 no way to end a turn early, so its process is ended. The digest says

@@ -4,8 +4,8 @@ A profile is a named tier of work, such as a standard review or a cheap
 mechanical edit. You select one
 with `-p NAME`, and `hrafnar` launches one of its harness entries. This page
 explains how a run picks the profile and the entry, how profiles layer across
-config files, and every field an entry takes, under "Profile fields". The
-table of refusals is at the end.
+config files, and every field an entry takes, under "Profile fields". Every
+error a profile can produce, with its fix, is in `hrafnar man profile-errors`.
 
 ## What a profile holds
 
@@ -96,7 +96,7 @@ is a profile with no harness entry:
 - **`comment`**: free text for whoever picks the profile, never sent to a
   harness. `hrafnar list` shows its first line, `hrafnar list --all` all of
   it.
-- **`nested`**: `"required"` or `"optional"` (`hrafnar man run`).
+- **`nested`**: `"required"` or `"optional"` (`hrafnar man nested`).
 
 ### Entry fields
 
@@ -136,7 +136,13 @@ every harness:
 - **`env`**: environment variables set for the harness process. They override
   the defaults `hrafnar` sets, except `PWD`, which is always the project root
   the harness runs in. `hrafnar list --all` shows only their names, since
-  values can be secrets. A message runs without them.
+  values can be secrets. A message runs without them. An entry's `env` may
+  not set a variable that moves claude, maki or agy sessions where no message
+  finds them, such as `HOME`; a claude entry's may not set the variables
+  `claudemd` sets, or `FORCE_PROMPT_CACHING_5M`, which would not reach a
+  message (set `prompt_cache_ttl` instead). A claude run is also refused
+  when `hrafnar`'s own environment has `CLAUDE_CONFIG_DIR` or a `HOME` that
+  is not valid UTF-8, since its session could not be found again.
 - **`prompt_cache_ttl`**: claude only, `"5m"` or `"1h"`: how long claude's
   prompt cache keeps what this run writes to it. A 1-hour write costs more
   than a 5-minute one, and pays off only when the session is read again
@@ -165,7 +171,9 @@ every harness:
 - **`claudemd`**: claude only, a list of files: exactly the instruction
   files the session reads, in place of those claude finds itself; `[]` for
   none, unset for claude's own. Relative paths are relative to the project
-  the run targets. See `hrafnar man instructions`.
+  the run targets. Every path must expand and every file be readable, and
+  the files with their imports must fit in one argument. See
+  `hrafnar man instructions`.
 
 ### Codex model and effort precedence
 
@@ -180,33 +188,3 @@ and through raw `config` entries. `hrafnar` records the selector codex uses:
 The final raw override for either key must be a TOML string. If neither a
 field nor a raw override sets a selector, the harness chooses. What each
 session records is covered in `hrafnar man session-log`.
-
-## Refusals and the fix
-
-Each row below is an error a profile can produce at load or launch:
-
-| What you see | Why | Fix |
-|---|---|---|
-| `no harness entry` | The profile has only a `comment`, or nothing | Add an entry, `HARNESS = {}` for defaults |
-| `unknown key 'KEY'` in `[profiles.NAME]` | Not `comment`, `nested` or a harness | Move an entry field under `[profiles.NAME.HARNESS]`; fix a typo |
-| `does not honour 'FIELD'` | The entry's harness ignores that field | Remove the field and configure the harness itself |
-| `agy model 'MODEL' is not offered` | An agy model other than the three `hrafnar` offers | Pick one of them, or remove `model` |
-| `writable_roots are not honoured at this sandbox level` | Roots on a level other than `workspace-write` | Remove the roots or set that level |
-| `'prompt_cache_ttl' is a claude setting` | The TTL on another harness's entry | Remove it from that entry |
-| `set the prompt cache TTL once` | Both `prompt_cache_ttl` and `env.CLAUDE_CODE_PROMPT_CACHE_TTL` | Keep one |
-| `'context_window' is a claude and codex setting` | The window on a grok, maki or agy entry | Remove it from that entry |
-| `'context_window' for claude must be at least 100000` | A claude window below claude's minimum | Raise it |
-| `set the context window once` | Both `context_window` and `env.CLAUDE_CODE_AUTO_COMPACT_WINDOW`, or a raw codex `model_context_window` | Keep one |
-| `'claudemd' is a claude setting` | `claudemd` on another harness's entry | Remove it from that entry |
-| `hrafnar sets VARIABLE itself` | A variable `claudemd` sets, in a claude entry's `env` | Remove it; `claudemd = []` reads none |
-| `would not reach a message` | `FORCE_PROMPT_CACHING_5M` in a claude entry's `env` | Set `prompt_cache_ttl` instead |
-| `claudemd entry` or `claudemd file` | A `claudemd` path that does not expand, or a file that cannot be read | Fix the path or the file |
-| `the claudemd files come to more than` | The files and their imports exceed one argument | Name fewer files |
-| `config override 'KEY' must be a string` | The last raw `model` or `model_reasoning_effort` isn't a string | Quote its value or remove it |
-| `defined in both` | The project redefines a global profile | Rename the project's profile |
-| `has no HARNESS entry` | `--harness` names a harness the profile lacks | Pick one of the listed harnesses |
-| `several installed harnesses` | Nothing orders the installed entries | Pass `--harness` or set `[_defaults].prefer` |
-| `none of its harnesses ... is installed` | No entry's harness is on this host | Install one, or pick another profile with `-p` |
-| `is set in this HARNESS entry's env` | It moves claude, maki or agy sessions where no message finds them | Remove it, or set `HOME` for `hrafnar` itself |
-| `CLAUDE_CONFIG_DIR is set` | `hrafnar`'s own environment has it; a message could not find the session | Unset it |
-| `HOME ... is not valid UTF-8` | Claude cannot represent it; its session could not be found | Run `hrafnar` with a UTF-8 `HOME` |

@@ -131,7 +131,7 @@ a check it ran could not be confirmed over;
 
 - **`required_nested_broker_unavailable`**: the session's profile has
   `nested = "required"` and the socket that serves its nested `hrafnar`
-  calls could not start (`hrafnar man run`). A run started no harness; a
+  calls could not start (`hrafnar man nested`). A run started no harness; a
   message sent nothing and started no turn, though it may already have
   interrupted one, which `interrupted` shows. `detail` is
   `socket_path_too_long` when the data directory's path is too long for the

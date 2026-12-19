@@ -82,27 +82,11 @@ finish.
 
 ## Never kill hrafnar to stop an agent
 
-Interrupt a turn with `hrafnar message` or `hrafnar interrupt`, never by
-stopping or killing the `hrafnar` process. A signal to the process works in
-stages:
-
-1. The first SIGINT, SIGTERM or SIGHUP (a closed terminal; ignored under
-   `nohup`) ends its codex, claude, maki and agy turns
-   the way `hrafnar interrupt` does, records them within a bounded wait,
-   tears down what is left, and then lets the command finish and print its
-   result.
-2. A further signal exits without waiting. The sessions it was running stay
-   refused until you check them, as under "Which sessions can be messaged".
-   A `hrafnar message` forced to exit before it reports its outcome says
-   nothing about its message: the run in flight may already have taken it,
-   or may still take it. Check `hrafnar sessions ID` before sending it again.
-
-Neither stage waits for a stderr that nobody reads: what it can't take within
-a moment is lost.
-
-SIGKILL loses the record and leaves the sessions refused, though what the
-runs started is still torn down. Grok turns aren't ended gracefully at any
-stage. A session without a record can't be continued at all.
+Steer a turn with `hrafnar message` or `hrafnar interrupt`, never by
+signalling or killing `hrafnar`: a forced exit can leave sessions refused
+until you check them, and a `hrafnar message` forced to exit before it
+reports leaves its message's fate unknown, so check `hrafnar sessions ID`
+before resending. Each signal's effect is in `hrafnar man signals`.
 
 ## What a message inherits
 
@@ -184,7 +168,7 @@ minutes. A session stays refused when that confirmation never came:
 
 - something its last turn started survived teardown, or its teardown could
   not be confirmed
-- its last turn ran `hrafnar` commands (see `hrafnar man run`) that weren't
+- its last turn ran `hrafnar` commands (see `hrafnar man nested`) that weren't
   confirmed finished
 - its session record or handoff could not be written
 - the `hrafnar` running the turn failed internally (a panic), or was killed

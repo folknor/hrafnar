@@ -86,11 +86,8 @@ or `CODEX_ACCESS_TOKEN` does reach its commands. A
 Both add their own, such as the session ID, and neither sandbox clears the
 environment.
 
-agy's shell, under `workspace-write`'s sandbox too, receives what a nested
-`hrafnar` needs: `HRAFNAR_BROKER`, the launching `hrafnar`'s socket, when
-that `hrafnar` has one; `HRAFNAR_WORKER_RUN`; and `HRAFNAR_CONFIG_FILE`
-when the config is pinned. Nothing more is promised of what agy, grok or
-maki pass on.
+Beyond what agy's shell gets for a nested `hrafnar` (`hrafnar man nested`),
+nothing is promised of what agy, grok or maki pass on.
 
 ## Running several sessions at once
 
@@ -130,7 +127,7 @@ A run prints these, in order:
 4. The response.
 5. For an interrupted run, the `hrafnar message` command that continues it,
    or, when the session can't be continued (`hrafnar man message`), why not.
-6. Anything the run left running (see `hrafnar man failures`).
+6. Anything the run left running (see `hrafnar man left-running`).
 7. A `runtime:` line.
 
 The runtime is wall clock from the moment `hrafnar` started, so it includes
@@ -181,75 +178,17 @@ you can inspect it with `hrafnar sessions ID` or continue it with
 
 ## Running hrafnar from inside a session
 
-A session `hrafnar` launched can run `hrafnar` itself: start a run,
-message or interrupt a session, anything you can type. A sandboxed
-session can't start a harness on its own, so when the nested call reaches
-the launching `hrafnar`'s socket, that `hrafnar` runs the command for
-it, outside the session's sandbox, with the same arguments and
-directory, on the call's own stdin, stdout and stderr: it reads the
-instructions itself, with the same limits and errors, its output arrives
-as it is written, and a failure to write it is the command's own, so
-its launch records it. The session's `hrafnar` exits with the command's
-status. The command behaves exactly as if you had typed
-it: the same profiles, sandboxes and writable roots, and `-C` works. A run
-started this way is recorded like any other. An agy entry without
-`sandbox` runs on agy's own settings, which can hide that socket from
-agy's shell; the nested call then fails `cannot reach the hrafnar that
-launched this session` (`hrafnar man sandbox`).
-
-A run whose socket can't start warns and runs on; a nested call in it runs
-inside the sandbox with no parent recorded. A profile with
-`nested = "required"` fails such a run instead, with exit 1, before the
-harness starts, and so does a message that could continue its session,
-which delivers nothing. Its launch records why (`hrafnar man launches`).
-
-It gets the environment of the `hrafnar` that launched the session, not that
-of the tool call that ran it. A variable set where the outermost `hrafnar`
-started therefore reaches every `hrafnar` in the tree, and their harnesses
-as "The harness's environment" above says. One that only a tool call set, or
-only a profile's `env` gave a session, does not reach the nested command.
-Pass it in the instructions or set it in the nested run's own profile
-instead.
-
-The command runs as a job of its own, outside the call's process group,
-with the process settings of the `hrafnar` that launched the session
-rather than the call's: its resource limits and umask. On a terminal with
-`stty tostop` set, writing to it can stop the command where a direct call
-in the foreground would not; harness tool calls have no terminal.
-
-When a session's turn ends, the `hrafnar` commands it started end too:
-their jobs get a SIGINT, as Ctrl-C would send, which ends their turns and
-records them, then SIGTERM and SIGKILL if they do not finish. Once a
-stopped command has exited, whatever is left of its job is killed with it;
-a process that moved itself out of the job survives, as it would a direct
-call. They are recorded before the turn
-itself is. A command counts
-as finished only once it has confirmed that everything it started is over.
-One that hasn't within about a minute and a half is torn down; then the
-turn exits 3 and `hrafnar message` refuses the session until you have
-checked it (see `hrafnar man message`).
-
-A SIGINT or SIGTERM sent to a nested `hrafnar` is passed on to its
-command, which handles it as a direct call does: the first ends its turns
-and records them, a second forces the exit. The nested `hrafnar` waits for
-the command's status and exits with it. After a second signal it waits
-only as long as a forced exit can take, and a third ends it at once; either
-way it exits with the status of the first signal. Killed with SIGKILL, it
-cannot pass anything on, and its command is ended as when the session's
-turn ends.
-
-A session can't message or interrupt its own turn, or the turn of a session
-that started it: that turn can't end before the command does. Such a
-command is refused.
-
-Calls nest at most four levels deep, with at most eight running at once
-under one top-level `hrafnar`, so agents starting agents can't run away. A
-call past either limit fails at once with the reason.
+A session `hrafnar` launched can run `hrafnar` itself, and the command
+behaves as if you had typed it. It gets the environment of the outermost
+`hrafnar`, not of the tool call that ran it; it ends when the session's turn
+ends; and calls nest at most four deep, eight at once. The full rules are in
+`hrafnar man nested`.
 
 ## Long runs
 
 A run can take hours, and the harness you call `hrafnar` from may stop the
 call at a time limit, which `hrafnar man limits` gives for each. That signals
 `hrafnar`, which ends the turn and records the session so you can continue
-it. `hrafnar man message` covers what a signal does and how to steer a
-running agent without stopping `hrafnar`.
+it. `hrafnar man signals` covers what a signal does, and
+`hrafnar man message` how to steer a running agent without stopping
+`hrafnar`.

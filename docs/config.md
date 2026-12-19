@@ -157,7 +157,7 @@ The `[_defaults]` table takes four keys:
   installed (see `hrafnar man profiles`).
 - **`stall_timeout_secs`**: seconds without progress after which a codex run
   counts as stalled, codex retrying a request included (see
-  `hrafnar man failures`). `0` disables the check, and then nothing bounds a
+  `hrafnar man stall`). `0` disables the check, and then nothing bounds a
   codex run stuck retrying; omitting it keeps the built-in default. Only
   codex runs use it.
 - **`claude_token_command`**: global file only. A shell command that prints

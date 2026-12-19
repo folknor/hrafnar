@@ -113,38 +113,9 @@ connecting to its model vendor can leave an ID maki reports as not found.
 ## A stall
 
 A stall is a codex run that makes no progress, with no final answer, for
-`stall_timeout_secs` (set in `[_defaults]`; `0` turns the check off).
-`hrafnar` stops it as stalled. Progress is codex writing something new to its
-transcript, or reporting on its output that a turn or item started, changed
-or ended. Codex normally does one or the other every few minutes, even while
-it waits on a long command, so `hrafnar` treats a long gap as a run getting
-nowhere. That rule is empirical: a change in how often codex reports could
-make it misfire, and a command that outlasts the timeout without codex
-checking on it is stopped too.
-
-Codex retrying a request isn't progress. When the model is at capacity, a
-rate limit is hit or the connection drops, codex retries for as long as the
-server keeps saying to wait, so a run stuck retrying is stopped like any
-other stall. The check doesn't need the transcript: a run whose transcript
-can't be found or read is bounded by its output alone.
-
-A stalled run's digest says `terminated by hrafnar`, with how long the run
-went without progress and the transcript's last event. When codex had
-printed a retry notice, `last retry notice:` gives the latest one and how long
-before the end it arrived. The run may then have been waiting on the model, so
-for a model at capacity try another harness of the profile (`--harness`), or
-message the session later. Codex can recover
-after a notice, so it is evidence, not the cause.
-
-After a stall the output ends with the command to continue the session, and
-the suggestion to rerun on another of the profile's harnesses when the model
-was at capacity.
-
-`hrafnar` files an incident bundle and treats the stall as a death, so it
-resumes the session once as "A death" describes. A run stuck retrying is
-therefore stopped twice, each attempt after the timeout without progress,
-before its caller hears back; the reported result then says the resume also
-ended without an answer.
+`stall_timeout_secs`. `hrafnar` stops it, files an incident bundle and
+resumes it once as for a death. What counts as progress and how to read the
+digest after one is in `hrafnar man stall`.
 
 ## An interrupt
 
@@ -199,29 +170,11 @@ see `hrafnar man limits`.
 
 ## Processes left running
 
-When a run ends, however it ended, `hrafnar` ends whatever the run's agent
-started that is still running: background commands, daemons, and shells in
-sessions of their own. That includes daemons the next run starts again when
-it needs them, such as a build cache server. `hrafnar` records this in the
-session record (`leftovers`) and doesn't print it.
-
-What `hrafnar` could not end is printed above the `runtime:` line, and the
-command exits `3`. The lines are:
-
-- **`left running: N processes ... started survived teardown`**, then one
-  line per process with its pid and command line. `at least N` means more
-  may remain that could not be identified.
-- **`teardown outcome unknown: ... (keeper pid N): reason`**: `hrafnar`
-  could not confirm the teardown, so processes the run started may still be
-  running. Any it knew to have survived are listed under it.
-
-Either way, the run's processes may still be changing the tree. Check them
-before you start more work there.
-
-When `hrafnar` is signalled, it prints the same report to stderr before it
-exits. When `hrafnar` is killed outright, what its run started is still torn
-down, but nothing is printed. The outcome is appended, best effort, to
-`teardowns.jsonl` (or `teardowns-private.jsonl`) beside the session logs.
+A run whose agent started processes `hrafnar` could not end, or whose
+teardown it could not confirm, prints them above the `runtime:` line and
+exits `3`. Those processes may still be changing the tree: check them
+before you start more work there. The lines are in
+`hrafnar man left-running`.
 
 ## Before anything launched
 

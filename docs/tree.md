@@ -8,7 +8,7 @@ What each session row holds is in `hrafnar man session-log`.
 ## How a nested run is linked
 
 A `hrafnar` command run inside a session is relayed by the `hrafnar` that
-launched the session (`hrafnar man run`). That `hrafnar` stamps the command
+launched the session (`hrafnar man nested`). That `hrafnar` stamps the command
 with the invocation it came from, so whatever the command records names its
 parent. The link is set by `hrafnar`, never taken from what the session
 printed, so a session can neither invent a nested run nor hide one.

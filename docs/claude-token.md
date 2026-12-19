@@ -83,8 +83,8 @@ in the environment of the `hrafnar` you send it from, or, inside a session
 `hrafnar` gives a `CLAUDE_CODE_OAUTH_TOKEN` from its own environment to claude
 alone. A codex, grok, maki or agy session starts without it, so a claude its
 agent runs directly, or through a nested `hrafnar` that has no socket to the
-launching one (`hrafnar man run`), has no token from there. The variable can
-still reach such a session in these ways:
+launching one (`hrafnar man nested`), has no token from there. The variable
+can still reach such a session in these ways:
 
 - **The profile entry's `env` sets it.** That value is passed on, for the run
   but not for messages to the session.

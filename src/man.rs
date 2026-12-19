@@ -34,6 +34,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/run.md"),
     },
     Topic {
+        name: "nested",
+        summary: "hrafnar run inside a session: relaying, environment, teardown with the turn, nesting limits",
+        path: "docs/nested.md",
+        content: include_str!("../docs/nested.md"),
+    },
+    Topic {
         name: "limits",
         summary: "how long one command, a nested hrafnar call included, may run, per harness",
         path: "docs/limits.md",
@@ -62,6 +68,12 @@ const TOPICS: &[Topic] = &[
         summary: "[profiles.<name>], -p and --harness: entries per harness, every field",
         path: "docs/profiles.md",
         content: include_str!("../docs/profiles.md"),
+    },
+    Topic {
+        name: "profile-errors",
+        summary: "every error a profile produces at load or launch, why, and the fix",
+        path: "docs/profile-errors.md",
+        content: include_str!("../docs/profile-errors.md"),
     },
     Topic {
         name: "versions",
@@ -100,6 +112,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/message.md"),
     },
     Topic {
+        name: "signals",
+        summary: "what SIGINT, SIGTERM, SIGHUP and SIGKILL do to hrafnar, and why not to use them",
+        path: "docs/signals.md",
+        content: include_str!("../docs/signals.md"),
+    },
+    Topic {
         name: "deliver",
         summary: "--no-continue and --launch: a message only a run in flight takes",
         path: "docs/deliver.md",
@@ -118,6 +136,18 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/failures.md"),
     },
     Topic {
+        name: "stall",
+        summary: "the codex stall watchdog: what counts as progress, reading a stalled run",
+        path: "docs/stall.md",
+        content: include_str!("../docs/stall.md"),
+    },
+    Topic {
+        name: "left-running",
+        summary: "processes a run left running, teardown, and exit 3",
+        path: "docs/left-running.md",
+        content: include_str!("../docs/left-running.md"),
+    },
+    Topic {
         name: "denials",
         summary: "what the count of refused tool calls covers, and misses on maki",
         path: "docs/denials.md",
@@ -128,6 +158,12 @@ const TOPICS: &[Topic] = &[
         summary: "hrafnar sessions, ps and incidents: what a run left behind, and what runs now",
         path: "docs/sessions.md",
         content: include_str!("../docs/sessions.md"),
+    },
+    Topic {
+        name: "ps",
+        summary: "hrafnar ps: every launch running on this host, its state, --json",
+        path: "docs/ps.md",
+        content: include_str!("../docs/ps.md"),
     },
     Topic {
         name: "session-log",
@@ -149,7 +185,7 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "tree",
-        summary: "nested runs: which run started which, and --json for sessions and runs",
+        summary: "the run tree: which run started which, and --json for sessions and runs",
         path: "docs/tree.md",
         content: include_str!("../docs/tree.md"),
     },
