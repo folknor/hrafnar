@@ -38,6 +38,10 @@ reason. What its lines say:
   `captured` reads `false`.
 - **`captured: false` with none of the above**: the run died mid-turn
   without saying why. See "A death".
+- **`stderr:`**, last, its lines indented: the head of the harness's
+  stderr, for a process that exited before starting a turn and for an agy
+  turn that died with nothing else saying why. It is the harness's only
+  account of how it ended.
 - **`captured: true`**: there is an answer. A non-zero process exit after it
   is reported but doesn't fail the run. When the exit status is unknown and
   no signal was seen, a note says the answer was captured but the exit status
@@ -73,7 +77,8 @@ session instead.
 A `stopped` line means the harness said in a field why the turn ended before
 an answer, so you can branch on it without matching harness wording. The text
 printed is whatever the turn had produced, never an answer, and the run exits
-`1`. The line comes beside `turn failed`, which keeps the harness's account.
+`1`. A stop is never called a death. When the harness also gave an account,
+a `turn failed` line keeps it beside the stop.
 
 - **`turn_limit`**: the harness's cap on turns or agent steps. The work so
   far is in the session: message it to continue, or narrow the task.

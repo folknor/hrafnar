@@ -490,10 +490,16 @@ impl Outcome {
                 } else if f.no_turn == Some(super::NoTurn::Unknown) {
                     "note: hrafnar could not confirm whether a turn began; the error says \
                      what it saw"
-                } else if self.stated.is_some() || self.unverified.is_some() || f.blocked.is_some()
+                } else if self.stated.is_some()
+                    || self.unverified.is_some()
+                    || f.blocked.is_some()
+                    || self.stopped.is_some()
                 {
                     // "Not an answer" rather than "interim": for claude the
-                    // text is the error message itself.
+                    // text is the error message itself. A stop is a reason
+                    // given, so even alone (agy's `print_timeout`, which
+                    // exits non-zero with no stated error) it is never
+                    // called a death.
                     "note: no conclusion was produced; the text below is not an answer"
                 } else if self.interrupted() {
                     "note: interrupted before a final answer; the text below is whatever \
@@ -828,6 +834,29 @@ mod tests {
             .ended(true, false, None);
         assert!(o.interrupted());
         assert_eq!(o.stopped, None);
+    }
+
+    /// A stop is a reason given: alone beside a failed exit, as agy's
+    /// `print_timeout` leaves it, the missing answer is not a death.
+    #[test]
+    fn a_stop_alone_is_never_called_a_death() {
+        let o = Outcome::no_answer().stop(Stop::new(StopKind::Other, "print_timeout"));
+        let d = Digest {
+            exit: crate::process::Exit::Code(3),
+            ..Digest::default()
+        };
+        let lines = o.lines(&d.status_facts());
+        assert!(
+            lines.contains(&"stopped: other (print_timeout)".to_owned()),
+            "{lines:?}"
+        );
+        assert!(!lines.iter().any(|l| l.contains("run died")), "{lines:?}");
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("no conclusion was produced")),
+            "{lines:?}"
+        );
     }
 
     #[test]
