@@ -15,6 +15,8 @@ categories = ["command-line-utilities", "development-tools"]
 include = [
     "/src",
     "/docs",
+    "/build.rs",
+    "/Cargo.lock",
     "/tests",
     "/README.md",
     "/LLM.md",
@@ -37,6 +39,9 @@ toml_edit = "0.25.12"
 sha2 = "0.11"
 pulldown-cmark = { version = "0.13", default-features = false }
 zstd = { version = "0.14", default-features = false }
+
+[build-dependencies]
+sha2 = "0.11"
 
 [lints.clippy]
 # Style: modern idiomatic Rust

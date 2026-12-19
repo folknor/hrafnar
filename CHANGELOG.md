@@ -5,6 +5,10 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `hrafnar --version` (`-V`) prints the version and the build's source
+  identity, a hash of every file the binary was built from. Two builds of
+  the same source agree on it.
+
 - A SIGHUP, such as a closed terminal, stops `hrafnar` as a SIGTERM does:
   its turns are ended and recorded instead of killed with it. It exits 129.
   Under `nohup` it is still ignored.

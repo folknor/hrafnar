@@ -126,6 +126,18 @@ pub mod supervisor;
 mod ids;
 mod toml_key;
 
+/// The source identity of this build (`build.rs`): a hash of every file it
+/// was compiled from. Two hosts run the same `hrafnar` when theirs agree.
+pub const SOURCE_ID: &str = env!("HRAFNAR_SOURCE_ID");
+
+/// What `hrafnar --version` prints after the name.
+pub const SOURCE_VERSION: &str = concat!(
+    env!("CARGO_PKG_VERSION"),
+    " (source ",
+    env!("HRAFNAR_SOURCE_ID"),
+    ")"
+);
+
 #[cfg(test)]
 #[path = "../tests/support/codex.rs"]
 mod codex_fixtures;

@@ -410,6 +410,7 @@ that file alone: the global config is not read.";
 #[command(
     name = "hrafnar",
     about = "Send a prompt to a fresh AI session on one of several harnesses",
+    version = crate::SOURCE_VERSION,
     override_usage = "echo <instructions> | hrafnar [OPTIONS]\n       hrafnar <COMMAND>",
     after_help = AFTER_HELP.as_str()
 )]
@@ -868,6 +869,19 @@ mod tests {
     #[test]
     fn the_command_definition_is_consistent() {
         Cli::command().debug_assert();
+    }
+
+    /// `--version` names the source identity, which is how two hosts tell
+    /// whether they run the same build.
+    #[test]
+    fn version_names_the_source_identity() {
+        let Err(shown) = parse(&["--version"]) else {
+            panic!("--version prints and exits");
+        };
+        assert_eq!(shown.kind(), clap::error::ErrorKind::DisplayVersion);
+        let text = shown.to_string();
+        assert!(text.contains(crate::SOURCE_ID), "{text}");
+        assert_eq!(crate::SOURCE_ID.len(), 32, "{}", crate::SOURCE_ID);
     }
 
     #[test]
