@@ -845,10 +845,6 @@ the ones before it. Each ends in a commit the orchestrator gates with
 user-visible behaviour carries its own docs, `--help` and `CHANGELOG.md`
 entry.
 
-2. Runs that establish no turn: three-state turn establishment; the
-   adapter boundary returns a spawned process's evidence without a turn;
-   `summary_of` records a digest for it; `error`, `turn_error` and
-   `blocked` kept apart.
 3. Claude classification: the full auth predicate with a tolerant
    `api_error` decoder; the quota verdict clearing `auth` and barring the
    fallback; the reset from exactly one attributable synthetic message,
@@ -891,17 +887,11 @@ entry.
 
 These are [verified] against bygg's records, except where marked.
 
-- [read] `hrafnar message --dry-run` on a recorded session runs
-  `resume_record` before its preview, so a record naming an unsupported
-  harness ends the dry run with an error (exit 1) rather than the warning
-  and exit 0 `warn_unsupported` would give; and where marker and record
-  disagree on the harness, it checks the record's first while `prepare`
-  checks the marker's.
-- [read] The own-login contradiction, the pinned-config wording of the
-  missing-token-command refusal, and either refusal on a first turn in
-  flight with no row have no test; `plan` in `src/app/message.rs` is not
-  unit-testable as is, because its first veto looks for the harness binary
-  on the PATH.
+- [read] `hrafnar message --dry-run` does not preview the refusal a sent
+  message gives when a claude session's recorded claudemd files are gone
+  (`harness::claudemd::assemble` in `run_message`, before steering), nor
+  a nested broker that cannot start; the dry run exits 0 where the real
+  message refuses.
 - [probe] bygg's PATH for an ssh command lacks `~/.npm-global/bin` and
   `~/.cargo/bin`; only its `~/.zshrc` adds them, so codex runs over `-H`
   fail there until the operator moves the PATH setup into `~/.zshenv`.
@@ -911,17 +901,15 @@ These are [verified] against bygg's records, except where marked.
   no prompt or response. Still on the full-text `Snapshot::read`, though
   they show no text: `hrafnar message` (four reads in `src/app/message.rs`),
   `message_launch.rs` (passes the row to `message_target`),
-  `launches::tree` (`--launch`), and `history::run_invocation_list` (the
-  `sessions --json` listing). They were held back only because those files
-  were being edited in parallel. Once they move, flip the default:
-  `Snapshot<T = Elided>`, with the text read opt-in for the two history
-  views that show it; `InheritedSettings::from_record` and
+  and `launches::tree` (`--launch`). They were held back only because those
+  files were being edited in parallel. Once they move, flip the default:
+  `Snapshot<T = Elided>`, with the text read opt-in for the history views
+  that show it; `InheritedSettings::from_record` and
   `token_command_session` go generic then too.
-- `fsutil::read_jsonl` reads a whole session log into one buffer before any
-  row is parsed, so even an elided read peaks at the file's size while it parses; a line-at-a-time reader under the same `LOCK_SH`
-  would bound it by the largest row.
-- `Snapshot::retain_project` filters after the whole log is decoded, so a
-  project-scoped command still decodes every other project's rows.
+- [read] `hrafnar message` matches rows to its project with
+  `project::same_project` per row (`src/app/message.rs`, the anchor and
+  project-root filters), canonicalizing each recorded path again;
+  `project::ProjectMatch` observes each distinct one once.
 - `sessions::Names` reads only `session_id`, so a session-log row that does
   not read cannot be matched to its `run_id`: `hrafnar sessions --run ID`
   says "no recorded run" for a run whose only record is such a row (an
@@ -947,11 +935,6 @@ These are [verified] against bygg's records, except where marked.
 - One caller (same `parent_run`) resumed agy session `5526c978` into a
   quota wall at 09:53:07Z and again at 09:55:16Z, after being told it reset
   in nearly three hours.
-- `run_message` in `src/app/message.rs` still names the kept-claims
-  reason `blocked` (its local beside `print_result`); everywhere else
-  outside `src/claims.rs` it is now `claims_kept`. Rename it there.
-- The no-answer query in `docs/session-log.md` selects recovered codex
-  answers too: their digest has `captured: false`.
 - An agy turn that dies after `init` with no `result` and no `AGY_ERROR:`
   line drops its other stderr in `interpret` (`src/harness/agy.rs`), so the
   digest's `harness exit:` is the only harness fact left; the pre-`init`
@@ -966,5 +949,23 @@ These are [verified] against bygg's records, except where marked.
   that `sessions ID` and `--run` print through, writes with `out!` and has no
   test of its text; `render_result` is now driven by tests, but the persisted
   digest's line order and `harness exit:` wording are pinned only through
-  `render_digest`. The claude auth warning `run_message` prints between
-  `release_claims` and `print_result` is untested at that site too.
+  `render_digest`. Split it into a `render_digest_summary` returning the
+  text, as `render_result` is, and test that in `src/harness/output.rs`.
+- [read] `contained::Contained::launch` runs `self.finish(&status)` on a
+  failed `go()` (a lost `Spawned` acknowledgement, a post-fork failure)
+  and drops the `Finished` it returns, status and leftovers both. An
+  adapter can then only report `NotEstablished::before_spawn`, so a
+  process that was forked before its launch failed records no digest and
+  no leftovers; only the ledger's teardown verdict reaches the record.
+  Return the `Finished` with the error so the adapter can build a
+  `Spawned` from it.
+- [read] `RecordCtx::row` (`src/app/launch.rs`) records `error` with
+  `to_string()`, the outermost context only. claude_compat and agy build a
+  no-turn error as `write_err.context(e.to_string())` when the prompt
+  write failed, so the row keeps the no-turn detail and drops the write
+  failure under it; `{:#}` would keep both.
+- [read] Codex still returns `Ok` for every process it spawned, so none of
+  its runs records `no_turn` yet; its pre-turn login error moving to a
+  `NotEstablished` with a three-state `thread.started` is chunk 4's.
+  The live view of an `Err` (`render_result`) does not print the digest a
+  no-turn process now carries; that is chunk 10's one renderer.

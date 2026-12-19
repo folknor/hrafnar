@@ -5,6 +5,14 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A run whose harness process started but established no turn now
+  records a digest beside its `error`: the process's exit and signal,
+  `no_turn` (`confirmed` or `unknown`), the head of its stderr, a turn
+  count of 0 when no turn is confirmed, and what it left running.
+  `hrafnar sessions --run` shows it as no turn, not as a run that died.
+- The session-log query for runs without an answer checks `response`,
+  so it excludes answers recovered from transcripts.
+
 - `hrafnar --help` explains that an answer recovered from a transcript can
   appear with `captured: false` in the digest.
 - `hrafnar sessions ID` and `--run` warn about audit log lines and files
@@ -17,7 +25,9 @@ output. Each entry says what to do if you relied on the old behaviour.
   `message`, `failures` and `profiles`; those topics point to them.
 - `hrafnar message --dry-run` warns when the session's harness is not found
   or not supported, as a run's dry run does, instead of previewing a message
-  the real one would refuse.
+  the real one would refuse. A recorded harness it does not support is a
+  warning too, not an error, and it prints `harness:` and `project:` for a
+  recorded session as for one still in its first turn.
 - `hrafnar message --dry-run` also warns when a claude session created with
   a `claude_token_command` token cannot get one (the command is not
   configured) or its turn in flight contradicts that. The real message now
