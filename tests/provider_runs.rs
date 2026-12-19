@@ -301,6 +301,7 @@ fn fast_runtime(scratch: &Scratch) -> Rig {
             // `an_answered_run_is_stranded_even_with_a_shorter_stall_grace`.
             stall_grace: Some(std::time::Duration::from_millis(600)),
         },
+        agy_stall_grace: hrafnar::timings::AGY_STALL_GRACE,
         drain_grace: std::time::Duration::from_millis(300),
         data: hrafnar::data::DataDir::at(scratch.data_root()),
         log_family: hrafnar::data::LogFamily::Public,
@@ -4138,7 +4139,7 @@ interrupted() {
 }
 case "$STUB_MODE" in
     await-interrupt|denied-then-await) trap interrupted INT ;;
-    quota-db) trap interrupted TERM ;;
+    quota-db|stall|quiet-tool) trap interrupted TERM ;;
 esac
 # agy without a login, in agy 1.6.1's words: refused on stderr before
 # `init`, nothing on stdout. `denied-then-logged-out` is refused so on the
@@ -4152,6 +4153,22 @@ if [ "$STUB_MODE" = quota-db ]; then
     printf '%s' "$sid" > "$STUB_DIR/quota-db-sid"
     : > "$STUB_DIR/quota-db-ready"
     while :; do sleep 0.05; done
+fi
+if [ "$STUB_MODE" = stall ]; then
+    mkdir -p "$HOME/.gemini/antigravity-cli/log"
+    printf '%s\n' 'agent executor error: RESOURCE_EXHAUSTED (code 429)' >&2
+    i=0
+    while :; do
+        i=$((i + 1))
+        printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":%s,"state":"DONE","step_type":"system_message"}}\n' "$sid" "$i"
+        printf '%s\n' fetchAvailableModels loadCodeAssist >> "$HOME/.gemini/antigravity-cli/log/cli.log"
+        sleep 0.05
+    done
+fi
+if [ "$STUB_MODE" = quiet-tool ]; then
+    printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"run_command"}}\n' "$sid"
+    sleep 1
+    printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":1,"state":"DONE","step_type":"tool","tool_name":"run_command"}}\n' "$sid"
 fi
 # Out of quota mid-turn, as agy 1.6.1 recorded it: the result's error, the
 # payload on stderr, exit 3.
@@ -4824,6 +4841,41 @@ async fn an_agy_quota_database_refusal_ends_the_hung_process() {
     let reset = blocked.reset.expect("estimated reset");
     assert_eq!(reset.basis, Basis::Estimated);
     assert_eq!(reset.at, created + 2 * 3600 + 32 * 60 + 11);
+}
+
+#[tokio::test]
+async fn agy_stall_ignores_refreshes_retry_wakes_and_unattributed_errors() {
+    use hrafnar::harness::{Termination, WatchdogTermination};
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let (launch, mut runtime) = protocol_fixture(&scratch, Harness::Agy, false, None, "stall");
+    runtime.agy_stall_grace = Duration::from_millis(400);
+    let result = tokio::time::timeout(Duration::from_secs(8), invoke(launch, None, &runtime, None))
+        .await
+        .expect("the watchdog reaped agy");
+    let turn = result.output.expect("a turn ran");
+    assert!(!turn.outcome.has_answer());
+    assert!(!turn.outcome.interrupted());
+    assert!(matches!(
+        turn.outcome.termination(),
+        Some(Termination::Watchdog(WatchdogTermination::Stalled { .. }))
+    ));
+    assert!(result.session_id.is_some());
+    assert!(result.blocked.is_none());
+}
+
+#[tokio::test]
+async fn agy_stall_spares_a_quiet_active_tool() {
+    use std::time::Duration;
+
+    let scratch = Scratch::new();
+    let (launch, mut runtime) = protocol_fixture(&scratch, Harness::Agy, false, None, "quiet-tool");
+    runtime.agy_stall_grace = Duration::from_millis(400);
+    let result = invoke(launch, None, &runtime, None).await;
+    let turn = result.output.expect("a turn ran");
+    assert!(turn.outcome.has_answer(), "{:?}", turn.outcome);
+    assert!(turn.outcome.termination().is_none());
 }
 
 /// A denial continuation refused for a missing login: the run keeps the

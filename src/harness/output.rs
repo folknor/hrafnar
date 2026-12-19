@@ -301,6 +301,11 @@ pub fn resume_hint(harness: Harness, session_id: &str) -> String {
 /// What to do after a stall: continue the session, or run the request on
 /// another of the profile's harnesses when the model was at capacity.
 pub fn stall_hint(harness: Harness, session_id: &str) -> String {
+    if harness == Harness::Agy {
+        return format!(
+            "stalled; continue with:\n  echo \"<message>\" | hrafnar message --cold {session_id}"
+        );
+    }
     let cutoff = harness.stale_cutoff().as_secs() / 60;
     format!(
         "stalled; continue within {cutoff}m of its last model output with:\n  \

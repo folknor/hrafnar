@@ -30,6 +30,8 @@
 
 use std::time::Duration;
 
+pub const AGY_STALL_GRACE: Duration = Duration::from_secs(8 * 60);
+
 /// How often the watchdog stats the rollout. Cheap (a stat, plus a read only
 /// when the file grew), and far below every grace it feeds.
 pub const POLL_INTERVAL: Duration = Duration::from_secs(15);

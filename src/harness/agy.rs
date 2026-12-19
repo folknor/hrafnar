@@ -424,6 +424,10 @@ pub(super) struct AgyStream {
     watch_updates: u64,
     watch_index: Option<u64>,
     active_tools: std::collections::BTreeSet<u64>,
+    last_progress: Option<tokio::time::Instant>,
+    last_completed_response: Option<u64>,
+    unknown_active_tool: bool,
+    skipped_at_result: u32,
 }
 
 /// What a line told the reader to do beyond recording it.
@@ -491,6 +495,10 @@ impl AgyStream {
                 if self.ours(body, "result") {
                     match serde_json::from_value::<AgyResult>(body.clone()) {
                         Ok(result) => {
+                            self.last_progress = Some(tokio::time::Instant::now());
+                            self.active_tools.clear();
+                            self.unknown_active_tool = false;
+                            self.skipped_at_result = self.skipped;
                             self.results.push(result);
                             self.tool_before_result.push(self.last_tool.clone());
                         }
@@ -530,6 +538,7 @@ impl AgyStream {
             ));
             return Seen::Nothing;
         }
+        self.last_progress = Some(tokio::time::Instant::now());
         self.session = Some(id.to_owned());
         Seen::Session(id.to_owned())
     }
@@ -569,19 +578,25 @@ impl AgyStream {
 
     fn step(&mut self, step: &serde_json::Value) {
         self.watch_updates = self.watch_updates.saturating_add(1);
-        if let Some(index) = step.get("step_index").and_then(serde_json::Value::as_u64) {
-            self.watch_index = self.watch_index.max(Some(index));
-            if step.get("step_type").and_then(|t| t.as_str()) == Some("tool") {
-                if step.get("state").and_then(|s| s.as_str()) == Some("ACTIVE") {
-                    self.active_tools.insert(index);
-                } else {
-                    self.active_tools.remove(&index);
-                }
-            }
-        }
+        let index = step.get("step_index").and_then(serde_json::Value::as_u64);
+        let new_step = index > self.watch_index;
+        self.watch_index = self.watch_index.max(index);
+        let state = step.get("state").and_then(|s| s.as_str());
         match step.get("step_type").and_then(|t| t.as_str()) {
             Some("agent_response") => {}
             Some("tool") => {
+                let changed = match (index, state) {
+                    (Some(index), Some("ACTIVE")) => self.active_tools.insert(index),
+                    (Some(index), Some("DONE" | "ERROR")) => self.active_tools.remove(&index),
+                    (None, Some("ACTIVE")) => {
+                        self.unknown_active_tool = true;
+                        false
+                    }
+                    _ => false,
+                };
+                if changed || new_step {
+                    self.last_progress = Some(tokio::time::Instant::now());
+                }
                 // A tool step that names no tool still replaces the last
                 // one: an older call must never be blamed for its refusal.
                 self.last_tool = step.get("tool_name").and_then(|t| t.as_str()).map(|name| {
@@ -604,14 +619,19 @@ impl AgyStream {
             .is_some_and(|t| !t.is_empty())
         {
             self.evidence.stamp();
+            self.last_progress = Some(tokio::time::Instant::now());
         }
-        let Some(index) = step.get("step_index").and_then(serde_json::Value::as_u64) else {
+        let Some(index) = index else {
             self.unpriced = true;
             return;
         };
         self.responses.insert(index);
         if step.get("state").and_then(|s| s.as_str()) != Some("DONE") {
             return;
+        }
+        if Some(index) > self.last_completed_response {
+            self.last_completed_response = Some(index);
+            self.last_progress = Some(tokio::time::Instant::now());
         }
         let Some(usage) = step.get("usage").and_then(raw_usage) else {
             return;
@@ -1500,6 +1520,7 @@ async fn run_agy_process(
     } else {
         None
     };
+    let spawned = tokio::time::Instant::now();
     let (mut run, pipes) = Run::spawn(
         harness,
         &spec,
@@ -1538,14 +1559,30 @@ async fn run_agy_process(
     run.launch(launched).await?;
     // Executor log lines carry no conversation id. Timing and silence
     // cannot distinguish the main conversation's refusal from a child's.
-    let quota = run
+    let reaped = run
         .wait(async {
-            match watch {
-                Some(watch) => watch.wait(&decoded, &framed).await,
-                None => std::future::pending().await,
+            tokio::select! {
+                biased;
+                quota = async {
+                    match watch {
+                        Some(watch) => watch.wait(&decoded, &framed).await,
+                        None => std::future::pending().await,
+                    }
+                } => Reap::Quota(quota),
+                quiet_secs = stall(&decoded, spawned, runtime.agy_stall_grace) => {
+                    Reap::Stall(quiet_secs)
+                }
             }
         })
         .await;
+    let watchdog = match &reaped {
+        Some(Reap::Quota(_)) => Some(WatchdogTermination::QuotaRefusal),
+        Some(Reap::Stall(quiet_secs)) => Some(WatchdogTermination::Stalled {
+            quiet_secs: *quiet_secs,
+        }),
+        None => None,
+    }
+    .map(Termination::Watchdog);
     let ended = run.finish().await;
     let status = ended.status;
     let leftovers = ended.leftovers;
@@ -1579,7 +1616,10 @@ async fn run_agy_process(
         .unwrap_or_default();
     // Read before the outcome is settled, so nothing that later clears the
     // stated reason (an interrupt) can clear the refusal with it.
-    let ended_on_quota = quota.is_some();
+    let quota = match reaped {
+        Some(Reap::Quota(quota)) => Some(quota),
+        _ => None,
+    };
     let blocked = refusal(&stream, &framed).or_else(|| {
         // A result produced by the signal can confirm the interruption.
         // A genuine result or conflicting stderr gets the normal verdict.
@@ -1599,7 +1639,7 @@ async fn run_agy_process(
         &stream,
         &framed,
         &stderr,
-        status.success() && !ended_on_quota,
+        status.success() && watchdog.is_none(),
     ) {
         AgyTurn::Turn {
             text,
@@ -1613,7 +1653,10 @@ async fn run_agy_process(
                     "not started: hrafnar was signalled to stop before agy's init event"
                 )
             } else {
-                let error = anyhow::anyhow!("agy did not start a turn: {detail}");
+                let error = match &watchdog {
+                    Some(reason) => anyhow::anyhow!("agy did not start a turn: {reason}: {detail}"),
+                    None => anyhow::anyhow!("agy did not start a turn: {detail}"),
+                };
                 match ended.stdin {
                     Err(write) => write.context(error.to_string()),
                     Ok(()) => error,
@@ -1632,11 +1675,7 @@ async fn run_agy_process(
         }
     };
     let outcome = {
-        let outcome = outcome.ended(
-            interrupt_requested,
-            stopped_by_signal,
-            ended_on_quota.then_some(Termination::Watchdog(WatchdogTermination::QuotaRefusal)),
-        );
+        let outcome = outcome.ended(interrupt_requested, stopped_by_signal, watchdog.clone());
         if outcome.interrupted() {
             Outcome {
                 stated: None,
@@ -1654,7 +1693,7 @@ async fn run_agy_process(
     let cut = cut.filter(|_| {
         status.success()
             && stdin_ok
-            && !ended_on_quota
+            && watchdog.is_none()
             && !interrupt_requested
             && !stopped_by_signal
             && framed.whole()
@@ -1666,7 +1705,7 @@ async fn run_agy_process(
         denials,
         cut,
         stderr,
-        usage: stream.own_usage(interrupt_requested || stopped_by_signal || ended_on_quota),
+        usage: stream.own_usage(interrupt_requested || stopped_by_signal || watchdog.is_some()),
         results: Some(u32::try_from(stream.results.len()).unwrap_or(u32::MAX)),
         status,
         model_evidence: stream.evidence.at(),
@@ -1674,6 +1713,38 @@ async fn run_agy_process(
         leftovers,
         blocked,
     })
+}
+
+enum Reap {
+    Quota(Blocked),
+    Stall(u64),
+}
+
+async fn stall(
+    stdout: &std::sync::Mutex<AgyStream>,
+    spawned: tokio::time::Instant,
+    grace: std::time::Duration,
+) -> u64 {
+    let poll = (grace / 4).min(std::time::Duration::from_secs(1));
+    loop {
+        tokio::time::sleep(poll).await;
+        let Ok(stream) = stdout.lock() else {
+            continue;
+        };
+        // A silent active tool can still be doing legitimate work. A lost
+        // line can be its start, until a result closes the turn.
+        if !stream.active_tools.is_empty()
+            || stream.unknown_active_tool
+            || stream.skipped != stream.skipped_at_result
+            || stream.read_failed
+        {
+            continue;
+        }
+        let quiet = stream.last_progress.unwrap_or(spawned).elapsed();
+        if quiet >= grace {
+            return quiet.as_secs();
+        }
+    }
 }
 
 #[cfg(test)]

@@ -67,6 +67,8 @@ pub struct HarnessRuntime {
     pub reservation: Option<std::sync::Arc<crate::inflight::Reservation>>,
     /// Codex watchdog polling/patience; other adapters do not inherit this policy.
     pub timings: crate::watchdog::Timings,
+    /// agy conversation silence, excluding time with an active tool.
+    pub agy_stall_grace: std::time::Duration,
     /// How long a pipe reader gets to finish after the child is reaped before
     /// it is aborted and we take whatever it buffered.
     pub drain_grace: std::time::Duration,
@@ -145,6 +147,7 @@ impl HarnessRuntime {
             predecessor: None,
             reservation: None,
             timings: super::codex::watchdog_timings(),
+            agy_stall_grace: crate::timings::AGY_STALL_GRACE,
             drain_grace: crate::timings::DRAIN_GRACE,
             data,
             log_family,

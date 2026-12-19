@@ -40,7 +40,7 @@ reason. What its lines say:
   result hrafnar could not verify". It fails the run even when an answer was
   captured, and `hrafnar` never retries it.
 - **`terminated by hrafnar: reason`**: `hrafnar` ended the process, for an
-  interrupt, a signal, an agy quota refusal or the codex stall watchdog.
+  interrupt, a signal, an agy quota refusal or a stall watchdog.
   The codex watchdog also ends a process that wrote its answer and then
   hung, and that answer is kept.
 - **`last retry notice: ...`**: codex was retrying a request (a model at
@@ -142,10 +142,11 @@ connecting to its model vendor can leave an ID maki reports as not found.
 
 ## A stall
 
-A stall is a codex run that makes no progress, with no final answer, for
-`stall_timeout_secs`. `hrafnar` stops it, files an incident bundle and
-resumes it once as for a death. What counts as progress and how to read the
-digest after one is in `hrafnar man stall`.
+The codex watchdog ends a run after `stall_timeout_secs` without progress
+or a final answer. The agy watchdog ends a run after eight minutes without
+conversation progress while agy reports no active tool. An agy stall alone
+carries no quota verdict. See `hrafnar man stall` for what counts as progress
+and what happens next.
 
 ## An interrupt
 
