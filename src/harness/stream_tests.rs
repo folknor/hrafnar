@@ -128,6 +128,7 @@ async fn codex_first_byte_and_session_facts_survive_reader_abort() {
             evidence: crate::harness::codex::CodexEvidence::new(0),
             progress: std::sync::Arc::default(),
             usage: std::sync::Arc::default(),
+            start: std::sync::Arc::default(),
         },
     ));
     writer
@@ -211,6 +212,7 @@ async fn codex_usage_is_read_live_and_needs_the_end_of_the_stream() {
             evidence: crate::harness::codex::CodexEvidence::new(0),
             progress: Arc::default(),
             usage: Arc::clone(usage),
+            start: Arc::default(),
         }
     };
     let usage = Arc::default();

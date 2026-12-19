@@ -95,6 +95,21 @@ A turn codex refuses is not a death. Codex ends it with an `error` and
 auth, or a harness error) and exits promptly on its own. Observed on
 codex-cli 0.146.0.
 
+The rollout keeps the structure stdout drops. A refused turn closes with
+`task_complete` whose `error` holds `message` and `codex_error_info`, and
+both `task_started` and `task_complete` carry the turn's `turn_id` and
+`root_turn_id` (equal for a top-level turn), as a recorded usage-limit
+refusal shows. Stdout's exec event carries the message
+alone. So `hrafnar` classifies a usage or auth refusal from that terminal
+record (`harness/codex/verdict.rs`), never from stdout text.
+
+A missing login exits 1 before `thread.started`, with nothing on stdout and
+`Error: Not logged in. ...` as stderr's first line. That holds only because
+`hrafnar` passes the prompt as an explicit `-`: with no prompt argument codex
+reads the piped stdin anyway but first prints "Reading prompt from stdin..."
+on stderr. A codex process that ends on its own without printing any exec
+event or leaving an answer established no turn, and is reported as such.
+
 ## Hangs on codex 0.147.0
 
 Codex 0.147.0 can finish a turn and never exit. Two hangs were diagnosed

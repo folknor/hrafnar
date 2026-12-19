@@ -31,6 +31,7 @@ pub(crate) mod forensics;
 mod ledger;
 pub(crate) mod rollout;
 mod roots;
+mod verdict;
 pub(crate) mod watch;
 
 use super::*;
@@ -70,6 +71,32 @@ pub(super) struct CodexObserver {
     /// The invocation's usage, read from every line; the runner reads it
     /// once the reader has been joined.
     pub(super) usage: std::sync::Arc<std::sync::Mutex<rollout::ExecUsage>>,
+    /// Whether a turn was established, as stdout shows it.
+    pub(super) start: std::sync::Arc<std::sync::Mutex<StartFacts>>,
+}
+
+/// What stdout says about turn establishment. `thread.started` is its own
+/// fact, never inferred from the session id, which a resume knows before it
+/// spawns. Its absence proves no turn only on a read that was whole: EOF
+/// reached and no line skipped.
+#[derive(Default)]
+pub(super) struct StartFacts {
+    thread_started: bool,
+    /// A JSON line with a string `type`: an exec event, which only a started
+    /// thread prints, so its presence leaves a turn possible.
+    event: bool,
+    eof: bool,
+    skipped: bool,
+}
+
+/// How the process ended its turn establishment, read once it is reaped.
+enum Establishment {
+    /// `thread.started` was seen, or something that could have belonged to a
+    /// turn: the adapter reports the turn.
+    Turn,
+    /// No turn was seen; `NoTurn::Confirmed` only when stdout was read whole
+    /// and held nothing.
+    None(NoTurn),
 }
 
 impl super::stream::Observer for CodexObserver {
@@ -85,10 +112,16 @@ impl super::stream::Observer for CodexObserver {
         if let Ok(mut usage) = self.usage.lock() {
             usage.skipped();
         }
+        if let Ok(mut start) = self.start.lock() {
+            start.skipped = true;
+        }
     }
     fn eof(&mut self) {
         if let Ok(mut usage) = self.usage.lock() {
             usage.eof();
+        }
+        if let Ok(mut start) = self.start.lock() {
+            start.eof = true;
         }
     }
     fn line(&mut self, line: &[u8]) {
@@ -99,6 +132,10 @@ impl super::stream::Observer for CodexObserver {
             return;
         };
         let kind = val.get("type").and_then(|t| t.as_str());
+        if let (Some(kind), Ok(mut start)) = (kind, self.start.lock()) {
+            start.event = true;
+            start.thread_started |= kind == "thread.started";
+        }
         if self.scanning
             && kind == Some("thread.started")
             && let Some(id) = val.get("thread_id").and_then(|t| t.as_str())
@@ -463,6 +500,12 @@ pub(super) async fn run_codex(
         args.push(last_msg_path.clone());
         session.id().cloned()
     };
+    // The prompt is on stdin, said explicitly: with no prompt argument codex
+    // reads a piped stdin unasked and announces it on stderr ("Reading
+    // prompt from stdin..."), ahead of any error it then prints, such as a
+    // missing login, whose line `verdict::login_refusal` must find first.
+    // `-` selects the same read with no notice, on `exec` and `exec resume`.
+    args.push("-".to_string());
 
     run_codex_json(
         launch,
@@ -660,6 +703,7 @@ async fn run_codex_json(
     let evidence = CodexEvidence::new(super::now_epoch_secs());
     let progress = std::sync::Arc::new(watch::StdoutProgress::default());
     let exec_usage = std::sync::Arc::new(std::sync::Mutex::new(rollout::ExecUsage::default()));
+    let start_facts = std::sync::Arc::new(std::sync::Mutex::new(StartFacts::default()));
     let stdout_shared = new_shared_buf();
     let stderr_shared = new_shared_buf();
     let stdout_task = tokio::spawn(super::stream::read_stream(
@@ -671,6 +715,7 @@ async fn run_codex_json(
             evidence: evidence.clone(),
             progress: std::sync::Arc::clone(&progress),
             usage: std::sync::Arc::clone(&exec_usage),
+            start: std::sync::Arc::clone(&start_facts),
         },
     ));
     let stderr_task = tokio::spawn(read_capped(
@@ -876,6 +921,51 @@ async fn run_codex_json(
     let recovered_from_transcript = final_from_file.is_none() && recovered.is_some();
     let final_message = final_from_file.or(recovered).or(stream_message);
 
+    // A process that ended on its own having printed no exec event and left
+    // no answer established no turn. A stop by hrafnar (watchdog, interrupt,
+    // signal) keeps the turn path, which owns how a stopped run reads.
+    let establishment = {
+        let facts = start_facts.lock().ok();
+        let turn_seen = facts.as_ref().is_none_or(|f| f.thread_started || f.event);
+        let stopped = terminated_by_hrafnar.is_some() || interrupt_requested || stopped_by_signal;
+        if turn_seen || final_message.is_some() || stopped {
+            Establishment::Turn
+        } else {
+            let whole = facts.as_ref().is_some_and(|f| f.eof && !f.skipped)
+                && stdout_buf.len() < STDOUT_CAPTURE_CAP;
+            if whole && stdout.trim().is_empty() {
+                Establishment::None(NoTurn::Confirmed)
+            } else {
+                Establishment::None(NoTurn::Unknown)
+            }
+        }
+    };
+    if let Establishment::None(no_turn) = establishment {
+        let stderr = String::from_utf8_lossy(&stderr_buf);
+        let blocked = (no_turn == NoTurn::Confirmed
+            && matches!(status, crate::process::Exit::Code(1)))
+        .then(|| verdict::login_refusal(&stderr))
+        .flatten();
+        // The pre-turn sentence: codex's own when it refused, else its
+        // first stderr line. The excerpt keeps the rest. No incident bundle:
+        // the record could not point at one, and the excerpt is the evidence.
+        let error = match (&blocked, stderr.lines().find(|l| !l.trim().is_empty())) {
+            (Some(blocked), _) => anyhow::anyhow!("codex did not start a turn: {}", blocked.text),
+            (None, Some(line)) => anyhow::anyhow!("codex did not start a turn: {}", line.trim()),
+            (None, None) => anyhow::anyhow!("codex did not start a turn and printed nothing"),
+        };
+        return Err(NotEstablished::spawned(
+            error,
+            Spawned {
+                exit: status,
+                no_turn,
+                stderr: Spawned::excerpt(&stderr),
+                leftovers,
+                blocked,
+            },
+        ));
+    }
+
     let answer = if captured {
         Answer::Captured
     } else if recovered_from_transcript {
@@ -912,8 +1002,16 @@ async fn run_codex_json(
         (None, _) => Err("the rollout start was unknown".to_owned()),
         (_, None) => Err("the session is unknown".to_owned()),
     };
+    // Codex's own refusal on this invocation's terminal rollout record. It
+    // decides over stdout's `turn.failed`, and a refusal only the rollout
+    // shows is enough. With no sealed span nothing is attributed, so nothing
+    // is classified. A watchdog reaping the process after the refusal leaves
+    // it standing.
+    let mut blocked = None;
     let (transcript_span, ledger) = match sealed {
         Ok(sealed) => {
+            let whole = sealed.bytes.len() as u64 == sealed.span.end;
+            blocked = verdict::terminal_refusal(sealed.own(), whole);
             let ended_cleanly = !interrupted && !killed && !stopped_by_signal;
             let ledger = ledger::ledger(
                 sealed.before(),
@@ -943,7 +1041,10 @@ async fn run_codex_json(
     // in its rollout. A stated failure is still bundled; its stated reason
     // becomes the bundle's verdict, so it does not read as a hang.
     // An operator interrupt is not an incident: the missing answer is explained.
-    let incident_path = if suspicious && !interrupted {
+    // Nor is a refusal codex classified (`blocked`) that left no answer: its
+    // reason is known, and `invoke` records it as the verdict.
+    let refused = blocked.is_some() && !outcome.has_answer();
+    let incident_path = if suspicious && !interrupted && !refused {
         match crate::incident::write_bundle(&crate::incident::Incident {
             harness_version: admission.check().version.clone(),
             harness: Harness::Codex,
@@ -1015,7 +1116,7 @@ async fn run_codex_json(
         usage,
         incident_path,
         denials: super::Denials::default(),
-        // Every codex process returns a turn today, whatever it printed.
+        // A process that established no turn returned above.
         no_turn: None,
         stderr: None,
         harness: Some(super::HarnessForensics::Codex(super::CodexForensics {
@@ -1051,6 +1152,7 @@ async fn run_codex_json(
         digest: Some(digest),
         served: Served::ledger_only(ledger),
         leftovers,
+        blocked,
     })
 }
 

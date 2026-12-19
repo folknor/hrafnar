@@ -151,7 +151,10 @@ sessions spent, `hrafnar sessions --usage`, and selecting sessions by
 
 `hrafnar incidents` lists the forensic bundles filed for suspicious codex
 runs, such as deaths, stalls and stated failures, newest first (`--limit`,
-default 20). Interrupted runs never get a bundle. Each entry shows the time,
+default 20). Interrupted runs never get a bundle, nor does a run codex
+refused for a missing login or a usage limit with no answer, nor a codex
+that exited before starting a turn: its stderr head is in the digest. Each
+entry shows the time,
 harness, session, the harness's exit status and signal (`harness-exit=`,
 `harness-signal=`), a verdict, the codex version, and
 the bundle directory. The verdicts are:
