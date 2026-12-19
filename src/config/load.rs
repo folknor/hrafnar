@@ -115,7 +115,7 @@ fn load_layers(local_path: Option<PathBuf>, with_global: bool) -> Result<Hrafnar
         global_loaded,
         pinned: !with_global,
     };
-    resolve(local, global, &hostname(), files)
+    resolve(local, global, hostname().as_str(), files)
 }
 
 /// Presence of a reachable directory entry, including dangling symlinks.
@@ -202,10 +202,10 @@ pub(crate) fn locate_config(sel: &Selection) -> Result<Located> {
     }
 }
 
-/// This host's `[_projects.<host>]` registry from the global file alone,
-/// without a project config: `-C <name>` is resolved before anything knows
-/// which project to read. A global file that does not parse is an error here
-/// too, rather than "no such project".
+/// This host's `[_hosts.<host>.projects]` registry from the global file
+/// alone, without a project config: `-C <name>` is resolved before anything
+/// knows which project to read. A global file that does not parse is an error
+/// here too, rather than "no such project".
 pub fn global_projects() -> Result<(BTreeMap<String, String>, Option<PathBuf>)> {
     let Some(path) = global_config_path() else {
         return Ok((BTreeMap::new(), None));
@@ -214,13 +214,15 @@ pub fn global_projects() -> Result<(BTreeMap<String, String>, Option<PathBuf>)> 
         return Ok((BTreeMap::new(), Some(path)));
     };
     let mut file = parse_file(&raw, &path.display().to_string(), Layer::Global)?;
-    let host = hostname();
-    let mine = file.projects.remove(&host).unwrap_or_default();
+    let Some(mine) = file.hosts.remove(&hostname()) else {
+        return Ok((BTreeMap::new(), Some(path)));
+    };
     // This lookup must work before a registered project's config can be loaded.
     // Resolving the whole global file here would validate unrelated settings,
     // then the selected project's full load would parse it again anyway.
-    check_projects(&mine, &host, "global").map_err(|source| ConfigError::Resolve { source })?;
-    Ok((mine, Some(path)))
+    check_projects(&mine.projects, &mine.table, "global")
+        .map_err(|source| ConfigError::Resolve { source })?;
+    Ok((mine.projects, Some(path)))
 }
 
 #[cfg(test)]
@@ -287,7 +289,12 @@ mod tests {
         ] {
             assert!(matches!(locate_config(&sel).unwrap(), Located::Found(p) if p == legacy));
         }
-        let cfg = load(&Selection::Exact(root.clone())).unwrap();
+        // The local layer alone: the operator's own global file is not this
+        // test's business.
+        let Located::Found(found) = locate_config(&Selection::Exact(root.clone())).unwrap() else {
+            panic!("the legacy file is the project file");
+        };
+        let cfg = load_layers(Some(found), false).unwrap();
         assert_eq!(cfg.files().local.as_deref(), Some(legacy.as_path()));
         assert_eq!(
             cfg.audit.id.as_ref().map(crate::data::AuditId::as_str),

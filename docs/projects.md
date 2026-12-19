@@ -39,20 +39,22 @@ losing a checkout can't silently change what an existing command acts on.
 
 ## Registering a project
 
-You register projects in the global config, in a table named after this
-machine's hostname. A project's `.hrafnar.toml` can't hold the registry, since
-a checkout's path is a fact about one machine. This example registers two
-projects on a host named `myhostname`:
+You register projects in the global config, in the `projects` table of this
+machine's `[_hosts.HOST]` (see `hrafnar man config` for how a host is named).
+A project's `.hrafnar.toml` can't hold the registry, since a checkout's path
+is a fact about one machine. This example registers two projects on a host
+named `myhostname`:
 
 ```toml
-[_projects.myhostname]
+[_hosts.myhostname.projects]
 bz = "~/Programs/bz"
 "folknor/piners" = "$HOME/src/piners"
 ```
 
 Run `hrafnar list --projects` to see the projects registered for this host.
-Tables for other hosts are ignored, and their mistakes don't stop this host
-from loading.
+Another host's project names are not checked here, so their mistakes don't
+stop this host from loading. A clash between host tables does: two tables
+that name one host are an error on every host.
 
 ### How a name matches
 
@@ -117,7 +119,7 @@ that path is a symlink to a file elsewhere, and its `[_audit]` block
 identifies it as usual. While the variable is set:
 
 - No `.hrafnar.toml` is looked for, wherever the command runs.
-- The global config is not read. Its profiles, defaults, `[_projects]` and
+- The global config is not read. Its profiles, defaults, `[_hosts]` and
   `claude_token_command` are all out of reach, so `-p` can only choose among
   the profiles in the pinned file.
 - `-C` is an error on every command, and so is `hrafnar init`.

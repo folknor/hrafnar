@@ -22,6 +22,15 @@ terminal, and what it leaves running, a daemon included, is ended with it.
 A fresh run tries claude's own login first, so one synced global file serves
 hosts that log claude in other ways.
 
+Hosts that should use different accounts each set their own in the global
+file: `claude_token_command` in a host's `[_hosts.HOST]` table is used on
+that host instead of the one in `[_defaults]`, and `""` there runs none.
+A host with no such key uses `[_defaults]`'s. `hrafnar list --all` shows
+which one this host runs and where it came from. A session continued by
+`hrafnar message` uses the command this host has when the message is sent,
+so changing either table can continue it on another account (see "Messages
+under another account").
+
 `hrafnar` runs the command in two cases:
 
 - **A fresh claude run fails to authenticate** before doing anything else:

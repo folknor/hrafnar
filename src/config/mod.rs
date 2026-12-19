@@ -111,6 +111,8 @@ pub struct DefaultsConfig {
     /// Run lazily: only after a fresh claude run fails to authenticate, or up
     /// front for a session that was created with it. The token is passed to
     /// that claude process as `CLAUDE_CODE_OAUTH_TOKEN` and never recorded.
+    /// The fallback for a host whose `[_hosts.HOST]` sets none
+    /// (`HostSection::claude_token_command`).
     pub claude_token_command: Option<String>,
     /// Harnesses in order of preference, for a profile that defines several:
     /// a run without `--harness` takes the first one listed here that the
@@ -232,38 +234,52 @@ pub struct ConfigFile {
     pub defaults: DefaultsConfig,
     /// `[profiles.<name>]`: name -> definition.
     pub profiles: BTreeMap<String, ProfileDef>,
-    /// `[_projects.<host>]`: host -> project name -> path as written. Global
-    /// file only, for `-C <name>` (see `project.rs`).
-    pub projects: BTreeMap<String, BTreeMap<String, String>>,
-    /// `[_sandbox]` in a project file, or `[_sandbox.<host>]` per host in the
-    /// global one. See `SandboxConfig`.
-    pub sandbox: SandboxSection,
+    /// `[_hosts.<host>]`, keyed by the normal form of the name. Global file
+    /// only. See `HostSection`.
+    pub hosts: BTreeMap<crate::host::Host, HostSection>,
+    /// A project file's `[_sandbox]`.
+    pub sandbox: Option<SandboxConfig>,
 }
 
-/// One file's `[_sandbox]`: a project file's own table, or the global file's
-/// tables keyed by host.
-///
-/// Keyed by host in the global file because that one file may be shared
-/// across machines, and an absolute path can exist on two hosts and mean
-/// different things on each: a build cache on one, unrelated data on the
-/// other. Expansion translates spelling, not intent.
-#[derive(Debug, Default)]
-pub enum SandboxSection {
-    #[default]
-    None,
-    Project(SandboxConfig),
-    Hosts(BTreeMap<String, SandboxConfig>),
+/// One `[_hosts.<host>]` table: everything the global file says about one
+/// machine. Per host because that one file may be shared across machines:
+/// a checkout path, or a writable root, can exist on two hosts and mean
+/// different things on each, and hosts sign claude in to different accounts.
+/// One table per host, so two spellings of one host are caught as a clash
+/// instead of each contributing settings.
+#[derive(Debug, Clone, Default)]
+pub struct HostSection {
+    /// The table as written, `[_hosts.<key>]`, for provenance.
+    pub table: String,
+    /// `projects`: the `-C` registry, project name -> path as written.
+    pub projects: BTreeMap<String, String>,
+    /// `writable_roots`: as `SandboxConfig::writable_roots`, for every
+    /// project on this host.
+    pub writable_roots: Option<Vec<String>>,
+    /// `claude_token_command`: this host's, in place of `[_defaults]`'s.
+    /// `Some("")` turns the fallback off for this host.
+    pub claude_token_command: Option<String>,
 }
 
-/// The settings of one `[_sandbox]` table.
+/// A host table's keys, read strictly so a misspelled key is an error.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HostTable {
+    #[serde(default)]
+    pub projects: BTreeMap<String, String>,
+    pub writable_roots: Option<Vec<String>>,
+    pub claude_token_command: Option<String>,
+}
+
+/// The settings of a project's `[_sandbox]` table.
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SandboxConfig {
     /// Roots every codex, grok or agy `workspace-write` session started from
-    /// this project (or on this host) is granted, whatever its profile. They
-    /// are added to the derived roots and the profile's, never replace them,
-    /// and pass the same expansion and filters as a profile's
-    /// `writable_roots`.
+    /// this project (or, as `[_hosts.<host>]` writable_roots, on this host)
+    /// is granted, whatever its profile. They are added to the derived roots
+    /// and the profile's, never replace them, and pass the same expansion and
+    /// filters as a profile's `writable_roots`.
     ///
     /// Read for fresh sessions only. A resume inherits the roots its session
     /// was recorded with, so a root removed here would otherwise survive in
@@ -394,20 +410,25 @@ pub struct HrafnarConfig {
     pub audit: AuditConfig,
     pub profile: Option<Sourced<String>>,
     pub stall_timeout_secs: Option<Sourced<StallTimeout>>,
-    /// Global layer only, so never a project's choice.
-    pub claude_token_command: Option<String>,
+    /// Global layer only, so never a project's choice: this host's
+    /// `[_hosts.<host>]` command, else `[_defaults]`'s. `None` when neither
+    /// sets one; a value of `None` when this host's table turns it off.
+    pub claude_token: Option<Sourced<Option<String>>>,
     /// `[_defaults].prefer`, whole from the first layer that sets it.
     pub prefer: Option<Sourced<Vec<Harness>>>,
     /// profile name -> its one definition.
     pub profiles: BTreeMap<String, ProfileDef>,
-    pub hostname: String,
+    pub hostname: crate::host::Host,
     // Both are constructed together by resolve; callers cannot replace one
     // independently and create a config paired with a different root.
     files: ConfigFiles,
     project_root: Option<crate::project::ProjectRoot>,
-    /// This host's `[_projects.<host>]` registry, name -> path as written.
+    /// This host's `[_hosts.<host>.projects]` registry, name -> path as written.
     pub projects: BTreeMap<String, String>,
-    /// The standing writable roots, this host's `[_sandbox.<host>]` first,
+    /// The `[_hosts.<key>]` table this host's settings came from, as
+    /// written; `None` when the global file has none for it.
+    pub host_table: Option<String>,
+    /// The standing writable roots, this host's `[_hosts.<host>]` first,
     /// then the project's `[_sandbox]`; each list as written.
     pub sandbox_roots: Vec<Sourced<Vec<String>>>,
 }
@@ -506,6 +527,11 @@ impl HrafnarConfig {
         self.profile.as_ref().map(|s| s.value.as_str())
     }
 
+    /// The claude token command this host runs, if any.
+    pub fn claude_token_command(&self) -> Option<&str> {
+        self.claude_token.as_ref()?.value.as_deref()
+    }
+
     pub fn stall_timeout(&self) -> Option<StallTimeout> {
         self.stall_timeout_secs.as_ref().map(|s| s.value)
     }
@@ -529,8 +555,9 @@ impl HrafnarConfig {
     }
 }
 
-pub fn hostname() -> String {
-    gethostname::gethostname().to_string_lossy().to_string()
+/// This machine, in the normal form every host comparison uses.
+pub fn hostname() -> crate::host::Host {
+    crate::host::Host::this()
 }
 
 pub use crate::toml_key::toml_key;

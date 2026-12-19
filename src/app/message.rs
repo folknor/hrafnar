@@ -186,7 +186,7 @@ fn session_uses_token_command(
         session.rows.iter().any(|row| {
             row.kind == sessions::SessionKind::Run
                 && row.harness == harness::Harness::Claude.as_str()
-                && row.hostname == host
+                && crate::host::Host::new(&row.hostname) == host
                 && row.audit_id == record.audit_id
                 && crate::project::same_project(&row.project, project_root)
                 && row.credential.as_deref()
@@ -305,12 +305,12 @@ async fn prepare(
     let refuse_undeclared = claude
         && record.is_none()
         && !token_command
-        && cfg.claude_token_command.is_some()
+        && cfg.claude_token_command().is_some()
         && !harness::claude_token::env_has_token(None);
     // A token in this process's environment still wins, as on any launch
     // (`hrafnar man claude-token`); the session keeps its recorded source either way.
     let token = if token_command && !harness::claude_token::env_has_token(None) {
-        let Some(command) = cfg.claude_token_command.clone() else {
+        let Some(command) = cfg.claude_token_command().map(str::to_owned) else {
             if cfg.files().pinned {
                 bail!(
                     "session {session_id} was created with a token from claude_token_command, \
@@ -426,7 +426,7 @@ fn launch_pointer(
     let mut recorded: Vec<&str> = snapshot
         .rows
         .iter()
-        .filter(|r| r.launch.as_deref() == Some(id) && r.hostname == host)
+        .filter(|r| r.launch.as_deref() == Some(id) && crate::host::Host::new(&r.hostname) == host)
         .map(|r| r.session_id.as_str())
         .collect();
     for list in [&mut live, &mut recorded] {
@@ -706,7 +706,7 @@ fn nested_seen(
             row.nested_required
                 && row.audit_id == audit
                 && row.harness == anchor.harness
-                && row.hostname == host
+                && crate::host::Host::new(&row.hostname) == host
                 && crate::project::same_project(&row.project, anchor.project)
         })
     })
@@ -1149,7 +1149,7 @@ pub(super) async fn run_message(
     let mut harness_runtime = harness::HarnessRuntime::from_config(
         lifecycle.clone(),
         cfg.stall_timeout(),
-        cfg.claude_token_command.as_deref(),
+        cfg.claude_token_command(),
         data.clone(),
         &scope,
     );
@@ -1344,7 +1344,7 @@ pub(super) async fn run_message(
              credential, check `hrafnar sessions {session_id}`, then send a message that either \
              refers to the pending request or restates it. If claude is logged in through \
              CLAUDE_CODE_OAUTH_TOKEN, Claude Code does not pass it to the commands it runs: send \
-             from a terminal, or set [_defaults].claude_token_command (`hrafnar man \
+             from a terminal, or set claude_token_command in the global config (`hrafnar man \
              claude-token`)."
         );
     }
@@ -2005,7 +2005,7 @@ mod tests {
     /// A claude `run` row of this host and audit id, in a real directory.
     fn local_claude_row(credential: Option<&str>) -> sessions::SessionRecord {
         let mut row = minimal_row("claude");
-        row.hostname = crate::config::hostname();
+        row.hostname = crate::config::hostname().to_string();
         row.project = env!("CARGO_MANIFEST_DIR").to_owned();
         row.credential = credential.map(str::to_owned);
         row.kind = sessions::SessionKind::Run;

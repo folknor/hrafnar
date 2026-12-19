@@ -117,7 +117,7 @@ fn closed(data: &crate::data::DataDir, launch: &LaunchId) -> Result<Option<Route
         ))));
     };
     let host = crate::config::hostname();
-    if receipt.hostname != host {
+    if crate::host::Host::new(&receipt.hostname) != host {
         bail!(
             "launch {launch} runs on host {}, not {host}; a message is delivered on the host \
              the launch runs on\n  Nothing was interrupted or sent.",

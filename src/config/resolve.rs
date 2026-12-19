@@ -14,8 +14,11 @@
 //!   table that never mentioned it.
 //! - `[_audit]` is always the project's, because the audit id identifies the
 //!   project. A `.hrafnar.toml` holding only `[_audit]` is a complete config.
-//! - Standing writable roots are a union of this host's `[_sandbox.<host>]`
-//!   and the project's `[_sandbox]`.
+//! - Standing writable roots are a union of this host's `[_hosts.<host>]`
+//!   writable_roots and the project's `[_sandbox]`.
+//! - The claude token command is this host's `[_hosts.<host>]` one when its
+//!   table sets the key (`""` meaning none), else `[_defaults]`'s. Both are
+//!   global only.
 
 use super::{ConfigFile, ConfigFiles, HrafnarConfig, Layer, ProfileDef, Sourced};
 use anyhow::{Result, bail};
@@ -34,7 +37,7 @@ fn layer_file(files: &ConfigFiles, layer: Layer) -> String {
 }
 
 /// Resolve the local and (optional) global layers for `hostname`, which
-/// selects this host's `[_projects.<host>]` registry.
+/// selects this host's `[_hosts.<host>]` table.
 ///
 /// Archetypes and each `[_defaults]` key are first-definition-wins over the
 /// precedence order local, then global. Profiles are add-only: a name both
@@ -45,6 +48,7 @@ pub fn resolve(
     hostname: &str,
     files: ConfigFiles,
 ) -> super::Result<HrafnarConfig> {
+    let hostname = &crate::host::Host::new(hostname);
     let project_root = files
         .local
         .as_deref()
@@ -57,7 +61,7 @@ pub fn resolve(
 fn resolve_inner(
     local: ConfigFile,
     global: Option<ConfigFile>,
-    hostname: &str,
+    hostname: &crate::host::Host,
     files: ConfigFiles,
     project_root: Option<crate::project::ProjectRoot>,
 ) -> Result<HrafnarConfig> {
@@ -70,40 +74,59 @@ fn resolve_inner(
     let mut archetypes: BTreeMap<String, Sourced<String>> = BTreeMap::new();
     let mut profile: Option<Sourced<String>> = None;
     let mut stall_timeout_secs: Option<Sourced<super::StallTimeout>> = None;
-    let mut claude_token_command: Option<String> = None;
+    let mut claude_token: Option<Sourced<Option<String>>> = None;
     let mut prefer: Option<Sourced<Vec<super::Harness>>> = None;
     let mut profiles: BTreeMap<String, ProfileDef> = BTreeMap::new();
     let mut projects = BTreeMap::new();
+    let mut host_table = None;
     let mut host_roots = None;
     let mut project_roots = None;
 
     for (layer, mut file) in layers {
-        // `parse_file` only lets each layer carry its own form.
-        match std::mem::take(&mut file.sandbox) {
-            super::SandboxSection::Project(s) => {
-                project_roots = Some(Sourced {
-                    value: s.writable_roots,
+        // `parse_file` lets only a project file carry `[_sandbox]`, and only
+        // the global file `[_hosts]`.
+        if let Some(s) = file.sandbox.take() {
+            project_roots = Some(Sourced {
+                value: s.writable_roots,
+                layer,
+                table: "[_sandbox]".into(),
+            });
+        }
+        let global_command = if layer == Layer::Global {
+            file.defaults.claude_token_command.take()
+        } else {
+            None
+        };
+        if let Some(mine) = file.hosts.remove(hostname) {
+            // A named `-C` selection checks this same registry in
+            // `global_projects` before the full project config is loaded;
+            // both passes use this helper.
+            crate::project::registry::check_projects(&mine.projects, &mine.table, layer.as_str())?;
+            projects = mine.projects;
+            host_table = Some(mine.table.clone());
+            if let Some(roots) = mine.writable_roots {
+                host_roots = Some(Sourced {
+                    value: roots,
                     layer,
-                    table: "[_sandbox]".into(),
+                    table: mine.table.clone(),
                 });
             }
-            super::SandboxSection::Hosts(mut hosts) => {
-                if let Some(s) = hosts.remove(hostname) {
-                    host_roots = Some(Sourced {
-                        value: s.writable_roots,
-                        layer,
-                        table: format!("[_sandbox.{}]", super::toml_key(hostname)),
-                    });
-                }
+            if let Some(command) = mine.claude_token_command {
+                claude_token = Some(Sourced {
+                    value: (!command.is_empty()).then_some(command),
+                    layer,
+                    table: mine.table,
+                });
             }
-            super::SandboxSection::None => {}
         }
-        // Only the global layer can carry one (`parse_file` refuses it locally).
-        // A named `-C` selection checks this same registry in `global_projects`
-        // before the full project config is loaded; both passes use this helper.
-        if let Some(mine) = file.projects.remove(hostname) {
-            crate::project::registry::check_projects(&mine, hostname, layer.as_str())?;
-            projects = mine;
+        if claude_token.is_none()
+            && let Some(command) = global_command
+        {
+            claude_token = Some(Sourced {
+                value: Some(command),
+                layer,
+                table: "[_defaults]".into(),
+            });
         }
         for (name, prime) in file.archetypes {
             archetypes.entry(name).or_insert_with(|| Sourced {
@@ -120,10 +143,6 @@ fn resolve_inner(
                 layer,
                 table: "[_defaults]".into(),
             });
-        }
-        // `parse_file` refuses it in the local layer.
-        if layer == Layer::Global {
-            claude_token_command = file.defaults.claude_token_command.take();
         }
         if stall_timeout_secs.is_none()
             && let Some(s) = file.defaults.stall_timeout_secs
@@ -169,13 +188,14 @@ fn resolve_inner(
         audit,
         profile,
         stall_timeout_secs,
-        claude_token_command,
+        claude_token,
         prefer,
         profiles,
-        hostname: hostname.to_string(),
+        hostname: hostname.clone(),
         files,
         project_root,
         projects,
+        host_table,
         // A union, host then project: a project cannot subtract a grant the
         // operator made for every project on this host.
         sandbox_roots: host_roots.into_iter().chain(project_roots).collect(),

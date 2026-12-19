@@ -103,7 +103,7 @@ async fn relay(
     deadline: Option<Deadline>,
 ) -> Result<i32> {
     let hello = crate::broker::wire::Hello {
-        args: relayed_args(std::env::args_os().skip(1))?,
+        args: relayed_args(crate::cli::args().into_iter().skip(1))?,
         cwd: relayed_text(
             std::env::current_dir()?.into_os_string(),
             "working directory",
@@ -641,7 +641,7 @@ async fn dispatch(
     // through to `read_stdin`'s error, which says what is missing, rather than
     // answering with help that silently ignores the flags. Argv presence, not
     // parsed fields, so any argument at all requests a run.
-    let early_stdin = if archetype_arg.is_none() && std::env::args_os().len() == 1 {
+    let early_stdin = if archetype_arg.is_none() && crate::cli::args().len() == 1 {
         match input::read_stdin_optional(lifecycle, NOT_LAUNCHED).await? {
             Some(s) => Some(s),
             None => {
@@ -793,7 +793,7 @@ async fn dispatch(
     let mut harness_runtime = harness::HarnessRuntime::from_config(
         lifecycle.clone(),
         cfg.stall_timeout(),
-        cfg.claude_token_command.as_deref(),
+        cfg.claude_token_command(),
         data.clone(),
         &scope,
     );

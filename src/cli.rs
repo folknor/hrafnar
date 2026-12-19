@@ -62,7 +62,7 @@ global config is not read, -C and init are refused, and `hrafnar message` contin
 that project's sessions. Nested calls inherit it (`hrafnar man projects`).
 
 Another project (-C): `hrafnar -C <name>` acts on a project registered on this
-host in the global config, under [_projects.<host>] as `name = \"path\"`; the
+host in the global config, under [_hosts.<host>.projects] as `name = \"path\"`; the
 path must hold the project's .hrafnar.toml itself. A name matches ignoring case,
 and `owner/name` keys also match by the part after the slash. A path selector
 is spelled as one (`-C ../bz`, `-C ~/src/bz`) and is searched upward like the
@@ -106,7 +106,8 @@ codex config override of sandbox_workspace_write.writable_roots replaces it);
 any run that changes git hooks or config is warned about at exit, by path
 (`hrafnar man sandbox`). A claude run started from inside a Claude Code session
 may fail to authenticate, since Claude Code does not pass CLAUDE_CODE_OAUTH_TOKEN
-on; a global [_defaults].claude_token_command fixes that (`hrafnar man claude-token`).
+on; a global claude_token_command, in [_hosts.<host>] or [_defaults], fixes that
+(`hrafnar man claude-token`).
 A claude entry's `claudemd = [\"AGENTS.md\", ...]` gives the session exactly
 those instruction files and what they @-import, in place of the CLAUDE.md files
 claude would find; `claudemd = []` gives it none, and unset leaves claude to find
@@ -418,15 +419,16 @@ pub struct Cli {
     #[command(subcommand)]
     pub command: Option<Command>,
 
-    /// Act on another project: a name registered under [_projects.<host>] in
-    /// the global config, or a path spelled as one (/..., ./..., ../..., ~/...)
+    /// Act on another project: a name registered under [_hosts.<host>.projects]
+    /// in the global config, or a path spelled as one (/..., ./..., ../..., ~/...)
     #[arg(short = 'C', long = "project", global = true, value_name = "PROJECT")]
     pub project: Option<String>,
 
     /// Run this command on HOST instead, over ssh: an independent submission
     /// that HOST runs, records and owns, with -C and the directory resolved
-    /// there. The same hrafnar build must be installed there
-    /// (`hrafnar man remote`)
+    /// there. The same hrafnar build must be installed there. HOST naming
+    /// this host runs the command here, as if -H were absent (`hrafnar man
+    /// remote`)
     #[arg(short = 'H', long = "host", global = true, value_name = "HOST")]
     pub host: Option<String>,
 
@@ -494,13 +496,118 @@ impl std::ops::Deref for Cli {
     }
 }
 
+/// The command line as `parse_checked` settled it.
+static ARGS: std::sync::OnceLock<Vec<std::ffi::OsString>> = std::sync::OnceLock::new();
+
+/// The command line this process acts on, program name first: the real one,
+/// less a `-H` that named this host. Before `parse_checked`, the real one.
+pub fn args() -> Vec<std::ffi::OsString> {
+    ARGS.get()
+        .cloned()
+        .unwrap_or_else(|| std::env::args_os().collect())
+}
+
+/// The command's arguments, without the program name, less the `-H` they
+/// carry, which must occur exactly once before any `--`. The value of an
+/// option that takes one is never read as `-H`.
+pub fn strip_host(args: impl Iterator<Item = std::ffi::OsString>) -> anyhow::Result<Vec<String>> {
+    const VALUED: &[&str] = &[
+        "-C",
+        "--project",
+        "--launch-id",
+        "--label",
+        "--deadline-secs",
+        "-a",
+        "--archetype",
+        "-p",
+        "--profile",
+        "--harness",
+    ];
+    let args: Vec<String> = args
+        .map(|a| {
+            a.into_string()
+                .map_err(|raw| anyhow::anyhow!("argument {} is not UTF-8", raw.to_string_lossy()))
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let mut out = Vec::with_capacity(args.len());
+    let mut found = 0;
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        if arg == "--" {
+            out.extend_from_slice(&args[i..]);
+            break;
+        }
+        if arg == "-H" || arg == "--host" {
+            found += 1;
+            i += 2;
+            continue;
+        }
+        if arg.starts_with("--host=") || (arg.starts_with("-H") && arg.len() > 2) {
+            found += 1;
+            i += 1;
+            continue;
+        }
+        out.push(arg.clone());
+        if VALUED.contains(&arg.as_str())
+            && let Some(value) = args.get(i + 1)
+        {
+            out.push(value.clone());
+            i += 1;
+        }
+        i += 1;
+    }
+    if found != 1 {
+        anyhow::bail!("-H is given {found} times; give it once");
+    }
+    Ok(out)
+}
+
 impl Cli {
     /// Parse the real command line, exiting with clap's diagnostic on error.
+    ///
+    /// `-H` naming this host (`Host::selects_this`) is dropped here, from the
+    /// parse and from the argv `args` hands on, so the command runs exactly
+    /// as if it had been typed without it: a relayed nested call, the bare
+    /// invocation check and every `-H` restriction see no `-H`.
     pub fn parse_checked() -> Self {
-        match Self::try_parse_checked(std::env::args_os()) {
+        let argv: Vec<std::ffi::OsString> = std::env::args_os().collect();
+        let mut cli = match Self::try_parse_checked(argv.clone()) {
             Ok(cli) => cli,
             Err(e) => crate::out::exit_with_clap(&e),
+        };
+        let mut effective = argv;
+        if cli
+            .host
+            .as_deref()
+            .is_some_and(crate::host::Host::selects_this)
+        {
+            let folded = strip_host(effective.iter().skip(1).cloned())
+                .map_err(|e| e.to_string())
+                .and_then(|rest| {
+                    let mut argv: Vec<std::ffi::OsString> = effective[..1].to_vec();
+                    argv.extend(rest.into_iter().map(std::ffi::OsString::from));
+                    // Parsed again, so what runs is what clap reads from the
+                    // argv handed on, never the scanner's guess at it.
+                    let again = Self::try_parse_checked(argv.clone()).map_err(|e| e.to_string())?;
+                    if again.host.is_some() {
+                        return Err("-H was not where hrafnar looked for it".to_owned());
+                    }
+                    Ok((again, argv))
+                });
+            match folded {
+                Ok((again, argv)) => {
+                    cli = again;
+                    effective = argv;
+                }
+                Err(why) => {
+                    errln!("error: -H names this host, but could not be dropped: {why}");
+                    std::process::exit(crate::exit::CommandExit::Usage.code());
+                }
+            }
         }
+        let _ = ARGS.set(effective);
+        cli
     }
 
     /// Parse, then refuse run flags beside a subcommand.

@@ -215,7 +215,7 @@ impl RunSettings {
             .iter()
             .flat_map(|list| {
                 let why = match list.layer {
-                    crate::config::Layer::Global => "global [_sandbox.<host>] writable_roots",
+                    crate::config::Layer::Global => "global [_hosts.<host>] writable_roots",
                     crate::config::Layer::Local => "project [_sandbox] writable_roots",
                 };
                 list.value

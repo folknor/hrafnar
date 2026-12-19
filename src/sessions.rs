@@ -332,7 +332,7 @@ impl SessionRow {
             timestamp: crate::audit::chrono_now(),
             epoch_secs: Some(crate::harness::now_epoch_secs()),
             project: String::new(),
-            hostname: crate::config::hostname(),
+            hostname: crate::config::hostname().to_string(),
             audit_id: String::new(),
             harness: String::new(),
             archetype: String::new(),

@@ -84,14 +84,15 @@ claude = { model = "opus" }
 id = "0123456789abcdef0123456789abcdef"
 private = false
 
-[_projects.myhostname]
-bz = "~/Programs/bz"
-
 [_sandbox]                    # project file
 writable_roots = ["/srv/fixtures"]
 
-[_sandbox.myhostname]         # global file
+[_hosts.myhostname]           # global file
 writable_roots = ["/mnt/data/.pnpm-store"]
+claude_token_command = "bw get notes claude-oauth-token-myhostname"
+
+[_hosts.myhostname.projects]
+bz = "~/Programs/bz"
 ```
 
 The sections hold:
@@ -106,20 +107,36 @@ The sections hold:
 - **`[_audit]`**: project file only. `id` names the project's audit trail,
   and `private = true` files the project's sessions in a separate private
   log.
-- **`[_projects.HOST]`**: global file only. The `-C` registry for the host of
-  that name (see `hrafnar man projects`).
-- **`[_sandbox]`** in a project file, **`[_sandbox.HOST]`** in the global
-  file: `writable_roots`, extra paths for every write session, under
-  "Standing writable roots".
+- **`[_sandbox]`**: project file only. `writable_roots`, extra paths for
+  every write session, under "Standing writable roots".
+- **`[_hosts.HOST]`**: global file only. What the global file says about
+  one machine, under "Per-host settings".
+
+### Per-host settings
+
+One global file can serve several machines, and a path, or the Claude
+account to use, can differ on each. So the global file keeps what is true
+of one machine in that machine's `[_hosts.HOST]` table, which takes:
+
+- **`projects`**, as `[_hosts.HOST.projects]`: the `-C` registry (see
+  `hrafnar man projects`).
+- **`writable_roots`**: standing writable roots for every project on that
+  host.
+- **`claude_token_command`**: this host's, in place of the one in
+  `[_defaults]`. `""` turns the `[_defaults]` one off for this host.
+
+A host is named by its hostname, lowercased, up to the first dot:
+`[_hosts.bygg]` is the table for a host whose kernel name is `Bygg` or
+`bygg.example.ts.net`, and so is `[_hosts."bygg.lan"]`. Two tables that name
+one host are an error. Machines that share a global config, or a data
+directory, must differ in that first label; a replacement machine that takes
+a retired one's name is treated as the same host.
 
 ### Standing writable roots
 
 `writable_roots` in `[_sandbox]` adds paths to every codex, grok or agy
 `workspace-write` session started from that project, whatever its profile.
-In the global file it goes under `[_sandbox.HOST]`, for the host of that
-name, as `[_projects]` does, and applies to every project on that host:
-one global file can serve several machines, and a path can mean different
-things on each.
+In a host's `[_hosts.HOST]` table it applies to every project on that host.
 
 Each entry is expanded and filtered like a profile's `writable_roots`, and
 is added to the derived roots and the profile's (see
@@ -144,7 +161,8 @@ The `[_defaults]` table takes four keys:
   codex run stuck retrying; omitting it keeps the built-in default. Only
   codex runs use it.
 - **`claude_token_command`**: global file only. A shell command that prints
-  a Claude OAuth token (see `hrafnar man claude-token`).
+  a Claude OAuth token, for every host whose `[_hosts.HOST]` sets none (see
+  `hrafnar man claude-token`).
 
 ### Audit id
 
@@ -165,10 +183,13 @@ Each section combines by its own rule:
 - **Profiles** are add only: a project may define new ones but not redefine
   a global one (see `hrafnar man profiles`).
 - **`[_audit]`** belongs to the project file alone.
-- **`[_projects]` and `claude_token_command`** belong to the global file
+- **`[_hosts]` and `claude_token_command`** belong to the global file
   alone. A command named in a project file would run code from any checkout.
-- **Standing writable roots** are a union: this host's `[_sandbox.HOST]`,
+- **Standing writable roots** are a union: this host's `[_hosts.HOST]`,
   then the project's `[_sandbox]`. A project can't remove a host's root.
+- **`claude_token_command`** is this host's `[_hosts.HOST]` one when that
+  table sets it, else the one in `[_defaults]`. `hrafnar list --all` names
+  the table it came from.
 
 ## Claude credentials
 
@@ -204,12 +225,14 @@ These errors stop every command that loads the config:
 
 | You see | Why | Fix |
 |---|---|---|
-| `unknown section 'NAME'` | Only the six sections above exist | Use the section that matches the setting |
+| `unknown section 'NAME'` | Only the sections above exist | Use the section that matches the setting |
 | `profile 'NAME' is defined in both` | Profiles are add only across files | Rename the project's profile |
 | `[_audit] in` the global file | The audit block identifies one project | Move it to that project's `.hrafnar.toml` |
-| `[_projects]` or `claude_token_command` in a project | Both are global only | Move them to the global config |
+| `[_hosts]`, `[_projects]` or `claude_token_command` in a project | They are global only | Move them to the global config |
 | `[_sandbox.HOST]` in a project | Per-host settings are global only | Use `[_sandbox]` there, or move it to the global config |
-| `[_sandbox]` in the global file without a host | One global file may serve several machines | Put it under `[_sandbox.HOST]` |
+| `[_projects.HOST]` or `[_sandbox]` in the global file | Per-host settings live under `[_hosts.HOST]` | Rename `[_projects.HOST]` to `[_hosts.HOST.projects]`; move `writable_roots` into `[_hosts.HOST]` |
+| `... both name the host` | Two `[_hosts]` tables are one host | Merge them into one table |
+| `claude_token_command is blank` | Whitespace is not a command | Give a command, or `""` in a host table to turn it off |
 | `'NAME' is a reserved name` | The name is a subcommand or alias | Rename the archetype |
 | `archetype 'bare' ... has a prompt` | `bare` never sends a prompt | Use `bare = ""` or rename it |
 | `.hrafnar.toml already exists` from `hrafnar init` | A config is already in force there | Edit the existing file |

@@ -223,27 +223,110 @@ mod layering {
     // ---- project registry ----------------------------------------------
 
     #[test]
-    fn a_project_registry_in_a_project_file_errors() {
-        let err = parse_file("[_projects.h]\nbz = \"/b\"\n", "local.toml", Layer::Local)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("[_projects]"), "{err}");
+    fn host_tables_in_a_project_file_error() {
+        for raw in [
+            "[_projects.h]\nbz = \"/b\"\n",
+            "[_hosts.h.projects]\nbz = \"/b\"\n",
+        ] {
+            let err = parse_file(raw, "local.toml", Layer::Local)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("global config"), "{err}");
+        }
+    }
+
+    /// Per-host `[_projects]` and `[_sandbox]` tables in the global file are
+    /// pointed at `[_hosts]` rather than read.
+    #[test]
+    fn old_per_host_tables_in_the_global_file_name_their_new_home() {
+        for raw in [
+            "[_projects.h]\nbz = \"/b\"\n",
+            "[_sandbox.h]\nwritable_roots = ['/x']\n",
+        ] {
+            let err = parse_file(raw, "global.toml", Layer::Global)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("[_hosts.HOST"), "{err}");
+        }
     }
 
     #[test]
     fn only_this_hosts_registry_is_kept() {
         let cfg = layered(
             "",
-            "[_projects.h]\nbz = \"/b\"\n[_projects.other]\nx = \"/x\"\n",
+            "[_hosts.h.projects]\nbz = \"/b\"\n[_hosts.other.projects]\nx = \"/x\"\n",
         )
         .unwrap();
         assert_eq!(cfg.projects.len(), 1);
         assert_eq!(cfg.projects["bz"], "/b");
     }
 
+    /// A table written with a domain or in capitals is this host's; two
+    /// spellings of one host are an error naming both.
+    #[test]
+    fn host_keys_match_in_normal_form_and_may_not_clash() {
+        let cfg = layered("", "[_hosts.\"H.example.ts.net\".projects]\nbz = \"/b\"\n").unwrap();
+        assert_eq!(cfg.projects["bz"], "/b");
+        let err = parse_file(
+            "[_hosts.dm6]\n[_hosts.\"DM6.lab\"]\n",
+            "global.toml",
+            Layer::Global,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("[_hosts.dm6]"), "{err}");
+        assert!(err.contains("[_hosts.\"DM6.lab\"]"), "{err}");
+    }
+
+    /// This host's command wins over `[_defaults]`'s; `""` turns it off;
+    /// a host without the key falls back; blank text is refused.
+    #[test]
+    fn the_claude_token_command_is_this_hosts_else_the_default() {
+        let defaults = "[_defaults]\nclaude_token_command = \"shared\"\n";
+        let cfg = layered(
+            "",
+            &format!("{defaults}[_hosts.h]\nclaude_token_command = \"mine\"\n"),
+        )
+        .unwrap();
+        assert_eq!(cfg.claude_token_command(), Some("mine"));
+        assert_eq!(cfg.claude_token.as_ref().unwrap().table, "[_hosts.h]");
+        let cfg = layered(
+            "",
+            &format!("{defaults}[_hosts.h]\nclaude_token_command = \"\"\n"),
+        )
+        .unwrap();
+        assert_eq!(cfg.claude_token_command(), None);
+        assert_eq!(cfg.claude_token.as_ref().unwrap().table, "[_hosts.h]");
+        let cfg = layered(
+            "",
+            &format!("{defaults}[_hosts.h]\nwritable_roots = []\n[_hosts.other]\nclaude_token_command = \"x\"\n"),
+        )
+        .unwrap();
+        assert_eq!(cfg.claude_token_command(), Some("shared"));
+        assert_eq!(cfg.claude_token.as_ref().unwrap().table, "[_defaults]");
+        assert!(layered("", "").unwrap().claude_token.is_none());
+        for raw in [
+            "[_hosts.h]\nclaude_token_command = \"  \"\n",
+            "[_defaults]\nclaude_token_command = \"\"\n",
+        ] {
+            let err = parse_file(raw, "global.toml", Layer::Global)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("blank"), "{err}");
+        }
+        let err = parse_file(
+            "[_hosts.h]\nclaude_token = \"x\"\n",
+            "global.toml",
+            Layer::Global,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("claude_token"), "{err}");
+    }
+
     #[test]
     fn another_hosts_registry_clash_does_not_break_this_host() {
-        let raw = "[_projects.other]\nFoo = \"/a\"\nfoo = \"/b\"\n\"./x\" = \"/x\"\n";
+        let raw = "[_hosts.other.projects]\nFoo = \"/a\"\nfoo = \"/b\"\n\"./x\" = \"/x\"\n";
         assert!(layered("", raw).is_ok());
         let err = resolve(
             local(""),
@@ -324,7 +407,7 @@ model = \"m\"
 
     #[test]
     fn the_resolved_config_records_the_hostname_it_was_resolved_for() {
-        let cfg = resolve(local(""), None, "box.lan", ConfigFiles::default()).unwrap();
-        assert_eq!(cfg.hostname, "box.lan");
+        let cfg = resolve(local(""), None, "Box.lan", ConfigFiles::default()).unwrap();
+        assert_eq!(cfg.hostname.as_str(), "box");
     }
 }

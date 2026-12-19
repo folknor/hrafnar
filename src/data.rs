@@ -97,7 +97,9 @@ impl DataDir {
             LogFamily::Private => "audit-private",
         };
         Some(self.child(family)?.join(audit_component(
-            &crate::config::hostname(),
+            // The kernel's spelling, not the normal form: this names the
+            // directory existing logs live in (`crate::host`).
+            &crate::host::raw(),
             &name,
             &scope.id,
         )))

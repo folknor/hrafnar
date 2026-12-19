@@ -1,5 +1,6 @@
 //! A Claude OAuth token fetched by the operator's global
-//! `[_defaults].claude_token_command`, for a claude run whose own login failed.
+//! `claude_token_command` (this host's `[_hosts.<host>]`, else `[_defaults]`),
+//! for a claude run whose own login failed.
 //!
 //! Why it exists: an operator who authenticates claude by exporting
 //! `CLAUDE_CODE_OAUTH_TOKEN` from a login shell has a claude that works from

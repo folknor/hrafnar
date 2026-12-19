@@ -5,6 +5,18 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- The global config keeps per-host settings in one `[_hosts.HOST]` table:
+  `[_projects.HOST]` is now `[_hosts.HOST.projects]`, and
+  `[_sandbox.HOST]`'s `writable_roots` moves into `[_hosts.HOST]`. The old
+  tables are an error saying where each goes. `claude_token_command` can be
+  set per host there, in place of `[_defaults]`'s, and `""` turns it off
+  for that host (`hrafnar man claude-token`).
+- Host names match lowercased, up to the first dot, in `[_hosts]` keys and
+  in every record compared across hosts: `Bygg.example.ts.net` is `bygg`.
+  Two `[_hosts]` tables naming one host are an error.
+- `-H` naming this host runs the command here, as if `-H` were absent,
+  instead of going through ssh (`hrafnar man remote`).
+
 - `-H HOST` runs a command on another host over ssh, which runs, records
   and owns it (`hrafnar man remote`). The same build must be installed
   there. A lost link exits 3 with a launch id and a submission nonce to
@@ -22,8 +34,8 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 - New `[_sandbox]` table: `writable_roots` there is granted to every
   codex, grok or agy `workspace-write` session started from the project,
-  whatever its profile. The global config takes it per host, as
-  `[_sandbox.HOST]` (`hrafnar man config`).
+  whatever its profile. The global config takes it per host, in
+  `[_hosts.HOST]` (`hrafnar man config`).
 
 - A codex, grok or agy `workspace-write` run in a project that uses pnpm,
   npm, bun, uv, pip or Go, detected by a lockfile or manifest anywhere in

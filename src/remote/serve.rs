@@ -176,7 +176,7 @@ fn serve(
     events: &mpsc::Sender<Event>,
     inbox: &mpsc::Receiver<Event>,
 ) -> i32 {
-    let host = crate::config::hostname();
+    let host = crate::config::hostname().to_string();
     let nonce = hello.submission.as_str();
     // A deadline gone before the request was taken runs nothing at all.
     if hello.deadline_ms == Some(0) {

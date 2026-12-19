@@ -1,7 +1,8 @@
 # Running on another host
 
 `-H HOST` runs a `hrafnar` command on another host instead of this one,
-over ssh. Every command takes it except `hook`:
+over ssh. Every command takes it except `hook`. HOST naming this host is
+the exception to all of this page, under "-H naming this host".
 
 ```sh
 echo "review the parser" | hrafnar -H bygg -p review
@@ -23,17 +24,31 @@ any nested call, to the `hrafnar` that launched the session, which runs it
 on HOST. The session's launch settles without it, so work that could race
 it there is yours to check, with `hrafnar -H HOST sessions --launch ID`.
 
-`-C` names a project in HOST's own registry (`[_projects.HOST]` in its
-global config). Without `-C`, the command runs in the same directory path
+`-C` names a project in HOST's own registry (`[_hosts.HOST.projects]` in
+its global config). Without `-C`, the command runs in the same directory path
 on HOST as here. When that path does not exist there, a command that
 takes its project from the directory is refused: a run, `init`, the
 session list and a relative `-C`. The rest run from HOST's home, saying
 so: `list`, a named `-C`, a command whose project comes from its session,
 and one that acts on the whole host.
 
-`-H` can't be used under `HRAFNAR_CONFIG_FILE`, whose file is on this
-host. `-H` naming this host goes through ssh like any other, so it fails
-where a host refuses ssh to itself.
+`-H` to another host can't be used under `HRAFNAR_CONFIG_FILE`, whose
+file is on this host.
+
+## -H naming this host
+
+`-H` naming the host it is typed on runs the command right there, exactly
+as if `-H` were absent: no ssh, and none of the restrictions on this page.
+So a session that passes `-H` with its own host's name works where that
+host refuses ssh to itself. A host is named as in `hrafnar man config`:
+`-H BYGG` and `-H bygg.example.ts.net` both name `bygg`.
+
+This goes by name, not by where ssh would land. An ssh config alias that
+maps this host's own name to another machine runs here, not there. A
+`user@` destination, an IP address, a name whose first label is all digits
+or starts with `0x`, and anything not spelled as a host name (letters,
+digits, `-` and `.`) never count as this host: they are treated as another
+host.
 
 ## What HOST needs
 

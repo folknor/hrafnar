@@ -152,7 +152,8 @@ An auth error no result closes gives no verdict.
 
 ### How the token command is used
 
-`[_defaults].claude_token_command` is used on two paths, and the rule for
+This host's `claude_token_command` (`HrafnarConfig::claude_token_command`)
+is used on two paths, and the rule for
 each is spread over `app::launch`, the session log and the adapter:
 
 - **A fresh run** (`app::launch::claude_auth_retry`) retries on

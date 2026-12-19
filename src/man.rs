@@ -161,7 +161,7 @@ const TOPICS: &[Topic] = &[
     },
     Topic {
         name: "projects",
-        summary: "-C: acting on another project, the [_projects] registry",
+        summary: "-C: acting on another project, the per-host project registry",
         path: "docs/projects.md",
         content: include_str!("../docs/projects.md"),
     },

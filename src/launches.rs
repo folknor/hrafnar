@@ -698,7 +698,7 @@ impl Launch {
             schema: SCHEMA,
             launch: id.clone(),
             verb,
-            hostname: crate::config::hostname(),
+            hostname: crate::config::hostname().to_string(),
             owner: crate::process::ProcessIdentity::observe(std::process::id())
                 .expect("own positive pid"),
             started_epoch: crate::harness::now_epoch_secs(),
@@ -1856,7 +1856,7 @@ pub fn open(data: &DataDir) -> OpenScan {
                 continue;
             }
         };
-        if receipt.hostname != host {
+        if crate::host::Host::new(&receipt.hostname) != host {
             continue;
         }
         let owner = match receipt.owner.presence() {

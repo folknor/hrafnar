@@ -1,5 +1,5 @@
 //! Parsing one config file. The sections (`[archetypes]`, `[profiles]`,
-//! `[_defaults]`, `[_audit]`, `[_projects]`) are peeled off a `toml::Table`,
+//! `[_defaults]`, `[_audit]`, `[_sandbox]`, `[_hosts]`) are peeled off a `toml::Table`,
 //! and anything left over is an unknown section.
 //! Each `[profiles.<name>]` holds an optional `comment` and `nested`, and one entry per
 //! harness, each read strictly as a `Profile`, so a misspelled field is still
@@ -14,7 +14,7 @@ use anyhow::{Result, bail};
 use std::collections::BTreeMap;
 
 /// Parse one config file. `origin` names it in errors. Checks everything that
-/// can be checked within the file alone. Host-scoped `[_projects]` names are checked
+/// can be checked within the file alone. A host's project names are checked
 /// later, once the current host is known, by `resolve` or `global_projects`.
 pub fn parse_file(raw: &str, origin: &str, layer: Layer) -> super::Result<ConfigFile> {
     parse_file_inner(raw, origin, layer).map_err(|source| super::ConfigError::InvalidFile {
@@ -46,26 +46,67 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
             .map_err(|e| anyhow::anyhow!("[_defaults] in {origin}: {e}"))?,
         None => DefaultsConfig::default(),
     };
-    if layer == Layer::Local && defaults.claude_token_command.is_some() {
-        bail!(
-            "[_defaults].claude_token_command in {origin}: a command hrafnar runs to fetch a \
-             credential belongs in the global config; one named by a project's \
-             {CONFIG_FILENAME} would run code from any checkout"
-        );
+    if let Some(command) = &defaults.claude_token_command {
+        if layer == Layer::Local {
+            bail!(
+                "[_defaults].claude_token_command in {origin}: a command hrafnar runs to fetch a \
+                 credential belongs in the global config; one named by a project's \
+                 {CONFIG_FILENAME} would run code from any checkout"
+            );
+        }
+        check_token_command(command, &format!("[_defaults] in {origin}"), false)?;
     }
-    let projects: BTreeMap<String, BTreeMap<String, String>> = match table.remove("_projects") {
-        Some(_) if layer == Layer::Local => bail!(
-            "[_projects] in {origin}: the project registry maps names to this machine's \
-             checkouts, so it belongs in the global config, not in a project's {CONFIG_FILENAME}"
-        ),
-        Some(v) => v
-            .try_into()
-            .map_err(|e| anyhow::anyhow!("[_projects] in {origin}: expected [_projects.<host>] tables of name = \"path\": {e}"))?,
+    // The global file's per-host tables all live under [_hosts]; the older
+    // [_projects.HOST] and [_sandbox.HOST] are pointed at their new home.
+    if layer == Layer::Global {
+        if table.contains_key("_projects") {
+            bail!(
+                "[_projects.HOST] in {origin}: a host's project registry is now \
+                 [_hosts.HOST.projects]\n  Rename each [_projects.HOST] to [_hosts.HOST.projects]."
+            );
+        }
+        if table.contains_key("_sandbox") {
+            bail!(
+                "[_sandbox.HOST] in {origin}: a host's standing writable roots are now \
+                 writable_roots in [_hosts.HOST]\n  Move each table's writable_roots there."
+            );
+        }
+    }
+    if layer == Layer::Local {
+        for (key, what) in [
+            ("_projects", "the project registry"),
+            ("_hosts", "per-host settings"),
+        ] {
+            if table.contains_key(key) {
+                bail!(
+                    "[{key}] in {origin}: {what} belong in the global config, under \
+                     [_hosts.HOST], not in a project's {CONFIG_FILENAME}"
+                );
+            }
+        }
+    }
+    let hosts = match table.remove("_hosts") {
         None => BTreeMap::new(),
+        Some(toml::Value::Table(t)) => parse_hosts(t, origin)?,
+        Some(_) => bail!("[_hosts] in {origin}: expected [_hosts.HOST] tables"),
     };
     let sandbox = match table.remove("_sandbox") {
-        None => super::SandboxSection::None,
-        Some(toml::Value::Table(t)) => parse_sandbox(t, origin, layer)?,
+        None => None,
+        Some(toml::Value::Table(t)) => {
+            if let Some((key, _)) = t.iter().find(|(_, v)| v.is_table()) {
+                bail!(
+                    "[_sandbox.{}] in {origin}: per-host settings belong in the global \
+                     config, under [_hosts.HOST]; a project's {CONFIG_FILENAME} takes \
+                     [_sandbox] itself",
+                    toml_key(key)
+                );
+            }
+            Some(
+                toml::Value::Table(t)
+                    .try_into()
+                    .map_err(|e| anyhow::anyhow!("[_sandbox] in {origin}: {e}"))?,
+            )
+        }
         Some(_) => bail!("[_sandbox] in {origin}: expected a table"),
     };
     let archetypes: BTreeMap<String, String> = match table.remove("archetypes") {
@@ -84,7 +125,7 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
         bail!(
             "unknown section '{key}' in {origin}\n  \
              Sections are [archetypes], [profiles.<name>], [_defaults], [_audit], \
-             [_projects] and [_sandbox]."
+             [_sandbox] and, in the global config, [_hosts.<host>]."
         );
     }
 
@@ -106,47 +147,75 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
         audit,
         defaults,
         profiles,
-        projects,
+        hosts,
         sandbox,
     })
 }
 
-/// `[_sandbox]`: the project's own settings in a project file, and only
-/// `[_sandbox.<host>]` tables in the global file (see `SandboxSection`).
-fn parse_sandbox(t: toml::Table, origin: &str, layer: Layer) -> Result<super::SandboxSection> {
-    use super::{SandboxConfig, SandboxSection};
-    match layer {
-        Layer::Local => {
-            if let Some((key, _)) = t.iter().find(|(_, v)| v.is_table()) {
-                bail!(
-                    "[_sandbox.{}] in {origin}: per-host sandbox settings belong in the global \
-                     config; a project's {CONFIG_FILENAME} takes [_sandbox] itself",
-                    toml_key(key)
-                );
-            }
-            let config: SandboxConfig = toml::Value::Table(t)
-                .try_into()
-                .map_err(|e| anyhow::anyhow!("[_sandbox] in {origin}: {e}"))?;
-            Ok(SandboxSection::Project(config))
+/// `[_hosts.<host>]` tables, keyed by the host's normal form (`crate::host`).
+/// Two keys naming one host are an error for the whole file: each would
+/// otherwise contribute settings to the same machine. A host's project
+/// registry is checked only on that host (`resolve`, `global_projects`).
+fn parse_hosts(
+    t: toml::Table,
+    origin: &str,
+) -> Result<BTreeMap<crate::host::Host, super::HostSection>> {
+    let mut hosts: BTreeMap<crate::host::Host, super::HostSection> = BTreeMap::new();
+    for (key, value) in t {
+        let table = format!("[_hosts.{}]", toml_key(&key));
+        let at = format!("{table} in {origin}");
+        if !value.is_table() {
+            bail!(
+                "[_hosts] in {origin}: expected [_hosts.HOST] tables; found `{key}` directly \
+                 under [_hosts]"
+            );
         }
-        Layer::Global => {
-            let mut hosts = BTreeMap::new();
-            for (host, value) in t {
-                let toml::Value::Table(_) = value else {
-                    bail!(
-                        "[_sandbox] in {origin}: the global config takes [_sandbox.<host>] \
-                         tables, since one file may serve several machines; found `{host}` \
-                         directly under [_sandbox]"
-                    );
-                };
-                let at = format!("[_sandbox.{}] in {origin}", toml_key(&host));
-                let config: SandboxConfig =
-                    value.try_into().map_err(|e| anyhow::anyhow!("{at}: {e}"))?;
-                hosts.insert(host, config);
-            }
-            Ok(SandboxSection::Hosts(hosts))
+        let raw: super::HostTable = value.try_into().map_err(|e| anyhow::anyhow!("{at}: {e}"))?;
+        if let Some(command) = &raw.claude_token_command {
+            check_token_command(command, &at, true)?;
         }
+        if !crate::host::is_name(&key) {
+            bail!("{at}: not a host name (letters, digits, `-` and `.`)");
+        }
+        let host = crate::host::Host::new(&key);
+        if let Some(prev) = hosts.get(&host) {
+            bail!(
+                "{} and {table} in {origin} both name the host `{host}`: host names match \
+                 ignoring case and anything from the first dot\n  Merge them into one table.",
+                prev.table
+            );
+        }
+        hosts.insert(
+            host,
+            super::HostSection {
+                table,
+                projects: raw.projects,
+                writable_roots: raw.writable_roots,
+                claude_token_command: raw.claude_token_command,
+            },
+        );
     }
+    Ok(hosts)
+}
+
+/// A claude token command is a command, or, in a host table, the empty
+/// string that turns `[_defaults]`'s off for that host. Text that is only
+/// whitespace is neither, and is refused rather than guessed at.
+fn check_token_command(command: &str, at: &str, may_be_empty: bool) -> Result<()> {
+    if command.is_empty() && may_be_empty {
+        return Ok(());
+    }
+    if command.trim().is_empty() {
+        bail!(
+            "{at}: claude_token_command is blank{}",
+            if may_be_empty {
+                "; \"\" turns [_defaults]'s off for this host"
+            } else {
+                ""
+            }
+        );
+    }
+    Ok(())
 }
 
 /// Keys of a harness entry, so a profile that writes one at the top level
@@ -284,7 +353,12 @@ mod tests {
             crate::config::ConfigFiles::default(),
         )
         .unwrap();
-        assert_eq!(cfg.claude_token_command.as_deref(), Some("echo t"));
+        assert_eq!(cfg.claude_token_command(), Some("echo t"));
+        // A host table is global-only too.
+        let err = local_only("[_hosts.h]\nclaude_token_command = \"echo t\"\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("global config"), "{err}");
     }
 
     fn resolved(local: &str, global: &str, host: &str) -> Result<HrafnarConfig> {
@@ -302,7 +376,7 @@ mod tests {
     fn standing_roots_union_this_hosts_table_and_the_projects() {
         let cfg = resolved(
             "[_sandbox]\nwritable_roots = ['/srv/project']\n",
-            "[_sandbox.h]\nwritable_roots = ['/mnt/store']\n[_sandbox.other]\nwritable_roots = ['/nope']\n",
+            "[_hosts.h]\nwritable_roots = ['/mnt/store']\n[_hosts.other]\nwritable_roots = ['/nope']\n",
             "h",
         )
         .unwrap();
@@ -314,11 +388,7 @@ mod tests {
         assert_eq!(
             got,
             vec![
-                (
-                    Layer::Global,
-                    "[_sandbox.h]",
-                    vec!["/mnt/store".to_string()]
-                ),
+                (Layer::Global, "[_hosts.h]", vec!["/mnt/store".to_string()]),
                 (Layer::Local, "[_sandbox]", vec!["/srv/project".to_string()]),
             ]
         );
@@ -332,7 +402,7 @@ mod tests {
         let err = resolved("", "[_sandbox]\nwritable_roots = ['/x']\n", "h")
             .unwrap_err()
             .to_string();
-        assert!(err.contains("[_sandbox.<host>]"), "{err}");
+        assert!(err.contains("[_hosts.HOST]"), "{err}");
         let err = local_only("[_sandbox.h]\nwritable_roots = ['/x']\n")
             .unwrap_err()
             .to_string();

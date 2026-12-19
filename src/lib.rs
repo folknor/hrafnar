@@ -14,7 +14,7 @@
 //! - **Command**: `cli`, `app` (`launch`, `message`, `history`, `usage`,
 //!   `transcript`), `interrupt_cmd`, `config_cmd`, `man`, `exit`,
 //!   `deadline`
-//! - **Config**: `config`, `project`, `config_write`
+//! - **Config**: `config`, `project`, `config_write`, `host`
 //! - **Harness**: `harness`, which turns a `LaunchSpec` into a classified
 //!   `HarnessResult`, with one adapter per wire protocol (`claude_compat` for
 //!   claude and maki, `codex`, `grok`, `agy`)
@@ -102,6 +102,7 @@ pub mod exit;
 mod fsutil;
 pub mod git_watch;
 pub mod harness;
+pub mod host;
 pub mod incident;
 pub mod inflight;
 pub mod input;

@@ -66,7 +66,7 @@ impl RecordCtx {
             epoch_secs: Some(result.completed_epoch),
             started_epoch: result.started_epoch,
             project: self.project_root.to_string_lossy().into_owned(),
-            hostname: crate::config::hostname(),
+            hostname: crate::config::hostname().to_string(),
             audit_id: self.scope.id().as_str().to_owned(),
             harness: result.harness.as_str().to_owned(),
             archetype: self.archetype.clone(),
@@ -597,7 +597,7 @@ async fn claude_auth_retry(
             "claude could not authenticate. If claude is logged in through \
              CLAUDE_CODE_OAUTH_TOKEN in your login shell: Claude Code does not pass that \
              variable to the commands it runs, so a hrafnar started from inside a Claude Code \
-             session lacks it. Launch from a terminal, or set [_defaults].claude_token_command \
+             session lacks it. Launch from a terminal, or set claude_token_command \
              in the global hrafnar config (`hrafnar man claude-token`).",
         )
     } else if launch.spec.settings.has_own_claude_token() {

@@ -102,7 +102,7 @@ async fn connect_and_run(
             crate::project::PIN_ENV
         );
     }
-    let args = strip_host(std::env::args_os().skip(1))?;
+    let args = crate::cli::strip_host(std::env::args_os().skip(1))?;
     let cwd = std::env::current_dir()?
         .into_os_string()
         .into_string()
@@ -268,7 +268,7 @@ async fn connect_and_run(
         launch: launch.clone(),
         claude_code_session,
         caller,
-        origin_host: crate::config::hostname(),
+        origin_host: crate::config::hostname().to_string(),
     };
     // From here the command may have started there.
     let (observed, writer) = observe(to_far, from_far, rest, &hello, signals, deadline).await;
@@ -636,68 +636,36 @@ async fn read_frame(
     Frame::read_from(&mut encoded.as_slice())
 }
 
-/// The command's arguments without the `-H` it was given, which must occur
-/// exactly once before any `--`. The value of an option that takes one is
-/// never read as `-H`.
-fn strip_host(args: impl Iterator<Item = std::ffi::OsString>) -> anyhow::Result<Vec<String>> {
-    const VALUED: &[&str] = &[
-        "-C",
-        "--project",
-        "--launch-id",
-        "--label",
-        "--deadline-secs",
-        "-a",
-        "--archetype",
-        "-p",
-        "--profile",
-        "--harness",
-    ];
-    let args: Vec<String> = args
-        .map(|a| {
-            a.into_string()
-                .map_err(|raw| anyhow::anyhow!("argument {} is not UTF-8", raw.to_string_lossy()))
-        })
-        .collect::<anyhow::Result<_>>()?;
-    let mut out = Vec::with_capacity(args.len());
-    let mut found = 0;
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if arg == "--" {
-            out.extend_from_slice(&args[i..]);
-            break;
-        }
-        if arg == "-H" || arg == "--host" {
-            found += 1;
-            i += 2;
-            continue;
-        }
-        if arg.starts_with("--host=") || (arg.starts_with("-H") && arg.len() > 2) {
-            found += 1;
-            i += 1;
-            continue;
-        }
-        out.push(arg.clone());
-        if VALUED.contains(&arg.as_str())
-            && let Some(value) = args.get(i + 1)
-        {
-            out.push(value.clone());
-            i += 1;
-        }
-        i += 1;
-    }
-    if found != 1 {
-        anyhow::bail!("-H is given {found} times; give it once");
-    }
-    Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn stripped(args: &[&str]) -> anyhow::Result<Vec<String>> {
-        strip_host(args.iter().map(std::ffi::OsString::from))
+        crate::cli::strip_host(args.iter().map(std::ffi::OsString::from))
+    }
+
+    /// The scanner removes exactly the `-H` clap read: what is left parses to
+    /// the same command with no host.
+    #[test]
+    fn what_the_scanner_leaves_is_what_clap_read_without_the_host() {
+        use crate::cli::Cli;
+        for args in [
+            &["-H", "bygg", "-p", "review", "--label", "k=v"][..],
+            &["--host=bygg", "message", "ID", "--launch-id", "x"],
+            &["-C", "bz", "-Hbygg", "sessions"],
+            &["-Hbygg", "man", "--", "-H"],
+        ] {
+            let mut argv = vec!["hrafnar"];
+            argv.extend_from_slice(args);
+            let full = Cli::try_parse_checked(&argv).expect("parses");
+            assert_eq!(full.host.as_deref(), Some("bygg"), "{args:?}");
+            let mut rest = vec!["hrafnar".to_owned()];
+            rest.extend(stripped(args).expect("stripped"));
+            let again = Cli::try_parse_checked(&rest).expect("parses again");
+            assert_eq!(again.host, None, "{args:?}");
+            assert_eq!(again.project, full.project, "{args:?}");
+            assert_eq!(again.labels, full.labels, "{args:?}");
+        }
     }
 
     #[test]

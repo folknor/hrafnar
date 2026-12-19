@@ -22,7 +22,7 @@
 //! machines:
 //!
 //! ```toml
-//! [_projects.bygg]
+//! [_hosts.bygg.projects]
 //! bz = "~/Programs/bz"
 //! "folknor/piners" = "$HOME/src/piners"
 //! ```
@@ -208,9 +208,9 @@ pub fn select(selector: Option<&str>) -> Result<Selection> {
             .unwrap_or_else(|| "the global config".to_string());
         format!(
             "-C {selector}\n  \
-             Projects are registered in {file} under [_projects.{}]; a path needs a \
+             Projects are registered in {file} under [_hosts.{}.projects]; a path needs a \
              path spelling (./{selector}).",
-            crate::config::toml_key(&crate::config::hostname())
+            crate::config::toml_key(crate::config::hostname().as_str())
         )
     })?;
     if !path.is_dir() {

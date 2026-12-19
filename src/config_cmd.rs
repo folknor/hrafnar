@@ -30,7 +30,7 @@
 //! availability map and the version checks), so it is testable without `PATH`
 //! or files; `run` only loads, probes and prints.
 
-use crate::config::{self, Harness, HrafnarConfig, Profile, ProfileDef};
+use crate::config::{self, Harness, HrafnarConfig, Profile, ProfileDef, Sourced};
 use crate::harness::VersionCheck;
 use anyhow::Result;
 use std::fmt::Write as _;
@@ -153,7 +153,7 @@ struct EntryView<'a> {
 
 fn listing<'a>(cfg: &'a HrafnarConfig, avail: Availability, checks: &'a Checks) -> Listing<'a> {
     Listing {
-        hostname: &cfg.hostname,
+        hostname: cfg.hostname.as_str(),
         project: cfg
             .project_root()
             .map(|root| root.as_path().display().to_string()),
@@ -388,8 +388,11 @@ pub fn render_projects(cfg: &HrafnarConfig) -> String {
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "projects (for -C, global [_projects.{}]):",
-        config::toml_key(&cfg.hostname)
+        "projects (for -C, global {}.projects]):",
+        cfg.host_table.as_deref().map_or_else(
+            || format!("[_hosts.{}", config::toml_key(cfg.hostname.as_str())),
+            |table| table.trim_end_matches(']').to_owned()
+        )
     );
     if cfg.projects.is_empty() {
         let _ = writeln!(out, "  (none)");
@@ -553,10 +556,24 @@ fn write_text(
         )?,
         None => writeln!(out, "stall_timeout_secs: unset (built-in default)")?,
     }
-    match cfg.claude_token_command {
-        Some(ref command) => writeln!(
+    match &cfg.claude_token {
+        Some(Sourced {
+            value: Some(command),
+            layer,
+            table,
+        }) => writeln!(
             out,
-            "claude_token_command: {command}  (global [_defaults]; run after a claude run fails to authenticate, and before continuing a session that used it)"
+            "claude_token_command: {command}  ({}; run after a claude run fails to authenticate, and before continuing a session that used it)",
+            source(layer.as_str(), table)
+        )?,
+        Some(Sourced {
+            value: None,
+            layer,
+            table,
+        }) => writeln!(
+            out,
+            "claude_token_command: off for this host  ({})",
+            source(layer.as_str(), table)
         )?,
         None => writeln!(out, "claude_token_command: unset")?,
     }
@@ -1124,8 +1141,12 @@ maki = { model = \"openrouter/qwen\" }
 
     #[test]
     fn the_projects_view_is_the_registry_alone() {
-        let global =
-            parse_file("[_projects.host]\nbz = \"~/bz\"\n", "global", Layer::Global).unwrap();
+        let global = parse_file(
+            "[_hosts.host.projects]\nbz = \"~/bz\"\n",
+            "global",
+            Layer::Global,
+        )
+        .unwrap();
         let c = resolve(
             config::ConfigFile::default(),
             Some(global),
@@ -1135,7 +1156,7 @@ maki = { model = \"openrouter/qwen\" }
         .unwrap();
         assert_eq!(
             render_projects(&c),
-            "projects (for -C, global [_projects.host]):\n  bz  ~/bz\n"
+            "projects (for -C, global [_hosts.host.projects]):\n  bz  ~/bz\n"
         );
     }
 
