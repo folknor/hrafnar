@@ -31,10 +31,10 @@ Scope: claude, codex and agy. Grok when it can be tested. Maki is out.
 9. Never inferred from noise: only a positive match on the harness's own
    terminal evidence classifies, and a run with an answer is never blocked.
 10. Documented and tested: `docs/failures.md`, `docs/run.md`,
-    `docs/sessions.md`, `docs/session-log.md`, `docs/claude-token.md`,
-    `docs/message.md` and `docs/launches.md` where their behaviour changes,
-    `--help`, `CHANGELOG.md`, and fixtures built from the real outputs
-    below.
+    `docs/sessions.md`, `docs/session-log.md`, `docs/tree.md`,
+    `docs/claude-token.md`, `docs/deadline.md`, `docs/message.md`,
+    `docs/deliver.md` and `docs/launches.md` where their behaviour changes,
+    `--help`, `CHANGELOG.md`, and the fixtures in "Design".
 
 How each point is met is the "Design" section, agreed in a spar with codex
 (five exchanges, 2026-12-19, ending with no remaining correctness
@@ -83,11 +83,18 @@ checks by hand.
   token command apart, but not a saved login from an ambient token.
   `hrafnar sessions` does not print it.
 - [probe] Today's claude run on plantasjen has `credential: token_command`.
-  dm6's quota run has no `credential` field: it used dm6's saved login or
-  an ambient token, and the record cannot say which.
+  dm6's quota run has no `credential` field. That rules out only the
+  recorded token-command policy: it may have used dm6's saved login, an
+  ambient token, or a profile-supplied token or `ANTHROPIC_API_KEY`, and
+  the record cannot say which.
+- [ref claude.md] On 2.1.353 a login session resumed with a made-up
+  `ANTHROPIC_API_KEY`, or a made-up `CLAUDE_CODE_OAUTH_TOKEN`, got an
+  ordinary 401, and resumed on the login afterwards. Claude's changelog
+  says `claude -p` stops before continuing a session of another account;
+  that stop has not been seen, so its output and exit status are unknown.
 
-How the design treats the token command is under "Design", points 2, 5
-and 7.
+How the design treats the token command is under "Design", sections 2, 4,
+5 and 7.
 
 ## Observed output, per harness
 
@@ -142,17 +149,29 @@ f33288d. Logged-out states were made with an empty home (`CODEX_HOME`,
   `turn failed: claude reported an error (terminal_reason: api_error): Not
   logged in`, "Please run /login", exit 1, a session id, zero usage. The
   token command's "printed nothing" line printed above it. Moving `HOME`
-  also moved the `~/.folk.zshrc` the command reads, so that empty result
-  says nothing about the real token setup; it shows only the path where
-  the command yields no token.
+  also moved hrafnar's global config, so plantasjen's config was copied
+  into the empty home's `.config/hrafnar/config.toml`; that is how the
+  command stayed configured. It also moved the `~/.folk.zshrc` the command
+  reads, so the empty result says nothing about the real token setup; it
+  shows only the path where the command yields no token. What the child
+  actually received was not recorded.
 
 ### codex 0.179.0
 
-- [probe] Not logged in (plantasjen, empty `CODEX_HOME`): codex exits 1 before any
-  session with stderr "Error: Not logged in. Run `codex login` or set
-  CODEX_API_KEY." and a stack backtrace. hrafnar: no session, `run died
-  without a final answer`, and it filed an incident. The reason appears only
-  in the quoted stderr.
+- [probe] Not logged in (plantasjen, empty `CODEX_HOME`): codex exits 1
+  before any session. Its stderr, in order: "Reading prompt from stdin...",
+  then "Error: Not logged in. Run `codex login` or set CODEX_API_KEY.",
+  then a stack backtrace. hrafnar: no session, `run died without a final
+  answer`, and it filed an incident. The reason appears only in the quoted
+  stderr.
+- [verified] The "Reading prompt from stdin..." line is codex's notice for
+  a prompt it reads from stdin without being told to: hrafnar passes no
+  prompt and no `-` (`src/harness/codex.rs`), which selects
+  `RequiredIfPiped`. An explicit `-` selects `Forced`, which prints no
+  notice; `exec resume SESSION_ID -` takes the same path
+  (`exec/src/cli.rs`, `exec/src/lib.rs`). With a managed worktree the login
+  branch can append " Could not remove unused checkout at ..." to the same
+  line.
 - [verified] Out of usage (bygg's `sessions.jsonl`, 11 rows from
   2026-08-13 to 2026-12-08, on older codex builds): stated failure "You've
   hit your usage limit. Visit https://chatgpt.com/settings/usage to purchase
@@ -203,9 +222,11 @@ From hrafnar's code:
   a death because nothing is stated and the exit is non-zero. No resume:
   `after_run` in `src/app/launch.rs` reports a run with no session id
   without a "not auto-resuming" line. The probe's output matches.
-- [read] hrafnar sets `RUST_BACKTRACE=1` on the codex child
-  (`src/harness/codex.rs`), so a codex that exits through an error prints
-  its backtrace on every hrafnar run. That explains the probe's backtrace.
+- [read] hrafnar sets `RUST_BACKTRACE=1` on the codex child by default
+  (`src/harness/codex.rs`); a profile's env is applied after and can
+  override it. That explains the probe's backtrace. It is not guaranteed:
+  codex's direct error exits, such as `enforce_login_restrictions`, print
+  no backtrace at all.
 - [verified] Usage limit: codex prints `thread.started` before any turn, so
   there is a session; `error` plus `turn.failed` set the stated reason,
   `stated_failure` holds, and auto-resume is refused with "not
@@ -213,13 +234,15 @@ From hrafnar's code:
   would veto nothing.
 
 From the codex source, `research/codex`: HEAD 640a5d9e (2026-12-12), crate
-version `0.0.0`. [verified] It is an ancestor of the `rust-v0.179.0` tag,
-176 commits behind and none ahead (GitHub compare). The commits between
-them touching the paths below change none of the facts here, except one:
-0.179.0 adds a never-retried auth kind for an access program requiring
-stronger sign-in (`daybreak_red_strong_session_required`, on 403 and stream
-errors). That rests on commit lists and patch searches, not a full read of
-0.179.0. All facts below are [verified] against the snapshot:
+version `0.0.0`. [verified] It is an ancestor of the `rust-v0.179.0` tag
+(commit def35dcf), 176 commits behind and none ahead, by the GitHub compare
+`openai/codex` 640a5d9e...def35dcf; the tag is not in the local checkout.
+A search of the commits between them touching the paths below found one
+relevant change: 0.179.0 adds a never-retried auth kind for an access
+program requiring stronger sign-in (`daybreak_red_strong_session_required`,
+on 403 and stream errors). That search covers commit lists and patch text,
+not a full read of 0.179.0, so it does not prove nothing else changed. All
+facts below are [verified] against the snapshot:
 
 - Not logged in: `exec/src/lib.rs` checks auth before the thread starts
   and bails with the literal "Not logged in. Run `codex login` or set
@@ -228,7 +251,14 @@ errors). That rests on commit lists and patch searches, not a full read of
   built-in OpenAI provider with no `base_url` override, no workload
   identity, and not fork-only. A second pre-session exit,
   `enforce_login_restrictions`, prints its error with no `Error:` prefix
-  and no backtrace, and exits 1.
+  and no backtrace, and exits 1. [verified] Its texts are in
+  `login/src/auth/manager.rs`: two forced-login-method mismatches (fixed
+  strings, no ids), a workspace mismatch and a missing workspace id (both
+  embedding ids), a credential loading failure, and an optional
+  logout-failure suffix; some of these log the user out.
+- [verified] `GatewayLoginRequired` (`model-provider/src/gateway_auth.rs`)
+  is a credential needing user action, never retried, but it maps to the
+  catch-all `CodexErrorInfo::Other`, so nothing structured tells it apart.
 - Other auth failures: a ChatGPT login whose refresh is permanently
   rejected ends with fixed texts in `login/src/auth/manager.rs`: refresh
   token expired, reused or invalidated, the generic "Your access token
@@ -297,11 +327,15 @@ errors). That rests on commit lists and patch searches, not a full read of
   post-turn compaction hits a usage limit (`core/src/session/turn.rs`): a
   quota error beside an answer.
 - A 429 without those body types becomes "exceeded retry limit, last
-  status: 429 Too Many Requests". It is retried only when the server sent
-  retry advice, then ends ". Try again at YYYY-mm-dd HH:MM:SS UTC.";
-  without advice it fails at once, ending ". Try again later. If this keeps
+  status: 429 Too Many Requests", optionally with a request id. It is
+  retried only when the server sent retry advice. When retries end, the
+  text ends ". Try again at YYYY-mm-dd HH:MM:SS UTC." only if the remaining
+  advised delay is positive, else ". Try again later. If this keeps
   happening, check your provider's rate limits." That "Try again at" is a
-  rate limit, not quota.
+  rate limit, not quota. `flex_unavailable` on a 429 is its own
+  never-retried kind, outside `is_usage_limit`. In release builds the first
+  quick WebSocket reconnect prints no notice, so a retry need not show a
+  `Reconnecting...` line.
 - Exec exits 1 for any failed or interrupted turn, and for any error
   notification that will not be retried, so the exit status separates
   nothing.
@@ -343,14 +377,25 @@ From the rollout of the Dec 8 quota-out run on bygg, all [read]
   `AGY_ERROR` with `status: RESOURCE_EXHAUSTED`, `error_code: 429`,
   `retryable: true`. Stated failure. The digest records agy's own exit 3 as
   `exit_code 3` on all four.
+- [read] A complete payload as recorded, its id shortened:
+  `{"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached.
+  Please upgrade your subscription to increase your limits. Resets in
+  2h50m40s.","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true,"error_id":"c91a9221-..."}`.
+  The status, the code, the quota literal and the duration are all in one
+  payload.
+- [read] Today's adapter takes the first `AGY_ERROR` payload, truncated to
+  2,000 characters, from an 8 MiB stderr head decoded lossily
+  (`src/harness/agy.rs`), and clears the answer whenever a payload exists,
+  even beside a nominal success.
 - [verified] One fresh run (session `d10fe1f1`) hit it mid-turn after 148k
   input tokens. The other three were resumes that failed at once; [read]
   their rows say `usage_unreported: true`, and the adapter cannot know a
   failed resume's own spend (`AgyStream::own_usage`, `src/harness/agy.rs`),
   so their spend is unknown, not zero.
 - [verified] The reset is relative: across the four rows it counts down
-  2h50m40s, 2h49m56s 44 seconds later, then 2h47m47s about two minutes
-  after that; each row time plus its duration lands near 12:43Z. [read] A
+  2h50m40s, 2h49m56s 44 seconds later, 2h49m50s six seconds after that,
+  then 2h47m47s about two minutes later; each row time plus its duration
+  lands near 12:43Z. [read] A
   row's time is stamped after the process ended and was torn down, not
   when agy measured the duration, so that sum is approximate.
 
@@ -366,14 +411,19 @@ From the rollout of the Dec 8 quota-out run on bygg, all [read]
   as a missing login. The error line's lack of a session id does not show
   that no session started: hrafnar decides that from grok's `events.jsonl`
   (`src/harness/grok/mod.rs`).
-- [read] grok's source (`research/grok-build`, at 559751fd) gives a
-  rate-limited request its own ACP code, -32003, but the headless JSON
-  error carries only the message. The message is the provider's detail
-  when there is one, else one of two fixed fallbacks (OAuth, API key).
-  Free usage running out is marked by the provider code
-  `subscription:free-usage-exhausted`, which the formatter turns into its
-  own wording. So on stdout grok's rate limit and its quota differ only
-  in text, and the text is the provider's.
+- [verified] grok's source (`research/grok-build`, a shallow checkout at
+  2bdd1d6a) gives a rate-limited request its own ACP code, -32003, but the
+  headless typed error drops that code; it can carry usage beside the
+  message. The message is the provider's detail when there is one, else one
+  of two fixed fallbacks (OAuth, API key), and an API-key upsell can be
+  rewritten to fixed team copy; the formatted text is sanitized before
+  emission. Free usage running out is marked by the provider code
+  `subscription:free-usage-exhausted`, which the formatter replaces with a
+  fixed `FREE_USAGE_USER_MESSAGE`; the same message slot can also carry
+  provider detail, so that copy is weaker evidence than the code. In-turn
+  auth failures (`SamplingError::Auth`, HTTP 401) become ACP
+  `auth_required`, which the headless error path also drops; those paths
+  are untested. The missing-login message is fixed in `headless.rs`.
 - Out of usage: not observed live.
 
 ### Where the bygg evidence lives
@@ -433,12 +483,17 @@ weekly limit with the same reset, which is consistent with that.
 - Grok out of usage live. Its source shows the quota marker does not
   survive its headless formatter, so grok quota stays unclassified until a
   live sample shows a usable discriminator.
-- The text of codex's second pre-session exit, `enforce_login_restrictions`;
-  it stays unclassified.
+- Whether claude 2.1.352, the oldest version on these hosts, carries the
+  same quota fields: they were seen on 2.1.353 only.
+- The output and exit status of claude's account-switch stop on resume.
+- A live sample of codex's `enforce_login_restrictions` exits; their texts
+  are known from source only.
 
 ## Design
 
-Agreed in the spar. Names are provisional; behaviour is not.
+Agreed in two spars with codex: five exchanges after the first review, and
+three after the second, each ending with no remaining correctness
+objection. Names are provisional; behaviour is not.
 
 ### 1. Where the verdict lives
 
@@ -447,25 +502,48 @@ beside `session_id` and `output`, whatever `output` is. One accessor for
 launch policy, recording and rendering. `output` keeps its meaning: `Err`
 for a turn never established, `Ok` when one was. Codex not logged in moves
 from today's `Ok` with no session id to `Err`, since it never established a
-turn. `Blocked` holds the kind (auth or quota), the harness's own text,
-`resets_at` and its basis, and for claude `auth_inputs`.
+turn. `Blocked` holds the kind (auth or quota), the harness's own text, and
+`resets_at` with its basis. `auth_inputs` is an invocation fact of its own
+(point 7), not part of `Blocked`.
 
 Rejected: a `StopKind` (`stopped` means "message it to continue", and an
 interrupt clears it), and a typed `Err` for pre-turn plus an `Outcome` fact
 for in-turn (one verdict across two interfaces, lost from `outcome_of` and
 `summary_of`).
 
-Set when a positive match on this invocation's terminal evidence states a
-refusal and the invocation has no answer (`has_answer()`, captured or
-recovered). Vetoed when hrafnar's own interrupt, signal or deadline ended
-the turn before that evidence, or when an unverified condition undermines
-attribution: claude went on after its last result or it is unreadable; no
-sealed codex rollout span for this invocation; agy lines naming another
-conversation. A refusal reported before hrafnar later reaped the process
-(the codex watchdog after a terminal error) stands. A refusal and a hrafnar
-stop, both established, are recorded as two observations whatever their
-order; the matchers never match a cancellation record or an error produced
-by cancellation.
+Turn establishment is three states: confirmed turn, confirmed no turn, and
+unknown (a lost or truncated `thread.started`, a child that may have taken
+work). A process that spawned but established no turn returns its process
+evidence (exit code, signal, a stderr excerpt) through a changed adapter
+boundary, so the record keeps a digest for it: captured false, usage
+unreported, and turns 0 only for confirmed no turn. `error` keeps the
+pre-turn error text, `turn_error` the in-turn stated text; `blocked` is a
+separate field.
+
+Raw refusal evidence is captured before anything clears it (claude and agy
+clear `stated` on interruption today). It is promoted to `blocked` only
+after the invocation's own answer and stop rules have run (`Outcome::ended`,
+codex's answer arbitration), and only when the invocation has no accepted
+answer (`has_answer()`, captured or recovered), never judged by retained
+text. A refusal and a hrafnar stop are both recorded when both are
+established; no ordering between them is needed or claimed, because the
+stop's rules govern the status, the interrupted bit and the handoff (point
+4), and the matchers never match a cancellation record or an error produced
+by cancellation. A refusal reported before hrafnar later reaped the process
+(the codex watchdog after a terminal error) stands.
+
+Attribution is vetoed when: claude went on after its last result, or the
+result is unreadable; a codex classification drawn from the rollout has no
+sealed span for this invocation (pre-turn codex needs no rollout); agy
+stdout shows a protocol fault, or a payload or result names another
+conversation.
+
+Adapter-internal continuations: classification is per process, and the
+invocation's verdict is the last process's terminal evidence, vetoed by the
+invocation's accepted-answer state. A grok wake that fails while the
+earlier answer stays accepted is not blocked. An agy denial continuation
+that is refused carries its own refusal and reset separately from the
+session it preserves, so the session survives without losing the verdict.
 
 ### 2. What classifies
 
@@ -473,15 +551,50 @@ Only the harness's own classification, only by positive match.
 
 | harness | auth | quota |
 |---|---|---|
-| claude | main-agent `authentication_failed` closed by a result whose `api_error` is not `usage_limit_reached`, after the token fallback settled | terminal result `api_error: usage_limit_reached`; it wins over a latched auth event and bars the auth fallback |
-| codex | pre-turn: exit 1, no `thread.started`, stderr's first line exactly `Error: Not logged in. Run `codex login` or set CODEX_API_KEY.`; in-turn: terminal `task_complete` with `codex_error_info: unauthorized` | terminal `task_complete` with a `codex_error_info` among codex's five `is_usage_limit` values, `usage_not_included` included |
-| agy | the adapter's existing "did not start a turn" detail exactly the "authentication required" line | every `AGY_ERROR` payload in the run has `status: RESOURCE_EXHAUSTED` and "Individual quota reached." in its own `short_error` |
-| grok | the typed error line's message starting "Not signed in." | unclassified |
+| claude | today's predicate in full (`auth_error`, a stated reason, `terminal_reason: api_error`, a readable last result, no work after it), except a result whose `api_error` is the string `usage_limit_reached`; that field is read by a tolerant decoder separate from `ClaudeResult`, so a non-string value changes nothing | a positively failed terminal result (`is_error: true`, `terminal_reason: api_error`) with `api_error` the string `usage_limit_reached`; it wins over a latched auth event, clears `auth` entirely, and bars the auth fallback |
+| codex | pre-turn: exit 1, `thread.started` absent on a complete read, and stderr's first line exactly `Error: Not logged in. Run `codex login` or set CODEX_API_KEY.`, alone or followed only by codex's own ` Could not remove unused checkout at ` continuation, with or without a backtrace after; in-turn: the terminal record (below) with `codex_error_info: unauthorized`; the forced-login-method mismatches of `enforce_login_restrictions` (fixed strings, no ids), as their own subtype | the terminal record with a `codex_error_info` among the five wire strings `usage_limit_exceeded`, `gateway_spend_limit_exceeded`, `api_key_spend_limit_exceeded`, `project_spend_limit_exceeded`, `organization_spend_limit_exceeded` (a provider `usage_not_included` arrives as `usage_limit_exceeded`) |
+| agy | the adapter's existing "did not start a turn" detail exactly the "authentication required" line | at least one `AGY_ERROR` payload, and every one has `status: RESOURCE_EXHAUSTED`, `error_code: 429`, and a `short_error` that after the `RESOURCE_EXHAUSTED (code 429): ` prefix starts with "Individual quota reached." |
+| grok | the anchored startup shape grok's headless mode emits for a missing login (`headless.rs`), not a bare "Not signed in." prefix | unclassified |
 
-Everything else stays as today: transient 429s and capacity, codex's
-backoff-path 401s, transient refresh failures, workspace and access-program
-denials, `enforce_login_restrictions`, a death with 401 noise. No substring
-search of `response`, stderr or transcripts beyond the exact shapes above.
+`auth` means this invocation needs a different or renewed sign-in; `quota`
+means the provider refused it on usage or plan limits.
+
+hrafnar invokes codex with an explicit `-` on fresh runs and resumes, so
+codex reads the prompt from stdin as `Forced` and prints no "Reading prompt
+from stdin..." notice before the login error; the argv is a test.
+`thread.started` is tracked as its own three-state fact (observed, absent on
+a complete read, unknown), not inferred from `session_id`, which a resume
+pre-fills.
+
+Codex's terminal record: the last `event_msg` whose `payload.type` is
+`task_complete`, bound to this invocation's top-level turn by the
+`root_turn_id` and `turn_id` of its `task_started`, read from
+`payload.error.codex_error_info` and `payload.error.message`. The matched
+turn must remain the final top-level turn attributable to the invocation:
+a later top-level `task_started`, completed or not, means no
+classification. Completions or aborts of other turns, and later bookkeeping
+such as `token_count`, may coexist. The verdict needs a complete suffix
+after the matched record. It decides over stdout's `turn.failed`, and a
+rollout-only refusal is enough.
+
+Agy's payloads: every marked record parsed from complete original lines,
+dropped bytes accounted for, and the read boundary kept separate from EOF;
+a malformed payload, a truncated line or a read that did not complete
+leaves the run unclassified. On stdout only a protocol fault or a result
+naming another conversation vetoes; a nominal `SUCCESS` beside an otherwise
+valid quota payload is still quota, as the adapter already trusts stderr
+over that flag.
+
+Unclassified, and so stated as today: transient 429s and capacity (with
+classification independent of reconnect notices, their count, the retry
+suffix and any request id), `flex_unavailable`, codex's backoff-path 401s,
+transient refresh failures, workspace and access-program denials,
+`enforce_login_restrictions`'s workspace cases, `GatewayLoginRequired`
+(it maps to `CodexErrorInfo::Other`), grok's in-turn auth paths, a death
+with 401 noise, and a claude resume refused after an account switch, whose
+shape is unknown. That list is bounded to the inspected source and
+observations. No substring search of `response`, stderr or transcripts
+beyond the exact shapes above.
 
 Exit 9 promises only "the provider refused this request on usage or plan
 limits". It covers plans that never reset and per-model limits, so it never
@@ -492,18 +605,27 @@ promises that waiting helps unless a reset is known.
 `resets_at` (UTC epoch seconds) and `basis`, persisted together; absent
 means unknown.
 
-- claude, basis `exact`: from `rate_limit_info.resetsAt` on the one
-  main-agent synthetic message with `api_error: usage_limit_reached` and
-  `status: rejected` between the previous result and the terminal one.
-  None or several such messages: unknown, quota kept.
-- agy, basis `estimated`: the duration in the last matching payload's
-  `short_error`, anchored at the instant hrafnar read that payload's line,
-  captured in the reader, never recomputed.
-- codex: unknown. No rollout field ties a reset to the failure: on Dec 8
-  the snapshot written from the error itself is the last `token_count`,
-  `limit_id: premium`, `primary: null`. Its text names the time in the
-  codex process's local zone with no offset, and its short form drops the
-  date relative to an unrecorded "now", so it is not parsed; it is shown
+- claude, basis `exact`: the candidate is an `assistant` event with
+  `parent_tool_use_id` null, `message.model == "<synthetic>"`, top-level
+  `api_error == "usage_limit_reached"`, and
+  `api_error_params.rate_limit_info.status == "rejected"`, between the
+  previous result and the terminal one; the reset is its
+  `api_error_params.rate_limit_info.resetsAt`. Exactly one candidate gives
+  a reset; none or several give unknown. Coverage is tracked over the
+  terminal result's own event interval, malformed envelopes included, and
+  a stream that did not reach EOF makes the reset unknown. Reset trouble
+  never touches the quota verdict, which the terminal result alone decides.
+- agy, basis `estimated`: "Resets in" then at least one of `Nh`, `Nm`,
+  `Ns` in that order, then ".", with checked arithmetic, from the last
+  matching payload, anchored at the instant hrafnar read that payload's
+  line, captured in the reader, never recomputed. A missing or unparsable
+  duration: unknown, quota kept.
+- codex: unknown. No rollout field ties a reset to the failure. On Dec 8
+  the last `token_count` before `task_complete` is `limit_id: premium`,
+  `primary: null`; it is inferred, not established, to be the snapshot
+  written from the error itself. Codex's text names the time in its
+  process's local zone with no offset, and its short form drops the date
+  relative to an unrecorded "now", so it is not parsed; it is shown
   verbatim.
 
 Rendered as an absolute time with an explicit UTC offset, or `unknown`. A
@@ -514,44 +636,101 @@ row from before this feature has no `blocked` at all.
 8 for auth, 9 for quota. Three facts are kept apart: the selected invocation
 (what is displayed), the recovery disposition (what recovery did, or why it
 did not run), and the command status, sealed after settlement and
-supervisor arbitration as today. The command status is 8 or 9 when the
-selected invocation is blocked and nothing outranks it: 3 (left running)
-outranks everything as today, 7 applies when the deadline is why there is
-no accepted result, signals as today, an interrupt keeps its status. A
-watchdog reaping a process after an established refusal is not a
-supervisor stop: 8 or 9. `-H` and nested commands decode 8 and 9; an older
-client reads them as 1. A sender whose queued message a running launch took
-keeps today's delivery status 0. `hrafnar message` that runs its own turn
-and is blocked exits 8 or 9. A launch inspector reads the sealed status and
-says unconfirmed when there is none, never reconstructing it from a digest.
+supervisor arbitration as today.
+
+Precedence, for the command whose supervisor owns the status: a
+supervisor-owned exit (signal, overdue) first, [read] since
+`Lifecycle::settle` returns it whatever the command reports; then 3 (left
+running); then 7 when the deadline is why there is no accepted result; then
+8 or 9 when the selected invocation is blocked; then 1. An interrupt keeps
+its status. A watchdog reaping a process after an established refusal is
+not a supervisor stop: 8 or 9.
+
+The deadline promotes 8 and 9 to 7 as it does 1 today (`TaskOutcome::exit`
+promotes only `Failed` now). Causality is a typed `recovery_stopped` set at
+the cancellation boundary, never a late `stop_requested()` snapshot, so the
+token helper's stop is no longer flattened to a string. Confirmation of
+entry decides selection, cancellation decides exit: every boundary where
+the deadline stops the fallback (before settling, during the helper or the
+lock, before entry, the replacement itself) gives 7; a fallback that had
+already failed on its own before the deadline gives 8; a deadline arriving
+after a replacement's accepted refusal leaves that refusal's status.
+
+`-H` and nested commands decode 8 and 9; an older client reads them as 1.
+The `-H` caller's status keeps the relay's own uncertainty verdict (3 for
+an unconfirmed admitted launch), so it can differ from the remote seal. A
+sender whose queued message a running launch took keeps today's delivery
+status 0. `hrafnar message` that runs its own turn and is blocked exits 8 or
+9. A launch inspector reads the sealed status and says unconfirmed when
+there is none, never reconstructing it from a digest.
 
 ### 5. Multi-attempt launches
 
 - Claude token fallback: the `StatedFailure` branch stays and the fallback
   runs inside it first. The first attempt's `blocked: auth` is a fact from
-  when it is observed, written by `settle_abandoned`. A replacement that
-  spawned is selected, whatever it then did; one that did not spawn (no
-  token, helper failed, lock refused, spawn failed) leaves the first
-  selected, with the reason the fallback did not happen and the
-  replacement's error kept on the launch. The deadline stopping it gives 7.
+  when it is observed, written by `settle_abandoned`; "provisional" applies
+  only to the launch verdict. A replacement is selected only on evidence
+  that it entered the harness: a recognized harness protocol event, or a
+  recognized pre-init refusal. A profile wrapper's banner, the keeper's
+  `Spawned` alone (it is also sent for a child killed before `exec`), a
+  pre-exec death or a lost acknowledgement leave the first selected and the
+  replacement's execution uncertain, with its record and settlement
+  obligations kept. No token, a failed helper or a refused lock leave the
+  first selected with the reason the fallback did not happen.
+- Recovery is journaled per source attempt, with a checked append, not the
+  best-effort journal note: an intent event before a replacement is
+  admitted, an outcome event once entry is confirmed or fails. If the
+  intent cannot be written, the replacement is not admitted. If the outcome
+  cannot be written after the replacement entered, the replacement keeps
+  and settles its actual result and the recording failure is surfaced. An
+  inspector with the intent only reports the outcome as unrecorded. A
+  launch that later took a message keeps its recovery events; the
+  message's turn is a new attempt. The launch's final record names the
+  selected attempt.
 - Codex auto-resume: a blocked resume wins the launch; the first death keeps
-  its incident and row; the launch view shows both.
-- Queued messages: the queue is closed when the selected or the last
-  launched invocation is blocked; otherwise `take_message`'s existing
-  requirements apply, keeping the existing distinction between the selected
-  result and the receipt run. The message returns to its sender, whose own
-  command continues under its existing rules: `--no-continue` still refuses,
-  admission gates apply, and a turn it starts that is blocked exits 8 or 9.
-- No incident and no auto-resume for a blocked invocation.
+  its incident and row; the launch view shows both. A resume blocked as an
+  `Err` writes no session row, so the original death stays the session's
+  latest row: that is the contract. The audit record keeps the requested
+  session id even when no turn was established, and `sessions ID` adds a
+  line naming any later blocked audit-only attempt of the same session,
+  project and harness, in invocation order.
+- Queued messages: "closed" means declining the current take only, when the
+  selected or the last launched invocation is blocked; no
+  `launches::Closure` is published, so a successful replacement stays
+  messageable. Otherwise `take_message`'s existing requirements apply,
+  keeping the distinction between the selected result and the receipt run.
+  The message returns to its sender, whose own command continues under its
+  existing rules: `--no-continue` still refuses, admission gates apply, and
+  a turn it starts that is blocked exits 8 or 9.
+- Receipts carry the message's delivery disposition separately from the
+  sidecar disposition, with both the targeted run's and the final run's
+  identities. An intentional audit-only refusal is distinguished from a
+  recording failure: a waiting sender gets not-delivered (exit 4) with the
+  refusal as the reason, not today's "no recorded handoff" exit 1, and
+  `--no-continue`, `--launch` and `hrafnar interrupt` report it the same
+  way. `interrupt` reports its own interruption and the refusal
+  independently.
+- No incident and no auto-resume for a blocked invocation; `after_run`
+  vetoes resume on `blocked` itself, independently of `stated`.
 
 ### 6. Where it shows
 
-- Live: printed once, on stdout, as a digest, for `Ok` and `Err` alike.
-  `blocked: auth` or `blocked: quota` replaces `turn failed:` as the first
-  outcome line, the harness's text after it, then `resets:` (time and basis,
-  or `unknown`), then the next move. No "run died" note beside it, no
-  generic stderr error line for a pre-turn refusal, no codex backtrace (that
-  is hrafnar's own `RUST_BACKTRACE=1` default).
+- Live: printed once, on stdout, as a digest, for `Ok` and `Err` alike, by
+  one renderer that owns a blocked invocation. `blocked: auth` or `blocked:
+  quota` replaces `turn failed:` as the first outcome line, the harness's
+  text after it, then `resets:` (time and basis, or `unknown`), then the
+  next move (below). Interim model text, refusal text and process
+  diagnostics stay separate fields through recording and rendering, so
+  none leaks into another; interim text from a mid-turn refusal is printed
+  labelled as interim. Suppressed for a blocked invocation:
+  `claude_auth_retry`'s bare stated-failure line (the fallback disposition
+  line replaces it), `run_launch`'s "not auto-resuming", the "run died"
+  note, the generic stderr error line of a pre-turn refusal, codex's
+  fallback text with its stderr and backtrace, and the stall hint. Kept:
+  `run_message`'s warning that another turn was interrupted, the claude
+  warning that a prompt may have been recorded, teardown warnings, and
+  `render_result`'s unresolved-claim warning (its parameter renamed off
+  `blocked`).
 - `sessions ID`: when the blocked invocation is the row displayed; a later
   invocation displaces it as any row does. The codex transcript answer
   substitution is suppressed for a blocked row.
@@ -562,32 +741,101 @@ says unconfirmed when there is none, never reconstructing it from a digest.
 - JSON forms of those views carry `blocked` (kind, text, `resets_at`,
   `basis`) and, for claude, `auth_inputs`.
 - Session-log eligibility is unchanged: a refusal that established no
-  session, or a claude `BeforeWork` refusal, gets no session row.
+  session, or a claude `BeforeWork` auth refusal, gets no session row. A
+  quota verdict clears `auth`, so a claude quota refusal is written as a
+  row where session identity and recording policy permit one: the session
+  holds the prompt, and resuming it after the reset is legitimate.
+
+### Next move
+
+Rendered from typed evidence and receipt facts in priority order, so
+overlapping cases cannot tell a caller to replay while execution is
+uncertain:
+
+1. Settlement: exit 3 or an unconfirmed status leads, and the provider
+   advice after it is conditional.
+2. Execution uncertainty: a replacement whose entry is unknown, or possible
+   earlier work. Tool activity proves possible work, not edits attributable
+   to this invocation, so the advice says the run may have acted and not to
+   replay blindly.
+3. Receipt facts: a message that already interrupted another turn; a
+   message not delivered because of the refusal.
+4. Provider advice. Auth: missing login (log in to that harness); refresh
+   permanently rejected (log out and sign in again); forced-method mismatch
+   (use the required sign-in method); token helper missing, failed or
+   printed nothing (fix `claude_token_command`); replacement refused (the
+   token is rejected too); credential variables present but refused (the
+   advice names them as present, never as the one the provider rejected);
+   an unclassified resume failure with changed inputs. Quota: exact reset
+   (another harness now, or this one after the time); estimated reset
+   (likewise, saying it is approximate); no reset (another harness, or
+   check the plan or spend limits, which may not reset).
 
 ### 7. Claude credentials
 
 `credential` on the session row stays the session's inheritance policy.
-Per invocation, `auth_inputs` lists the credential variables present and
-non-empty after trimming in the child's effective environment
-(`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`), each with its provenance:
-`ambient`, `profile` or `token_command` (the token injected for this
-invocation). The non-empty test is one predicate shared with the fallback's
-ambient-token check. Serialized: `[]` observed empty, rendered "no tracked
-credential variables supplied"; `null` for an invocation that never
-spawned; absent on older rows. A token command that yielded nothing is a
-fallback outcome, not an input. hrafnar never claims which credential ran
-out.
+Per invocation, `auth_inputs` records the credential variables
+(`CLAUDE_CODE_OAUTH_TOKEN`, `ANTHROPIC_API_KEY`) that hrafnar's fallback
+predicate counts as usable in the child's effective environment, each with
+its origin: `ambient`, `profile` or `token_command` (the token injected for
+this invocation). It is documented as exactly that, not as what claude
+selected. An explicit empty or whitespace-only override is recorded as its
+own entry, flagged empty. The usable test is one predicate shared with the
+fallback's ambient-token check. It is an invocation fact on the session
+row, the audit entry (which also starts copying `credential`) and the
+journal attempt. Serialized with a custom (de)serializer keeping three
+states: `[]` observed empty, rendered "no tracked credential variables
+supplied"; `null` when no spawn was requested; absent on older rows. It is
+recorded from the environment hrafnar built for any spawn it requested. A
+token command that yielded nothing is a fallback outcome, not an input.
+hrafnar never claims which credential ran out.
+
+Privacy: the guarantee covers the new metadata. `auth_inputs` holds
+variable names and origins, never values. Redaction is applied to
+output-bound strings before truncation, on every new copy (the refusal
+text, the stderr excerpt, journal fields), with classification and stop
+types kept typed rather than collapsed into strings; the redactor learns
+`ANTHROPIC_API_KEY` as well as the OAuth token. Provider text is otherwise
+kept as today: it can carry account or workspace ids, and sanitizing it is
+out of scope.
 
 ### 8. Required fixtures
 
-From the real outputs above, plus: a claude result with a latched auth
-event and `usage_limit_reached` (quota, no fallback); a codex rollout with a
-terminal quota error and a later `premium` snapshot (quota, reset unknown);
-a codex refusal followed by a watchdog reap (exit 9); a claude launch whose
-replacement never spawned, the first refusal selected, ending on the
-deadline (exit 7, all three facts in `--launch`); agy runs with one, two
-agreeing and two disagreeing payloads; a codex answer kept beside a
-post-turn compaction quota error (not blocked).
+Built from complete wire records, the real outputs above where they exist:
+
+- claude: a latched auth event with a `usage_limit_reached` result (quota,
+  no fallback, `auth` cleared, row written); an auth event closed by a
+  non-API stop (no auth, no fallback); a non-string `api_error` (today's
+  answer unchanged).
+- codex: the logged-out stderr with immediate EOF and with a backtrace,
+  fresh and resume, and the `-` argv; a refused resume with a known session
+  id and no `thread.started`; a quota refusal only in the rollout with a
+  stale retry notice on stdout (no incident, no resume); the Dec 8 order,
+  the earlier `codex` window with a valid reset, then the `premium`
+  snapshot, then `task_complete` (quota, reset unknown, not borrowed); a
+  snapshot after `task_complete` (bookkeeping); a provider
+  `usage_not_included` arriving as `usage_limit_exceeded` (quota) and a
+  literal `usage_not_included` wire value (not quota); a refusal for turn A
+  then a later top-level `task_started` (unclassified); a refusal followed
+  by a watchdog reap (exit 9); an answer kept beside a post-turn compaction
+  quota error (not blocked).
+- agy: one payload, two agreeing, two disagreeing, a truncated line, an
+  incomplete read, a duration with no component, a nominal `SUCCESS`
+  beside a valid quota payload (quota), and a denial continuation refused.
+- grok: a wake that fails while the earlier answer stays accepted (not
+  blocked).
+- launches: a claude replacement killed before `exec` that still sends
+  `Spawned` (first selected); a replacement that never entered, the first
+  refusal selected, ending on the deadline (exit 7, selected attempt,
+  recovery events and status all shown by `--launch`); a successful
+  fallback followed by a queued message; an intentional audit-only refusal
+  with waiting senders (`message`, `--no-continue`, `--launch`,
+  `interrupt`); a refusal racing interrupt, deadline, signal and leftover
+  processes (exit, seal, digest and handoff agree); a remote launch that
+  seals a refusal while the caller cannot confirm settlement.
+- history: every projection, live and persisted, old rows included, with
+  absent, `null` and `[]` kept apart; provider text containing either
+  tracked credential (no new disclosure).
 
 ## Lateral findings, to file in `bz`
 
