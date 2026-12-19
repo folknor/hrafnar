@@ -739,6 +739,21 @@ pub fn install_deadline(
 /// another host is stopped once that host is gone (`remote`), as its deadline
 /// would stop it. `lifeline` is the read end its server handed it; the server
 /// closes the other end when it loses its client, or by dying.
+///
+/// Only a caller that set up a lifeline (this, and a nested broker client)
+/// is watched. A command run locally has none, on purpose: in Unix a parent
+/// exiting is not a cancellation, since a command may rightly outlive the
+/// shell or job that started it, so no parent-death watch stands in for it.
+/// Keeper teardown covers `hrafnar` dying, not its caller. A Claude Code
+/// subagent is not a process at all: it runs inside the Claude Code session,
+/// which owns the background shell and stays alive when the subagent dies
+/// (as on a usage-limit error), so no signal or closed pipe reaches the run,
+/// and it runs to completion, recorded and resumable. Stopping that shell is
+/// Claude Code's task lifecycle. A Claude Code hook stopping the runs of a
+/// failed subagent was rejected: the caller is attribution, taken only from
+/// a literal `--launch-id` in a Bash call the hook can parse, so it could
+/// never give the guarantee a lifeline does, and it would couple runs to
+/// hook semantics hrafnar does not own.
 pub fn install_caller_watch(
     lifecycle: Lifecycle,
     launch: Option<crate::launches::Launch>,
