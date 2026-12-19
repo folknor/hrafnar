@@ -229,8 +229,10 @@ impl Spawned {
 /// explain: it saw only silence. stderr is then the only account of the
 /// death, kept here and never in the turn's text or reasons. Anything else
 /// already explains the turn; an interrupted harness's own complaint would
-/// only restate the interrupt. A backtrace beside a stated failure belongs
-/// in diagnostics, such as a codex incident bundle, outside the turn digest.
+/// only restate the interrupt. Stated and unverified failures keep their
+/// own evidence. An additional audit excerpt would retain arbitrary process
+/// output for already explained failures. Codex incident bundles can hold
+/// that output when diagnosing suspicious runs.
 /// A clean exit is no explanation either: a
 /// harness that exits 0 with no answer and nothing stated is as unexplained
 /// as a crash.

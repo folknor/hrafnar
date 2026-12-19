@@ -871,23 +871,6 @@ These are [verified] against bygg's records, except where marked.
   live lines of a failed agy or grok continuation, and maki's denials pass
   as the harness gave them, so a credential a profile hands one of those
   children is recorded if it echoes it.
-- [read] No integration test drives a launch closed to messages (stopping,
-  or at its message limit) against `hrafnar message --no-continue` or
-  `--launch` while its run is in flight; the relay cycle, uninterruptible
-  harness and pre-mailbox owner refusals are covered in
-  `tests/message_delivery.rs`.
-- [read] Consider a bounded, redacted audit-only stderr excerpt for a turn
-  with a stated or unverified failure reason, such as a backtrace beside
-  codex's `turn.failed` or diagnostics beside grok's unrecognised result.
-  Today any such stderr survives only when codex writes an incident bundle.
-- [read] `RecordCtx::note_outcome`, journaling a dead codex run's outcome
-  before its auto-resume, is best effort (`Launch::outcome` warns and marks
-  `Failed`), so a resume still runs when that line could not be written;
-  only the new recovery intent is a checked gate.
-- [read] `scripts/grok-probe-signal.py`, the one older grok probe, is cited
-  by no `reference/` page or source comment, so nothing says to re-run it
-  after a grok upgrade; `reference/grok.md` cites only the new
-  `scripts/auth-refusal-probe.py`.
 - agy 1.6.1 has separate quota pools, "Gemini Models" and "Claude and
   GPT models". On plantasjen, `agy usage` showed exact UTC resets for each
   pool's Weekly and Five Hour limits, with Gemini's five-hour pool at

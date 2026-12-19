@@ -29,6 +29,8 @@ way. Usage on it is no test: grok attaches its bill only once there is one,
 so a rate limit on the first request prints the same line as a missing
 login. A grok that is killed prints nothing at all, and neither does one
 that handles a SIGINT or SIGTERM mid-turn (`terminated_by_signal`).
+After a grok upgrade, use `scripts/grok-probe-signal.py` to recheck output
+and session log events when a signal arrives at each stage of a turn.
 
 What settles it is the session's `events.jsonl`, which grok only appends to
 and whose `turn_started` is written before the first model request. Three

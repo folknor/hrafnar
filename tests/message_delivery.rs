@@ -716,3 +716,76 @@ fn a_turn_in_flight_refuses_a_message_alike_whether_sent_or_previewed() {
     let _ = owner.wait_with_output();
     let _ = std::fs::remove_dir_all(&env.root);
 }
+
+#[test]
+fn a_closed_launch_refuses_messages_while_its_turn_is_in_flight() {
+    use hrafnar::launches::{Closure, Declines};
+
+    let env = Env::new();
+    let owner = env.spawn(
+        &["--harness", "claude", "--launch-id", "closed-owner"],
+        "owner",
+        b"the task",
+    );
+    let sid = env.signalable();
+    let data = env.root.join("data");
+    let live_turn = || {
+        hrafnar::inflight::read_live(Some(&data))
+            .into_iter()
+            .find(|marker| marker.session_id == sid && marker.signal_ready)
+            .expect("the original turn still runs")
+    };
+    let run_id = live_turn().run_id.clone();
+    let inflight = data.join("hrafnar/inflight");
+    let closure = data.join("hrafnar/launches/ids/closed-owner.closed");
+
+    // Publish the owner's closure directly to exercise the sender's refusal
+    // with a stable live turn, independent of stop timing or the message cap.
+    for (declines, reason) in [
+        (Declines::Stopping, "launch closed-owner is stopping"),
+        (
+            Declines::Cap,
+            "launch closed-owner has taken as many messages as one launch takes",
+        ),
+    ] {
+        let record = Closure { declines, epoch: 0 };
+        std::fs::write(&closure, serde_json::to_vec(&record).expect("closure json"))
+            .expect("plant closure");
+        for selector in [
+            ["--no-continue", sid.as_str()],
+            ["--launch", "closed-owner"],
+        ] {
+            for dry_run in [false, true] {
+                let mut args = vec!["message"];
+                args.extend(selector);
+                if dry_run {
+                    args.push("--dry-run");
+                }
+                let out = env
+                    .spawn(&args, "sender", b"the follow-up")
+                    .wait_with_output()
+                    .expect("message exits");
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                assert_eq!(out.status.code(), Some(4), "{args:?}: {stdout}{stderr}");
+                assert!(stdout.contains(reason), "{args:?}: {stdout}{stderr}");
+                assert_eq!(live_turn().run_id, run_id);
+                assert!(!inflight.join(format!("{sid}.{run_id}.mailbox")).exists());
+                assert!(!inflight.join(format!("{sid}.{run_id}.accepted")).exists());
+                assert!(!inflight.join(format!("{sid}.interrupt")).exists());
+            }
+        }
+    }
+
+    let ended = env
+        .spawn(&["interrupt", &sid], "sender", b"")
+        .wait_with_output()
+        .expect("interrupt exits");
+    assert!(
+        ended.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ended.stderr)
+    );
+    let _ = owner.wait_with_output();
+    let _ = std::fs::remove_dir_all(&env.root);
+}

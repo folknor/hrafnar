@@ -76,9 +76,11 @@ impl RecordCtx {
         self.record_policy(result, sidecar)
     }
 
-    /// Journal an attempt's outcome now, ahead of its rows: for an attempt
-    /// whose rows wait on a later one (the dead run an auto-resume follows),
-    /// so a panic in between cannot lose what it returned.
+    /// Save the dead attempt's facts for panic reconciliation while its rows
+    /// wait for auto-resume. The journal outcome is best effort: a failed
+    /// append warns once and leaves the recovery intent without the source's
+    /// outcome line. Recovery admission depends on the intent write. Session
+    /// and audit rows have independent write obligations.
     pub(super) fn note_outcome(&self, result: &harness::HarnessResult) {
         if let Some(launch) = &self.launch {
             launch.outcome(&self.row(result), result);
