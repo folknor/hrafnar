@@ -56,6 +56,8 @@ its access restored. A damaged line that names no session refuses nothing.
 - **`operator_prompt`**, **`assembled_prompt`**: the two prompts
 - **`response`**, **`error`**: the answer, or why there was none
 - **`digest`**: the flat run summary: exit, capture, turns and token usage.
+  Its `exit_code` and `signal` are the harness process's, not hrafnar's own
+  exit status.
   Codex, claude, maki and agy record it on every turn; grok only when
   something went wrong. `turns` is null when the turn count is unknown,
   and on a claude or maki row a `turns` of 0 beside `usage_unreported`

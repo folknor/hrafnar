@@ -119,7 +119,8 @@ Output: a `--- <harness> ---` header, then `session: <ID>`, then the
 response. When hrafnar prints a turn's response, it prints a digest between
 the session line and the response, always for codex, claude, maki and agy; a
 grok run omits it when it captured a clean answer and exited 0:
-  exit / signal     the harness process's exit status
+  harness exit / harness signal
+                    the harness process's exit status, not hrafnar's own
   captured          true if a final answer was captured; false means the text
                     below is an interim note, not a conclusion
   turn failed       the reason the harness gave for ending the turn

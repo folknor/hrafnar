@@ -227,12 +227,19 @@ fn render_status(
     outcome: &Outcome,
     facts: &super::outcome::StatusFacts<'_>,
 ) {
+    // The status is the harness process's, never hrafnar's own, and the
+    // numbers overlap: agy exits 3 on a model or API failure where hrafnar's
+    // 3 means something was left running. The `harness` prefix keeps the
+    // two apart wherever this prints, a live run or `hrafnar sessions`, which
+    // has no `--- <harness> ---` header above it. The persisted keys stay
+    // `exit_code` and `signal`: `sessions.jsonl` is never migrated, and a
+    // renamed key would split every `jq` over old and new rows.
     let _ = match exit_code {
-        Some(code) => writeln!(out, "exit: {code}"),
-        None => writeln!(out, "exit: -"),
+        Some(code) => writeln!(out, "harness exit: {code}"),
+        None => writeln!(out, "harness exit: -"),
     };
     if let Some(signal) = signal {
-        let _ = writeln!(out, "signal: {signal}");
+        let _ = writeln!(out, "harness signal: {signal}");
     }
     for line in outcome.lines(facts) {
         let _ = writeln!(out, "{line}");
@@ -296,6 +303,28 @@ mod tests {
         assert_eq!(
             usage_lines(None, None),
             "turns: unreported\nusage: unreported\n"
+        );
+    }
+
+    /// The status line names the harness, so an agy exit 3 never reads as
+    /// hrafnar's own exit 3.
+    #[test]
+    fn render_status_names_the_harness_process() {
+        let digest_of = |exit| {
+            let d = Digest {
+                exit,
+                ..Digest::default()
+            };
+            let mut out = String::new();
+            render_digest(&mut out, &Outcome::no_answer(), &d, None);
+            out
+        };
+        let out = digest_of(crate::process::Exit::Code(3));
+        assert!(out.starts_with("harness exit: 3\n"), "{out}");
+        let out = digest_of(crate::process::Exit::Signal(libc::SIGKILL));
+        assert!(
+            out.starts_with("harness exit: -\nharness signal: SIGKILL\n"),
+            "{out}"
         );
     }
 
