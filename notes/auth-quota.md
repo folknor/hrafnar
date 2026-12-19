@@ -891,26 +891,54 @@ entry.
 
 These are [verified] against bygg's records, except where marked.
 
-- [read] `hrafnar message --dry-run` stays silent when the session's
-  harness is not on the PATH (`warn_unsupported` in `src/app/message.rs`
-  leaves it to the real message), unlike a run's dry run, which warns.
-  Over `-H` that previews a message the real one refuses.
+- [read] `hrafnar message --dry-run` on a recorded session runs
+  `resume_record` before its preview, so a record naming an unsupported
+  harness ends the dry run with an error (exit 1) rather than the warning
+  and exit 0 `warn_unsupported` would give; and where marker and record
+  disagree on the harness, it checks the record's first while `prepare`
+  checks the marker's.
+- [read] The own-login contradiction, the pinned-config wording of the
+  missing-token-command refusal, and either refusal on a first turn in
+  flight with no row have no test; `plan` in `src/app/message.rs` is not
+  unit-testable as is, because its first veto looks for the harness binary
+  on the PATH.
 - [probe] bygg's PATH for an ssh command lacks `~/.npm-global/bin` and
   `~/.cargo/bin`; only its `~/.zshrc` adds them, so codex runs over `-H`
   fail there until the operator moves the PATH setup into `~/.zshenv`.
   Host configuration, not hrafnar's; the refusal now says so.
-- `sessions.jsonl` holds both prompts in every row, and the response when
-  there is one: 128.6 MB and 13,818 rows on bygg, the largest row 96 KB.
+- `ps`, `transcript`, `sessions --usage` and the end-of-launch warmth gate
+  now read the session log as `Snapshot<Elided>` (`read_elided*`), keeping
+  no prompt or response. Still on the full-text `Snapshot::read`, though
+  they show no text: `hrafnar message` (four reads in `src/app/message.rs`),
+  `message_launch.rs` (passes the row to `message_target`),
+  `launches::tree` (`--launch`), and `history::run_invocation_list` (the
+  `sessions --json` listing). They were held back only because those files
+  were being edited in parallel. Once they move, flip the default:
+  `Snapshot<T = Elided>`, with the text read opt-in for the two history
+  views that show it; `InheritedSettings::from_record` and
+  `token_command_session` go generic then too.
+- `fsutil::read_jsonl` reads a whole session log into one buffer before any
+  row is parsed, so even an elided read peaks at the file's size while it parses; a line-at-a-time reader under the same `LOCK_SH`
+  would bound it by the largest row.
+- `Snapshot::retain_project` filters after the whole log is decoded, so a
+  project-scoped command still decodes every other project's rows.
+- `sessions::Names` reads only `session_id`, so a session-log row that does
+  not read cannot be matched to its `run_id`: `hrafnar sessions --run ID`
+  says "no recorded run" for a run whose only record is such a row (an
+  unreadable session-log file is already reported as unknown). Reading
+  `run_id` there too, and exposing it to `sessions::tree::Index::hidden`,
+  closes it.
+- `hrafnar sessions ID` and `--run` still read every project's audit file
+  whole (about 96 MB on plantasjen, under 0.5 s); only lines the session log
+  does not already hold are parsed whole. A lazy index that parses only the
+  nodes a command shows would cut the rest, at the cost of finding a damaged
+  line only when it is shown.
+- The audit log's skipped-line warning reuses the session log's wording,
+  "unreadable rows of .../audit.jsonl"; audit lines are not rows.
 - The claude 429 row stores the error text as `response`, with `error` null
   and `cost_usd` -0.0.
 - Codex usage-limit rows record every token count as 0 and `turns` as 0,
   though the run can have done real work first.
-- agy's own exit 3, recorded as the digest's `exit_code`, reads like
-  hrafnar's exit 3.
-- Five man topics sit within 200 bytes of the 12,000-byte cap
-  (`MAX_TOPIC_BYTES` in `src/man.rs`): `message.md`, `profiles.md`,
-  `failures.md`, `run.md`, `sessions.md`. Point 10's doc work lands in
-  four of them, so a split or trim is due before it.
 - The persisted digest views (`print_digest_summary`, and the `--launch`
   and `--run` JSON through `AttemptView` and `sessions::tree::Node`) do not
   yet read the row's `blocked`; `--help`'s digest legend and
@@ -919,3 +947,25 @@ These are [verified] against bygg's records, except where marked.
 - One caller (same `parent_run`) resumed agy session `5526c978` into a
   quota wall at 09:53:07Z and again at 09:55:16Z, after being told it reset
   in nearly three hours.
+- `run_message` in `src/app/message.rs` still names the kept-claims
+  reason `blocked` (its local beside `print_result`); everywhere else
+  outside `src/claims.rs` it is now `claims_kept`. Rename it there.
+- `--help`'s digest legend (`src/cli.rs`) says `captured: false` means the
+  text below is an interim note, but a recovered codex answer also reads
+  `captured: false`; `docs/failures.md` gets it right.
+- An agy turn that dies after `init` with no `result` and no `AGY_ERROR:`
+  line drops its other stderr in `interpret` (`src/harness/agy.rs`), so the
+  digest's `harness exit:` is the only harness fact left; the pre-`init`
+  branch keeps stderr. Surface it as the reason when no result came.
+- Per the agy partner, a turn with a `stopped:` line but no stated failure
+  also gets `note: run died without a final answer` from `Outcome::lines`
+  (`src/harness/outcome.rs`), which does not check `stopped`. Unverified.
+- `src/cli.rs` (the nested-commands paragraph of `--help`) points at
+  `hrafnar man run` for a nested command's behaviour; the topic that
+  describes it is `hrafnar man nested`.
+- `harness::print_digest_summary`, the persisted twin of `render_digest`
+  that `sessions ID` and `--run` print through, writes with `out!` and has no
+  test of its text; `render_result` is now driven by tests, but the persisted
+  digest's line order and `harness exit:` wording are pinned only through
+  `render_digest`. The claude auth warning `run_message` prints between
+  `release_claims` and `print_result` is untested at that site too.

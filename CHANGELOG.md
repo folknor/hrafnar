@@ -5,6 +5,26 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `hrafnar sessions ID` and `--run` warn about audit log lines and files
+  they could not read, and no longer report a run whose record could not be
+  read as not recorded.
+- `hrafnar incidents` labels the harness's status `harness-exit=` and
+  `harness-signal=` instead of `exit=` and `signal=`.
+- New man topics `nested`, `ps`, `signals`, `stall`, `left-running` and
+  `profile-errors` take sections that were in `run`, `sessions`,
+  `message`, `failures` and `profiles`; those topics point to them.
+- `hrafnar message --dry-run` warns when the session's harness is not found
+  or not supported, as a run's dry run does, instead of previewing a message
+  the real one would refuse.
+- `hrafnar message --dry-run` also warns when a claude session created with
+  a `claude_token_command` token cannot get one (the command is not
+  configured) or its turn in flight contradicts that. The real message now
+  refuses the missing command before probing the harness version.
+- The digest's first lines are `harness exit:` and `harness signal:`, not
+  `exit:` and `signal:`, so a harness's status (agy's exit 3) no longer
+  reads as hrafnar's own. Match on the new prefix; the
+  `digest.exit_code` and `digest.signal` keys, in the session log and in
+  every `--json` view, are unchanged.
 - Over `-H`, a refusal that a harness is not installed, and `list` when one
   is missing, say they searched the PATH an ssh command gets on that host;
   `hrafnar man remote` says harnesses must be on it and where to set it.
