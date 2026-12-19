@@ -95,7 +95,7 @@ struct Source {
 }
 
 /// `Source::unreadable` for session `id`.
-fn unread_rows(snapshot: &sessions::query::Snapshot, id: &str) -> Vec<String> {
+fn unread_rows<T>(snapshot: &sessions::query::Snapshot<T>, id: &str) -> Vec<String> {
     let hiding = snapshot.unread.hiding(id);
     hiding.iter().map(ToString::to_string).collect()
 }
@@ -106,7 +106,7 @@ fn unread_rows(snapshot: &sessions::query::Snapshot, id: &str) -> Vec<String> {
 /// the path is where the main transcript is or was, from which the subagent
 /// directory and every continuation key derive.
 fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
-    let snapshot = sessions::query::Snapshot::read();
+    let snapshot = sessions::query::Snapshot::read_elided();
     if snapshot.find(id).is_some() {
         return locate_in(&snapshot, id, selector, streams);
     }
@@ -149,7 +149,12 @@ fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
     }
     // No marker. The run may have recorded and ended since the rows were read:
     // read them again before deciding the session is not hrafnar's.
-    locate_in(&sessions::query::Snapshot::read(), id, selector, streams)
+    locate_in(
+        &sessions::query::Snapshot::read_elided(),
+        id,
+        selector,
+        streams,
+    )
 }
 
 /// The format of a harness's transcript, or the refusal naming what is served.
@@ -248,8 +253,8 @@ fn in_flight(
     })
 }
 
-fn locate_in(
-    snapshot: &sessions::query::Snapshot,
+fn locate_in<T>(
+    snapshot: &sessions::query::Snapshot<T>,
     id: &str,
     selector: Option<&str>,
     streams: bool,
@@ -339,7 +344,7 @@ fn span_holds(
 }
 
 /// The spans recorded for a session's invocations, with their run ids.
-fn spans_of(rows: &[&sessions::SessionRow]) -> Vec<(String, harness::TranscriptSpan)> {
+fn spans_of<T>(rows: &[&sessions::SessionRow<T>]) -> Vec<(String, harness::TranscriptSpan)> {
     rows.iter()
         .filter_map(|row| Some((row.run_id.clone()?, row.transcript_span.clone()?)))
         .collect()
@@ -1188,7 +1193,7 @@ mod tests {
         std::fs::create_dir_all(log.parent().expect("parent")).expect("data dir");
         let read = |text: String| {
             std::fs::write(&log, text).expect("write log");
-            sessions::query::Snapshot::read_quiet_in(&data)
+            sessions::query::Snapshot::read_elided_quiet_in(&data)
         };
         let alone = read(format!("{damaged}\n"));
         for selector in [None, Some("/elsewhere")] {

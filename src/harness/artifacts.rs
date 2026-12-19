@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::Harness;
 use crate::entries::Format;
-use crate::sessions::SessionRecord;
+use crate::sessions::SessionRow;
 use crate::transcript::{self, Located};
 
 /// Which transcript format hrafnar reads for a harness's sessions; `None`
@@ -68,12 +68,12 @@ pub(crate) fn locate_in_home(
 /// A message restores a codex session's saved home, so its latest row speaks
 /// for it. Claude's and agy's can differ between a session's invocations, so
 /// each one its rows name is searched, newest first.
-fn session_homes(
+fn session_homes<T>(
     harness: Harness,
-    latest: &SessionRecord,
-    rows: &[&SessionRecord],
+    latest: &SessionRow<T>,
+    rows: &[&SessionRow<T>],
 ) -> Vec<Option<PathBuf>> {
-    let home = |row: &SessionRecord| {
+    let home = |row: &SessionRow<T>| {
         let project = Path::new(&row.project);
         row.harness_home(harness)
             .map(Path::to_path_buf)
@@ -100,7 +100,10 @@ fn session_homes(
 /// Where a recorded session's transcript is, over every directory its rows
 /// used; `None` for a harness whose transcripts are not served, or one that
 /// no longer exists.
-pub(crate) fn locate_recorded(latest: &SessionRecord, rows: &[&SessionRecord]) -> Option<Located> {
+pub(crate) fn locate_recorded<T>(
+    latest: &SessionRow<T>,
+    rows: &[&SessionRow<T>],
+) -> Option<Located> {
     let harness = latest.harness.parse::<Harness>().ok()?;
     transcript_format(harness)?;
     Some(combine(
@@ -115,7 +118,10 @@ pub(crate) fn locate_recorded(latest: &SessionRecord, rows: &[&SessionRecord]) -
 /// found by the main file or, with that gone, by its surviving subagent
 /// directory (`transcript::find_claude_session_streams`), across every
 /// config directory its rows used.
-pub(crate) fn claude_session_streams(latest: &SessionRecord, rows: &[&SessionRecord]) -> Located {
+pub(crate) fn claude_session_streams<T>(
+    latest: &SessionRow<T>,
+    rows: &[&SessionRow<T>],
+) -> Located {
     combine(
         transcript_home_name(Harness::Claude),
         session_homes(Harness::Claude, latest, rows)
@@ -176,9 +182,9 @@ pub(crate) struct SessionArtifacts {
 
 /// The artifacts of the session `rows` belong to, `latest` last; `None` as
 /// `locate_recorded`.
-pub(crate) fn session_artifacts(
-    latest: &SessionRecord,
-    rows: &[&SessionRecord],
+pub(crate) fn session_artifacts<T>(
+    latest: &SessionRow<T>,
+    rows: &[&SessionRow<T>],
 ) -> Option<SessionArtifacts> {
     let harness = latest.harness.parse::<Harness>().ok()?;
     let mut located = locate_recorded(latest, rows)?;
@@ -302,6 +308,7 @@ impl SessionArtifacts {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sessions::SessionRecord;
 
     fn combine(scans: impl IntoIterator<Item = Located>) -> Located {
         super::combine("claude config directory", scans)

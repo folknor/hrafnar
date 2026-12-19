@@ -141,10 +141,10 @@ impl Selection {
         self.labels.is_empty() && self.claude_session.is_none()
     }
 
-    pub(super) fn matches(
+    pub(super) fn matches<T>(
         &self,
-        row: &sessions::SessionRow,
-        index: &sessions::labels::Index<'_>,
+        row: &sessions::SessionRow<T>,
+        index: &sessions::labels::Index<'_, T>,
     ) -> bool {
         if self
             .claude_session
@@ -198,7 +198,7 @@ pub(super) fn parse_since(text: &str) -> Result<std::time::Duration> {
 
 /// The profile a session's spend is charged to. A session with no `run` row
 /// read is told apart from one that has none.
-fn opener_label(session: &sessions::query::Session<'_>, unread: &sessions::Unread) -> String {
+fn opener_label<T>(session: &sessions::query::Session<'_, T>, unread: &sessions::Unread) -> String {
     let runs: Vec<_> = session
         .rows
         .iter()
@@ -219,8 +219,8 @@ fn opener_label(session: &sessions::query::Session<'_>, unread: &sessions::Unrea
 
 /// Openers and label ancestry are resolved over every row before any filter,
 /// so an invocation inside the window or selection still finds them outside.
-fn build(
-    snapshot: &sessions::query::Snapshot,
+fn build<T>(
+    snapshot: &sessions::query::Snapshot<T>,
     in_scope: impl Fn(&str) -> bool,
     cutoff: Option<u64>,
     selection: &Selection,
@@ -280,7 +280,7 @@ fn build(
     report
 }
 
-fn add_row(group: &mut ProfileUsage, row: &sessions::SessionRow) {
+fn add_row<T>(group: &mut ProfileUsage, row: &sessions::SessionRow<T>) {
     let codex = is_codex(&row.harness);
     let usage = group.harnesses.entry(row.harness.clone()).or_default();
     usage.invocations += 1;
@@ -337,7 +337,7 @@ pub(super) fn run_usage(
         })
     };
     let cutoff = window.map(|w| crate::harness::now_epoch_secs().saturating_sub(w.as_secs()));
-    let snapshot = sessions::query::Snapshot::read();
+    let snapshot = sessions::query::Snapshot::read_elided();
     let mut report = build(
         &snapshot,
         |p| {
@@ -910,7 +910,7 @@ mod tests {
             let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
             std::fs::write(&path, text).expect("write log");
             build(
-                &sessions::query::Snapshot::read_quiet_in(&data),
+                &sessions::query::Snapshot::read_elided_quiet_in(&data),
                 |_| true,
                 None,
                 &Selection::default(),

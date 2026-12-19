@@ -19,16 +19,16 @@ use std::collections::{BTreeMap, HashMap};
 
 use super::{SessionKind, SessionRow};
 
-pub struct Index<'a> {
-    by_run: HashMap<&'a str, &'a SessionRow>,
+pub struct Index<'a, T = String> {
+    by_run: HashMap<&'a str, &'a SessionRow<T>>,
     /// The session's unique `run` row; absent when it has none or several.
-    openers: HashMap<&'a str, &'a SessionRow>,
+    openers: HashMap<&'a str, &'a SessionRow<T>>,
 }
 
-impl<'a> Index<'a> {
-    pub fn new(rows: &'a [SessionRow]) -> Self {
+impl<'a, T> Index<'a, T> {
+    pub fn new(rows: &'a [SessionRow<T>]) -> Self {
         let mut by_run = HashMap::new();
-        let mut runs: HashMap<&str, Vec<&SessionRow>> = HashMap::new();
+        let mut runs: HashMap<&str, Vec<&SessionRow<T>>> = HashMap::new();
         for row in rows {
             if let Some(run) = row.run_id.as_deref() {
                 by_run.insert(run, row);
@@ -48,7 +48,7 @@ impl<'a> Index<'a> {
     }
 
     /// The labels `row` counts under.
-    pub fn effective(&self, row: &SessionRow) -> BTreeMap<String, String> {
+    pub fn effective(&self, row: &SessionRow<T>) -> BTreeMap<String, String> {
         let mut labels = row.labels.clone();
         let mut current = row;
         // The chain is as long as the history: a worker messaged and then

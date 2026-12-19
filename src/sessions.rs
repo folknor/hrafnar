@@ -115,8 +115,11 @@ impl fmt::Display for Age {
     }
 }
 
+/// One row of the session log. `T` is how the row holds its two prompts and
+/// its response: `String` for the row as written and for a reader that shows
+/// them, `Elided` for a reader that never does (`query::Snapshot::read_elided`).
 #[derive(Serialize, Deserialize, Clone)]
-pub struct SessionRow {
+pub struct SessionRow<T = String> {
     pub timestamp: String,
     /// Missing and legacy zero epochs mean the time is unknown.
     #[serde(default, deserialize_with = "deserialize_epoch_secs")]
@@ -158,10 +161,11 @@ pub struct SessionRow {
     /// lifecycle (synced, archived, pruned), and its write can fail where
     /// this one succeeds, so the session log keeps itself whole rather than
     /// depending on it after the write. A reader that needs only the
-    /// session id skips them unallocated (`Names::of`).
-    pub operator_prompt: String,
-    pub assembled_prompt: String,
-    pub response: Option<String>,
+    /// session id skips them unallocated (`Names::of`); one that needs the
+    /// rest of the row reads them as `Elided`.
+    pub operator_prompt: T,
+    pub assembled_prompt: T,
+    pub response: Option<T>,
     pub error: Option<String>,
     /// Rows written before the tool was named hrafnar carry it as
     /// `review_version`; they are read as written.
@@ -323,7 +327,34 @@ pub struct Warmth {
 /// Historical call sites use this name; there is only one wire representation.
 pub type SessionRecord = SessionRow;
 
-impl SessionRow {
+/// A row's prompt or response, read and not kept: a string, validated by the
+/// same parse a `String` field gets, so a row decodes, or fails to and is
+/// classified (`RowFault::of`), exactly as it would whole. Only a value cut
+/// at an escape is copied, into the parser's scratch for that line, and
+/// nothing outlives the line. Deliberately not `Serialize`: a row read this
+/// way can never be written back, or published, as if its text were empty.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Elided;
+
+impl<'de> Deserialize<'de> for Elided {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Discard;
+        impl serde::de::Visitor<'_> for Discard {
+            type Value = Elided;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E>(self, _: &str) -> std::result::Result<Elided, E> {
+                Ok(Elided)
+            }
+        }
+        deserializer.deserialize_str(Discard)
+    }
+}
+
+impl<T> SessionRow<T> {
     /// The directory the run recorded its session under, when the row is one
     /// of `harness` and recorded it.
     pub fn harness_home(&self, harness: crate::harness::Harness) -> Option<&std::path::Path> {
@@ -336,7 +367,9 @@ impl SessionRow {
             Harness::Maki => None,
         }
     }
+}
 
+impl SessionRow {
     /// A row with every fact empty, for a record built from what little a
     /// panicked launch knew (`crate::launches`).
     pub fn blank() -> Self {
@@ -434,8 +467,8 @@ pub fn may_have_row(data: &crate::data::DataDir, session_id: &str) -> std::io::R
 /// The rows of both session logs, and what kept any from being read. Pure:
 /// it prints nothing, so a caller decides whether what it read informs a
 /// decision worth reporting (`report_problems`).
-pub struct LogRead {
-    pub rows: Vec<SessionRecord>,
+pub struct LogRead<T = String> {
+    pub rows: Vec<SessionRow<T>>,
     pub unread: Unread,
 }
 
@@ -738,8 +771,9 @@ pub fn read_all_in(data: &crate::data::DataDir) -> Vec<SessionRecord> {
 }
 
 /// Both logs, reporting nothing: for a read whose result may not matter,
-/// such as the launch's check for a waiting message.
-pub fn read_log_in(data: &crate::data::DataDir) -> LogRead {
+/// such as the launch's check for a waiting message. `T` is `String` or
+/// `Elided` (`SessionRow`); either decodes and skips the same lines.
+pub fn read_log_in<T: serde::de::DeserializeOwned>(data: &crate::data::DataDir) -> LogRead<T> {
     let mut rows = Vec::new();
     let mut unread = Unread::default();
     for family in [
@@ -766,7 +800,7 @@ pub fn read_log_in(data: &crate::data::DataDir) -> LogRead {
             if line.iter().all(u8::is_ascii_whitespace) {
                 continue;
             }
-            match serde_json::from_slice::<SessionRow>(line) {
+            match serde_json::from_slice::<SessionRow<T>>(line) {
                 Ok(r) => rows.push(r),
                 Err(e) => {
                     let number = index + 1;
@@ -935,7 +969,7 @@ mod tests {
         // Line 2 is blank and still counted, so the editor line numbers hold.
         let content = format!("{broken}\n\n{good}\n{broken}\n{{not json\n{good}\n{renamed}\n");
         std::fs::write(&path, content).expect("write log");
-        let read = read_log_in(&data);
+        let read = read_log_in::<String>(&data);
         assert_eq!(read.rows.len(), 3);
         assert_eq!(read.rows[2].hrafnar_version, "0.0.9");
         assert_eq!(
@@ -991,6 +1025,68 @@ mod tests {
                 Names::Any(_) => None,
             };
             assert_eq!(got, by_value(line.as_bytes()), "{line}");
+        }
+    }
+
+    /// A row read without its text decodes, or fails to with the same fault,
+    /// exactly as the whole row does.
+    #[test]
+    fn an_elided_row_reads_and_fails_as_the_whole_row_does() {
+        fn outcome<T: serde::de::DeserializeOwned>(line: &[u8]) -> Result<(), RowFault> {
+            serde_json::from_slice::<SessionRow<T>>(line)
+                .map(drop)
+                .map_err(|e| RowFault::of(&e))
+        }
+        let with = |key: &str, raw: &str| {
+            let mut row = minimal_row();
+            row.remove(key);
+            let row = serde_json::Value::Object(row).to_string();
+            let cut = row.len() - 1;
+            format!("{},\"{key}\":{raw}}}", &row[..cut]).into_bytes()
+        };
+        let without = |key: &str| {
+            let mut row = minimal_row();
+            row.remove(key);
+            serde_json::Value::Object(row).to_string().into_bytes()
+        };
+        let mut lines = vec![
+            serde_json::Value::Object(minimal_row())
+                .to_string()
+                .into_bytes(),
+            without("operator_prompt"),
+            without("assembled_prompt"),
+            without("response"),
+            b"{not json".to_vec(),
+        ];
+        for key in ["operator_prompt", "assembled_prompt", "response"] {
+            for raw in [
+                r#""plain""#,
+                r#""escaped \"quote\" and \n line \u00e9""#,
+                r#""\ud83d\ude00""#,
+                r#""lone \ud800 surrogate""#,
+                r#""trailing \udc00 surrogate""#,
+                r#""bad \x escape""#,
+                "\"raw \u{1} control\"",
+                "null",
+                "7",
+                "[\"a\"]",
+                "{\"a\":1}",
+                r#""cut"#,
+            ] {
+                lines.push(with(key, raw));
+            }
+        }
+        let mut invalid_utf8 = with("operator_prompt", r#""ab""#);
+        let at = invalid_utf8.len() - 4;
+        invalid_utf8[at] = 0xff;
+        lines.push(invalid_utf8);
+        for line in lines {
+            assert_eq!(
+                outcome::<Elided>(&line),
+                outcome::<String>(&line),
+                "{}",
+                String::from_utf8_lossy(&line)
+            );
         }
     }
 

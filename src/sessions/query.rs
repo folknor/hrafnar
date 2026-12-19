@@ -1,52 +1,74 @@
 //! Explicit snapshots, not an immutable process cache: messages deliberately
 //! refresh after another owner records a turn. Epoch ties retain append order;
 //! epochs across public/private files are historical clocks, not a total order.
-use super::{Hidden, SessionRow, Unread};
+use super::{Elided, Hidden, SessionRow, Unread};
 use anyhow::{Result, bail};
 
-#[derive(Default)]
-pub struct Snapshot {
-    pub rows: Vec<SessionRow>,
+/// `T` is how the rows hold their prompts and response (`SessionRow`): a
+/// reader that never shows them reads `Elided` (`read_elided`), and the
+/// type keeps their absence from passing for empty text.
+pub struct Snapshot<T = String> {
+    pub rows: Vec<SessionRow<T>>,
     /// What the read left out: `rows` is all there is only when it is empty.
     pub unread: Unread,
 }
-impl From<super::LogRead> for Snapshot {
-    fn from(read: super::LogRead) -> Self {
+impl<T> From<super::LogRead<T>> for Snapshot<T> {
+    fn from(read: super::LogRead<T>) -> Self {
         let super::LogRead { rows, unread } = read;
         Self { rows, unread }
     }
 }
 impl Snapshot {
+    /// With the prompts and response: about nine tenths of the log's bytes
+    /// held for as long as the snapshot lives. `read_elided` unless they are
+    /// shown.
     pub fn read() -> Self {
         Self::read_in(crate::data::DataDir::process())
     }
     /// The session log of `data`, for a reader whose other records come from
     /// there rather than the process data directory.
     pub fn read_in(data: &crate::data::DataDir) -> Self {
-        let snapshot = Self::read_quiet_in(data);
-        super::report_problems(&snapshot.unread.problems);
-        snapshot
+        Self::reported(Self::read_quiet_in(data))
     }
     /// As `read_in`, reporting nothing about rows it could not read: for a
     /// gate whose answer matters only when something is waiting on it.
     pub fn read_quiet_in(data: &crate::data::DataDir) -> Self {
         super::read_log_in(data).into()
     }
+    pub fn empty() -> Self {
+        Self::of(Vec::new())
+    }
+}
+impl Snapshot<Elided> {
+    /// As `read`, without the prompts and response: the same rows, and the
+    /// same lines left out (`Elided`).
+    pub fn read_elided() -> Self {
+        Self::read_elided_in(crate::data::DataDir::process())
+    }
+    pub fn read_elided_in(data: &crate::data::DataDir) -> Self {
+        Self::reported(Self::read_elided_quiet_in(data))
+    }
+    pub fn read_elided_quiet_in(data: &crate::data::DataDir) -> Self {
+        super::read_log_in(data).into()
+    }
+}
+impl<T> Snapshot<T> {
+    fn reported(self) -> Self {
+        super::report_problems(&self.unread.problems);
+        self
+    }
     /// A snapshot of exactly `rows`, with nothing left out.
-    pub fn of(rows: Vec<SessionRow>) -> Self {
+    pub fn of(rows: Vec<SessionRow<T>>) -> Self {
         Self {
             rows,
             unread: Unread::default(),
         }
     }
-    pub fn empty() -> Self {
-        Self::default()
-    }
-    pub fn find(&self, id: &str) -> Option<Session<'_>> {
+    pub fn find(&self, id: &str) -> Option<Session<'_, T>> {
         Session::new(self.rows.iter().filter(|r| r.session_id == id).collect())
     }
-    pub fn sessions(&self) -> Vec<Session<'_>> {
-        let mut groups: std::collections::BTreeMap<&str, Vec<&SessionRow>> =
+    pub fn sessions(&self) -> Vec<Session<'_, T>> {
+        let mut groups: std::collections::BTreeMap<&str, Vec<&SessionRow<T>>> =
             std::collections::BTreeMap::new();
         for row in &self.rows {
             groups.entry(&row.session_id).or_default().push(row);
@@ -57,10 +79,10 @@ impl Snapshot {
         self.rows
             .retain(|r| crate::project::same_project(&r.project, root));
     }
-    pub fn latest(&self, id: &str) -> Option<&SessionRow> {
+    pub fn latest(&self, id: &str) -> Option<&SessionRow<T>> {
         self.find(id).map(|s| s.latest())
     }
-    pub fn require(&self, id: &str) -> Result<Session<'_>> {
+    pub fn require(&self, id: &str) -> Result<Session<'_, T>> {
         self.find(id).ok_or_else(|| self.missing(id))
     }
     /// The refusal of a caller that decides on session `id`'s whole record,
@@ -86,18 +108,18 @@ impl Snapshot {
         self.hidden(id).unwrap_or_else(|| not_found(id))
     }
 }
-pub struct Session<'a> {
-    pub rows: Vec<&'a SessionRow>,
+pub struct Session<'a, T = String> {
+    pub rows: Vec<&'a SessionRow<T>>,
 }
-impl<'a> Session<'a> {
-    fn new(mut rows: Vec<&'a SessionRow>) -> Option<Self> {
+impl<'a, T> Session<'a, T> {
+    fn new(mut rows: Vec<&'a SessionRow<T>>) -> Option<Self> {
         rows.sort_by_key(|r| r.epoch_secs);
         (!rows.is_empty()).then_some(Self { rows })
     }
-    pub fn opener(&self) -> &'a SessionRow {
+    pub fn opener(&self) -> &'a SessionRow<T> {
         self.rows[0]
     }
-    pub fn latest(&self) -> &'a SessionRow {
+    pub fn latest(&self) -> &'a SessionRow<T> {
         self.rows.last().expect("nonempty session query")
     }
 
@@ -179,7 +201,7 @@ pub struct Observation {
     /// lost marker refuses rather than reading as idle.
     pub unreadable: Vec<crate::inflight::Unreadable>,
 }
-pub enum State<'a> {
+pub enum State<'a, T = String> {
     InFlight(&'a crate::inflight::Live),
     CleanupPending(&'a crate::inflight::Live),
     HandoffPending(&'a crate::inflight::Live),
@@ -189,8 +211,8 @@ pub enum State<'a> {
     /// unknown, so the session is never taken for idle.
     /// `Observation::unreadable_for` tells the two apart.
     Ambiguous,
-    Queued(Option<&'a SessionRow>),
-    Idle(&'a SessionRow),
+    Queued(Option<&'a SessionRow<T>>),
+    Idle(&'a SessionRow<T>),
     Unknown,
 }
 impl Observation {
@@ -259,7 +281,7 @@ impl Observation {
         }
     }
 
-    pub fn state<'a>(&'a self, id: &str, snapshot: &'a Snapshot) -> State<'a> {
+    pub fn state<'a, T>(&'a self, id: &str, snapshot: &'a Snapshot<T>) -> State<'a, T> {
         if self.unreadable_for(id).next().is_some() {
             return State::Ambiguous;
         }

@@ -168,8 +168,8 @@ fn runs(observation: &sessions::query::Observation) -> Vec<Run> {
 }
 
 /// The profile entry `session` was opened with: its one `run` row's.
-fn opener_profile(
-    snapshot: &sessions::query::Snapshot,
+fn opener_profile<T>(
+    snapshot: &sessions::query::Snapshot<T>,
     session: &str,
 ) -> Option<harness::ProfileOrigin> {
     let session = snapshot.find(session)?;
@@ -183,10 +183,10 @@ fn opener_profile(
     }
 }
 
-fn build(
+fn build<T>(
     scan: launches::OpenScan,
     observation: &sessions::query::Observation,
-    snapshot: Option<&sessions::query::Snapshot>,
+    snapshot: Option<&sessions::query::Snapshot<T>>,
     selected: &BTreeMap<String, String>,
 ) -> Listing {
     let mut runs = runs(observation);
@@ -288,7 +288,7 @@ pub(super) fn run(json: bool, selected: &BTreeMap<String, String>) -> Result<()>
         .launches
         .iter()
         .any(|l| l.verb == launches::Verb::Message)
-        .then(|| sessions::query::Snapshot::read_quiet_in(data));
+        .then(|| sessions::query::Snapshot::read_elided_quiet_in(data));
     let mut listing = build(scan, &observation, snapshot.as_ref(), selected);
     if let Some(snapshot) = &snapshot {
         listing
@@ -443,6 +443,9 @@ fn print(listing: &Listing) {
 mod tests {
     use super::*;
 
+    /// No session log read, as when no message is open.
+    const NO_LOG: Option<&sessions::query::Snapshot> = None;
+
     fn marker(session: &str, run: &str, launch: Option<&str>) -> crate::inflight::Live {
         let mut value = serde_json::json!({
             "session_id": session, "provider": "codex", "project": "/p",
@@ -502,7 +505,7 @@ mod tests {
             marker("s2", "r2", Some("sealed")),
             marker("s3", "r3", None),
         ]);
-        let listing = build(scan, &obs, None, &BTreeMap::new());
+        let listing = build(scan, &obs, NO_LOG, &BTreeMap::new());
         assert_eq!(listing.launches[0].state, LaunchState::InFlight);
         assert_eq!(listing.launches[0].runs[0].session, "s1");
         assert_eq!(listing.launches[1].state, LaunchState::NoTurn);
@@ -527,7 +530,7 @@ mod tests {
             marker("b", "r", Some("l")),
             marker("b", "x", Some("other")),
         ]);
-        let listing = build(scan, &obs, None, &BTreeMap::new());
+        let listing = build(scan, &obs, NO_LOG, &BTreeMap::new());
         assert_eq!(listing.launches[0].state, LaunchState::Mixed);
 
         let mut quiet = open("q", launches::Verb::Run, &[]);
@@ -550,7 +553,7 @@ mod tests {
             path: "sick.run9.json".into(),
             error: "denied".into(),
         });
-        let listing = build(scan, &obs, None, &BTreeMap::new());
+        let listing = build(scan, &obs, NO_LOG, &BTreeMap::new());
         assert_eq!(listing.launches[0].state, LaunchState::Unknown);
         assert_eq!(listing.unreadable.len(), 1);
     }
@@ -570,7 +573,7 @@ mod tests {
         };
         let obs = observation(vec![marker("s", "r", None)]);
         let selected = BTreeMap::from([("item".to_owned(), "86".to_owned())]);
-        let listing = build(scan, &obs, None, &selected);
+        let listing = build(scan, &obs, NO_LOG, &selected);
         let ids: Vec<_> = listing
             .launches
             .iter()
@@ -594,7 +597,7 @@ mod tests {
             unreadable: Vec::new(),
         };
         let obs = observation(vec![marker("s", "r", Some("old"))]);
-        let listing = build(scan, &obs, None, &BTreeMap::new());
+        let listing = build(scan, &obs, NO_LOG, &BTreeMap::new());
         let launch = &listing.launches[0].launch;
         assert_eq!(launch.harness.as_deref(), Some("codex"));
         assert_eq!(launch.project.as_deref(), Some("/p"));

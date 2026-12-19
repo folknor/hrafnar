@@ -972,7 +972,7 @@ fn cache_is_warm(data: &crate::data::DataDir, session: &str, harness: harness::H
     // whether a message is waiting, and then the answer informs nothing. The
     // cost is when one is waiting: a message left untaken because rows could
     // not be read goes back to its sender with no warning saying so.
-    let snapshot = sessions::query::Snapshot::read_quiet_in(data);
+    let snapshot = sessions::query::Snapshot::read_elided_quiet_in(data);
     let Some(clock) = snapshot.find(session).map(|s| s.cache_clock()) else {
         return false;
     };
