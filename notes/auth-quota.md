@@ -845,11 +845,6 @@ the ones before it. Each ends in a commit the orchestrator gates with
 user-visible behaviour carries its own docs, `--help` and `CHANGELOG.md`
 entry.
 
-7. Multi-attempt launches: replacement selection on evidence of entry;
-   recovery journaled per source attempt, intent and outcome, with a
-   checked append; `settle_abandoned` writing the first refusal; a blocked
-   codex auto-resume winning; the audit record keeping the requested
-   session id.
 8. Messages and handoffs: `take_message` declining after a blocked
    invocation, no closure published; receipts carrying delivery apart from
    the session row; a refused audit-only handoff reaching a waiting sender
@@ -859,8 +854,14 @@ entry.
     listed suppressions, kept warnings and labelled interim text; the
     next-move advice in its priority order; `sessions ID`, `--run`,
     `--launch` and their JSON forms, the transcript substitution suppressed
-    for a blocked row, the supplement line for later blocked attempts; a
-    final reconciliation of the docs.
+    for a blocked row, the supplement line for later blocked attempts; the
+    journal's `recovery_intent` and `recovery_outcome` shown by `--launch`
+    (an intent with no outcome reported as unrecorded, an `uncertain`
+    entry as possible execution), and the seal's `selected`; a typed
+    reason a claude fallback did not run (no token, a failed helper, a
+    refused lock, an unrecorded intent; today only a stop is typed, as
+    `recovery_stopped`), which the next-move advice needs; a final
+    reconciliation of the docs.
 
 ## Lateral findings, to file in `bz`
 
@@ -877,12 +878,6 @@ These are [verified] against bygg's records, except where marked.
   that read goes `Elided` like the others. Flipping `Snapshot`'s default to
   `Elided` was refused: the remaining full-text readers show the text, and
   `SessionRow`'s default stays `String`, the type rows are written as.
-- [read] A continuing `hrafnar message ID` refuses an uninterruptible
-  harness as "has a grok turn in flight, which cannot be interrupted", a
-  `--no-continue` or `--launch` one as "the turn in flight runs on grok,
-  which cannot be interrupted"; one wording would do.
-- [read] `docs/deliver.md` says a `--launch --dry-run` answers 4 or 6 but
-  not that a relay cycle ends it with exit 1, as the real send does.
 - `hrafnar sessions ID` and `--run` still read every project's audit file
   whole (about 96 MB on plantasjen, under 0.5 s); only lines the session log
   does not already hold are parsed whole. A lazy index that parses only the
@@ -940,17 +935,11 @@ These are [verified] against bygg's records, except where marked.
   either harness turns the verdict off silently (it falls back to today's
   stated failure). A `scripts/` probe re-recording the logged-out output of
   both after an upgrade would keep them testable.
-- [read] No integration test drives the turn-in-flight refusals of
-  `hrafnar message` (a relay cycle, a grok turn, an owner older than the
-  mailbox, a closed launch), real or previewed; only `run_refusal`'s unit
-  test and the idle `--no-continue` case cover them. A fixture would need a
-  grok stub or a planted marker.
-- [read] `hrafnar message`'s token fetch (`app::message`, the session that
-  needs a `claude_token_command` token) still decides a stop by
-  `Err(_) if lifecycle.stop_requested()` after the fact: a command that
-  failed on its own just before a stop is reported as the stop (exit 7).
-  `TokenSource::fetch` now returns a typed `NoToken::Stopped(cause)` for
-  exactly the case the stop caused; match on it instead.
+- [read] No integration test drives a launch closed to messages (stopping,
+  or at its message limit) against `hrafnar message --no-continue` or
+  `--launch` while its run is in flight; the relay cycle, uninterruptible
+  harness and pre-mailbox owner refusals are covered in
+  `tests/message_delivery.rs`.
 - [read] A codex the stall watchdog reaped that a deadline then catches in
   its teardown ends as `EndedBy::Interrupted(Watchdog(..))`, which
   `Outcome::stopped_by` does not rewrite to the deadline (it rewrites only
@@ -966,3 +955,14 @@ These are [verified] against bygg's records, except where marked.
   digest keeps it only for a death. A stated failure whose
   stderr explains more than its reason (a backtrace beside `turn.failed`)
   is visible only in the bundle, and only for a suspicious codex run.
+- [read] `docs/message.md` sits at the edge of the man topic size cap, so
+  the next addition to it needs a split (the ledger's rule: a full topic is
+  split, never trimmed, and the cap not raised).
+- [read] A `message` launch seals with no `selected` run id: only
+  `app::launch::run_launch` calls `launches::Launch::select`. The owner
+  loop of `app::message` (`run_message`) needs the same one call with the
+  run id of the result it reports.
+- [read] `RecordCtx::note_outcome`, journaling a dead codex run's outcome
+  before its auto-resume, is best effort (`Launch::outcome` warns and marks
+  `Failed`), so a resume still runs when that line could not be written;
+  only the new recovery intent is a checked gate.
