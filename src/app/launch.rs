@@ -119,6 +119,8 @@ impl RecordCtx {
             grok_trust: result.grok_trust.clone(),
             operator_prompt: result.sent.prompt.brief().to_owned(),
             assembled_prompt: result.sent.prompt.as_str().to_owned(),
+            // A provider refusal is recorded in blocked. An established turn
+            // can still leave interim text and has no pre-turn error.
             response: result.output.as_ref().ok().map(|t| t.text.clone()),
             error: result
                 .output

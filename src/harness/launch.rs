@@ -404,7 +404,7 @@ impl InheritedSettings {
     /// inherited. A row for another harness inherits nothing.
     /// [`Permissions::restore`] decides what a row without a selector means
     /// (the native one is stored under the `provider_sandbox` key).
-    pub fn from_record(record: Option<&sessions::SessionRecord>, harness: Harness) -> Self {
+    pub fn from_record<T>(record: Option<&sessions::SessionRow<T>>, harness: Harness) -> Self {
         let Some(record) = record.filter(|r| r.harness == harness.as_str()) else {
             return Self::default();
         };

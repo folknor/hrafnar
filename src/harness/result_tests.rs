@@ -3,6 +3,14 @@
 use crate::process::Exit;
 
 #[test]
+fn an_empty_usage_ledger_reports_positive_zero_cost() {
+    assert_eq!(
+        super::UsageLedger::default().cost_usd().to_bits(),
+        0.0_f64.to_bits()
+    );
+}
+
+#[test]
 fn usage_arithmetic_rejects_overflow() {
     use super::Usage;
 

@@ -56,7 +56,9 @@ damaged line that names neither a session nor a run refuses nothing.
   session, absent for a command you typed
 - **`launch`**: the launch the invocation belongs to
 - **`operator_prompt`**, **`assembled_prompt`**: the two prompts
-- **`response`**, **`error`**: the answer, or why there was none
+- **`response`**, **`error`**: the turn's text or the error when no turn
+  was established. For a refused turn, `blocked` carries the refusal and
+  `response` holds any interim text, or an empty string
 - **`digest`**: the flat run summary: exit, capture, turns and token usage.
   Its `exit_code` and `signal` are the harness process's, not hrafnar's own
   exit status.
@@ -156,7 +158,7 @@ served model, cost, trust and leftovers are evidence, never settings.
 
 ## Querying it
 
-These queries select runs with no recorded answer, and runs at the
+These queries select rows with a null response, and runs at the
 `workspace-write` sandbox level, from the default data directory:
 
 ```sh

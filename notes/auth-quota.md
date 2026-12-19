@@ -109,9 +109,9 @@ f33288d. Logged-out states were made with an empty home (`CODEX_HOME`,
   error with `terminal_reason: api_error`, API status 429, text "You've hit
   your weekly limit" and "resets 3am (Europe/Oslo)", no date. hrafnar:
   `turn failed:` with that text, exit 1, `not auto-resuming`.
-- [verified] bygg's row for that run stores the text as `response` and in
-  the digest's `turn_error`; the top-level `error` is null and `cost_usd` is
-  -0.0.
+- [verified] The historical bygg row for that run stores the text as
+  `response` and in the digest's `turn_error`. Its top-level `error` is null
+  and `cost_usd` is -0.0.
 - [verified] The interactive session's message of the same limit, a day
   earlier, read "resets Dec 20, 3am (Europe/Oslo)". Two observations, so
   the text's form varies; what makes it vary (mode, distance to the reset,
@@ -184,8 +184,8 @@ f33288d. Logged-out states were made with an empty home (`CODEX_HOME`,
   row says so with `usage_unreported: true`, the older rows predate that
   flag. The current adapter also builds a `usage_ledger` from the rollout
   span, which can keep the spend the digest cannot
-  (`src/harness/codex/ledger.rs`). Whether these rows carry one is not
-  checked.
+  (`src/harness/codex/ledger.rs`). A sealed quota-refusal fixture checks that
+  rollout spend survives beside an unreported digest.
 - [verified] The text drifts: rows up to 2026-10-06 link
   `chatgpt.com/codex/settings/usage`, later ones `chatgpt.com/settings/usage`;
   the three oldest use an ASCII apostrophe, later ones U+2019. The
@@ -851,25 +851,11 @@ These are [verified] against bygg's records, except where marked.
   `~/.cargo/bin`; only its `~/.zshrc` adds them, so codex runs over `-H`
   fail there until the operator moves the PATH setup into `~/.zshenv`.
   Host configuration, not hrafnar's; the refusal now says so.
-- `hrafnar message` reads the session log with its text once, after the
-  claim, though it shows none: `resume_record` hands the row to
-  `harness::InheritedSettings::from_record` (`src/harness/launch.rs`),
-  which takes a `SessionRecord`. Make it generic over the row's text and
-  that read goes `Elided` like the others. Flipping `Snapshot`'s default to
-  `Elided` was refused: the remaining full-text readers show the text, and
-  `SessionRow`'s default stays `String`, the type rows are written as.
 - `hrafnar sessions ID` and `--run` still read every project's audit file
   whole (about 96 MB on plantasjen, under 0.5 s); only lines the session log
   does not already hold are parsed whole. A lazy index that parses only the
   nodes a command shows would cut the rest, at the cost of finding a damaged
   line only when it is shown.
-- The claude 429 row stores the error text as `response`, with `error` null
-  and `cost_usd` -0.0.
-- Codex usage-limit rows record every token count as 0 and `turns` as 0,
-  though the run can have done real work first.
-- One caller (same `parent_run`) resumed agy session `5526c978` into a
-  quota wall at 09:53:07Z and again at 09:55:16Z, after being told it reset
-  in nearly three hours.
 - [read] Outside claude, only the copies hrafnar adds are redacted (the
   refusal text, a no-turn error and stderr excerpt, agy's quoted payload).
   Answers and stated reasons (codex `turn.failed`, grok's stated failure and agy's

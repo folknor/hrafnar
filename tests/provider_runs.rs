@@ -922,6 +922,14 @@ async fn a_codex_quota_refusal_on_the_rollout_alone_is_blocked() {
     let scratch = Scratch::new();
     let rollout = [
         fixtures::turn_started("T1", "T1"),
+        serde_json::json!({
+            "type": "token_usage_record",
+            "payload": {
+                "response_id": "r1", "model": "m",
+                "usage": {"input_tokens": 11, "cached_input_tokens": 3, "output_tokens": 4},
+            },
+        })
+        .to_string(),
         fixtures::rate_limits("codex", Some(1_796_888_996)),
         fixtures::rate_limits("premium", None),
         fixtures::turn_complete("T1", "T1", Some((QUOTA, "usage_limit_exceeded"))),
@@ -947,6 +955,20 @@ printf '%s\n' '{{"type":"error","message":"Reconnecting... 1/5 (stream disconnec
     let run = fixture_run(result).expect("a turn ran");
     assert_eq!(run.session_id.as_deref(), Some(STUB_SESSION));
     assert!(!run.outcome.has_answer());
+
+    // The rollout recorded spend before the refusal, while exec reported
+    // neither a completed turn nor whole-invocation usage.
+    let summary = summary_of(&run);
+    assert_eq!(summary.turns, Some(0));
+    assert!(summary.usage_unreported);
+    let ledger = run
+        .owner
+        .served
+        .ledger
+        .expect("sealed rollout usage ledger");
+    assert!(!ledger.complete, "the refusal leaves only a lower bound");
+    let usage = &ledger.models["m"];
+    assert_eq!((usage.input, usage.cache_read, usage.output), (8, 3, 4));
 }
 
 /// A codex that recorded its quota refusal and then hung until the stall

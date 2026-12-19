@@ -5,6 +5,9 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- Claude session rows with an empty usage ledger record `cost_usd` as
+  positive zero.
+
 - Run `hrafnar finish` inside a brokered Claude Code tool call to close the
   launch to messages and end successfully after the tool batch.
 

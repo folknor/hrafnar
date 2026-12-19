@@ -901,7 +901,7 @@ impl UsageLedger {
 
     /// The reported cost of the whole invocation.
     pub fn cost_usd(&self) -> f64 {
-        self.models.values().map(|m| m.cost_usd).sum()
+        self.models.values().fold(0.0, |cost, m| cost + m.cost_usd)
     }
 }
 

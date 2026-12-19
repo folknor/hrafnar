@@ -31,11 +31,11 @@ use crate::{config, config_write, harness, inflight, input, interrupt_cmd, proje
 /// harness below which rows are refused, with the crate version bumped past
 /// every build of the old integration (rows record `CARGO_PKG_VERSION`), and
 /// a missing or malformed version refused.
-fn resume_record(
+fn resume_record<'a, T>(
     session_id: &str,
-    snapshot: &sessions::query::Snapshot,
-) -> Result<(sessions::SessionRecord, harness::Harness)> {
-    let record = snapshot.require(session_id)?.latest().clone();
+    snapshot: &'a sessions::query::Snapshot<T>,
+) -> Result<(&'a sessions::SessionRow<T>, harness::Harness)> {
+    let record = snapshot.require(session_id)?.latest();
     let Ok(harness) = record.harness.parse::<harness::Harness>() else {
         bail!(
             "session {session_id} was recorded for harness '{}', which hrafnar no \
@@ -1220,11 +1220,9 @@ pub(super) async fn run_message(
     }
     // Read only now: whatever ran before was recorded before its claim
     // was lifted, and nothing can advance the session while ours stands.
-    // With the text, though nothing here shows it: `resume_record` hands
-    // the row to `harness::InheritedSettings::from_record`, which takes a
-    // `SessionRecord`. Once that is generic over the row's text, this reads
-    // `Elided` as the reads before it do.
-    let snapshot = sessions::query::Snapshot::read();
+    // Continuation needs the row's settings and evidence, so discard its
+    // text while validating the same rows.
+    let snapshot = sessions::query::Snapshot::read_elided();
     // Every refusal from here to the spawn follows the claim: when steering
     // interrupted a turn to get it, the refusal says so, since that turn is
     // lost whatever this command does next. The exit stays 1: exit 5 belongs
@@ -1243,7 +1241,7 @@ pub(super) async fn run_message(
     // only just written its first row, which `run_message` could not see. The
     // config decides whether this resume's rows go to the private log, so one
     // that does not parse is an error, never treated as absent.
-    let target = message_target(session_id, Some(&record), None, selector).map_err(refuse)?;
+    let target = message_target(session_id, Some(record), None, selector).map_err(refuse)?;
     let actual = target.identity().map_err(refuse)?;
     let cfg = target.config;
     let project_root = actual.root.to_path_buf();
@@ -1286,7 +1284,7 @@ pub(super) async fn run_message(
     // session's harness and credential source never change, so a mismatch
     // means the observation before the interrupt was not this session's.
     let token_command = harness_name == harness::Harness::Claude
-        && token_command_session(None, &snapshot, Some(&record), &project_root);
+        && token_command_session(None, &snapshot, Some(record), &project_root);
     if harness_name != prepared.harness || token_command != prepared.token_command {
         return Err(refuse(anyhow::anyhow!(
             "session {session_id} now records a different harness or credential source than \
@@ -1295,6 +1293,10 @@ pub(super) async fn run_message(
     }
     let admission = prepared.admission;
 
+    // A recorded quota reset informs advice for an earlier attempt. The row
+    // cannot identify its quota pool or establish current entitlement, so an
+    // explicit continuation leaves that determination to the provider.
+    //
     // Continuation limit. The session's rows say when the model last answered
     // in it (`Session::cache_clock`); past the harness's cutoff
     // (`Harness::stale_cutoff`: 27 min for codex, whose prompt cache lasts ~30
@@ -1322,7 +1324,7 @@ pub(super) async fn run_message(
     // and never continues cold. A message it declines after a recorded
     // handoff falls to this gate, where `--cold` can waive the limit;
     // `--no-continue` and `--launch` stop at the decline instead.
-    let inherited = harness::InheritedSettings::from_record(Some(&record), harness_name);
+    let inherited = harness::InheritedSettings::from_record(Some(record), harness_name);
     let five_minute_ttl = inherited.prompt_cache_ttl == Some(harness::PromptCacheTtl::FiveMinutes);
     let reprocessed = if five_minute_ttl {
         "its prefix is likely written to the cache again, at the 5-minute rate"
@@ -2366,11 +2368,8 @@ mod tests {
     fn a_resume_takes_the_harness_from_the_record() {
         // The session ID came from hrafnar's own output, whose run wrote this
         // row, so the harness is on record and is never asked for.
-        let (rec, harness) = resume_record(
-            "s",
-            &sessions::query::Snapshot::of(vec![minimal_row("codex")]),
-        )
-        .expect("resolved");
+        let snapshot = sessions::query::Snapshot::of(vec![minimal_row("codex")]);
+        let (rec, harness) = resume_record("s", &snapshot).expect("resolved");
         assert_eq!(harness, harness::Harness::Codex);
         assert_eq!(rec.archetype, "security");
         assert_eq!(rec.codex_home, None);
@@ -2910,7 +2909,7 @@ mod tests {
 
     #[test]
     fn no_record_inherits_nothing() {
-        let got = harness::InheritedSettings::from_record(None, harness::Harness::Codex);
+        let got = harness::InheritedSettings::from_record::<String>(None, harness::Harness::Codex);
         assert_eq!(got.sandbox, None);
         assert!(got.writable_roots.is_empty());
         assert_eq!(got.model, None);
