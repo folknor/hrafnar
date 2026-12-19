@@ -54,8 +54,8 @@ use lifecycle::{Lease, LeaseUse, Run};
 pub use lifecycle::{ProcessSpec, Stdin};
 pub use model::{AGY_DEFAULT_MODEL, AGY_MODELS, ModelSpec};
 pub use outcome::{
-    Answer, AuthFailure, EndedBy, Outcome, StatusFacts, Stop, StopKind, Termination, Turn,
-    WatchdogTermination,
+    Answer, AuthFailure, Basis, BlockKind, Blocked, EndedBy, Outcome, Reset, StatusFacts, Stop,
+    StopKind, Termination, Turn, WatchdogTermination,
 };
 pub use output::{Rendered, blocked_hint, print_result, render_result, resume_hint};
 pub use permissions::Permissions;
@@ -410,6 +410,7 @@ pub async fn invoke(
                     )
                 })),
             session_id: None,
+            blocked: None,
             harness_home: None,
             transcript_span: None,
             digest: None,
@@ -545,6 +546,8 @@ pub async fn invoke(
                 model_evidence: run.model_evidence,
             }),
             session_id: run.session_id,
+            // No harness classifies a refusal yet.
+            blocked: None,
             harness_home: run.harness_home,
             transcript_span: run.transcript_span,
             digest: run.digest,
@@ -576,6 +579,7 @@ pub async fn invoke(
                 SessionStart::Resume(id) => Some(id.as_str().to_owned()),
                 SessionStart::Fresh { .. } => None,
             },
+            blocked: None,
             harness_home: None,
             transcript_span: None,
             digest: None,

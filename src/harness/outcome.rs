@@ -21,6 +21,7 @@
 
 use super::{Digest, DigestSummary};
 use crate::supervisor::StopCause;
+use serde::{Deserialize, Serialize};
 
 /// Where the run's answer came from, if it has one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -420,7 +421,12 @@ impl Outcome {
         let mut out = vec![format!("captured: {}", self.answer == Answer::Captured)];
         // Ahead of everything else: the harness said why the turn ended,
         // which reframes the exit code, and the next move follows from it.
-        if let Some(msg) = &self.stated {
+        // A refusal the harness classified takes the place of the stated
+        // failure it was read from: the verdict, its text, and for quota
+        // when it resets.
+        if let Some(blocked) = f.blocked {
+            out.extend(blocked.lines());
+        } else if let Some(msg) = &self.stated {
             out.push(format!("turn failed: {msg}"));
         }
         if let Some(stop) = &self.stopped {
@@ -471,7 +477,7 @@ impl Outcome {
             // turns too), so the exit status sets the tone, and a kill by us
             // is never called a death.
             Answer::None => out.push(
-                if self.stated.is_some() || self.unverified.is_some() {
+                if self.stated.is_some() || self.unverified.is_some() || f.blocked.is_some() {
                     // "Not an answer" rather than "interim": for claude the
                     // text is the error message itself.
                     "note: no conclusion was produced; the text below is not an answer"
@@ -508,6 +514,121 @@ pub struct StatusFacts<'a> {
     /// The watchdog stopped the run without ever reading its rollout.
     pub rollout_unobserved: bool,
     pub task_complete: Option<bool>,
+    /// The invocation's verdict (`HarnessResult::blocked`), which the digest
+    /// reads alongside the forensics. Set only where the caller has it.
+    pub blocked: Option<&'a Blocked>,
+}
+
+/// Why the provider refused an invocation, as the harness itself classified
+/// it: a fact of the whole invocation, kept beside its turn or its error
+/// rather than inside either, so a refusal that established no turn keeps it
+/// too. Absent means not blocked, or recorded before the verdict existed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "WireBlocked", into = "WireBlocked")]
+pub struct Blocked {
+    pub kind: BlockKind,
+    /// The harness's own words for the refusal.
+    pub text: String,
+    /// When the refusal lifts; `None` when unknown.
+    pub reset: Option<Reset>,
+}
+
+/// `auth`: this invocation needs a different or renewed sign-in. `quota`: the
+/// provider refused it on usage or plan limits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BlockKind {
+    Auth,
+    Quota,
+}
+
+impl BlockKind {
+    pub fn token(self) -> &'static str {
+        match self {
+            Self::Auth => "auth",
+            Self::Quota => "quota",
+        }
+    }
+}
+
+/// A reset time and how it was learned. Only ever recorded together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Reset {
+    /// UTC epoch seconds.
+    pub at: u64,
+    pub basis: Basis,
+}
+
+/// `exact`: the harness stated the instant. `estimated`: a relative duration
+/// the harness printed, anchored where hrafnar read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Basis {
+    Exact,
+    Estimated,
+}
+
+/// The flat form `Blocked` is recorded in: `resets_at` and `basis` beside
+/// `kind` and `text`, both present or both absent. A lone one, or a `null`,
+/// reads as an unknown reset rather than failing the record, and a key a
+/// newer build adds is ignored; a flattened `Option<Reset>` would do neither.
+#[derive(Serialize, Deserialize)]
+struct WireBlocked {
+    kind: BlockKind,
+    text: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resets_at: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    basis: Option<Basis>,
+}
+
+impl From<WireBlocked> for Blocked {
+    fn from(w: WireBlocked) -> Self {
+        let reset = w
+            .resets_at
+            .zip(w.basis)
+            .map(|(at, basis)| Reset { at, basis });
+        Self {
+            kind: w.kind,
+            text: w.text,
+            reset,
+        }
+    }
+}
+
+impl From<Blocked> for WireBlocked {
+    fn from(b: Blocked) -> Self {
+        Self {
+            kind: b.kind,
+            text: b.text,
+            resets_at: b.reset.map(|r| r.at),
+            basis: b.reset.map(|r| r.basis),
+        }
+    }
+}
+
+impl Blocked {
+    /// The verdict's digest lines: the kind, the harness's text indented
+    /// under it, and for quota the reset as a UTC time or `unknown`. An auth
+    /// refusal has no reset to wait for, so it prints none.
+    pub fn lines(&self) -> Vec<String> {
+        let mut out = vec![format!("blocked: {}", self.kind.token())];
+        out.extend(self.text.lines().map(|line| format!("  {line}")));
+        if self.kind == BlockKind::Quota {
+            out.push(match self.reset {
+                Some(Reset { at, basis }) => format!(
+                    "resets: {} ({})",
+                    crate::audit::chrono_utc(at),
+                    match basis {
+                        Basis::Exact => "exact",
+                        Basis::Estimated => "estimated",
+                    }
+                ),
+                None => "resets: unknown".into(),
+            });
+        }
+        out
+    }
 }
 
 /// What a run that reached a turn returns: its text and how it ended.
@@ -622,6 +743,7 @@ mod tests {
             retry_notice: Some("Reconnecting... 1/5 (at capacity) (received 4m before)"),
             rollout_unobserved: true,
             task_complete: None,
+            blocked: None,
         };
         let stalled = Outcome::no_answer().ended(
             false,

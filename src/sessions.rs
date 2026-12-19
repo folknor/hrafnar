@@ -290,6 +290,11 @@ pub struct SessionRow {
         deserialize_with = "deserialize_warmth"
     )]
     pub warmth: Option<Warmth>,
+    /// The provider refused this invocation (`harness::Blocked`): its kind,
+    /// the harness's text, and when known its reset. Absent when it was not
+    /// refused, and on rows written before the verdict was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<crate::harness::Blocked>,
 }
 
 /// Called only for a present field, so anything it reads is a new row.
@@ -377,6 +382,7 @@ impl SessionRow {
             started_epoch: None,
             // What a panicked launch knew included no model evidence.
             warmth: Some(Warmth::default()),
+            blocked: None,
         }
     }
 }
@@ -1014,5 +1020,60 @@ mod compatibility_tests {
         let zero: SessionRow = serde_json::from_value(serde_json::to_value(row).expect("zero row"))
             .expect("read zero");
         assert_eq!(zero.epoch_secs, None);
+    }
+
+    /// A row from before the verdict has none and writes none back; a
+    /// verdict survives the round trip, flat, with its reset only when both
+    /// halves were recorded, and a key a newer build adds is ignored.
+    #[test]
+    fn a_blocked_verdict_round_trips_and_older_rows_have_none() {
+        use crate::harness::{Basis, BlockKind, Blocked, Reset};
+        let legacy = serde_json::json!({
+            "timestamp": "t", "project": "/p", "hostname": "h", "audit_id": "a",
+            "provider": "claude", "archetype": "bare", "session_id": "s",
+            "operator_prompt": "o", "assembled_prompt": "a", "hrafnar_version": "0.1",
+        });
+        let row: SessionRow = serde_json::from_value(legacy.clone()).expect("legacy row");
+        assert_eq!(row.blocked, None);
+        let written = serde_json::to_value(&row).expect("serialize");
+        assert!(written.get("blocked").is_none(), "{written}");
+
+        let mut with = legacy.clone();
+        with["blocked"] = serde_json::json!({
+            "kind": "quota", "text": "limit", "resets_at": 100, "basis": "estimated",
+            "a_later_key": true,
+        });
+        let row: SessionRow = serde_json::from_value(with).expect("blocked row");
+        let quota = Blocked {
+            kind: BlockKind::Quota,
+            text: "limit".into(),
+            reset: Some(Reset {
+                at: 100,
+                basis: Basis::Estimated,
+            }),
+        };
+        assert_eq!(row.blocked.as_ref(), Some(&quota));
+        let written = serde_json::to_value(&row).expect("serialize");
+        assert_eq!(
+            written["blocked"],
+            serde_json::json!({
+                "kind": "quota", "text": "limit", "resets_at": 100, "basis": "estimated",
+            })
+        );
+
+        for partial in [
+            serde_json::json!({"kind": "auth", "text": "t"}),
+            serde_json::json!({"kind": "auth", "text": "t", "resets_at": 5}),
+            serde_json::json!({"kind": "auth", "text": "t", "basis": "exact"}),
+            serde_json::json!({"kind": "auth", "text": "t", "resets_at": null, "basis": null}),
+        ] {
+            let mut with = legacy.clone();
+            with["blocked"] = partial.clone();
+            let row: SessionRow = serde_json::from_value(with).expect("partial reset");
+            let blocked = row.blocked.expect("verdict kept");
+            assert_eq!(blocked.reset, None, "{partial}");
+            let written = serde_json::to_value(&blocked).expect("serialize");
+            assert_eq!(written, serde_json::json!({"kind": "auth", "text": "t"}));
+        }
     }
 }

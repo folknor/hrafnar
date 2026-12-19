@@ -331,6 +331,7 @@ impl Digest {
                 .codex()
                 .and_then(|c| c.transcript.as_ref())
                 .map(|t| t.task_complete),
+            blocked: None,
         }
     }
 }
@@ -370,6 +371,8 @@ impl DigestSummary {
             retry_notice: self.retry_notice.as_deref(),
             rollout_unobserved: self.rollout_unobserved,
             task_complete: self.task_complete,
+            // The verdict is on the row, not in its digest.
+            blocked: None,
         }
     }
 }
@@ -401,6 +404,10 @@ pub struct HarnessResult {
     /// caller. Fresh runs capture the newly-created session; resumes retain
     /// the ID they were given.
     pub session_id: Option<String>,
+    /// The provider refused this invocation, by the harness's own
+    /// classification, whether or not it established a turn: the one place
+    /// launch policy, recording and rendering read the verdict from.
+    pub blocked: Option<super::Blocked>,
     /// The harness's own storage the run used, resolved at launch: the codex
     /// home (rollout lookup and resumes) or the claude config directory
     /// (transcript lookup). Persisted under the harness's own row field, so

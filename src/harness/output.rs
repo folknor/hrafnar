@@ -18,9 +18,10 @@ pub struct Rendered {
 
 /// `blocked` is why the session may not be continued, once the launch decided
 /// its claims (`crate::claims`): then no continuation command is printed.
-pub fn render_result(result: &HarnessResult, blocked: Option<&str>) -> Rendered {
+pub fn render_result(result: &HarnessResult, unresolved: Option<&str>) -> Rendered {
     let mut stdout = String::new();
     let mut stderr = String::new();
+    let verdict = result.blocked.as_ref();
     match &result.output {
         Ok(turn) => {
             let _ = writeln!(stdout, "--- {} ---", result.harness);
@@ -28,11 +29,12 @@ pub fn render_result(result: &HarnessResult, blocked: Option<&str>) -> Rendered 
                 let _ = writeln!(stdout, "session: {sid}");
             }
             // A clean answer prints no digest; any other outcome does, with or
-            // without forensics behind it.
+            // without forensics behind it. A refused invocation has no
+            // accepted answer, so it is never clean.
             match &result.digest {
-                Some(d) => render_digest(&mut stdout, &turn.outcome, d),
+                Some(d) => render_digest(&mut stdout, &turn.outcome, d, verdict),
                 None if !turn.outcome.is_clean() => {
-                    render_digest(&mut stdout, &turn.outcome, &Digest::default());
+                    render_digest(&mut stdout, &turn.outcome, &Digest::default(), verdict);
                 }
                 None => {}
             }
@@ -40,7 +42,7 @@ pub fn render_result(result: &HarnessResult, blocked: Option<&str>) -> Rendered 
             match (
                 result.session_id.as_deref(),
                 turn.outcome.interrupted(),
-                blocked,
+                unresolved,
             ) {
                 (Some(sid), true, None) => {
                     let _ = writeln!(stdout, "\n{}", resume_hint(result.harness, sid));
@@ -94,9 +96,17 @@ pub fn render_result(result: &HarnessResult, blocked: Option<&str>) -> Rendered 
             }
         }
         Err(err) => {
+            // A refusal that established no turn still owes its verdict to
+            // stdout, where a caller reads the digest.
+            if let Some(verdict) = verdict {
+                let _ = writeln!(stdout, "--- {} ---", result.harness);
+                for line in verdict.lines() {
+                    let _ = writeln!(stdout, "{line}");
+                }
+            }
             let _ = writeln!(stderr, "--- {} ---", result.harness);
             let _ = writeln!(stderr, "error: {err}");
-            if let Some(why) = blocked {
+            if let Some(why) = unresolved {
                 let session = result
                     .session_id
                     .as_deref()
@@ -111,8 +121,9 @@ pub fn render_result(result: &HarnessResult, blocked: Option<&str>) -> Rendered 
     Rendered { stdout, stderr }
 }
 
-pub fn print_result(result: &HarnessResult, blocked: Option<&str>) {
-    let rendered = render_result(result, blocked);
+/// `unresolved`: why the session's claims keep it from being continued.
+pub fn print_result(result: &HarnessResult, unresolved: Option<&str>) {
+    let rendered = render_result(result, unresolved);
     crate::out::stdout(&rendered.stdout);
     crate::out::stderr(&rendered.stderr);
 }
@@ -148,13 +159,21 @@ pub fn blocked_hint(session_id: &str, why: &str) -> String {
     )
 }
 
-fn render_digest(out: &mut String, outcome: &Outcome, d: &Digest) {
+fn render_digest(
+    out: &mut String,
+    outcome: &Outcome,
+    d: &Digest,
+    blocked: Option<&super::Blocked>,
+) {
     render_status(
         out,
         d.exit.code(),
         d.exit.signal_name().as_deref(),
         outcome,
-        &d.status_facts(),
+        &super::outcome::StatusFacts {
+            blocked,
+            ..d.status_facts()
+        },
     );
     render_denials(out, &d.denials);
     render_usage(out, d.turns, d.usage.as_ref());
@@ -285,7 +304,61 @@ mod tests {
     #[test]
     fn a_default_digest_reports_usage_unreported() {
         let mut out = String::new();
-        render_digest(&mut out, &Outcome::no_answer(), &Digest::default());
+        render_digest(&mut out, &Outcome::no_answer(), &Digest::default(), None);
         assert!(out.contains("usage: unreported\n"), "{out}");
+    }
+
+    /// The verdict takes the place of the stated failure it was read from,
+    /// with the harness's text under it and, for quota, the reset; the
+    /// missing answer is not called a death.
+    #[test]
+    fn a_blocked_digest_leads_with_the_verdict() {
+        let blocked = super::super::Blocked {
+            kind: super::super::BlockKind::Quota,
+            text: "You've hit your limit\nresets 3pm".into(),
+            reset: Some(super::super::Reset {
+                at: 86_400,
+                basis: super::super::Basis::Exact,
+            }),
+        };
+        let mut outcome = Outcome::no_answer();
+        outcome.stated = Some("You've hit your limit".into());
+        let d = Digest {
+            exit: crate::process::Exit::Code(1),
+            ..Digest::default()
+        };
+        let mut out = String::new();
+        render_digest(&mut out, &outcome, &d, Some(&blocked));
+        assert!(
+            out.contains(
+                "captured: false\nblocked: quota\n  You've hit your limit\n  resets 3pm\n\
+                 resets: 1970-01-02T00:00:00Z (exact)\n"
+            ),
+            "{out}"
+        );
+        assert!(!out.contains("turn failed"), "{out}");
+        assert!(!out.contains("run died"), "{out}");
+
+        let auth = super::super::Blocked {
+            kind: super::super::BlockKind::Auth,
+            text: "Not logged in".into(),
+            reset: None,
+        };
+        let mut out = String::new();
+        render_digest(&mut out, &outcome, &d, Some(&auth));
+        assert!(out.contains("blocked: auth\n  Not logged in\n"), "{out}");
+        assert!(
+            !out.contains("resets:"),
+            "an auth refusal has no reset: {out}"
+        );
+
+        let unknown = super::super::Blocked {
+            reset: None,
+            ..blocked
+        };
+        assert_eq!(
+            unknown.lines().last().map(String::as_str),
+            Some("resets: unknown")
+        );
     }
 }

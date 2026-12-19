@@ -54,6 +54,10 @@ pub(crate) struct AuditEntry {
     /// When the invocation began, as in the session log.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub started_epoch: Option<u64>,
+    /// The provider's refusal, as in the session log: an invocation that
+    /// writes no session row keeps its verdict here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<crate::harness::Blocked>,
 }
 
 pub(crate) fn log_result(
@@ -95,6 +99,7 @@ pub(crate) fn log_result(
         served_model: row.served_model.clone(),
         caller: row.caller.clone(),
         started_epoch: row.started_epoch,
+        blocked: row.blocked.clone(),
     };
 
     let line = match serde_json::to_string(&entry) {
@@ -176,4 +181,31 @@ pub(crate) fn chrono_utc(secs: u64) -> String {
         m + 1,
         remaining + 1
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An audit line from before the verdict reads as none and writes none;
+    /// one with a verdict keeps it.
+    #[test]
+    fn an_audit_line_keeps_its_verdict_and_older_lines_have_none() {
+        let legacy = serde_json::json!({
+            "timestamp": "t", "project": "/p", "archetype": "bare", "provider": "codex",
+            "session": "", "prompt": "p", "response": null, "error": "not logged in",
+        });
+        let entry: AuditEntry = serde_json::from_value(legacy.clone()).expect("legacy line");
+        assert!(entry.blocked.is_none());
+        let written = serde_json::to_value(&entry).expect("serialize");
+        assert!(written.get("blocked").is_none(), "{written}");
+
+        let mut with = legacy;
+        with["blocked"] = serde_json::json!({"kind": "auth", "text": "Not logged in"});
+        let entry: AuditEntry = serde_json::from_value(with).expect("blocked line");
+        let blocked = entry.blocked.expect("verdict");
+        assert_eq!(blocked.kind, crate::harness::BlockKind::Auth);
+        assert_eq!(blocked.text, "Not logged in");
+        assert_eq!(blocked.reset, None);
+    }
 }

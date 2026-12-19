@@ -146,6 +146,7 @@ impl RecordCtx {
                     .ok()
                     .and_then(|turn| turn.model_evidence),
             }),
+            blocked: result.blocked.clone(),
         };
         if let Some(launch) = &self.launch {
             launch.tags().stamp(&mut row);
@@ -1042,6 +1043,7 @@ mod tests {
                 model_evidence: None,
             }),
             session_id: Some(sid.into()),
+            blocked: None,
             harness_home: None,
             transcript_span: None,
             digest: Some(harness::Digest {

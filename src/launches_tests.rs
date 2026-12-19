@@ -33,6 +33,7 @@ fn result(run: &RunId, session: &str) -> crate::harness::HarnessResult {
         harness: crate::harness::Harness::Codex,
         output: Err(anyhow::anyhow!("x")),
         session_id: Some(session.into()),
+        blocked: None,
         harness_home: None,
         transcript_span: None,
         digest: None,
@@ -731,6 +732,44 @@ fn an_attempt_carries_its_version_check_from_the_outcome() {
         Some("2.1.353"),
         "what claude said of itself stays apart"
     );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+/// The journal attempt keeps the verdict its row carried, and an outcome
+/// line without one reads as none.
+#[test]
+fn an_attempt_outcome_keeps_its_blocked_verdict() {
+    let (root, data) = scratch();
+    let launch = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    launch
+        .resolve(LogFamily::Public, Path::new("/p"), None)
+        .expect("resolve");
+    let verdict = crate::harness::Blocked {
+        kind: crate::harness::BlockKind::Auth,
+        text: "Not logged in".into(),
+        reset: None,
+    };
+    let (first, second) = (RunId::default(), RunId::default());
+    launch
+        .attempt(&first, None, &fresh(), None, 7)
+        .expect("attempt");
+    let mut refused = row(&first, "s1");
+    refused.blocked = Some(verdict.clone());
+    launch.outcome(&refused, &result(&first, "s1"));
+    launch
+        .attempt(&second, None, &fresh(), None, 8)
+        .expect("attempt");
+    launch.outcome(&row(&second, "s2"), &result(&second, "s2"));
+    let mut unreadable = Vec::new();
+    let blocked: Vec<_> = read_events(&data, launch.id(), &mut unreadable)
+        .into_iter()
+        .filter_map(|event| match event {
+            Event::Outcome { row, .. } => Some(row.blocked),
+            _ => None,
+        })
+        .collect();
+    assert!(unreadable.is_empty(), "{unreadable:?}");
+    assert_eq!(blocked, vec![Some(verdict), None]);
     let _ = std::fs::remove_dir_all(root);
 }
 

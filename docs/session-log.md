@@ -117,6 +117,11 @@ its access restored. A damaged line that names no session refuses nothing.
   answering, which is what the idle cutoff for `hrafnar message` counts
   from; `{"at": null}` when it showed none. Absent on older rows, for which
   `epoch_secs` stands in
+- **`blocked`**: the provider refused the invocation, as the harness
+  itself classified it: `kind` (`auth` or `quota`), `text` (the harness's
+  words) and, when the reset is known, `resets_at` (UTC epoch seconds) with
+  `basis` (`exact` or `estimated`). Absent when it was not refused. The
+  audit log and the launch journal record the same field
 - **`credential`**: `token_command` on every row of a claude session created
   with a token from the global `claude_token_command`
 - **`hrafnar_version`**: the `hrafnar` version that wrote the row

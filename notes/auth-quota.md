@@ -40,7 +40,7 @@ How each point is met is the "Design" section, agreed in a spar with codex
 (five exchanges, 2026-12-19, ending with no remaining correctness
 objection).
 
-Out of scope, to be filed in `bz`: runs whose caller has died, any shared
+Out of scope, to be filed in `bz`: any shared
 record of "this harness is blocked until X" that callers could consult before
 launching, sanitizing account or workspace ids out of provider text, and a
 claude token fallback on quota.
@@ -837,22 +837,68 @@ Built from complete wire records, the real outputs above where they exist:
   absent, `null` and `[]` kept apart; provider text containing either
   tracked credential (no new disclosure).
 
+## Implementation chunks
+
+Landed one after another, each by an Opus agent, each depending only on
+the ones before it. Each ends in a commit the orchestrator gates with
+`brokkr check` and audits before the next starts. A chunk that changes
+user-visible behaviour carries its own docs, `--help` and `CHANGELOG.md`
+entry.
+
+2. Runs that establish no turn: three-state turn establishment; the
+   adapter boundary returns a spawned process's evidence without a turn;
+   `summary_of` records a digest for it; `error`, `turn_error` and
+   `blocked` kept apart.
+3. Claude classification: the full auth predicate with a tolerant
+   `api_error` decoder; the quota verdict clearing `auth` and barring the
+   fallback; the reset from exactly one attributable synthetic message,
+   with coverage; its fixtures.
+4. Codex classification: the explicit `-` argv on fresh runs and resumes;
+   three-state `thread.started`; the pre-turn login matcher and the
+   forced-login-method mismatches; the terminal rollout record bound to its
+   own top-level turn and the five `codex_error_info` strings; no incident
+   for a blocked run; its fixtures, the Dec 8 order included.
+5. Agy and grok classification: agy's every-payload parse from complete
+   lines, its quota and auth matchers, the duration grammar, a refused
+   denial continuation carrying its own verdict; grok's anchored login
+   shape and the wake veto by accepted answer.
+6. Exit status and recovery policy: 8 and 9 in `src/exit.rs` and their
+   precedence; the deadline promoting them through a typed
+   `recovery_stopped`; `after_run` vetoing resume on `blocked`; decoding
+   over `-H` and nested commands; the watchdog-reap case exiting 9.
+7. Multi-attempt launches: replacement selection on evidence of entry;
+   recovery journaled per source attempt, intent and outcome, with a
+   checked append; `settle_abandoned` writing the first refusal; a blocked
+   codex auto-resume winning; the audit record keeping the requested
+   session id.
+8. Messages and handoffs: `take_message` declining after a blocked
+   invocation, no closure published; receipts carrying delivery apart from
+   the session row; a refused audit-only handoff reaching a waiting sender
+   as not delivered (exit 4); `interrupt` reporting interruption and
+   refusal independently.
+9. Credential inputs and privacy: `auth_inputs` as a three-state invocation
+   fact on every record, the audit entry also copying `credential`; the
+   redactor learning `ANTHROPIC_API_KEY`; redaction before truncation on
+   every new copy. Depends only on chunk 1, so it can move up.
+10. Rendering and views: one renderer owning a blocked invocation, with the
+    listed suppressions, kept warnings and labelled interim text; the
+    next-move advice in its priority order; `sessions ID`, `--run`,
+    `--launch` and their JSON forms, the transcript substitution suppressed
+    for a blocked row, the supplement line for later blocked attempts; a
+    final reconciliation of the docs.
+
 ## Lateral findings, to file in `bz`
 
-The first is [probe, read]; the rest are [verified] against bygg's records.
+These are [verified] against bygg's records, except where marked.
 
-- `hrafnar -H bygg --harness codex` says codex is not installed. The relay
-  runs `hrafnar __serve` under whatever PATH the host gives an ssh command
-  (`REMOTE_COMMAND` in `src/remote/client.rs`). bygg's lacks
-  `~/.npm-global/bin`, where codex lives; dm6's has it. The same run from an
-  interactive shell on bygg works.
-- A run outlived its dead caller. hrafnar has caller-loss handling
-  (`StopCause::CallerLost`, the remote lifeline); why it did not apply to
-  this caller, a Claude Code subagent, is not established. The agy run of
-  launch `spar-102-103-partner-h4v9x2kq7ruz` (session `a08a040c`) ran 4m50s
-  in all, 4m10s of it after its caller, a claude subagent, was killed by
-  the weekly limit. The run used 3M input tokens in total; how many came
-  after the caller died is not recorded.
+- [read] `hrafnar message --dry-run` stays silent when the session's
+  harness is not on the PATH (`warn_unsupported` in `src/app/message.rs`
+  leaves it to the real message), unlike a run's dry run, which warns.
+  Over `-H` that previews a message the real one refuses.
+- [probe] bygg's PATH for an ssh command lacks `~/.npm-global/bin` and
+  `~/.cargo/bin`; only its `~/.zshrc` adds them, so codex runs over `-H`
+  fail there until the operator moves the PATH setup into `~/.zshenv`.
+  Host configuration, not hrafnar's; the refusal now says so.
 - `sessions.jsonl` holds both prompts in every row, and the response when
   there is one: 128.6 MB and 13,818 rows on bygg, the largest row 96 KB.
 - The claude 429 row stores the error text as `response`, with `error` null
@@ -861,6 +907,15 @@ The first is [probe, read]; the rest are [verified] against bygg's records.
   though the run can have done real work first.
 - agy's own exit 3, recorded as the digest's `exit_code`, reads like
   hrafnar's exit 3.
+- Five man topics sit within 200 bytes of the 12,000-byte cap
+  (`MAX_TOPIC_BYTES` in `src/man.rs`): `message.md`, `profiles.md`,
+  `failures.md`, `run.md`, `sessions.md`. Point 10's doc work lands in
+  four of them, so a split or trim is due before it.
+- The persisted digest views (`print_digest_summary`, and the `--launch`
+  and `--run` JSON through `AttemptView` and `sessions::tree::Node`) do not
+  yet read the row's `blocked`; `--help`'s digest legend and
+  `docs/failures.md` do not list the `blocked:` and `resets:` lines. Both
+  are chunk 10's, noted so it does not miss them.
 - One caller (same `parent_run`) resumed agy session `5526c978` into a
   quota wall at 09:53:07Z and again at 09:55:16Z, after being told it reset
   in nearly three hours.

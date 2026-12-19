@@ -933,6 +933,7 @@ fn panicked_result(harness: harness::Harness, why: &str) -> harness::HarnessResu
         // Whatever it had launched is in the ledger, which the exit status
         // reads.
         leftovers: contained::Leftovers::default(),
+        blocked: None,
     }
 }
 
