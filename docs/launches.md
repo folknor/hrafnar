@@ -96,7 +96,10 @@ inside a session may report to its own caller differently, whether it
 when you ask), `caller` (when known), `interrupted` and `attempts`. Each
 attempt has `run_id`, `predecessor`, `start` (`fresh` or `resume`),
 `started_epoch`, `session`, `harness`, `kind`, `model`, `effort`,
-`served_model`, `cost_usd`, `digest`, `usage_ledger`, `claudemd` (the
+`served_model`, `cost_usd`, `digest` (the run summary
+`hrafnar man session-log` describes, whose `exit_code` and `signal`
+are the harness process's, not the launch's `end.exit_code`),
+`usage_ledger`, `claudemd` (the
 instruction files set for it, see `hrafnar man tree`), `harness_version`
 and `reported_version` (`hrafnar man versions`), `error`, `panicked`,
 `recorded`, `audit`, `sidecar`, `handoff`, `transcript` and `children`, the
