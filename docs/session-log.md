@@ -134,10 +134,10 @@ served model, cost, trust and leftovers are evidence, never settings.
 
 ## Querying it
 
-These queries select runs that captured no answer, and runs at the
+These queries select runs with no recorded answer, and runs at the
 `workspace-write` sandbox level, from the default data directory:
 
 ```sh
-jq 'select(.digest.captured == false)' ~/.local/share/hrafnar/sessions.jsonl
+jq 'select(.response == null)' ~/.local/share/hrafnar/sessions.jsonl
 jq 'select(.sandbox == "workspace-write")' ~/.local/share/hrafnar/sessions.jsonl
 ```
