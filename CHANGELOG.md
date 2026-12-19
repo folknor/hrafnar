@@ -5,6 +5,22 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A claude run refused for a usage limit now shows `blocked: quota`,
+  claude's text, and `resets:` with the exact time claude stated (or
+  `unknown`), in place of `turn failed:`, and records the verdict as
+  `blocked` on its row and audit entry. A claude credential refusal shows
+  `blocked: auth` the same way. The token command is never tried for a
+  usage limit. Match on `blocked:` if you parsed `turn failed:` for these.
+- agy out of its individual quota is recorded as `blocked` quota, with a
+  reset estimated from the duration agy prints; agy or grok refused for a
+  missing login is recorded as `blocked` auth. A turn that ran shows the
+  `blocked:` line in place of `turn failed:`.
+- codex without a login (or with the wrong forced login method) is
+  recorded as `blocked` auth, and a turn codex refused on a usage or spend
+  limit, or for a rejected login, as `blocked` quota or auth, read from
+  codex's own rollout record; neither files an incident. A codex that
+  exits before starting a turn is now an error with a no-turn digest, not
+  a death with placeholder text. hrafnar now passes the prompt as `-`.
 - `hrafnar sessions --run ID` and a bare `hrafnar sessions ID` no longer
   say "no recorded run" when a session-log row naming that run cannot be
   read; they name the line, as for a damaged audit line.
@@ -38,6 +54,10 @@ output. Each entry says what to do if you relied on the old behaviour.
   a `claude_token_command` token cannot get one (the command is not
   configured) or its turn in flight contradicts that. The real message now
   refuses the missing command before probing the harness version.
+- `hrafnar message --dry-run` warns when a claude session's `claudemd`
+  files can no longer be read, or a session that needs nested calls cannot
+  start its broker. The real message checks the `claudemd` files before
+  probing the harness version.
 - The digest's first lines are `harness exit:` and `harness signal:`, not
   `exit:` and `signal:`, so a harness's status (agy's exit 3) no longer
   reads as hrafnar's own. Match on the new prefix; the
