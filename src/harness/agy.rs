@@ -1504,6 +1504,9 @@ async fn run_agy_process(
     run.track(&stdout_task);
     run.track(&stderr_task);
     run.launch(launched).await?;
+    // agy's executor error in the CLI log carries no conversation id.
+    // A child and its parent can both fail before the child's completion
+    // is logged on another thread, so proximity cannot attribute the 429.
     run.wait(std::future::pending::<()>()).await;
     let ended = run.finish().await;
     let status = ended.status;

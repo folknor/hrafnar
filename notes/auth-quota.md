@@ -841,6 +841,18 @@ Built from complete wire records, the real outputs above where they exist:
 
 These are [verified] against bygg's records, except where marked.
 
+- L74 [probe, plantasjen, agy 1.6.1]. The main conversation can hang
+  after an executor quota 429 with no result or `AGY_ERROR`. In the
+  captured CLI log, two executor 429s occurred 158 ms apart before one
+  child completion. The executor lines carry neither conversation id
+  nor agent role. A per-run log isolates the process, which includes
+  its subagents. The main conversation's SQLite database contains the
+  final 429 at step 79. The database file was modified 30 seconds after
+  the error, and the original WAL is unavailable. Its internal schema
+  and live publication timing are unverified. The fast path needs agy
+  to identify the owning conversation on the live error. Retain the
+  silence fallback as open work. Its progress signal must account for
+  quiet active tools and ignore periodic model-list refreshes.
 - [probe] bygg's PATH for an ssh command lacks `~/.npm-global/bin` and
   `~/.cargo/bin`; only its `~/.zshrc` adds them, so codex runs over `-H`
   fail there until the operator moves the PATH setup into `~/.zshenv`.
