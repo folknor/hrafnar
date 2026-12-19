@@ -870,3 +870,8 @@ These are [verified] against bygg's records, except where marked.
   pool. `agy models` lists Claude slugs. A pool-aware reset needs evidence
   tying the refusal and time window to the pool that refused. Hrafnar
   does not offer per-run model selection.
+- [read] agy writes a default log per process, named by start time, under
+  the child's `HOME`; hrafnar does not clean them up (134 files, about
+  3.9 MB, on the host where this was counted). A future per-run
+  `--log-file` would change where a run's log goes, not what agy leaves
+  behind.
