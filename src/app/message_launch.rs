@@ -159,15 +159,24 @@ fn closed(data: &crate::data::DataDir, launch: &LaunchId) -> Result<Option<Route
 /// the same way. A session-addressed `--no-continue` send refuses the same
 /// (`super::on_running`).
 pub(super) fn run_refusal(marker: &inflight::Live) -> Option<String> {
-    if !interrupt_cmd::interruptible(&marker.harness) {
-        return Some(format!(
-            "the turn in flight runs on {}, which cannot be interrupted",
-            marker.harness
-        ));
+    if let Some(why) = uninterruptible(marker) {
+        return Some(why);
     }
     (marker.mailbox < inflight::MAILBOX).then(|| {
         "the run in flight was started by a hrafnar build that cannot confirm taking a message"
             .into()
+    })
+}
+
+/// Why a message can never interrupt the turn in flight, whatever it would do
+/// next: the one wording of this refusal, which every send and preview wraps
+/// in its own frame (not delivered, an error, a dry run's warning).
+pub(super) fn uninterruptible(marker: &inflight::Live) -> Option<String> {
+    (!interrupt_cmd::interruptible(&marker.harness)).then(|| {
+        format!(
+            "the turn in flight runs on {}, which cannot be interrupted",
+            marker.harness
+        )
     })
 }
 

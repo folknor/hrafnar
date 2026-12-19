@@ -5,6 +5,10 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `hrafnar message` to a grok turn in flight words its refusal one way,
+  "the turn in flight runs on grok, which cannot be interrupted", whether
+  it continues, hands over or previews. Match on that if you matched
+  "has a grok turn in flight".
 - A codex, claude, maki or grok turn that dies with nothing else saying
   why, a codex stall included, keeps its stderr in the digest's `stderr:`
   block, as agy's does, and no longer in the answer text: codex's text is

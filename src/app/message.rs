@@ -627,16 +627,12 @@ fn preview_steer(
                 );
                 return Ok(None);
             }
-            if !no_continue && !interrupt_cmd::interruptible(&m.harness) {
-                errln!(
-                    "warning: session {session_id} has a {} turn in flight, which cannot be \
-                     interrupted\n  {REFUSED}",
-                    m.harness
-                );
-                return Ok(None);
-            }
-            Ok(match on_running(session_id, data, m, no_continue)? {
+            Ok(match on_running(data, m, no_continue)? {
                 OnRunning::Refused(why) => Some(why),
+                OnRunning::Uninterruptible(why) => {
+                    errln!("warning: session {session_id}: {why}\n  {REFUSED}");
+                    None
+                }
                 OnRunning::Proceed { .. } => None,
             })
         }
@@ -1671,6 +1667,9 @@ fn refuse_credential(
 enum OnRunning {
     /// A `--no-continue` send it can never be handed to: not delivered.
     Refused(String),
+    /// A continuing send to a harness it cannot interrupt: `steer` refuses
+    /// it, the dry run warns, both in `by_launch::uninterruptible`'s words.
+    Uninterruptible(String),
     /// Go on, with the launch's closure (`launch_closure`): a closed launch
     /// is not handed the message, which this command then continues itself.
     Proceed { closed: Option<String> },
@@ -1681,9 +1680,9 @@ enum OnRunning {
 /// since it can only hand the message over; a continuing send refuses only
 /// a harness it cannot interrupt, and otherwise interrupts the turn and
 /// continues the session itself. Which of several true reasons is named
-/// does not matter. One definition for `steer` and the dry run's preview.
+/// does not matter. One definition for `steer` and the dry run's preview;
+/// an `Err` is only a closure that cannot be read, which ends both.
 fn on_running(
-    session_id: &str,
     data: &crate::data::DataDir,
     marker: &inflight::Live,
     no_continue: bool,
@@ -1692,12 +1691,8 @@ fn on_running(
         if let Some(why) = by_launch::run_refusal(marker) {
             return Ok(OnRunning::Refused(why));
         }
-    } else if !interrupt_cmd::interruptible(&marker.harness) {
-        bail!(
-            "session {session_id} has a {} turn in flight, which cannot be interrupted\n  \
-             send the message once it has finished",
-            marker.harness
-        );
+    } else if let Some(why) = by_launch::uninterruptible(marker) {
+        return Ok(OnRunning::Uninterruptible(why));
     }
     let closed = launch_closure(data, marker).map_err(|why| anyhow::anyhow!(why))?;
     match closed {
@@ -2160,13 +2155,16 @@ async fn steer(
                 // the one to hand this message to. An owner older than the
                 // mailbox protocol (`inflight::MAILBOX`) is never handed one:
                 // whether it took it could not be told.
-                let closed = match on_running(session_id, &data, &marker, no_continue)? {
+                let closed = match on_running(&data, &marker, no_continue)? {
                     OnRunning::Refused(why) => {
                         return Ok(Steered::Refused {
                             interrupted: false,
                             why,
                         });
                     }
+                    OnRunning::Uninterruptible(why) => bail!(
+                        "session {session_id}: {why}\n  send the message once it has finished"
+                    ),
                     OnRunning::Proceed { closed } => closed,
                 };
                 if marker.mailbox >= inflight::MAILBOX && closed.is_none() {

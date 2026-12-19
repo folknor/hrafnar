@@ -59,10 +59,13 @@ its launch starts next gets the message. It ends one of three ways:
   answers the same, because `hrafnar` can't tell it from a launch about to
   start. Retry, within a deadline of your own.
 
-A message whose fate can't be told exits 1, as any message does: don't
-treat that as not delivered.
+Exit 1 is a refusal before anything was sent, such as a failed project
+check, a launch on another host, a launch or run whose state can't be
+read, or a run this command itself runs under (an agent messaging its own
+launch or one above it); or a message whose fate can't be told, as for any
+message. Don't treat it as not delivered.
 
 `--launch` can't be combined with a session ID or `--cold`. With
 `--dry-run` it sends nothing and answers as the real message would before
-sending: `not delivered:` (exit 4) or `not yet:` (exit 6) for the reasons
-above, or else which session the launch's run is on, and exit 0.
+sending: exit 1, `not delivered:` (exit 4) or `not yet:` (exit 6) for the
+reasons above, or else which session the launch's run is on, and exit 0.

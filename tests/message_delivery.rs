@@ -93,8 +93,19 @@ impl Env {
     }
 
     fn spawn(&self, args: &[&str], mark: &str, stdin: &[u8]) -> std::process::Child {
+        self.spawn_with(args, mark, stdin, &[])
+    }
+
+    fn spawn_with(
+        &self,
+        args: &[&str],
+        mark: &str,
+        stdin: &[u8],
+        vars: &[(&str, &str)],
+    ) -> std::process::Child {
         let mut child = Command::new(env!("CARGO_BIN_EXE_hrafnar"))
             .args(args)
+            .envs(vars.iter().copied())
             .current_dir(&self.project)
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
@@ -441,5 +452,121 @@ fn a_message_to_a_launch_reaches_its_run_and_is_refused_once_it_has_ended() {
         !late_out.contains("GOT"),
         "the sender ran no turn: {late_out}"
     );
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
+/// The refusals a turn in flight gets before anything is interrupted, by the
+/// session and by the launch, real and previewed: a run the sender itself runs
+/// under, a harness that cannot be interrupted, an owner older than the
+/// mailbox. The latter two are planted by rewriting the live run's marker,
+/// which its owner does not write again until the turn ends.
+#[test]
+fn a_turn_in_flight_refuses_a_message_alike_whether_sent_or_previewed() {
+    let env = Env::new();
+    let grok = env.root.join("bin/grok");
+    std::fs::write(
+        &grok,
+        version::answering(Harness::Grok, "#!/bin/sh\nexit 0\n"),
+    )
+    .expect("stub");
+    let mut perms = std::fs::metadata(&grok).expect("stub").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&grok, perms).expect("chmod");
+    let owner = env.spawn(
+        &["--harness", "claude", "--launch-id", "job-b"],
+        "owner",
+        b"the task",
+    );
+    let sid = env.signalable();
+    let run = |args: &[&str], vars: &[(&str, &str)]| {
+        let out = env
+            .spawn_with(args, "sender", b"the follow-up", vars)
+            .wait_with_output()
+            .expect("message exits");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code(), text)
+    };
+    let every = [
+        vec!["message", sid.as_str()],
+        vec!["message", "--dry-run", sid.as_str()],
+        vec!["message", "--no-continue", sid.as_str()],
+        vec!["message", "--no-continue", "--dry-run", sid.as_str()],
+        vec!["message", "--launch", "job-b"],
+        vec!["message", "--launch", "job-b", "--dry-run"],
+    ];
+
+    // Sent from inside the launch it addresses: refused, never waited on.
+    for args in &every {
+        let (code, text) = run(args, &[("HRAFNAR_ANCESTOR_LAUNCHES", "job-b")]);
+        assert_eq!(code, Some(1), "{args:?}: {text}");
+        assert!(
+            text.contains("its turn is the one running this command"),
+            "{args:?}: {text}"
+        );
+    }
+    assert_eq!(env.signalable(), sid, "the turn still runs");
+
+    let dir = env.root.join("data/hrafnar/inflight");
+    let marker = std::fs::read_dir(&dir)
+        .expect("inflight dir")
+        .map(|e| e.expect("entry").path())
+        .find(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with(&format!("{sid}.")) && n.ends_with(".json"))
+        })
+        .expect("the run's marker");
+    let original = std::fs::read_to_string(&marker).expect("marker");
+    let plant = |edit: &dyn Fn(&mut serde_json::Map<String, serde_json::Value>)| {
+        let mut json: serde_json::Value = serde_json::from_str(&original).expect("marker json");
+        edit(json.as_object_mut().expect("marker object"));
+        std::fs::write(&marker, json.to_string()).expect("planted marker");
+    };
+
+    // A harness that cannot be interrupted, in one wording everywhere: a
+    // continuing send refuses, its preview warns, a handing-over send is not
+    // delivered. The credential goes with the harness, as a grok run has none.
+    plant(&|m| {
+        m.insert("provider".into(), "grok".into());
+        m.remove("credential");
+    });
+    for (args, code) in every.iter().zip([1, 0, 4, 4, 4, 4]) {
+        let (got, text) = run(args, &[]);
+        assert_eq!(got, Some(code), "{args:?}: {text}");
+        assert!(
+            text.contains("the turn in flight runs on grok, which cannot be interrupted"),
+            "{args:?}: {text}"
+        );
+    }
+
+    // An owner older than the mailbox is never handed a message.
+    plant(&|m| {
+        m.insert("mailbox".into(), 0.into());
+    });
+    for args in &every[2..] {
+        let (code, text) = run(args, &[]);
+        assert_eq!(code, Some(4), "{args:?}: {text}");
+        assert!(
+            text.contains("cannot confirm taking a message"),
+            "{args:?}: {text}"
+        );
+    }
+
+    std::fs::write(&marker, &original).expect("restored marker");
+    assert_eq!(env.signalable(), sid, "the turn still runs");
+    let ended = env
+        .spawn(&["interrupt", &sid], "sender", b"")
+        .wait_with_output()
+        .expect("interrupt exits");
+    assert!(
+        ended.status.success(),
+        "{}",
+        String::from_utf8_lossy(&ended.stderr)
+    );
+    let _ = owner.wait_with_output();
     let _ = std::fs::remove_dir_all(&env.root);
 }
