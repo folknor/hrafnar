@@ -121,8 +121,8 @@ the session line and the response, always for codex, claude, maki and agy; a
 grok run omits it when it captured a clean answer and exited 0:
   harness exit / harness signal
                     the harness process's exit status, not hrafnar's own
-  captured          true if a final answer was captured; false means the text
-                    below is an interim note, not a conclusion
+  captured          true if a final answer was captured directly; false also
+                    appears when a final answer was recovered from a transcript
   turn failed       the reason the harness gave for ending the turn
   stopped           why the turn ended without an answer, when the harness
                     said so in a field: turn_limit, output_limit,

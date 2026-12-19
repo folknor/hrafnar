@@ -950,9 +950,8 @@ These are [verified] against bygg's records, except where marked.
 - `run_message` in `src/app/message.rs` still names the kept-claims
   reason `blocked` (its local beside `print_result`); everywhere else
   outside `src/claims.rs` it is now `claims_kept`. Rename it there.
-- `--help`'s digest legend (`src/cli.rs`) says `captured: false` means the
-  text below is an interim note, but a recovered codex answer also reads
-  `captured: false`; `docs/failures.md` gets it right.
+- The no-answer query in `docs/session-log.md` selects recovered codex
+  answers too: their digest has `captured: false`.
 - An agy turn that dies after `init` with no `result` and no `AGY_ERROR:`
   line drops its other stderr in `interpret` (`src/harness/agy.rs`), so the
   digest's `harness exit:` is the only harness fact left; the pre-`init`

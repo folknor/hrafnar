@@ -5,6 +5,8 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `hrafnar --help` explains that an answer recovered from a transcript can
+  appear with `captured: false` in the digest.
 - `hrafnar sessions ID` and `--run` warn about audit log lines and files
   they could not read, and no longer report a run whose record could not be
   read as not recorded.
