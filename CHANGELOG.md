@@ -5,6 +5,32 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- Each claude attempt's session row, audit line and journal entry carry
+  `auth_inputs`: which of `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY`
+  it was given and from where (`ambient`, `profile`, `token_command`), by
+  name only; `null` when nothing was started. Audit lines now also carry
+  `credential`. `ANTHROPIC_API_KEY` is redacted like the token, and on every
+  harness the refusal text, a no-turn error and stderr excerpt, and agy's
+  quoted error payload are redacted before they are cut. A claude run with
+  `ANTHROPIC_API_KEY` set no longer falls back to `claude_token_command`
+  when it fails to authenticate; unset it to get the fallback.
+- `hrafnar --dry-run` warns on everything else a real run would refuse
+  before its harness starts: a `claudemd` entry or file that can't be read,
+  `CLAUDE_CONFIG_DIR` set or a non-UTF-8 `HOME` for claude, grok's home that
+  can't be located, a model selection the harness can't take, and a
+  `nested = "required"` broker that can't start (started and stopped at
+  once to find out). It still exits 0.
+- `hrafnar message --launch ID --dry-run` answers `not delivered:` with
+  exit 4 when the launch's run can't take a message (a grok turn, a run
+  from an older `hrafnar`), and exit 1 when it would interrupt a run the
+  command runs under, as the real message does; it previewed only the
+  project before. A run being recorded is named as such.
+- An agy turn that dies with no result and no `AGY_ERROR` line now keeps
+  the head of agy's stderr in its digest as an indented `stderr:` block,
+  live and in `hrafnar sessions ID`. A turn with a `stopped:` line and no
+  other reason (agy's `print_timeout`) is no longer called a death. A
+  persisted codex digest prints `task_complete: false` after the usage
+  lines, where the live digest puts it.
 - A claude run refused for a usage limit now shows `blocked: quota`,
   claude's text, and `resets:` with the exact time claude stated (or
   `unknown`), in place of `turn failed:`, and records the verdict as

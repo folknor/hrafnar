@@ -859,10 +859,6 @@ entry.
    the session row; a refused audit-only handoff reaching a waiting sender
    as not delivered (exit 4); `interrupt` reporting interruption and
    refusal independently.
-9. Credential inputs and privacy: `auth_inputs` as a three-state invocation
-   fact on every record, the audit entry also copying `credential`; the
-   redactor learning `ANTHROPIC_API_KEY`; redaction before truncation on
-   every new copy. Depends only on chunk 1, so it can move up.
 10. Rendering and views: one renderer owning a blocked invocation, with the
     listed suppressions, kept warnings and labelled interim text; the
     next-move advice in its priority order; `sessions ID`, `--run`,
@@ -885,16 +881,16 @@ These are [verified] against bygg's records, except where marked.
   that read goes `Elided` like the others. Flipping `Snapshot`'s default to
   `Elided` was refused: the remaining full-text readers show the text, and
   `SessionRow`'s default stays `String`, the type rows are written as.
-- `hrafnar --dry-run` (a run) previews neither a `nested = "required"`
-  broker that cannot start nor `claudemd` files that cannot be read; the
-  real run refuses on both, and `hrafnar message --dry-run` now warns on
-  them.
-- `hrafnar message --launch ID --dry-run` checks only the project
-  (`message_target`) and previews none of the harness, credential,
-  `claudemd` or broker refusals a session-addressed dry run warns on;
-  `docs/deliver.md` says only that it prints the session.
-- `query::Snapshot::empty` sits on the `String` impl beside the file
-  readers though it holds no text; `Snapshot::of` is generic.
+- `hrafnar message ID --dry-run`, with or without `--no-continue`,
+  previews none of the refusals the session-addressed `steer` makes on the
+  run in flight before publishing (a relay cycle, an uninterruptible
+  harness, an owner without the mailbox, a launch closed to messages); the
+  `--launch` dry run now does, through `message_launch::run_refusal` and
+  `refuse_cycle`, which the session `steer` could share.
+- The `--dry-run` broker probe (run and message alike) creates
+  `<data>/broker` and sweeps dead sockets there, as a real start does;
+  harmless housekeeping, but a dry run is not quite write-free. Not
+  documented in `docs/run.md` beyond "starts one and stops it".
 - `hrafnar sessions ID` and `--run` still read every project's audit file
   whole (about 96 MB on plantasjen, under 0.5 s); only lines the session log
   does not already hold are parsed whole. A lazy index that parses only the
@@ -912,19 +908,14 @@ These are [verified] against bygg's records, except where marked.
 - One caller (same `parent_run`) resumed agy session `5526c978` into a
   quota wall at 09:53:07Z and again at 09:55:16Z, after being told it reset
   in nearly three hours.
-- An agy turn that dies after `init` with no `result` and no `AGY_ERROR:`
-  line drops its other stderr in `interpret` (`src/harness/agy.rs`), so the
-  digest's `harness exit:` is the only harness fact left; the pre-`init`
-  branch keeps stderr. Surface it as the reason when no result came.
-- Per the agy partner, a turn with a `stopped:` line but no stated failure
-  also gets `note: run died without a final answer` from `Outcome::lines`
-  (`src/harness/outcome.rs`), which does not check `stopped`. Unverified.
-- `harness::print_digest_summary`, the persisted twin of `render_digest`
-  that `sessions ID` and `--run` print through, writes with `out!` and has no
-  test of its text; `render_result` is now driven by tests, but the persisted
-  digest's line order and `harness exit:` wording are pinned only through
-  `render_digest`. Split it into a `render_digest_summary` returning the
-  text, as `render_result` is, and test that in `src/harness/output.rs`.
+- claude_compat puts a started turn's stderr `detail` into `Turn::text`,
+  the answer slot, where agy now keeps a death's stderr on
+  `Digest::stderr`. One place for a turn's stderr evidence across
+  adapters (claude, maki, codex, grok deaths) would make the digest and
+  `jq 'select(.digest.stderr)'` cover every harness.
+- `Spawned::excerpt` keeps the first 2000 characters of stderr: a long
+  run's warnings ahead of a crash trace push the trace out of the excerpt.
+  A head-and-tail excerpt would keep both.
 - [read] `contained::Contained::launch` runs `self.finish(&status)` on a
   failed `go()` (a lost `Spawned` acknowledgement, a post-fork failure)
   and drops the `Finished` it returns, status and leftovers both. An
@@ -969,12 +960,28 @@ These are [verified] against bygg's records, except where marked.
   stale result when unread bytes follow it. A stream that ends on a read
   error with nothing pending after the last result still concludes
   answered. Whether that should be unverified is open.
-- [read] agy's and grok's verdict text, their no-turn stderr excerpt and
-  agy's quoted `AGY_ERROR` payload pass through no redactor
-  (`src/harness/agy.rs`, `src/harness/grok/mod.rs`), unlike claude's
-  no-turn path; the refusal texts matched are fixed or provider-written,
-  but a payload is quoted whatever it holds. Chunk 9's redaction-on-every-
-  new-copy rule covers them.
+- [read] agy's `interpret` (`src/harness/agy.rs`) builds the pre-`init`
+  detail with `truncate(head.trim(), AGY_DETAIL_MAX)` from raw stderr, and
+  `invoke` redacts that no-turn error only afterwards, whole; a credential
+  straddling the cut keeps its head beside the `...` mark. Hand `interpret`
+  the redactor `run_agy_process` already builds, or the head redacted.
+- [read] Outside claude, only the copies hrafnar adds are redacted (the
+  refusal text, a no-turn error and stderr excerpt, agy's quoted payload).
+  Answers and stated reasons (codex `turn.failed` and the stderr codex's
+  fallback text appends, grok's stated failure, agy's `result.error`), the
+  live lines of a failed agy or grok continuation, and maki's denials pass
+  as the harness gave them, so a credential a profile hands one of those
+  children is recorded if it echoes it.
+- [read] `Harness::withheld_env` (`src/harness/kind.rs`) withholds only
+  `CLAUDE_CODE_OAUTH_TOKEN`; an ambient `ANTHROPIC_API_KEY` reaches every
+  harness's child.
+- [unverified] Which of `ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN`
+  claude uses when both are set is not probed. The token fallback no longer
+  runs beside either, on policy: the child's own explicit credential was
+  what failed.
+- `auth_inputs` is on the session row, audit line and journal row; no
+  view prints it yet, nor the audit line's `credential`. The JSON forms
+  carrying it are chunk 10's.
 - [read] The agy matchers rest on one host's agy 1.6.1 (two logged-out
   runs, four quota rows); the grok one on grok-build's 1.0.45 source and a
   1.0.116 probe whose full text was not recorded. A wording change in
