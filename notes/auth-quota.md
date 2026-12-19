@@ -874,14 +874,6 @@ entry.
 
 These are [verified] against bygg's records, except where marked.
 
-- [read] claude's credential reader (`ClaudeMetrics::record_activity`)
-  counts every event it does not name as work, a `rate_limit_event` and a
-  synthetic `<synthetic>` assistant message included, though neither is
-  model output. A run warned near its limit that then fails to
-  authenticate would get `AuthFailure::Unknown`, not `BeforeWork`, and no
-  token fallback. Whether claude prints a `rate_limit_event` on an allowed
-  run is not established.
-
 - [probe] bygg's PATH for an ssh command lacks `~/.npm-global/bin` and
   `~/.cargo/bin`; only its `~/.zshrc` adds them, so codex runs over `-H`
   fail there until the operator moves the PATH setup into `~/.zshenv`.
@@ -963,12 +955,20 @@ These are [verified] against bygg's records, except where marked.
   once; real usage-limit runs also print `error` plus `turn.failed`, which
   already vetoes. The fixture for a refusal followed by a watchdog reap
   (exit 9) is chunk 6's.
-- [read] `stream::read_stream` (`src/harness/stream.rs`) offers the
-  unterminated last line to the observer after a read error too, though
-  its doc says a final unterminated line is offered at EOF. agy's refusal
-  classifier gates on `eof`, so it is unaffected; codex's and claude's
-  observers, and agy's quoted first `AGY_ERROR` payload, can still read a
-  torn tail as a line. Offer it only when `reached_eof`.
+- [read] agy's `interpret` (`src/harness/agy.rs`) promotes stdout's
+  nominal `SUCCESS` to an answer without checking that stderr was read
+  whole (`AgyStderr::whole`): only `first_payload` vetoes it, and a stderr
+  read that ends on an error, its torn tail now reported skipped rather
+  than offered, sets no payload. Gate the promotion on `stderr.whole()`,
+  and reword the `AgyStderr::eof` doc, which still says the unterminated
+  tail is offered as a line after a read error. The `refusal`
+  attributability check on `AgyStream` has the same missing `eof` key.
+- [unverified, from a spar partner's read] claude's
+  `ClaudeMetrics::conclude` (`src/harness/claude_stream.rs`) returns an answer or a blocked verdict without requiring
+  `results_read.eof`; only `work_after_result`, set by `skipped`, vetoes a
+  stale result when unread bytes follow it. A stream that ends on a read
+  error with nothing pending after the last result still concludes
+  answered. Whether that should be unverified is open.
 - [read] agy's and grok's verdict text, their no-turn stderr excerpt and
   agy's quoted `AGY_ERROR` payload pass through no redactor
   (`src/harness/agy.rs`, `src/harness/grok/mod.rs`), unlike claude's

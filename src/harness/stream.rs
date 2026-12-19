@@ -8,7 +8,8 @@ pub(super) trait Observer {
     /// None disables scanning permanently. The cap excludes the newline.
     fn line_cap(&self) -> Option<usize>;
     fn line(&mut self, line: &[u8]);
-    /// A line longer than the cap was discarded unobserved.
+    /// A line was discarded unobserved: longer than the cap, or an
+    /// unterminated tail cut short by a read error.
     fn skipped(&mut self) {}
     /// The stream reached end of file. Not called after a read error, nor on
     /// a reader cancelled before the end, so an observer that never sees it
@@ -60,7 +61,7 @@ impl Capture {
 /// offered only up to the observer's cap (codex: 1 MiB). An oversized line is
 /// discarded through its newline and never reparsed from a suffix, which could
 /// otherwise read as a fabricated event. A final unterminated line is offered
-/// at EOF.
+/// at EOF only; after a read error it is skipped.
 #[derive(Default)]
 struct Lines {
     pending: Vec<u8>,
@@ -101,11 +102,14 @@ impl Lines {
         self.pending = Vec::new();
     }
 
-    fn finish(&mut self, observer: &mut impl Observer) {
+    /// After a read error the tail is cut at an unknown point: parsed, it
+    /// could read as an event the harness never printed, so it is reported
+    /// discarded instead of offered.
+    fn finish(&mut self, reached_eof: bool, observer: &mut impl Observer) {
         if observer.line_cap().is_none() {
             return;
         }
-        if self.oversized {
+        if self.oversized || (!reached_eof && !self.pending.is_empty()) {
             observer.skipped();
         } else if !self.pending.is_empty() {
             observer.line(&self.pending);
@@ -139,7 +143,7 @@ where
             }
         }
     }
-    lines.finish(&mut observer);
+    lines.finish(reached_eof, &mut observer);
     if reached_eof {
         observer.eof();
     }

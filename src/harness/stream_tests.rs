@@ -8,6 +8,7 @@ use tokio::io::AsyncWriteExt;
 struct Seen {
     lines: Vec<Vec<u8>>,
     first: bool,
+    skipped: usize,
 }
 struct Recording {
     seen: Arc<Mutex<Seen>>,
@@ -30,6 +31,9 @@ impl Observer for Recording {
             self.stop = true;
         }
     }
+    fn skipped(&mut self) {
+        self.seen.lock().expect("test operation succeeds").skipped += 1;
+    }
 }
 
 #[test]
@@ -45,7 +49,7 @@ fn framing_is_independent_of_chunk_boundaries_and_discards_whole_oversized_lines
         lines.feed(&input[..split], &mut observer);
         assert!(lines.pending.len() <= 8);
         lines.feed(&input[split..], &mut observer);
-        lines.finish(&mut observer);
+        lines.finish(true, &mut observer);
         assert_eq!(
             seen.lock().expect("test operation succeeds").lines,
             [b"12345678".to_vec(), b"ok".to_vec(), b"last".to_vec()]
@@ -58,7 +62,7 @@ fn framing_is_independent_of_chunk_boundaries_and_discards_whole_oversized_lines
     let mut lines = Lines::default();
     lines.feed(b"123456789", &mut observer);
     lines.feed(b"{}", &mut observer);
-    lines.finish(&mut observer);
+    lines.finish(true, &mut observer);
     assert!(
         observer
             .seen
@@ -175,10 +179,10 @@ impl tokio::io::AsyncRead for ErrorAfter {
 }
 
 #[tokio::test]
-async fn read_error_offers_eligible_partial_once() {
+async fn read_error_skips_the_torn_tail_and_offers_whole_lines() {
     let seen = Arc::new(Mutex::new(Seen::default()));
     read_stream(
-        ErrorAfter(std::io::Cursor::new(b"last".to_vec())),
+        ErrorAfter(std::io::Cursor::new(b"whole\nlast".to_vec())),
         Capture::head(new_shared_buf(), 0),
         Recording {
             seen: std::sync::Arc::clone(&seen),
@@ -186,10 +190,9 @@ async fn read_error_offers_eligible_partial_once() {
         },
     )
     .await;
-    assert_eq!(
-        seen.lock().expect("test operation succeeds").lines,
-        [b"last".to_vec()]
-    );
+    let seen = seen.lock().expect("test operation succeeds");
+    assert_eq!(seen.lines, [b"whole".to_vec()]);
+    assert_eq!(seen.skipped, 1);
 }
 
 /// Codex usage is read live: a completion past the capture cap still counts,

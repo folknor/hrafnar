@@ -694,7 +694,8 @@ impl ClaudeMetrics {
         self.auth.skipped = true;
         self.interval.damaged = true;
         self.results_read.unread = true;
-        // No notice is that long: it was an event of a turn under way.
+        // A line discarded after a result, oversized (no notice is that
+        // long) or cut by a read error, could be an event of a turn under way.
         if self.last_result.is_some() {
             self.results_read.work_after_result = true;
         }
@@ -744,6 +745,13 @@ impl ClaudeMetrics {
                 }
             }
             // Model output, a tool result, a subagent: anything else is work.
+            // That includes a `rate_limit_event` and a `<synthetic>` assistant
+            // message: neither is model output, but no probe has shown either
+            // to be a startup event that can only come before the model is
+            // reached. The list stays closed to observed startup events, as a
+            // false `BeforeWork` replays work while a false `Unknown` only
+            // forgoes the retry. A quota-named synthetic refusal is closed by
+            // a quota-named result, which clears the auth verdict anyway.
             _ => self.auth.work = true,
         }
     }
