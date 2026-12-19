@@ -837,27 +837,6 @@ Built from complete wire records, the real outputs above where they exist:
   absent, `null` and `[]` kept apart; provider text containing either
   tracked credential (no new disclosure).
 
-## Implementation chunks
-
-Landed one after another, each by an Opus agent, each depending only on
-the ones before it. Each ends in a commit the orchestrator gates with
-`brokkr check` and audits before the next starts. A chunk that changes
-user-visible behaviour carries its own docs, `--help` and `CHANGELOG.md`
-entry.
-
-10. Rendering and views: one renderer owning a blocked invocation, with the
-    listed suppressions, kept warnings and labelled interim text; the
-    next-move advice in its priority order; `sessions ID`, `--run`,
-    `--launch` and their JSON forms, the transcript substitution suppressed
-    for a blocked row, the supplement line for later blocked attempts; the
-    journal's `recovery_intent` and `recovery_outcome` shown by `--launch`
-    (an intent with no outcome reported as unrecorded, an `uncertain`
-    entry as possible execution), and the seal's `selected`; a typed
-    reason a claude fallback did not run (no token, a failed helper, a
-    refused lock, an unrecorded intent; today only a stop is typed, as
-    `recovery_stopped`), which the next-move advice needs; a final
-    reconciliation of the docs.
-
 ## Lateral findings, to file in `bz`
 
 These are [verified] against bygg's records, except where marked.
@@ -882,21 +861,9 @@ These are [verified] against bygg's records, except where marked.
   and `cost_usd` -0.0.
 - Codex usage-limit rows record every token count as 0 and `turns` as 0,
   though the run can have done real work first.
-- The persisted digest views (`print_digest_summary`, and the `--launch`
-  and `--run` JSON through `AttemptView` and `sessions::tree::Node`) do not
-  yet read the row's `blocked`; `--help`'s digest legend and
-  `docs/failures.md` do not list the `blocked:` and `resets:` lines. Both
-  are chunk 10's, noted so it does not miss them.
 - One caller (same `parent_run`) resumed agy session `5526c978` into a
   quota wall at 09:53:07Z and again at 09:55:16Z, after being told it reset
   in nearly three hours.
-- [read] The live view of an `Err` (`render_result`) does not print the
-  no-turn digest or include the causes now recorded by the audit error.
-  Both belong to chunk 10's renderer.
-- [read] Codex's blocked auth carries no typed subtype: a missing login,
-  a forced-login-method mismatch and a rejected refresh (`unauthorized`)
-  differ only by `Blocked.text`, so chunk 10's next-move advice must either
-  match those fixed texts or `Blocked` gains a subtype then.
 - [read] Outside claude, only the copies hrafnar adds are redacted (the
   refusal text, a no-turn error and stderr excerpt, agy's quoted payload).
   Answers and stated reasons (codex `turn.failed`, grok's stated failure and agy's
@@ -904,9 +871,6 @@ These are [verified] against bygg's records, except where marked.
   live lines of a failed agy or grok continuation, and maki's denials pass
   as the harness gave them, so a credential a profile hands one of those
   children is recorded if it echoes it.
-- `auth_inputs` is on the session row, audit line and journal row; no
-  view prints it yet, nor the audit line's `credential`. The JSON forms
-  carrying it are chunk 10's.
 - [read] No integration test drives a launch closed to messages (stopping,
   or at its message limit) against `hrafnar message --no-continue` or
   `--launch` while its run is in flight; the relay cycle, uninterruptible
@@ -920,3 +884,14 @@ These are [verified] against bygg's records, except where marked.
   before its auto-resume, is best effort (`Launch::outcome` warns and marks
   `Failed`), so a resume still runs when that line could not be written;
   only the new recovery intent is a checked gate.
+- [read] `scripts/grok-probe-signal.py`, the one older grok probe, is cited
+  by no `reference/` page or source comment, so nothing says to re-run it
+  after a grok upgrade; `reference/grok.md` cites only the new
+  `scripts/auth-refusal-probe.py`.
+- agy 1.6.1 has separate quota pools, "Gemini Models" and "Claude and
+  GPT models". On plantasjen, `agy usage` showed exact UTC resets for each
+  pool's Weekly and Five Hour limits, with Gemini's five-hour pool at
+  zero and Claude and GPT at 100%. The headless 429 does not name the
+  pool. `agy models` lists Claude slugs. A pool-aware reset needs evidence
+  tying the refusal and time window to the pool that refused. Hrafnar
+  does not offer per-run model selection.
