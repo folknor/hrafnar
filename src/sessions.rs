@@ -162,7 +162,7 @@ pub struct SessionRow<T = String> {
     /// lifecycle (synced, archived, pruned), and its write can fail where
     /// this one succeeds, so the session log keeps itself whole rather than
     /// depending on it after the write. A reader that needs only the
-    /// session id skips them unallocated (`Names::of`); one that needs the
+    /// session id skips them unallocated (`Named::of`); one that needs the
     /// rest of the row reads them as `Elided`.
     pub operator_prompt: T,
     pub assembled_prompt: T,
@@ -490,7 +490,7 @@ where
 /// Whether any row of either sidecar log may name `session_id`, for binding
 /// a fresh id (`crate::launches`). Strict where `read_all_in` is lenient: a
 /// log it cannot read is an error, and a line that is no row counts by what it
-/// may name (`Names`). Stops at the first such line: it runs under the
+/// may name (`Named`). Stops at the first such line: it runs under the
 /// session's lock on every fresh run.
 pub fn may_have_row(data: &crate::data::DataDir, session_id: &str) -> std::io::Result<bool> {
     for family in [
@@ -501,7 +501,9 @@ pub fn may_have_row(data: &crate::data::DataDir, session_id: &str) -> std::io::R
             continue;
         };
         let found = crate::fsutil::for_each_jsonl_line(&path, |_, line| {
-            if !line.iter().all(u8::is_ascii_whitespace) && Names::of(line).may_be(session_id) {
+            if !line.iter().all(u8::is_ascii_whitespace)
+                && Named::of(line, "session_id").may_be(session_id)
+            {
                 std::ops::ControlFlow::Break(())
             } else {
                 std::ops::ControlFlow::Continue(())
@@ -537,18 +539,23 @@ pub struct Unread {
 
 impl Unread {
     /// Everything left out that may be about session `id`: the skipped lines
-    /// that name it, then each log file that was not read at all, which could
-    /// hold anything. A skipped line that names no session is not among them:
-    /// it would put every session in doubt for as long as it stays.
+    /// that name it, those whose `session_id` reads before those cut short
+    /// that merely contain it, then each log file that was not read at all,
+    /// which could hold anything. A skipped line that names no session is not
+    /// among them: it would put every session in doubt for as long as it
+    /// stays.
     pub fn hiding(&self, id: &str) -> Vec<Hidden<'_>> {
-        let lines = self
+        let exact = self.lines.iter().filter(
+            |line| matches!(&line.names, LineNames::Json { session: Some(s), .. } if s == id),
+        );
+        let cut = self
             .lines
             .iter()
-            .filter(|line| line.names.may_be(id))
-            .map(Hidden::Row);
+            .filter(|line| matches!(&line.names, LineNames::Raw(raw) if raw_may_name(raw, id)));
+        let lines = exact.chain(cut).map(Hidden::Row);
         let files = self.problems.iter().filter_map(|p| match p {
             LogProblem::Unreadable { .. } => Some(Hidden::File(p)),
-            LogProblem::SkippedRows { .. } => None,
+            LogProblem::SkippedLines { .. } => None,
         });
         lines.chain(files).collect()
     }
@@ -557,10 +564,41 @@ impl Unread {
 /// One line that did not read as a row.
 pub struct SkippedLine {
     path: PathBuf,
-    /// Physical, as in `LogProblem::SkippedRows`.
+    /// Physical, as in `LogProblem::SkippedLines`.
     number: usize,
     fault: RowFault,
-    names: Names,
+    names: LineNames,
+}
+
+/// What a skipped session-log line names: the session for a session's
+/// refusal, the run for `tree::Index`, so a run whose only record is a
+/// damaged row is not reported as unrecorded.
+enum LineNames {
+    /// JSON: each id as a whole-value parse would read it, `None` where it
+    /// is absent or not a string.
+    Json {
+        session: Option<String>,
+        run: Option<String>,
+    },
+    /// Not JSON, such as a line cut short (`Named::Any`).
+    Raw(Vec<u8>),
+}
+
+impl LineNames {
+    /// Parses a cut line once: only a line that is JSON is read for its run.
+    fn of(line: &[u8]) -> Self {
+        let id = |named: Named| match named {
+            Named::Id(id) => Some(id),
+            _ => None,
+        };
+        match Named::of(line, "session_id") {
+            Named::Any(raw) => Self::Raw(raw),
+            session => Self::Json {
+                session: id(session),
+                run: id(Named::of(line, "run_id")),
+            },
+        }
+    }
 }
 
 /// What `Unread::hiding` found.
@@ -585,60 +623,69 @@ impl fmt::Display for Hidden<'_> {
     }
 }
 
-/// Which session a line of the log names, whether or not it is a row.
-enum Names {
-    Session(String),
-    /// JSON with no session id.
+/// Which id one field of a log line names, whether or not the line reads
+/// as a row or audit entry: `session_id` of a session-log line, `run_id` of
+/// either log's.
+enum Named {
+    Id(String),
+    /// An object where the field is absent or null.
+    Unset,
+    /// Other JSON: not an object, or the field is not a string.
     Nothing,
-    /// Not JSON, such as a line cut short: it may name any session whose
-    /// quoted id appears in it. Inside a recorded prompt the quotes are
-    /// escaped, so an id mentioned there does not match.
+    /// Not JSON, such as a line cut short: it may name any id whose quoted
+    /// form appears in it (`raw_may_name`).
     Any(Vec<u8>),
 }
 
-impl Names {
-    /// Reads only `session_id`: every other value is skipped unallocated,
-    /// because `may_have_row` runs this over every line of the log, and a
-    /// row's prompts and response are most of its bytes. Classifies as a
-    /// whole-line `serde_json::Value` parse would: a non-object is
-    /// `Nothing`, a repeated key keeps its last value.
-    fn of(line: &[u8]) -> Self {
+impl Named {
+    /// Reads only `key`: every other value is skipped unallocated, because
+    /// `may_have_row` runs this over every line of the session log and the
+    /// audit index over every audit line, and the prompts and response are
+    /// most of a line's bytes. Classifies as a whole-line
+    /// `serde_json::Value` parse would: a repeated key keeps its last value.
+    fn of(line: &[u8], key: &'static str) -> Self {
         let mut de = serde_json::Deserializer::from_slice(line);
-        let named = serde::Deserializer::deserialize_any(&mut de, NamesVisitor)
+        let named = serde::Deserializer::deserialize_any(&mut de, NamedVisitor(key))
             .and_then(|named| de.end().map(|()| named));
         named.unwrap_or_else(|_| Self::Any(line.to_vec()))
     }
 
     fn may_be(&self, id: &str) -> bool {
         match self {
-            Self::Session(named) => named == id,
-            Self::Nothing => false,
-            Self::Any(line) => {
-                let quoted = serde_json::Value::from(id).to_string();
-                line.windows(quoted.len()).any(|w| w == quoted.as_bytes())
-            }
+            Self::Id(named) => named == id,
+            Self::Unset | Self::Nothing => false,
+            Self::Any(line) => raw_may_name(line, id),
         }
     }
 }
 
-struct NamesVisitor;
+/// Whether a line that is not JSON may name `id`: its quoted form appears.
+/// Inside a recorded prompt the quotes are escaped, so an id mentioned there
+/// does not match.
+fn raw_may_name(line: &[u8], id: &str) -> bool {
+    let quoted = serde_json::Value::from(id).to_string();
+    line.windows(quoted.len()).any(|w| w == quoted.as_bytes())
+}
 
-impl<'de> serde::de::Visitor<'de> for NamesVisitor {
-    type Value = Names;
+struct NamedVisitor(&'static str);
+
+impl<'de> serde::de::Visitor<'de> for NamedVisitor {
+    type Value = Named;
 
     fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a JSON value")
     }
 
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Names, A::Error> {
+    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<Named, A::Error> {
         use serde::de::IgnoredAny;
-        let mut named = Names::Nothing;
+        let mut named = Named::Unset;
         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-            if key == "session_id" {
-                // Last wins, as in a `Value` map; a non-string names nothing.
+            if key == self.0 {
+                // Last wins, as in a `Value` map.
                 named = match map.next_value::<serde_json::Value>()? {
-                    serde_json::Value::String(id) => Names::Session(id),
-                    _ => Names::Nothing,
+                    serde_json::Value::String(id) => Named::Id(id),
+                    serde_json::Value::Null => Named::Unset,
+                    _ => Named::Nothing,
                 };
             } else {
                 map.next_value::<IgnoredAny>()?;
@@ -647,28 +694,28 @@ impl<'de> serde::de::Visitor<'de> for NamesVisitor {
         Ok(named)
     }
 
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Names, A::Error> {
+    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<Named, A::Error> {
         while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-        Ok(Names::Nothing)
+        Ok(Named::Nothing)
     }
 
-    fn visit_bool<E>(self, _: bool) -> Result<Names, E> {
-        Ok(Names::Nothing)
+    fn visit_bool<E>(self, _: bool) -> Result<Named, E> {
+        Ok(Named::Nothing)
     }
-    fn visit_i64<E>(self, _: i64) -> Result<Names, E> {
-        Ok(Names::Nothing)
+    fn visit_i64<E>(self, _: i64) -> Result<Named, E> {
+        Ok(Named::Nothing)
     }
-    fn visit_u64<E>(self, _: u64) -> Result<Names, E> {
-        Ok(Names::Nothing)
+    fn visit_u64<E>(self, _: u64) -> Result<Named, E> {
+        Ok(Named::Nothing)
     }
-    fn visit_f64<E>(self, _: f64) -> Result<Names, E> {
-        Ok(Names::Nothing)
+    fn visit_f64<E>(self, _: f64) -> Result<Named, E> {
+        Ok(Named::Nothing)
     }
-    fn visit_str<E>(self, _: &str) -> Result<Names, E> {
-        Ok(Names::Nothing)
+    fn visit_str<E>(self, _: &str) -> Result<Named, E> {
+        Ok(Named::Nothing)
     }
-    fn visit_unit<E>(self) -> Result<Names, E> {
-        Ok(Names::Nothing)
+    fn visit_unit<E>(self) -> Result<Named, E> {
+        Ok(Named::Nothing)
     }
 }
 
@@ -677,9 +724,11 @@ impl<'de> serde::de::Visitor<'de> for NamesVisitor {
 pub enum LogProblem {
     /// The file exists but could not be read at all.
     Unreadable { path: PathBuf, error: String },
-    /// Rows that did not decode were left out; the rest were read. Line
+    /// Lines that did not decode were left out; the rest were read. Line
     /// numbers are physical, blank lines counted, so an editor finds them.
-    SkippedRows {
+    /// Shared by the session log and the audit log, so its text says
+    /// "lines": a line that did not decode is not a row of either.
+    SkippedLines {
         path: PathBuf,
         count: usize,
         first_line: usize,
@@ -738,7 +787,8 @@ impl fmt::Display for RowFault {
         match self {
             Self::NotJson => f.write_str("could not parse as JSON"),
             Self::MissingField(name) => write!(f, "missing field `{name}`"),
-            Self::WrongShape => f.write_str("does not match the row format"),
+            // Shared by both logs, so it names neither's format.
+            Self::WrongShape => f.write_str("does not match its log's format"),
         }
     }
 }
@@ -749,7 +799,7 @@ impl fmt::Display for LogProblem {
             Self::Unreadable { path, error } => {
                 write!(f, "could not read {}: {error}", one_line_path(path))
             }
-            Self::SkippedRows {
+            Self::SkippedLines {
                 path,
                 count,
                 first_line,
@@ -760,12 +810,12 @@ impl fmt::Display for LogProblem {
                 if *count == 1 {
                     write!(
                         f,
-                        "skipped 1 unreadable row of {path} (line {first_line}: {first_fault})"
+                        "skipped 1 unreadable line of {path} (line {first_line}: {first_fault})"
                     )
                 } else {
                     write!(
                         f,
-                        "skipped {count} unreadable rows of {path} (lines {first_line} to {last_line}; the first: {first_fault})"
+                        "skipped {count} unreadable lines of {path} (lines {first_line} to {last_line}; the first: {first_fault})"
                     )
                 }
             }
@@ -805,7 +855,7 @@ pub fn report_problems(problems: &[LogProblem]) {
         return;
     };
     for problem in problems {
-        let (LogProblem::Unreadable { path, .. } | LogProblem::SkippedRows { path, .. }) = problem;
+        let (LogProblem::Unreadable { path, .. } | LogProblem::SkippedLines { path, .. }) = problem;
         let line = problem.to_string();
         if printed.get(path) == Some(&line) {
             continue;
@@ -853,7 +903,7 @@ pub fn read_log_in<T: serde::de::DeserializeOwned>(data: &crate::data::DataDir) 
                         path: path.clone(),
                         number,
                         fault,
-                        names: Names::of(line),
+                        names: LineNames::of(line),
                     });
                     match &mut skipped {
                         Some((count, _, last, _)) => {
@@ -880,7 +930,7 @@ pub fn read_log_in<T: serde::de::DeserializeOwned>(data: &crate::data::DataDir) 
             }
         }
         if let Some((count, first_line, last_line, first_fault)) = skipped {
-            unread.problems.push(LogProblem::SkippedRows {
+            unread.problems.push(LogProblem::SkippedLines {
                 path,
                 count,
                 first_line,
@@ -1032,7 +1082,7 @@ mod tests {
         assert_eq!(read.rows[2].hrafnar_version, "0.0.9");
         assert_eq!(
             read.unread.problems,
-            [LogProblem::SkippedRows {
+            [LogProblem::SkippedLines {
                 path: path.clone(),
                 count: 3,
                 first_line: 1,
@@ -1043,7 +1093,7 @@ mod tests {
         assert_eq!(
             read.unread.problems[0].to_string(),
             format!(
-                "skipped 3 unreadable rows of {} (lines 1 to 5; the first: missing field `hrafnar_version`)",
+                "skipped 3 unreadable lines of {} (lines 1 to 5; the first: missing field `hrafnar_version`)",
                 path.display()
             )
         );
@@ -1054,19 +1104,22 @@ mod tests {
     /// parse would.
     #[test]
     fn a_line_names_what_a_whole_value_parse_would() {
-        fn by_value(line: &[u8]) -> Option<Option<String>> {
-            serde_json::from_slice::<serde_json::Value>(line)
-                .ok()
-                .map(|v| {
-                    v.get("session_id")
-                        .and_then(|s| s.as_str())
-                        .map(str::to_owned)
-                })
+        fn by_value(line: &[u8]) -> Option<String> {
+            let value = serde_json::from_slice::<serde_json::Value>(line).ok()?;
+            Some(match value.as_object() {
+                None => "nothing".into(),
+                Some(map) => match map.get("session_id") {
+                    None | Some(serde_json::Value::Null) => "unset".into(),
+                    Some(serde_json::Value::String(id)) => format!("id {id}"),
+                    Some(_) => "nothing".into(),
+                },
+            })
         }
         for line in [
             r#"{"session_id":"a","operator_prompt":"x \"b\" y","n":[1,{"k":null}]}"#,
             r#"{"session_id":"\u0061\n"}"#,
             r#"{"session_id":"a","session_id":"b"}"#,
+            r#"{"session_id":"a","session_id":null}"#,
             r#"{"session_id":7}"#,
             r#"{"other":"a"}"#,
             r#"["a"]"#,
@@ -1077,10 +1130,11 @@ mod tests {
             r#"{"session_id":"a"} junk"#,
             r#"{"session_id":"a","#,
         ] {
-            let got = match Names::of(line.as_bytes()) {
-                Names::Session(id) => Some(Some(id)),
-                Names::Nothing => Some(None),
-                Names::Any(_) => None,
+            let got = match Named::of(line.as_bytes(), "session_id") {
+                Named::Id(id) => Some(format!("id {id}")),
+                Named::Unset => Some("unset".into()),
+                Named::Nothing => Some("nothing".into()),
+                Named::Any(_) => None,
             };
             assert_eq!(got, by_value(line.as_bytes()), "{line}");
         }

@@ -75,122 +75,38 @@ pub struct Index {
     nodes: BTreeMap<String, Node>,
     /// parent run id -> child run ids, in recording order.
     children: BTreeMap<String, Vec<String>>,
-    /// What of the audit log was not read, so a run the index lacks can be
-    /// told apart from one whose record it could not read.
+    /// What of the audit log was not read, and the session-log lines that
+    /// did not read and may name a run, so a run the index lacks can be told
+    /// apart from one whose record it could not read.
     unread: AuditUnread,
     /// The session log files that could not be read at all, as handed to
     /// `build`: any run may be in them. Reported by whoever read the log.
     session_log_unread: Vec<LogProblem>,
 }
 
-use super::{LogProblem, RowFault};
+use super::{LineNames, LogProblem, Named, RowFault};
 
 #[derive(Default)]
 struct AuditUnread {
     /// At most one per audit file or family directory, for the reader to report.
     problems: Vec<LogProblem>,
-    lines: Vec<SkippedAudit>,
+    lines: Vec<SkippedLine>,
 }
 
-/// One audit line that may be an invocation and did not read as one.
-struct SkippedAudit {
+/// One line of either log that did not read and may name a run: an audit
+/// line, or a session-log row whose audit line may never have been written
+/// (the two writes fail independently).
+struct SkippedLine {
     path: std::path::PathBuf,
-    /// Physical, blank lines counted, as in `LogProblem::SkippedRows`.
+    /// Physical, blank lines counted, as in `LogProblem::SkippedLines`.
     number: usize,
     fault: RowFault,
-    names: RunNames,
-}
-
-/// Which run an audit line names, read without allocating its other values.
-enum RunNames {
-    Run(String),
-    /// JSON that is an object without a run id: written before run ids were
-    /// recorded, so not a node. Kept apart from damage, because such lines
-    /// predate fields `AuditEntry` now requires and would otherwise warn
-    /// forever.
-    Before,
-    /// JSON that is not an audit line at all (not an object, or a run id
-    /// that is not a string): damaged, but naming no run.
-    Nothing,
-    /// Not JSON, such as a line cut short: it may name any run whose quoted
-    /// id appears in it. Inside a recorded prompt the quotes are escaped, so
-    /// an id mentioned there does not match.
-    Any(Vec<u8>),
-}
-
-impl RunNames {
-    /// Reads only `run_id`: every other value is skipped unallocated, since
-    /// each line holds a whole prompt and response, and most lines are
-    /// already shadowed by their session-log row. Classifies as a whole-line
-    /// parse would: a repeated key keeps its last value.
-    fn of(line: &[u8]) -> Self {
-        let mut de = serde_json::Deserializer::from_slice(line);
-        let named = serde::Deserializer::deserialize_any(&mut de, RunNamesVisitor)
-            .and_then(|named| de.end().map(|()| named));
-        named.unwrap_or_else(|_| Self::Any(line.to_vec()))
-    }
-
-    fn may_be(&self, run: &str) -> bool {
-        match self {
-            Self::Run(named) => named == run,
-            Self::Before | Self::Nothing => false,
-            Self::Any(line) => {
-                let quoted = serde_json::Value::from(run).to_string();
-                line.windows(quoted.len()).any(|w| w == quoted.as_bytes())
-            }
-        }
-    }
-}
-
-struct RunNamesVisitor;
-
-impl<'de> serde::de::Visitor<'de> for RunNamesVisitor {
-    type Value = RunNames;
-
-    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("a JSON value")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<RunNames, A::Error> {
-        use serde::de::IgnoredAny;
-        let mut named = RunNames::Before;
-        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-            if key == "run_id" {
-                named = match map.next_value::<serde_json::Value>()? {
-                    serde_json::Value::String(id) => RunNames::Run(id),
-                    serde_json::Value::Null => RunNames::Before,
-                    _ => RunNames::Nothing,
-                };
-            } else {
-                map.next_value::<IgnoredAny>()?;
-            }
-        }
-        Ok(named)
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<RunNames, A::Error> {
-        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-        Ok(RunNames::Nothing)
-    }
-
-    fn visit_bool<E>(self, _: bool) -> Result<RunNames, E> {
-        Ok(RunNames::Nothing)
-    }
-    fn visit_i64<E>(self, _: i64) -> Result<RunNames, E> {
-        Ok(RunNames::Nothing)
-    }
-    fn visit_u64<E>(self, _: u64) -> Result<RunNames, E> {
-        Ok(RunNames::Nothing)
-    }
-    fn visit_f64<E>(self, _: f64) -> Result<RunNames, E> {
-        Ok(RunNames::Nothing)
-    }
-    fn visit_str<E>(self, _: &str) -> Result<RunNames, E> {
-        Ok(RunNames::Nothing)
-    }
-    fn visit_unit<E>(self) -> Result<RunNames, E> {
-        Ok(RunNames::Nothing)
-    }
+    /// `Id` or `Any`; a line that names no run is not kept. An audit line
+    /// whose `run_id` is `Unset` was written before run ids were recorded,
+    /// so it is not a node: it is passed over, never kept as damage, since
+    /// such lines predate fields `AuditEntry` now requires and would
+    /// otherwise warn forever.
+    names: Named,
 }
 
 /// The fields of `AuditEntry` without a default, under their on-disk names
@@ -222,7 +138,7 @@ impl Index {
     /// own readers do.
     pub fn read_in(data: &crate::data::DataDir) -> Self {
         let snapshot = super::query::Snapshot::read_in(data);
-        let index = Self::build(&snapshot.rows, &snapshot.unread.problems, data);
+        let index = Self::build(&snapshot.rows, &snapshot.unread, data);
         index.report_problems();
         index
     }
@@ -236,21 +152,36 @@ impl Index {
 
     /// Index `rows`, already read from the session log, and the audit log:
     /// a caller showing those same rows gets one consistent view of them.
-    /// `session_log_problems` is what that read left out; only the files it
-    /// could not read at all are kept, since any run may be in them.
+    /// `session_log_unread` is what that read left out: the files it could
+    /// not read at all, since any run may be in them, and the lines that
+    /// may name a run. Its problems were reported by whoever read the log.
     pub fn build(
         rows: &[super::SessionRow],
-        session_log_problems: &[LogProblem],
+        session_log_unread: &super::Unread,
         data: &crate::data::DataDir,
     ) -> Self {
         let mut index = Self {
-            session_log_unread: session_log_problems
+            session_log_unread: session_log_unread
+                .problems
                 .iter()
                 .filter(|p| matches!(p, LogProblem::Unreadable { .. }))
                 .cloned()
                 .collect(),
             ..Self::default()
         };
+        for line in &session_log_unread.lines {
+            let names = match &line.names {
+                LineNames::Json { run: Some(run), .. } => Named::Id(run.clone()),
+                LineNames::Json { run: None, .. } => continue,
+                LineNames::Raw(raw) => Named::Any(raw.clone()),
+            };
+            index.unread.lines.push(SkippedLine {
+                path: line.path.clone(),
+                number: line.number,
+                fault: line.fault,
+                names,
+            });
+        }
         for row in rows {
             let Some(run_id) = row.run_id.clone() else {
                 continue;
@@ -348,8 +279,8 @@ impl Index {
     }
 
     /// Why `node(run)` had no answer, when part of the record may be among
-    /// what was not read: an audit line that names `run` and did not read,
-    /// before a file that could not be read at all, which could hold
+    /// what was not read: a line of either log that names `run` and did not
+    /// read, before a file that could not be read at all, which could hold
     /// anything. `None` when nothing left out can be about `run`.
     pub fn hidden(&self, run: &str) -> Option<anyhow::Error> {
         self.hidden_line(run).or_else(|| {
@@ -366,18 +297,37 @@ impl Index {
         })
     }
 
-    /// The part of `hidden` that is specific to `run`: an audit line naming
-    /// it that did not read. A caller weighing it against a generic hit from
-    /// another log puts this first.
+    /// The part of `hidden` that is specific to `run`: a line of either log
+    /// naming it that did not read, one whose `run_id` reads before one cut
+    /// short that merely contains it. A caller weighing it against a generic
+    /// hit from the session log puts this first.
     pub fn hidden_line(&self, run: &str) -> Option<anyhow::Error> {
-        let line = self.unread.lines.iter().find(|l| l.names.may_be(run))?;
-        Some(anyhow::anyhow!(
-            "run {run} may be recorded on this host, but an audit line that names it cannot \
-             be read: could not read line {} of {}: {}\n  Repair that line, or delete it.",
+        self.hidden_exact(run).or_else(|| {
+            let line = self.unread.lines.iter().find(|l| l.names.may_be(run))?;
+            Some(Self::refusal(run, line))
+        })
+    }
+
+    /// A skipped line whose `run_id` reads as `run`: unlike a line cut
+    /// short, it names a run and nothing else, so a caller resolving an id
+    /// that may be a session or a run puts it before a session's.
+    pub fn hidden_exact(&self, run: &str) -> Option<anyhow::Error> {
+        let line = self
+            .unread
+            .lines
+            .iter()
+            .find(|l| matches!(&l.names, Named::Id(id) if id == run))?;
+        Some(Self::refusal(run, line))
+    }
+
+    fn refusal(run: &str, line: &SkippedLine) -> anyhow::Error {
+        anyhow::anyhow!(
+            "run {run} may be recorded on this host, but a line that names it cannot be \
+             read: could not read line {} of {}: {}\n  Repair that line, or delete it.",
             line.number,
-            line.path.display(),
+            super::one_line_path(&line.path),
             line.fault
-        ))
+        )
     }
 
     /// `node(run)`, or why there is none: a record that cannot be read and
@@ -471,28 +421,28 @@ impl Index {
             if line.iter().all(u8::is_ascii_whitespace) {
                 return Continue(());
             }
-            let fault = match RunNames::of(line) {
-                RunNames::Before => return Continue(()),
-                RunNames::Run(run) if nodes.contains_key(&run) => return Continue(()),
-                RunNames::Run(run) => {
-                    match serde_json::from_slice::<crate::audit::AuditEntry>(line) {
-                        Ok(entry) => {
-                            out.push(entry);
-                            return Continue(());
-                        }
-                        Err(e) => (audit_fault(&e), RunNames::Run(run)),
+            let (fault, names) = match Named::of(line, "run_id") {
+                Named::Unset => return Continue(()),
+                Named::Id(run) if nodes.contains_key(&run) => return Continue(()),
+                Named::Id(run) => match serde_json::from_slice::<crate::audit::AuditEntry>(line) {
+                    Ok(entry) => {
+                        out.push(entry);
+                        return Continue(());
                     }
-                }
-                RunNames::Nothing => (RowFault::WrongShape, RunNames::Nothing),
-                any @ RunNames::Any(_) => (RowFault::NotJson, any),
+                    Err(e) => (audit_fault(&e), Some(Named::Id(run))),
+                },
+                // Damaged, but naming no run: counted, never a refusal.
+                Named::Nothing => (RowFault::WrongShape, None),
+                any @ Named::Any(_) => (RowFault::NotJson, Some(any)),
             };
-            let (fault, names) = fault;
-            lines.push(SkippedAudit {
-                path: path.to_path_buf(),
-                number,
-                fault,
-                names,
-            });
+            if let Some(names) = names {
+                lines.push(SkippedLine {
+                    path: path.to_path_buf(),
+                    number,
+                    fault,
+                    names,
+                });
+            }
             match &mut skipped {
                 Some((count, _, last, _)) => {
                     *count += 1;
@@ -508,7 +458,7 @@ impl Index {
             return Err(e);
         }
         if let Some((count, first_line, last_line, first_fault)) = skipped {
-            self.unread.problems.push(LogProblem::SkippedRows {
+            self.unread.problems.push(LogProblem::SkippedLines {
                 path: path.to_path_buf(),
                 count,
                 first_line,
@@ -595,11 +545,11 @@ mod tests {
             format!("{good}\n{old}\n\n{shapeless}\n{cut}\n{odd}\n"),
         )
         .expect("write");
-        let index = Index::build(&[], &[], &data);
+        let index = Index::build(&[], &super::super::Unread::default(), &data);
         assert!(index.node("good").is_some());
         assert_eq!(
             index.unread.problems,
-            [LogProblem::SkippedRows {
+            [LogProblem::SkippedLines {
                 path: dir.join("audit.jsonl"),
                 count: 3,
                 first_line: 4,
@@ -618,10 +568,13 @@ mod tests {
         );
         assert!(err("good").is_none());
 
-        let unread = [LogProblem::Unreadable {
-            path: root.join("sessions.jsonl"),
-            error: "denied".into(),
-        }];
+        let unread = super::super::Unread {
+            problems: vec![LogProblem::Unreadable {
+                path: root.join("sessions.jsonl"),
+                error: "denied".into(),
+            }],
+            ..Default::default()
+        };
         let index = Index::build(&[], &unread, &data);
         assert!(
             index
@@ -630,6 +583,42 @@ mod tests {
                 .expect("unknown")
                 .to_string()
                 .contains("is unknown")
+        );
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// The session-log row and the audit line are written separately, so a
+    /// damaged row may be all that records a run.
+    #[test]
+    fn a_session_row_that_cannot_be_read_is_not_reported_as_no_run() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        let data = crate::data::DataDir::at(root.clone());
+        let log = data
+            .sessions(crate::data::LogFamily::Public)
+            .expect("session log");
+        std::fs::create_dir_all(log.parent().expect("parent")).expect("dir");
+        let shapeless = r#"{"session_id":"s","run_id":"damaged"}"#;
+        let cut = r#"{"session_id":"t","operator_prompt":"see \"mentioned\" and"#;
+        let unnamed = r#"{"session_id":"u"}"#;
+        std::fs::write(&log, format!("{shapeless}\n{cut}\n{unnamed}\n")).expect("write");
+        let read = super::super::read_log_in::<String>(&data);
+        let index = Index::build(&read.rows, &read.unread, &data);
+        let err = |run: &str| index.require(run).err().map(|e| e.to_string());
+        let damaged = err("damaged").expect("hidden");
+        assert!(damaged.contains("line 1"), "{damaged}");
+        assert!(index.hidden_exact("damaged").is_some());
+        assert!(index.hidden_exact("t").is_none(), "a cut line is not exact");
+        assert!(err("t").expect("hidden").contains("line 2"));
+        assert!(
+            err("mentioned")
+                .expect("absent")
+                .starts_with("no recorded run")
+        );
+        assert!(
+            err("u").expect("absent").starts_with("no recorded run"),
+            "a row naming no run refuses no run"
         );
         std::fs::remove_dir_all(&root).ok();
     }

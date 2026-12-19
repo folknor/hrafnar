@@ -77,7 +77,7 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
     // cannot appear in one and not the other.
     let index = tree::Index::build(
         &snapshot.rows,
-        &snapshot.unread.problems,
+        &snapshot.unread,
         crate::data::DataDir::process(),
     );
     index.report_problems();
@@ -92,9 +92,17 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
         ),
         (false, Some(_)) => return show_run(&index, session_id, json, selector),
         (false, None) => {
-            // Neither was found: say what of either log may hold it, an
-            // audit line naming the run before anything less specific.
-            if let Some(e) = index.hidden_line(session_id) {
+            // Neither was found: say what of either log may hold it, most
+            // specific first. A line whose run id reads names a run; a
+            // session-log line naming the session, or cut short with it (a
+            // row is cut after its session id far more often than after its
+            // run id), is the session's; then a cut audit line; only then a
+            // file that could not be read at all.
+            if let Some(e) = index
+                .hidden_exact(session_id)
+                .or_else(|| snapshot.hidden_line(session_id))
+                .or_else(|| index.hidden_line(session_id))
+            {
                 return Err(e);
             }
             if snapshot.hidden(session_id).is_none()

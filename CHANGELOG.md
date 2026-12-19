@@ -5,6 +5,12 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `hrafnar sessions --run ID` and a bare `hrafnar sessions ID` no longer
+  say "no recorded run" when a session-log row naming that run cannot be
+  read; they name the line, as for a damaged audit line.
+- The skipped-line warning for either log says "unreadable lines", not
+  "rows", and a line of the wrong shape "does not match its log's format".
+  Match on the new wording if you parse stderr.
 - A run whose harness process started but established no turn now
   records a digest beside its `error`: the process's exit and signal,
   `no_turn` (`confirmed` or `unknown`), the head of its stderr, a turn

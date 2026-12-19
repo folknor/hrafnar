@@ -4,7 +4,7 @@ The session log has one JSON object per line, so `jq` answers what
 `hrafnar sessions` doesn't. A line left incomplete by a failed write is
 closed off before the next row. A line that does not read as a row is
 skipped, and the rows around it are kept. A command whose output or
-decision rests on the log warns once per log file: how many rows it skipped,
+decision rests on the log warns once per log file: how many lines it skipped,
 the line numbers of the first and last, and why the first did not read. It
 warns again only if what it reads changes. The one read that never warns is
 a run's check, at the end of its turn, for a message waiting to continue it.
@@ -27,7 +27,9 @@ read at all, has these effects:
 
 The refusal names the file and line. Repair the line, or delete it to go on
 with what the rest of the log says; a file that can't be read at all needs
-its access restored. A damaged line that names no session refuses nothing.
+its access restored. A damaged line that names a run is never taken for no
+record of that run by `hrafnar sessions --run` (`hrafnar man tree`). A
+damaged line that names neither a session nor a run refuses nothing.
 
 ## The fields of a row
 

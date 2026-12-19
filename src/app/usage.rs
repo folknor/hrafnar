@@ -923,7 +923,7 @@ mod tests {
         assert_eq!(report.unreadable.len(), 1);
         let text = render(&report, None, None);
         assert!(
-            text.contains("incomplete: ") && text.contains("skipped 1 unreadable row of"),
+            text.contains("incomplete: ") && text.contains("skipped 1 unreadable line of"),
             "{text}"
         );
         // Nothing left to group still says why.

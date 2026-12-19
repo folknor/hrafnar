@@ -115,6 +115,12 @@ impl<T> Snapshot<T> {
             ),
         })
     }
+    /// The part of `hidden` that is specific to `id`: a skipped line that
+    /// may name it, never a whole unreadable file.
+    pub fn hidden_line(&self, id: &str) -> Option<anyhow::Error> {
+        let named = matches!(self.unread.hiding(id).first(), Some(Hidden::Row(_)));
+        named.then(|| self.hidden(id)).flatten()
+    }
     /// Why `find(id)` had no answer: the record is there and cannot be read,
     /// or there is none. The two are never reported alike.
     pub fn missing(&self, id: &str) -> anyhow::Error {

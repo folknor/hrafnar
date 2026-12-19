@@ -38,9 +38,9 @@ These commands read the audit log of every project as well as the session
 log. An audit line that does not read is skipped and warned about once per
 file, as the session log's are (`hrafnar man session-log`); a line written
 before runs had ids is not an invocation and is passed over in silence. A run
-that is not found is never reported as unrecorded when an audit line naming
-it could not be read, or when an audit or session log file could not be read
-at all: the error says which, and where.
+that is not found is never reported as unrecorded when an audit line or a
+session-log row naming it could not be read, or when an audit or session log
+file could not be read at all: the error says which, and where.
 
 ## Machine-readable output
 
