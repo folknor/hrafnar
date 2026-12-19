@@ -1520,13 +1520,16 @@ pub(super) async fn run_message(
                 // decision is made. A turn whose row was not written is
                 // never continued.
                 let recorded = ctx.record(&result);
-                let next = if recorded {
+                let next = if recorded.written() {
                     super::launch::take_message(&ctx, &harness_runtime, &result, taken)
                 } else {
                     None
                 };
-                let _ = ctx.publish(&result, &result, recorded);
+                let _ = ctx.publish_single(&result, recorded);
                 let Some((sid, message)) = next else {
+                    if let (Some(launch), Some(run)) = (launch, &result.run_id) {
+                        launch.select(run);
+                    }
                     break result;
                 };
                 taken += 1;
@@ -2128,6 +2131,12 @@ async fn steer(
                     errln!("session {session_id} is being recorded; waiting for its handoff");
                     let outcome =
                         interrupt_cmd::interrupt_observed(session_id, &marker, None).await?;
+                    if let Some(why) = outcome.audit_only_refusal() {
+                        return Ok(Steered::Refused {
+                            interrupted: false,
+                            why: why.into(),
+                        });
+                    }
                     if !outcome.recorded {
                         bail!("{}", interrupt_cmd::unrecorded_message(session_id));
                     }
@@ -2239,16 +2248,28 @@ async fn steer(
                 }
                 let outcome = outcome?;
                 launch.interrupted(session_id, outcome.interrupted);
+                if let Some(why) = outcome.audit_only_refusal() {
+                    return Ok(Steered::Refused {
+                        interrupted: outcome.interrupted,
+                        why: why.into(),
+                    });
+                }
                 if !outcome.recorded {
                     bail!("{}", interrupt_cmd::unrecorded_message(session_id));
                 }
                 if no_continue {
                     return Ok(Steered::Refused {
                         interrupted: outcome.interrupted,
-                        why: "the run in flight ended its turn without taking it".into(),
+                        why: outcome
+                            .delivery
+                            .map_or(
+                                "the run in flight ended its turn without taking it",
+                                crate::sessions::handoff::Delivery::reason,
+                            )
+                            .into(),
                     });
                 }
-                if !outcome.interrupted {
+                if !outcome.interrupted && outcome.delivery.is_none() {
                     errln!(
                         "the turn finished before the interrupt took effect; its answer is in \
                          `hrafnar sessions {session_id}`"

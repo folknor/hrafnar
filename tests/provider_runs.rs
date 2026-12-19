@@ -1532,8 +1532,11 @@ fn publish_stub_handoff(runtime: &Rig, run: &FixtureRun) {
             schema: hrafnar::sessions::handoff::PROTOCOL,
             requested: run.owner.run_id.clone().expect("invoke run id"),
             interrupted: run.outcome.interrupted(),
+            final_run: run.owner.run_id.clone(),
             final_session: run.session_id.clone(),
             sidecar_written: true,
+            audit_only: false,
+            delivery: None,
         },
     )
     .expect("publish handoff");

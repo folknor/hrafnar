@@ -323,9 +323,10 @@ next turn itself.
 
 The exit status is 1 if the turn produced no answer (or `hrafnar failed` to
 verify it), and 3 if anything it
-started was left running (which outranks 1); 4 and 5 are --no-continue's and
---launch's, 6 is --launch's, and 7 is --deadline-secs's, which bounds this
-command and not the run that takes the message. A turn this command runs
+started was left running (which outranks 1). Delivery-only refusals and
+provider refusals recorded only in audit exit 4, or 5 if the targeted turn
+was interrupted. Exit 6 is --launch's, and 7 is --deadline-secs's, which
+bounds this command and not the run that takes the message. A turn this command runs
 that the provider refused exits 8 (sign-in) or 9 (limits), as a run does. A
 message whose fate cannot be told (the run may have taken it) exits 1. A session whose earlier `hrafnar` is gone while that run's
 processes are still being torn down is refused until they are.";
@@ -334,6 +335,8 @@ const INTERRUPT_AFTER_HELP_TEMPLATE: &str = "\
 Works on {INTERRUPTIBLE} runs, not {UNINTERRUPTIBLE}. This ends the turn, waits for the run
 to record its session, and prints the `hrafnar message` command that continues
 it. A run already recording waits for its exact handoff without signalling.
+A provider refusal is reported separately from whether the targeted turn
+was interrupted. A confirmed refusal recorded only in audit exits 0.
 A run started by a hrafnar build that cannot hand off its result must finish
 first. The interrupted run exits 1, like any run that produced no answer. To stop a
 turn and send new information in one step, use `hrafnar message` instead.

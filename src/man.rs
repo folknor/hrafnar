@@ -112,6 +112,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/message.md"),
     },
     Topic {
+        name: "message-settings",
+        summary: "session settings and environment a message inherits",
+        path: "docs/message-settings.md",
+        content: include_str!("../docs/message-settings.md"),
+    },
+    Topic {
         name: "signals",
         summary: "what SIGINT, SIGTERM, SIGHUP and SIGKILL do to hrafnar, and why not to use them",
         path: "docs/signals.md",

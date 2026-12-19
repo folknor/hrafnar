@@ -558,6 +558,9 @@ fn a_handoff_already_published_before_the_panic_is_not_republished() {
         interrupted: false,
         final_session: Some("s".into()),
         sidecar_written: true,
+        final_run: None,
+        audit_only: false,
+        delivery: None,
     };
     launch.payload(&payload);
     launch.begin(Some(&run), Obligation::Handoff);

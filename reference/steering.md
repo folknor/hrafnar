@@ -47,9 +47,11 @@ party:
   interrupt from a mid-turn death: the exit status is the same.
 - **Handoff receipt**: `<run id>.result` (`sessions::handoff`), published by
   the owning run after every recovery and recording attempt. It says whether
-  the turn was interrupted, which session it ended on, and whether the row
-  was written. A marker whose run has a receipt is no longer a steering
-  target, whatever is left of it on disk.
+  the targeted turn was interrupted, which run and session settled the
+  handoff, whether a session row was written or deliberately skipped with
+  a successful audit, and whether a provider refusal barred delivery. A
+  marker whose run has a receipt is no longer a steering target, whatever
+  is left of it on disk.
 
 The **launch lock** is `<session>.launch` beside the marker. It is held only
 for one short admission transaction, never across a wait. Its holder unlinks

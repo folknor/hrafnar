@@ -40,7 +40,7 @@ use crate::sessions::{handoff, query};
 
 pub async fn run(session_id: &str) -> Result<()> {
     let outcome = interrupt(session_id, None).await?;
-    if !outcome.recorded {
+    if !outcome.recorded && outcome.audit_only_refusal().is_none() {
         let why = continuation(session_id, outcome.launch.as_deref())
             .await
             .map_or_else(String::new, |why| format!("\n  {why}"));
@@ -48,7 +48,14 @@ pub async fn run(session_id: &str) -> Result<()> {
     }
     outln!("session: {session_id}");
     outln!("project: {}", outcome.project);
-    if outcome.interrupted {
+    if let Some(delivery) = outcome.delivery {
+        if outcome.interrupted {
+            outln!("the turn was interrupted");
+        } else {
+            outln!("the run ended before the interrupt took effect");
+        }
+        outln!("refused: {}", delivery.reason());
+    } else if outcome.interrupted {
         match continuation(session_id, outcome.launch.as_deref()).await {
             None => outln!(
                 "{}",
@@ -127,6 +134,16 @@ pub struct Outcome {
     /// The run recorded a row for this session, so its turn can be
     /// continued at all.
     pub recorded: bool,
+    audit_only: bool,
+    pub delivery: Option<handoff::Delivery>,
+}
+
+impl Outcome {
+    pub fn audit_only_refusal(&self) -> Option<&'static str> {
+        self.delivery
+            .filter(|_| self.audit_only)
+            .map(handoff::Delivery::reason)
+    }
 }
 
 /// Target one observed invocation, never a row position or a replacement run.
@@ -343,12 +360,15 @@ fn handoff_outcome(
     harness: crate::harness::Harness,
     done: &handoff::Handoff,
 ) -> Outcome {
+    let same_session = done.final_session.as_deref() == Some(session_id);
     Outcome {
         interrupted: done.interrupted,
         project: marker.project.clone(),
         harness,
         launch: marker.launch.clone(),
-        recorded: done.sidecar_written && done.final_session.as_deref() == Some(session_id),
+        recorded: same_session && done.sidecar_written,
+        audit_only: same_session && done.audit_only && !done.sidecar_written,
+        delivery: done.delivery,
     }
 }
 async fn wait_handoff(
@@ -457,6 +477,9 @@ mod handoff_tests {
                     interrupted: false,
                     final_session: Some(sid.as_str().to_owned()),
                     sidecar_written: true,
+                    final_run: None,
+                    audit_only: false,
+                    delivery: None,
                 },
             )
             .expect("publish");

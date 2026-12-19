@@ -5,6 +5,15 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A launch declines queued messages when its selected or last run was
+  refused by the provider. Waiting senders see the reason even when
+  the refusal went only to audit. That case exits 4, or 5 if a message
+  interrupted the turn, where it exited 1. `hrafnar interrupt` reports
+  the refusal and the interruption separately, and exits 0 on a
+  confirmed audit-only refusal.
+- Message launches with an invocation now name the reported attempt
+  in the seal's `selected` field.
+
 - A claude run whose `claude_token_command` replacement never reached
   claude (a wrapper that failed, a claude that died before its first
   event) now reports the first attempt's auth refusal, exit 8, and says

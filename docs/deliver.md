@@ -22,7 +22,10 @@ acted on was interrupted. These exit 4 before anything is interrupted:
 A stop that lands after the message was handed to the run may still cost
 its turn, exiting 5, as can anything only the end of the turn shows, such as
 something the turn started surviving teardown, or the session's prompt cache
-having gone cold. The message isn't kept anywhere; resend it from your
+having gone cold. A provider refusal also declines the message. If the
+refusal was recorded only in the audit log, the reason is reported as a
+delivery refusal even though there is no new session row. The message
+isn't kept anywhere; resend it from your
 own copy.
 
 Since it starts no turn, `--no-continue` skips the checks for one: the

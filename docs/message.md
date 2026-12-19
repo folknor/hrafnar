@@ -76,7 +76,11 @@ confirm everything the run started is over, then prints the
 `hrafnar message` command that continues it, or why the session can't be
 continued yet. A run that is already recording its result gets no signal;
 `hrafnar interrupt` waits for that handoff instead. The interrupted run exits
-1, like any run that produced no answer.
+1 after a normal interruption.
+
+If the provider refused the invocation, `interrupt` reports the refusal
+and whether the targeted turn was interrupted. It exits 0 when it confirms
+an intentional audit-only refusal or a recorded handoff.
 
 Neither command can steer a turn it is itself running inside of: a session
 can't message or interrupt its own turn, or a turn of a session that started
@@ -94,46 +98,7 @@ until you check them, and a `hrafnar message` forced to exit before it
 reports leaves its message's fate unknown, so check `hrafnar sessions ID`
 before resending. Each signal's effect is in `hrafnar man signals`.
 
-## What a message inherits
-
-`hrafnar message` sends stdin as-is: no archetype prime and no profile, so it
-takes no `-a`, `-p` or `--harness`. The session keeps the settings recorded
-for it, and `hrafnar` announces most of them as it starts:
-
-- the harness
-- the sandbox level, for example
-  `sandbox: workspace-write (inherited from the session record)`
-- the model and effort
-- the writable roots, as `hrafnar man sandbox` describes
-- for codex and grok, the `CODEX_HOME` or `GROK_HOME` it was stored under
-- for claude, the `claude_token_command` credential, when the session was
-  created with one
-- for claude, the profile's `prompt_cache_ttl`, over any value in the
-  message's own environment
-- for claude and codex, the profile's `context_window`, over any value in
-  the message's own environment
-- for claude, the `claudemd` files, by the paths the session recorded,
-  read again for each message (`hrafnar man instructions`)
-
-A maki session records no effort. Maki resumes at the thinking level its own
-config sets, else the one it last used anywhere on the host, not necessarily
-the one the session ran at. An agy session records no effort either: agy's
-effort is part of the model, which the session keeps.
-
-The session record has env names but no values, and no codex `config`
-overrides. So a follow-up runs without the profile's `env` and `config`
-entries, apart from the home above. A session that relied on one, such as a
-custom endpoint, loses it.
-
-A message taken by the run in flight runs in that run's environment. A
-message `hrafnar message` continues itself gets the environment of the
-`hrafnar message` that sends it, built as `hrafnar man run` describes, not
-the environment the session was started with. To give that turn the same
-variables, send the message from an environment that has them. That doesn't
-work for `CLAUDE_CODE_OAUTH_TOKEN`, which only claude gets from there
-(`hrafnar man claude-token`). A message sent from inside a session is
-relayed, and runs with the environment of the `hrafnar` that launched that
-session.
+The settings a message inherits are in `hrafnar man message-settings`.
 
 ## Where a message runs
 
@@ -228,11 +193,11 @@ reported its process waits briefly rather than failing.
   stdout (`hrafnar man run`); also any refusal not listed below, and a
   message whose fate can't be told
 - **3**: something the turn started was left running; this outranks 1
-- **4**: with `--no-continue` or `--launch`, no run took the message,
-  nothing was sent, and no turn was interrupted
-- **5**: with `--no-continue` or `--launch`, the turn in flight was
-  interrupted but its run didn't take the message, so the turn is lost and
-  nothing was sent
+- **4**: no run took the message and no turn was interrupted. Applies to
+  `--no-continue`, `--launch`, and a waiting sender whose target handed
+  off a provider refusal recorded only in the audit log
+- **5**: the same delivery refusals as exit 4, when the targeted turn
+  was interrupted
 - **6**: with `--launch`, the launch has no run to take the message now, or
   no launch of that id is recorded yet; nothing was sent
 - **7**: its `--deadline-secs` passed first (`hrafnar man deadline`)

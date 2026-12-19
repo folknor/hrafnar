@@ -37,13 +37,37 @@ impl std::fmt::Display for RunId {
 }
 
 pub const PROTOCOL: u32 = 1;
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Delivery {
+    Refused(crate::harness::BlockKind),
+}
+
+impl Delivery {
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Refused(crate::harness::BlockKind::Auth) => "the provider refused sign-in",
+            Self::Refused(crate::harness::BlockKind::Quota) => "the provider refused on limits",
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Handoff {
     pub schema: u32,
     pub requested: RunId,
     pub interrupted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub final_run: Option<RunId>,
     pub final_session: Option<String>,
     pub sidecar_written: bool,
+    /// The audit succeeded and the final run intentionally owed no session row.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub audit_only: bool,
+    /// The provider's refusal category is enough for IPC. Full text stays in
+    /// the invocation record under its log scope.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delivery: Option<Delivery>,
 }
 fn path(data: &crate::data::DataDir, id: &RunId) -> Option<PathBuf> {
     Some(data.inflight()?.join(format!("{}.result", id.as_str())))
@@ -124,6 +148,9 @@ mod tests {
             interrupted: true,
             final_session: Some("session".into()),
             sidecar_written: false,
+            final_run: None,
+            audit_only: false,
+            delivery: None,
         };
         publish(&data, &receipt).expect("publish");
         receipt.sidecar_written = true;

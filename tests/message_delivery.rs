@@ -42,11 +42,23 @@ for a in "$@"; do
 done
 PROMPT=$(cat)
 printf '%s\n' "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$SID\"}"
-if [ -n "$RESUME" ]; then
+refuse() {
+    printf '%s\n' '{"type":"assistant","error":"authentication_failed","parent_tool_use_id":null,"message":{"content":[{"type":"text","text":"Failed to authenticate"}]}}'
+    printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":true,\"terminal_reason\":\"api_error\",\"result\":\"Failed to authenticate: OAuth session expired and could not be refreshed\",\"session_id\":\"$SID\"}"
+    exit 0
+}
+if [ "$MARK" = "fallback" ] && [ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]; then
+  refuse
+fi
+if [ "$MARK" = "auth-refusal" ]; then
+  trap refuse INT
+elif [ -n "$RESUME" ] || [ "$MARK" = "seed" ]; then
   printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"$SID\",\"num_turns\":1,\"result\":\"GOT $PROMPT FROM $MARK\"}"
   exit 0
 fi
+if [ "$MARK" != "auth-refusal" ]; then
 trap 'printf "%s\n" "{\"type\":\"result\",\"is_error\":true,\"session_id\":\"$SID\",\"num_turns\":1,\"subtype\":\"error_during_execution\",\"terminal_reason\":\"aborted_tools\"}"; exit 0' INT
+fi
 while :; do sleep 0.05; done
 "#;
 
@@ -149,6 +161,140 @@ impl Env {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
     }
+}
+
+#[test]
+fn audit_only_auth_refusals_reach_waiting_senders_and_interrupt() {
+    for kind in ["message", "no-continue", "launch", "interrupt"] {
+        let env = Env::new();
+        let seed = env
+            .spawn(&["--harness", "claude"], "seed", b"seed")
+            .wait_with_output()
+            .expect("seed exits");
+        assert!(seed.status.success());
+        let seed_stdout = String::from_utf8(seed.stdout).expect("seed stdout");
+        let sid = seed_stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("session: "))
+            .expect("seed session");
+        let owner = env.spawn(
+            &["message", "--launch-id", "refusing-owner", sid],
+            "auth-refusal",
+            b"refuse this turn",
+        );
+        assert_eq!(env.signalable(), sid);
+        let data_root = env.root.join("data");
+        let marker = hrafnar::inflight::live_marker(sid, Some(&data_root)).expect("live marker");
+        let args = match kind {
+            "message" => vec!["message", sid],
+            "no-continue" => vec!["message", "--no-continue", sid],
+            "launch" => vec!["message", "--launch", "refusing-owner"],
+            "interrupt" => vec!["interrupt", sid],
+            _ => unreachable!(),
+        };
+        let sender = env
+            .spawn(&args, "sender", b"must stay unsent")
+            .wait_with_output()
+            .expect("sender exits");
+        let ran = owner.wait_with_output().expect("owner exits");
+        let sender_stdout = String::from_utf8_lossy(&sender.stdout);
+        let sender_stderr = String::from_utf8_lossy(&sender.stderr);
+        assert!(
+            sender_stdout.contains("the provider refused sign-in"),
+            "{kind}: {sender_stdout} {sender_stderr}"
+        );
+        let data = hrafnar::data::DataDir::at(&data_root);
+        let run_id = marker.run_id.clone().try_into().expect("run id");
+        let handoff = hrafnar::sessions::handoff::read(&data, &run_id)
+            .expect("read handoff")
+            .expect("handoff");
+        assert_eq!(handoff.final_run.as_ref(), Some(&run_id));
+        assert_eq!(handoff.final_session.as_deref(), Some(sid));
+        assert!(handoff.audit_only && !handoff.sidecar_written);
+        if kind == "interrupt" {
+            assert_eq!(sender.status.code(), Some(0));
+            assert!(
+                sender_stdout.contains("the turn was interrupted")
+                    || sender_stdout.contains("before the interrupt took effect"),
+                "{sender_stdout}"
+            );
+        } else {
+            let expected = if handoff.interrupted { 5 } else { 4 };
+            assert_eq!(
+                sender.status.code(),
+                Some(expected),
+                "{kind}: {sender_stdout}"
+            );
+            assert!(sender_stdout.contains("not delivered:"));
+        }
+        assert!(
+            matches!(ran.status.code(), Some(1 | 8)),
+            "owner: {} {}",
+            String::from_utf8_lossy(&ran.stdout),
+            String::from_utf8_lossy(&ran.stderr)
+        );
+
+        let id = "refusing-owner".to_owned().try_into().expect("launch id");
+        let seal = hrafnar::launches::read_seal(&data, &id)
+            .expect("read seal")
+            .expect("seal");
+        assert_eq!(seal.selected.as_deref(), Some(marker.run_id.as_str()));
+        assert!(
+            hrafnar::launches::read_closure(&data, &id)
+                .expect("closure check")
+                .is_none()
+        );
+        let turns = std::fs::read_to_string(env.root.join("home/turns")).expect("turn log");
+        assert_eq!(turns.lines().count(), 2, "{kind}");
+        let _ = std::fs::remove_dir_all(&env.root);
+    }
+}
+
+#[test]
+fn a_successful_token_fallback_can_take_a_queued_message() {
+    let env = Env::new();
+    std::fs::write(
+        env.root.join("config/hrafnar/config.toml"),
+        "[_defaults]\nprofile = \"p\"\nclaude_token_command = \"echo sk-ant-oat01-0123456789abcdefghijklmnop\"\n[profiles.p]\nclaude = { model = \"opus\" }\n",
+    )
+    .expect("token command config");
+    let owner = env.spawn(
+        &["--harness", "claude", "--launch-id", "fallback-owner"],
+        "fallback",
+        b"first prompt",
+    );
+    // The init from the first attempt can be visible before the replacement
+    // starts. Its successor carries the first attempt as predecessor.
+    let data_root = env.root.join("data");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        if hrafnar::inflight::read_live(Some(&data_root))
+            .iter()
+            .any(|m| m.signal_ready && m.predecessor.is_some())
+        {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "replacement did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(25));
+    }
+    let sent = env
+        .spawn(
+            &["message", "--launch", "fallback-owner"],
+            "sender",
+            b"queued after fallback",
+        )
+        .wait_with_output()
+        .expect("sender exits");
+    assert!(sent.status.success(), "{sent:?}");
+    let ran = owner.wait_with_output().expect("owner exits");
+    assert!(ran.status.success(), "{ran:?}");
+    assert!(
+        String::from_utf8_lossy(&ran.stdout).contains("GOT queued after fallback FROM fallback")
+    );
+    let _ = std::fs::remove_dir_all(&env.root);
 }
 
 #[test]

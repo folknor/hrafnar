@@ -263,6 +263,12 @@ pub(super) async fn steer(
             // next, on whatever session, is routed to like any other.
             errln!("launch {target}: its run is being recorded; waiting for its handoff");
             let outcome = interrupt_cmd::interrupt_observed(&session, &marker, None).await?;
+            if let Some(why) = outcome.audit_only_refusal() {
+                return Ok(Steered::Refused {
+                    interrupted: false,
+                    why: why.into(),
+                });
+            }
             if !outcome.recorded {
                 bail!("{}", interrupt_cmd::unrecorded_message(&session));
             }
@@ -347,12 +353,24 @@ pub(super) async fn steer(
         }
         let outcome = outcome?;
         launch.interrupted(&session, outcome.interrupted);
+        if let Some(why) = outcome.audit_only_refusal() {
+            return Ok(Steered::Refused {
+                interrupted: outcome.interrupted,
+                why: why.into(),
+            });
+        }
         if !outcome.recorded {
             bail!("{}", interrupt_cmd::unrecorded_message(&session));
         }
         return Ok(Steered::Refused {
             interrupted: outcome.interrupted,
-            why: "the run in flight ended its turn without taking it".into(),
+            why: outcome
+                .delivery
+                .map_or(
+                    "the run in flight ended its turn without taking it",
+                    crate::sessions::handoff::Delivery::reason,
+                )
+                .into(),
         });
     }
 }

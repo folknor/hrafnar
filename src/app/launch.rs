@@ -3,6 +3,7 @@
 use crate::exit::CommandExit;
 use crate::supervisor::{StopCause, Stopped};
 use crate::{audit, harness, sessions};
+use sessions::handoff::Delivery;
 
 /// The persisted summary of a run (`HarnessResult::summary`): its turn's
 /// outcome over its forensics, or the evidence of a process that
@@ -31,9 +32,32 @@ pub(super) struct RecordCtx {
     pub(super) launch: Option<crate::launches::Launch>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Recording {
+    audited: bool,
+    sidecar: Sidecar,
+}
+
+#[derive(Clone, Copy)]
+enum Sidecar {
+    Written,
+    Skipped,
+    Failed,
+}
+
+impl Recording {
+    pub(super) fn written(self) -> bool {
+        matches!(self.sidecar, Sidecar::Written)
+    }
+
+    fn succeeded(self) -> bool {
+        self.audited && !matches!(self.sidecar, Sidecar::Failed)
+    }
+}
+
 impl RecordCtx {
-    /// Record an invocation that ended. Whether its session row was written.
-    pub(super) fn record(&self, result: &harness::HarnessResult) -> bool {
+    /// Record an invocation that ended, distinguishing a skipped row from a failed write.
+    pub(super) fn record(&self, result: &harness::HarnessResult) -> Recording {
         // A resume that never established a turn writes no row: a requested
         // ID is not proof a turn ran, and a launch that failed never warmed
         // the cache, so it must not become the latest row the age gate and
@@ -49,7 +73,7 @@ impl RecordCtx {
             outcome_of(result).is_some_and(|o| o.auth == Some(harness::AuthFailure::BeforeWork));
         let sidecar = !refused
             && (result.sent.kind != sessions::SessionKind::Resume || result.output.is_ok());
-        self.record_policy(result, sidecar).1
+        self.record_policy(result, sidecar)
     }
 
     /// Journal an attempt's outcome now, ahead of its rows: for an attempt
@@ -156,7 +180,7 @@ impl RecordCtx {
         row
     }
 
-    fn record_policy(&self, result: &harness::HarnessResult, sidecar: bool) -> (bool, bool) {
+    fn record_policy(&self, result: &harness::HarnessResult, sidecar: bool) -> Recording {
         let row = self.row(result);
         use crate::launches::{Obligation, State};
         let run = result.run_id.as_ref();
@@ -189,17 +213,25 @@ impl RecordCtx {
             }
         }
         let sidecar_written = sidecar_owed && sessions::append(&self.data, &self.scope, &row);
+        let sidecar = if sidecar_written {
+            Sidecar::Written
+        } else if sidecar_owed || unclaimable {
+            Sidecar::Failed
+        } else {
+            Sidecar::Skipped
+        };
         if let Some(launch) = &self.launch {
-            let state = if sidecar_owed {
-                done(sidecar_written)
-            } else if unclaimable {
-                State::Failed
-            } else {
-                State::Skipped
+            let state = match sidecar {
+                Sidecar::Written => State::Done,
+                Sidecar::Skipped => State::Skipped,
+                Sidecar::Failed => State::Failed,
             };
             launch.settle(run, Obligation::Sidecar, state);
         }
-        (audit_written, sidecar_written)
+        Recording {
+            audited: audit_written,
+            sidecar,
+        }
     }
 
     #[cfg(test)]
@@ -225,15 +257,21 @@ impl RecordCtx {
         let mut final_run = FinalRun {
             index: pending.len() - 1,
             launched: false,
-            recorded: false,
+            recording: Recording {
+                audited: false,
+                sidecar: Sidecar::Skipped,
+            },
+            succeeded: true,
         };
         for (index, invocation) in pending.iter().enumerate() {
-            let written = self.record(invocation);
+            let recording = self.record(invocation);
+            final_run.succeeded &= recording.succeeded();
             if invocation.run_id.is_some() {
                 final_run = FinalRun {
                     index,
                     launched: true,
-                    recorded: written,
+                    recording,
+                    succeeded: final_run.succeeded,
                 };
             }
         }
@@ -246,8 +284,15 @@ impl RecordCtx {
         };
         let pending = &outcome.invocations[outcome.prerecorded..];
         let final_run = &pending[rows.index];
+        let delivery = outcome.delivery_refusal();
         for invocation in pending {
-            let _ = self.publish(invocation, final_run, rows.recorded);
+            let _ = self.publish(
+                invocation,
+                final_run,
+                rows.recording,
+                rows.succeeded,
+                delivery,
+            );
         }
     }
 
@@ -260,9 +305,9 @@ impl RecordCtx {
     /// published, in which case the replacement must not launch: the
     /// abandoned attempt would be unaccounted for, or its waiters stuck.
     fn settle_abandoned(&self, result: &harness::HarnessResult) -> bool {
-        let (audited, _) = self.record_policy(result, false);
-        let published = self.publish(result, result, false);
-        audited && published
+        let recording = self.record_policy(result, false);
+        let published = self.publish_single(result, recording);
+        recording.audited && published
     }
 
     /// Journal that a replacement for `source` is about to be admitted
@@ -301,11 +346,30 @@ impl RecordCtx {
         }
     }
 
-    pub(super) fn publish(
+    pub(super) fn publish_single(
+        &self,
+        result: &harness::HarnessResult,
+        recording: Recording,
+    ) -> bool {
+        self.publish(
+            result,
+            result,
+            recording,
+            recording.succeeded(),
+            result
+                .blocked
+                .as_ref()
+                .map(|blocked| Delivery::Refused(blocked.kind)),
+        )
+    }
+
+    fn publish(
         &self,
         requested: &harness::HarnessResult,
         final_run: &harness::HarnessResult,
-        sidecar_written: bool,
+        recording: Recording,
+        writes_succeeded: bool,
+        delivery: Option<Delivery>,
     ) -> bool {
         // No run id: no marker was ever published, so nothing waits on one.
         let Some(id) = &requested.run_id else {
@@ -315,8 +379,11 @@ impl RecordCtx {
             schema: sessions::handoff::PROTOCOL,
             requested: id.clone(),
             interrupted: outcome_of(requested).is_some_and(harness::Outcome::interrupted),
+            final_run: final_run.run_id.clone(),
             final_session: final_run.session_id.clone(),
-            sidecar_written,
+            sidecar_written: recording.written(),
+            audit_only: writes_succeeded && matches!(recording.sidecar, Sidecar::Skipped),
+            delivery,
         };
         use crate::launches::{Obligation, State};
         // Kept above the panic boundary before it is published, so a panic
@@ -497,6 +564,15 @@ impl TaskOutcome {
             .find(|r| r.run_id.is_some())
             .unwrap_or(last)
     }
+    /// The last run owns the mailbox, but a selected refusal also bars its take.
+    fn delivery_refusal(&self) -> Option<Delivery> {
+        self.last_launched()
+            .blocked
+            .as_ref()
+            .or(self.invocations[self.selected].blocked.as_ref())
+            .map(|blocked| Delivery::Refused(blocked.kind))
+    }
+
     /// The run id of the invocation whose result is reported, if it got one.
     fn selected_run(&self) -> Option<&crate::sessions::handoff::RunId> {
         self.invocations[self.selected].run_id.as_ref()
@@ -960,11 +1036,13 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
         // gate would be judging a session without it.
         let rows = ctx.record_rows(&outcome);
         let next = match rows {
-            Some(FinalRun {
-                launched: true,
-                recorded: true,
-                ..
-            }) => take_message(&ctx, &launch.runtime, outcome.last_launched(), taken),
+            Some(rows)
+                if rows.launched
+                    && rows.recording.written()
+                    && outcome.delivery_refusal().is_none() =>
+            {
+                take_message(&ctx, &launch.runtime, outcome.last_launched(), taken)
+            }
             _ => None,
         };
         let previous = outcome.last_launched().run_id.clone();
@@ -1003,7 +1081,10 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
 struct FinalRun {
     index: usize,
     launched: bool,
-    recorded: bool,
+    recording: Recording,
+    /// A failed write anywhere in the handoff batch must not appear to a
+    /// waiter as an intentional audit-only settlement.
+    succeeded: bool,
 }
 
 /// The settings a turn continuing this launch's session with a message runs
@@ -1116,6 +1197,7 @@ pub(super) fn take_message(
     taken: usize,
 ) -> Option<(harness::SessionId, String)> {
     if taken >= MESSAGES_PER_LAUNCH
+        || ended.blocked.is_some()
         || !ended.harness.interruptible()
         || !ended.leftovers.is_clean()
         || runtime.lifecycle.stop_requested()

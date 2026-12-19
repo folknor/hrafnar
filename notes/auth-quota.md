@@ -845,11 +845,6 @@ the ones before it. Each ends in a commit the orchestrator gates with
 user-visible behaviour carries its own docs, `--help` and `CHANGELOG.md`
 entry.
 
-8. Messages and handoffs: `take_message` declining after a blocked
-   invocation, no closure published; receipts carrying delivery apart from
-   the session row; a refused audit-only handoff reaching a waiting sender
-   as not delivered (exit 4); `interrupt` reporting interruption and
-   refusal independently.
 10. Rendering and views: one renderer owning a blocked invocation, with the
     listed suppressions, kept warnings and labelled interim text; the
     next-move advice in its priority order; `sessions ID`, `--run`,
@@ -955,13 +950,6 @@ These are [verified] against bygg's records, except where marked.
   digest keeps it only for a death. A stated failure whose
   stderr explains more than its reason (a backtrace beside `turn.failed`)
   is visible only in the bundle, and only for a suspicious codex run.
-- [read] `docs/message.md` sits at the edge of the man topic size cap, so
-  the next addition to it needs a split (the ledger's rule: a full topic is
-  split, never trimmed, and the cap not raised).
-- [read] A `message` launch seals with no `selected` run id: only
-  `app::launch::run_launch` calls `launches::Launch::select`. The owner
-  loop of `app::message` (`run_message`) needs the same one call with the
-  run id of the result it reports.
 - [read] `RecordCtx::note_outcome`, journaling a dead codex run's outcome
   before its auto-resume, is best effort (`Launch::outcome` warns and marks
   `Failed`), so a resume still runs when that line could not be written;

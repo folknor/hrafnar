@@ -1296,13 +1296,7 @@ impl Launch {
     /// Keep the handoff as computed, before it is published.
     pub fn payload(&self, handoff: &handoff::Handoff) {
         self.with_attempt(handoff.requested.as_str(), |a| {
-            a.payload = Some(handoff::Handoff {
-                schema: handoff.schema,
-                requested: handoff.requested.clone(),
-                interrupted: handoff.interrupted,
-                final_session: handoff.final_session.clone(),
-                sidecar_written: handoff.sidecar_written,
-            });
+            a.payload = Some(handoff.clone());
         });
     }
 
@@ -1559,11 +1553,7 @@ impl Launch {
         if a.handoff == State::InProgress {
             match handoff::read(&self.0.data, &run) {
                 Ok(Some(found)) => {
-                    let matches = a.payload.as_ref().is_some_and(|p| {
-                        p.final_session == found.final_session
-                            && p.interrupted == found.interrupted
-                            && p.sidecar_written == found.sidecar_written
-                    });
+                    let matches = a.payload.as_ref() == Some(&found);
                     if !matches {
                         errln!(
                             "warning: run {run}: a handoff was published that this launch did not compute"
@@ -1600,6 +1590,9 @@ impl Launch {
                     interrupted: false,
                     final_session: None,
                     sidecar_written: false,
+                    final_run: None,
+                    audit_only: false,
+                    delivery: None,
                 },
                 State::FailureReceipt,
             ),
