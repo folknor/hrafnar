@@ -286,6 +286,69 @@ fn plan(
     // `RunSettings::from_inherited` checks again on the row as it is then.
     let env = harness::home_selector(harness_name, home, project_root)
         .map_err(|e| anyhow::anyhow!("{e}\n  {tail}"))?;
+    let configured = match cfg.claude_token_command() {
+        Some(command) => TokenConfig::Set(command),
+        None => TokenConfig::Unset {
+            pinned: cfg.files().pinned,
+        },
+    };
+    let CredentialPlan {
+        token_command,
+        fetch,
+        refuse_undeclared,
+    } = credential_plan(
+        session_id,
+        harness_name,
+        marker,
+        snapshot,
+        record,
+        project_root,
+        configured,
+        harness::claude_token::env_has_token(None),
+        tail,
+    )?;
+    Ok(Plan {
+        harness: harness_name,
+        env,
+        token_command,
+        fetch,
+        refuse_undeclared,
+    })
+}
+
+/// `claude_token_command` as the config gives it.
+#[derive(Clone, Copy)]
+enum TokenConfig<'a> {
+    Set(&'a str),
+    /// `pinned`: the project is pinned, so the global config that would set
+    /// it is not read at all.
+    Unset {
+        pinned: bool,
+    },
+}
+
+/// What `plan` settles about the session's claude credential.
+struct CredentialPlan {
+    token_command: bool,
+    fetch: Option<String>,
+    refuse_undeclared: bool,
+}
+
+/// `plan`'s credential vetoes, apart from the harness-binary lookup before
+/// them so they can be tested without one; `env_token` is whether this
+/// process's environment already supplies a claude token.
+#[allow(clippy::too_many_arguments)]
+fn credential_plan(
+    session_id: &str,
+    harness_name: harness::Harness,
+    marker: Option<&inflight::Marker>,
+    snapshot: &sessions::query::Snapshot,
+    record: Option<&sessions::SessionRecord>,
+    project_root: &std::path::Path,
+    configured: TokenConfig<'_>,
+    env_token: bool,
+    tail: &str,
+) -> Result<CredentialPlan> {
     let claude = harness_name == harness::Harness::Claude;
     // The marker decides, but a run row already on record can contradict a
     // marker declaring the session's own login, and the session's source
@@ -306,13 +369,13 @@ fn plan(
     let refuse_undeclared = claude
         && record.is_none()
         && !token_command
-        && cfg.claude_token_command().is_some()
-        && !harness::claude_token::env_has_token(None);
+        && matches!(configured, TokenConfig::Set(_))
+        && !env_token;
     // A token in this process's environment still wins, as on any launch
     // (`hrafnar man claude-token`); the session keeps its recorded source either way.
-    let fetch = if token_command && !harness::claude_token::env_has_token(None) {
-        let Some(command) = cfg.claude_token_command().map(str::to_owned) else {
-            if cfg.files().pinned {
+    let fetch = if token_command && !env_token {
+        let TokenConfig::Set(command) = configured else {
+            if matches!(configured, TokenConfig::Unset { pinned: true }) {
                 bail!(
                     "session {session_id} was created with a token from claude_token_command, \
                      which {} keeps out of reach by not reading the global config\n  \
@@ -325,13 +388,11 @@ fn plan(
                  the global config does not set\n  {tail}"
             );
         };
-        Some(command)
+        Some(command.to_owned())
     } else {
         None
     };
-    Ok(Plan {
-        harness: harness_name,
-        env,
+    Ok(CredentialPlan {
         token_command,
         fetch,
         refuse_undeclared,
@@ -850,21 +911,36 @@ pub(super) async fn run_message(
         marker.as_ref().map(|m| m.project.as_str()),
         selector,
     )?;
-    if dry_run && record.is_none() {
-        // Only a marker so far: nothing to inherit or age-check yet, so the
-        // preview is the message itself.
-        errln!("session: {session_id} (turn in flight, not yet recorded)");
-        errln!(
-            "project: {}",
-            target.config.require_project_root()?.as_path().display()
-        );
+    if dry_run {
+        // A dry run steers nothing, so the session is as read above: the
+        // checks a sent message repeats after steering would see the same
+        // rows and config. What it would refuse before steering is `plan`'s,
+        // previewed as a warning in `prepare`'s order, the marker's harness
+        // before the row's; a row naming a harness this build does not drive
+        // is one of those warnings, not an error of the preview's own.
+        let live = marker.as_ref().map(|live| &live.marker);
+        match &record {
+            Some(_) => errln!("session: {session_id}"),
+            None => errln!("session: {session_id} (turn in flight, not yet recorded)"),
+        }
+        let named = live
+            .map(|m| m.harness.as_str())
+            .or(record.as_ref().map(|r| r.harness.as_str()));
+        if let Some(named) = named {
+            errln!("harness: {named}");
+        }
+        if let Some(record) = &record {
+            errln!("archetype: {}", record.archetype);
+        }
+        let project_root = target.config.require_project_root()?.as_path();
+        errln!("project: {}", project_root.display());
         if !no_continue {
             warn_unsupported(
                 session_id,
-                marker.as_ref().map(|live| &live.marker),
+                live,
                 &snapshot,
-                None,
-                target.config.require_project_root()?.as_path(),
+                record.as_ref(),
+                project_root,
                 &target.config,
                 lifecycle,
             )
@@ -873,16 +949,17 @@ pub(super) async fn run_message(
         outln!("{instructions}");
         return Ok(crate::exit::CommandExit::Success);
     }
+    let Some(sending) = launch else {
+        bail!("a message that is sent is a launch");
+    };
     let expected = target.identity()?;
     // The target is verified; before any interrupt, so the launch's journal
     // names what it is about to change.
-    if let Some(launch) = launch {
-        launch.resolve(
-            target.family(),
-            target.config.require_project_root()?.as_path(),
-            Some(session_id),
-        )?;
-    }
+    sending.resolve(
+        target.family(),
+        target.config.require_project_root()?.as_path(),
+        Some(session_id),
+    )?;
     let mut prepared = None;
     let mut acted = Acted::default();
     let mut nested = NestedBroker {
@@ -890,161 +967,150 @@ pub(super) async fn run_message(
         broker: None,
         required: false,
     };
-    if !dry_run {
-        let Some(launch) = launch else {
-            bail!("a message that is sent is a launch");
-        };
-        // Under `no_continue` this command never starts a turn, so nothing
-        // it would launch with is checked: the run that takes the message
-        // continues in its own environment.
-        let (credential, refuse_undeclared) = if no_continue {
-            (None, false)
-        } else {
-            let ready = prepare(
-                session_id,
-                marker.as_ref().map(|live| &live.marker),
-                &snapshot,
-                record.as_ref(),
-                expected.root.as_path(),
-                &target.config,
-                lifecycle,
-                launch,
-            )
-            .await?;
-            // The session's instruction files are read again for the resume;
-            // one gone missing must refuse here, before a live turn is
-            // interrupted, not after.
-            if let Some(files) = record
-                .as_ref()
-                .filter(|r| r.harness == harness::Harness::Claude.as_str())
-                .and_then(|r| r.claudemd.as_ref())
-            {
-                harness::claudemd::assemble(files).map_err(|e| {
-                    anyhow::anyhow!(
-                        "{e:#}\n  The session's claudemd files are read again on every message. \
+    // Under `no_continue` this command never starts a turn, so nothing
+    // it would launch with is checked: the run that takes the message
+    // continues in its own environment.
+    let (credential, refuse_undeclared) = if no_continue {
+        (None, false)
+    } else {
+        let ready = prepare(
+            session_id,
+            marker.as_ref().map(|live| &live.marker),
+            &snapshot,
+            record.as_ref(),
+            expected.root.as_path(),
+            &target.config,
+            lifecycle,
+            sending,
+        )
+        .await?;
+        // The session's instruction files are read again for the resume;
+        // one gone missing must refuse here, before a live turn is
+        // interrupted, not after.
+        if let Some(files) = record
+            .as_ref()
+            .filter(|r| r.harness == harness::Harness::Claude.as_str())
+            .and_then(|r| r.claudemd.as_ref())
+        {
+            harness::claudemd::assemble(files).map_err(|e| {
+                anyhow::anyhow!(
+                    "{e:#}\n  The session's claudemd files are read again on every message. \
                          Nothing was sent, and no turn was interrupted."
-                    )
-                })?;
-            }
-            // A session that needs nested calls gets its broker before any
-            // turn is interrupted: one that cannot start refuses here.
-            let live = marker.as_ref().map(|live| &live.marker);
-            let harness = record
-                .as_ref()
-                .map(|r| r.harness.as_str())
-                .or(live.map(|m| m.harness.as_str()))
-                .unwrap_or_default();
-            let anchor = SessionAnchor {
-                session_id,
-                audit: expected.audit.as_ref().map(crate::data::AuditId::as_str),
-                harness,
-                project: expected.root.as_path(),
-            };
-            if nested_seen(&snapshot, live, &anchor) {
-                nested.require().map_err(|e| {
-                    let text = format!("{e:#}\n  Nothing was sent, and no turn was interrupted.");
-                    super::brokered::reword(&e, text)
-                })?;
-            }
-            let checks = (ready.credential(), ready.refuse_undeclared);
-            prepared = Some(ready);
-            checks
+                )
+            })?;
+        }
+        // A session that needs nested calls gets its broker before any
+        // turn is interrupted: one that cannot start refuses here.
+        // The harness `plan` settled on, so this check and the refusals
+        // before it read the session's harness the same way.
+        let live = marker.as_ref().map(|live| &live.marker);
+        let anchor = SessionAnchor {
+            session_id,
+            audit: expected.audit.as_ref().map(crate::data::AuditId::as_str),
+            harness: ready.harness.as_str(),
+            project: expected.root.as_path(),
         };
-        // Until this launch holds the session's claim, interrupting at most
-        // one turn on the way. Stop-aware: a relayed message whose caller
-        // ended unwinds here and seals, rather than waiting on anything.
-        let mut stop = lifecycle.subscribe();
-        let mut submission = None;
-        let steered = tokio::select! {
-            steered = steer(
-                session_id,
-                &validated_id,
-                launch,
-                expected.root.as_path(),
-                credential,
-                refuse_undeclared,
-                &instructions,
-                no_continue,
-                &mut submission,
-                &mut acted,
-                &mut nested,
-                expected.audit.as_ref().map(crate::data::AuditId::as_str),
-            ) => Some(steered),
-            _ = stop.wait_for(|s| *s) => None,
-        };
-        // Every failure from here on says what steering did to the turn.
-        let note = |e: anyhow::Error| interrupted_note(e, acted);
-        // A message still published when steering stopped or failed is
-        // settled before anything is reported: a run that took it has it,
-        // whatever went wrong on this side.
-        if let Some(sub) = submission.take() {
-            match sub.settle(crate::data::DataDir::process()) {
-                inflight::Settled::Accepted => {
-                    return Ok(delivered(session_id, None, started));
-                }
-                inflight::Settled::Withdrawn => {}
-                inflight::Settled::Unknown(why) => {
-                    return Err(note(unknown_take(session_id, &why)));
-                }
+        if nested_seen(&snapshot, live, &anchor) {
+            nested.require().map_err(|e| {
+                let text = format!("{e:#}\n  Nothing was sent, and no turn was interrupted.");
+                super::brokered::reword(&e, text)
+            })?;
+        }
+        let checks = (ready.credential(), ready.refuse_undeclared);
+        prepared = Some(ready);
+        checks
+    };
+    // Until this launch holds the session's claim, interrupting at most
+    // one turn on the way. Stop-aware: a relayed message whose caller
+    // ended unwinds here and seals, rather than waiting on anything.
+    let mut stop = lifecycle.subscribe();
+    let mut submission = None;
+    let steered = tokio::select! {
+        steered = steer(
+            session_id,
+            &validated_id,
+            sending,
+            expected.root.as_path(),
+            credential,
+            refuse_undeclared,
+            &instructions,
+            no_continue,
+            &mut submission,
+            &mut acted,
+            &mut nested,
+            expected.audit.as_ref().map(crate::data::AuditId::as_str),
+        ) => Some(steered),
+        _ = stop.wait_for(|s| *s) => None,
+    };
+    // Every failure from here on says what steering did to the turn.
+    let note = |e: anyhow::Error| interrupted_note(e, acted);
+    // A message still published when steering stopped or failed is
+    // settled before anything is reported: a run that took it has it,
+    // whatever went wrong on this side.
+    if let Some(sub) = submission.take() {
+        match sub.settle(crate::data::DataDir::process()) {
+            inflight::Settled::Accepted => {
+                return Ok(delivered(session_id, None, started));
+            }
+            inflight::Settled::Withdrawn => {}
+            inflight::Settled::Unknown(why) => {
+                return Err(note(unknown_take(session_id, &why)));
             }
         }
-        match steered {
-            Some(steered) => match steered.map_err(note)? {
-                Steered::Claimed => {}
-                Steered::Delivered { launch: owner } => {
-                    return Ok(delivered(session_id, owner, started));
+    }
+    match steered {
+        Some(steered) => match steered.map_err(note)? {
+            Steered::Claimed => {}
+            Steered::Delivered { launch: owner } => {
+                return Ok(delivered(session_id, owner, started));
+            }
+            Steered::Refused { interrupted, why } => {
+                outln!("session: {session_id}");
+                if interrupted {
+                    outln!("not delivered: {why}; its turn was interrupted and nothing was sent");
+                } else {
+                    outln!("not delivered: {why}; nothing was sent");
                 }
-                Steered::Refused { interrupted, why } => {
-                    outln!("session: {session_id}");
-                    if interrupted {
-                        outln!(
-                            "not delivered: {why}; its turn was interrupted and nothing was sent"
-                        );
-                    } else {
-                        outln!("not delivered: {why}; nothing was sent");
-                    }
-                    outln!("\nruntime: {}", format_runtime(started.elapsed()));
-                    return Ok(if interrupted {
-                        crate::exit::CommandExit::InterruptedNotDelivered
-                    } else {
-                        crate::exit::CommandExit::NotDelivered
-                    });
-                }
-            },
-            None => {
-                // A relayed message is stopped when the turn it was sent from
-                // ends. If that turn was interrupted by the very session this
-                // message steers, the two sessions steered each other at once
-                // and neither message lands. Resolving that would need a
-                // cross-process wait-for graph; saying so loudly is enough.
-                // Not when its own deadline stopped it.
-                if crate::broker::relay_context().parent_run.is_some()
-                    && lifecycle.stop_cause() == StopCause::Signal
-                {
-                    return Err(note(anyhow::anyhow!(
-                        "NOT SENT: the turn this message was sent from ended before it \
+                outln!("\nruntime: {}", format_runtime(started.elapsed()));
+                return Ok(if interrupted {
+                    crate::exit::CommandExit::InterruptedNotDelivered
+                } else {
+                    crate::exit::CommandExit::NotDelivered
+                });
+            }
+        },
+        None => {
+            // A relayed message is stopped when the turn it was sent from
+            // ends. If that turn was interrupted by the very session this
+            // message steers, the two sessions steered each other at once
+            // and neither message lands. Resolving that would need a
+            // cross-process wait-for graph; saying so loudly is enough.
+            // Not when its own deadline stopped it.
+            if crate::broker::relay_context().parent_run.is_some()
+                && lifecycle.stop_cause() == StopCause::Signal
+            {
+                return Err(note(anyhow::anyhow!(
+                    "NOT SENT: the turn this message was sent from ended before it \
                          reached session {session_id}. If {session_id} was steering this \
                          session at the same moment, the two interrupted each other and \
                          neither message was delivered; send it again from one side only."
-                    )));
-                }
-                return Err(note(stopped_unsent(lifecycle)));
+                )));
             }
+            return Err(note(stopped_unsent(lifecycle)));
         }
-        // Read only now: whatever ran before was recorded before its claim
-        // was lifted, and nothing can advance the session while ours stands.
-        snapshot = sessions::query::Snapshot::read();
     }
+    // Read only now: whatever ran before was recorded before its claim
+    // was lifted, and nothing can advance the session while ours stands.
+    snapshot = sessions::query::Snapshot::read();
     // Every refusal from here to the spawn follows the claim: when steering
     // interrupted a turn to get it, the refusal says so, since that turn is
     // lost whatever this command does next. The exit stays 1: exit 5 belongs
-    // to `--no-continue` and `--launch`, which get this far only on a dry run.
+    // to `--no-continue` and `--launch`, which never get this far, since
+    // `steer` never claims a session under `--no-continue`.
     let refuse = |e: anyhow::Error| interrupted_note(e, acted);
     // Looked up once and reused by the cache-age gate and inheritance below.
-    if !no_continue {
-        whole_record(session_id, &snapshot)
-            .map_err(|e| refuse(anyhow::anyhow!("{e}\n  Nothing was sent.")))?;
-    }
+    whole_record(session_id, &snapshot)
+        .map_err(|e| refuse(anyhow::anyhow!("{e}\n  Nothing was sent.")))?;
     let (record, harness_name) = resume_record(session_id, &snapshot).map_err(refuse)?;
     errln!("harness: {harness_name} (from the session record)");
     let archetype = record.archetype.as_str();
@@ -1073,41 +1139,20 @@ pub(super) async fn run_message(
 
     // The rows as they are now, the interrupted turn's included: a session
     // that needs nested calls is not continued without its broker.
-    if !dry_run
-        && nested_seen(
-            &snapshot,
-            None,
-            &SessionAnchor {
-                session_id,
-                audit: expected.audit.as_ref().map(crate::data::AuditId::as_str),
-                harness: harness_name.as_str(),
-                project: &project_root,
-            },
-        )
-    {
+    if nested_seen(
+        &snapshot,
+        None,
+        &SessionAnchor {
+            session_id,
+            audit: expected.audit.as_ref().map(crate::data::AuditId::as_str),
+            harness: harness_name.as_str(),
+            project: &project_root,
+        },
+    ) {
         nested.require().map_err(|e| {
             let text = format!("{e:#}\n  Nothing was sent.");
             refuse(super::brokered::reword(&e, text))
         })?;
-    }
-
-    if dry_run {
-        errln!("session: {session_id}");
-        errln!("archetype: {archetype}");
-        if !no_continue {
-            warn_unsupported(
-                session_id,
-                marker.as_ref().map(|live| &live.marker),
-                &snapshot,
-                Some(&record),
-                &project_root,
-                &cfg,
-                lifecycle,
-            )
-            .await;
-        }
-        outln!("{stdin_instructions}");
-        return Ok(crate::exit::CommandExit::Success);
     }
 
     let Some(prepared) = prepared else {
@@ -1395,29 +1440,11 @@ pub(super) async fn run_message(
     }
     // Every receipt is published and the broker is down: decide the claims,
     // so the result says whether the session can be continued.
-    let blocked = launch.and_then(crate::launches::Launch::release_claims);
-
-    if result
-        .output
-        .as_ref()
-        .is_ok_and(|turn| turn.outcome.auth.is_some())
-    {
-        let ended = if acted.interrupted() {
-            "The turn that was in flight ended interrupted. "
-        } else {
-            ""
-        };
-        errln!(
-            "claude could not authenticate, so the message got no answer. {ended}A message is \
-             never resent: the prompt may already be in the session's transcript. Fix claude's \
-             credential, check `hrafnar sessions {session_id}`, then send a message that either \
-             refers to the pending request or restates it. If claude is logged in through \
-             CLAUDE_CODE_OAUTH_TOKEN, Claude Code does not pass it to the commands it runs: send \
-             from a terminal, or set claude_token_command in the global config (`hrafnar man \
-             claude-token`)."
-        );
+    let claims_kept = launch.and_then(crate::launches::Launch::release_claims);
+    if let Some(warning) = auth_warning(&result.output, session_id, acted.interrupted()) {
+        errln!("{warning}");
     }
-    harness::print_result(&result, blocked.as_deref());
+    harness::print_result(&result, claims_kept.as_deref());
     let left_running = print_left_running(lifecycle, launch);
     outln!("\nruntime: {}", format_runtime(started.elapsed()));
 
@@ -1426,6 +1453,36 @@ pub(super) async fn run_message(
     // on a wedged run lies to scripts and CI, as it would on a fresh run.
     // Anything left running outranks it.
     Ok(run_exit(&result).unless_left_running(left_running))
+}
+
+/// What a message whose claude turn could not authenticate says before its
+/// result: it is never resent, so the operator is told how to follow up.
+/// `interrupted`: steering ended the turn that was in flight to send it.
+fn auth_warning(
+    output: &Result<harness::Turn>,
+    session_id: &str,
+    interrupted: bool,
+) -> Option<String> {
+    if !output
+        .as_ref()
+        .is_ok_and(|turn| turn.outcome.auth.is_some())
+    {
+        return None;
+    }
+    let ended = if interrupted {
+        "The turn that was in flight ended interrupted. "
+    } else {
+        ""
+    };
+    Some(format!(
+        "claude could not authenticate, so the message got no answer. {ended}A message is \
+         never resent: the prompt may already be in the session's transcript. Fix claude's \
+         credential, check `hrafnar sessions {session_id}`, then send a message that either \
+         refers to the pending request or restates it. If claude is logged in through \
+         CLAUDE_CODE_OAUTH_TOKEN, Claude Code does not pass it to the commands it runs: send \
+         from a terminal, or set claude_token_command in the global config (`hrafnar man \
+         claude-token`)."
+    ))
 }
 
 #[path = "message_launch.rs"]
@@ -2165,6 +2222,145 @@ mod tests {
             Some(&plain),
             root
         ));
+    }
+
+    /// `credential_plan` for session `s` of claude in this checkout, its
+    /// refusals ending on `TAIL`.
+    fn credential(
+        marker: Option<&inflight::Marker>,
+        record: Option<&sessions::SessionRecord>,
+        configured: TokenConfig<'_>,
+        env_token: bool,
+    ) -> Result<CredentialPlan> {
+        let snapshot = sessions::query::Snapshot::of(record.into_iter().cloned().collect());
+        credential_plan(
+            "s",
+            harness::Harness::Claude,
+            marker,
+            &snapshot,
+            record,
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")),
+            configured,
+            env_token,
+            TAIL,
+        )
+    }
+
+    const TAIL: &str = "TAIL";
+
+    fn refusal(plan: Result<CredentialPlan>) -> String {
+        match plan {
+            Ok(_) => panic!("expected a refusal"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[test]
+    fn a_turn_in_flight_declaring_the_own_login_of_a_token_command_session_is_refused() {
+        let row = local_claude_row(Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND));
+        let login = claude_marker(Some(harness::claude_token::CREDENTIAL_LOGIN));
+        let text = refusal(credential(
+            Some(&login),
+            Some(&row),
+            TokenConfig::Set("cmd"),
+            false,
+        ));
+        assert!(
+            text.contains("declares claude's own login") && text.ends_with(TAIL),
+            "{text}"
+        );
+        // Without the contradicting row the marker decides, and nothing is fetched.
+        let plan = credential(Some(&login), None, TokenConfig::Set("cmd"), true).expect("plan");
+        assert!(!plan.token_command && plan.fetch.is_none());
+    }
+
+    #[test]
+    fn a_token_command_session_with_no_command_to_run_is_refused_in_the_configs_own_words() {
+        let row = local_claude_row(Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND));
+        let unpinned = refusal(credential(
+            None,
+            Some(&row),
+            TokenConfig::Unset { pinned: false },
+            false,
+        ));
+        assert!(
+            unpinned.contains("the global config does not set") && unpinned.ends_with(TAIL),
+            "{unpinned}"
+        );
+        let pinned = refusal(credential(
+            None,
+            Some(&row),
+            TokenConfig::Unset { pinned: true },
+            false,
+        ));
+        assert!(
+            pinned.contains(crate::project::PIN_ENV)
+                && pinned.contains("keeps out of reach")
+                && pinned.contains("Set CLAUDE_CODE_OAUTH_TOKEN")
+                && pinned.ends_with(TAIL),
+            "{pinned}"
+        );
+        // A token in the environment needs no command.
+        let plan =
+            credential(None, Some(&row), TokenConfig::Unset { pinned: true }, true).expect("plan");
+        assert!(plan.token_command && plan.fetch.is_none());
+        let plan = credential(None, Some(&row), TokenConfig::Set("cmd"), false).expect("plan");
+        assert_eq!(plan.fetch.as_deref(), Some("cmd"));
+    }
+
+    #[test]
+    fn a_first_turn_in_flight_with_no_row_is_judged_by_its_marker_alone() {
+        let token = claude_marker(Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND));
+        let text = refusal(credential(
+            Some(&token),
+            None,
+            TokenConfig::Unset { pinned: false },
+            false,
+        ));
+        assert!(text.contains("the global config does not set"), "{text}");
+        let text = refusal(credential(
+            Some(&token),
+            None,
+            TokenConfig::Unset { pinned: true },
+            false,
+        ));
+        assert!(text.contains("keeps out of reach"), "{text}");
+        // A marker that declares nothing, with the command configured and no
+        // token in the environment, cannot be signalled.
+        let undeclared = claude_marker(None);
+        let plan =
+            credential(Some(&undeclared), None, TokenConfig::Set("cmd"), false).expect("plan");
+        assert!(plan.refuse_undeclared && !plan.token_command);
+        let plan =
+            credential(Some(&undeclared), None, TokenConfig::Set("cmd"), true).expect("plan");
+        assert!(!plan.refuse_undeclared);
+    }
+
+    #[test]
+    fn only_a_turn_that_failed_to_authenticate_gets_the_auth_warning() {
+        let turn = |auth| {
+            Ok(harness::Turn {
+                text: String::new(),
+                outcome: harness::Outcome::no_answer().auth(auth),
+                model_evidence: None,
+            })
+        };
+        let failed = turn(Some(harness::AuthFailure::Unknown));
+        let text = auth_warning(&failed, "s1", false).expect("warned");
+        assert!(
+            text.starts_with("claude could not authenticate")
+                && text.contains("`hrafnar sessions s1`")
+                && text.contains("never resent")
+                && !text.contains("ended interrupted"),
+            "{text}"
+        );
+        let text = auth_warning(&failed, "s1", true).expect("warned");
+        assert!(
+            text.contains("The turn that was in flight ended interrupted."),
+            "{text}"
+        );
+        assert!(auth_warning(&turn(None), "s1", true).is_none());
+        assert!(auth_warning(&Err(anyhow::anyhow!("died")), "s1", true).is_none());
     }
 
     #[test]
