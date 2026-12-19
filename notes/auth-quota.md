@@ -841,11 +841,12 @@ Built from complete wire records, the real outputs above where they exist:
 
 These are [verified] against bygg's records, except where marked.
 
-- L74 [residue]. agy hangs without a positively attributable quota refusal
-  still have no stall watchdog. Establish a progress signal that accounts
-  for quiet active tools and ignores periodic model-list refreshes. The
-  conversation database's publication delay for quota steps is unmeasured
-  before checkpoint. Recheck the decoding and delay after an agy upgrade.
+- L74 [residue]. The conversation database's publication delay for quota
+  steps is unmeasured before checkpoint. Recheck the decoding and delay
+  after an agy upgrade. A tool that hangs while reported active cannot be
+  distinguished from a legitimate long tool call by stream silence.
+  Verify active-step coverage for tool kinds beyond the captured shell
+  and file tools.
 - [probe] bygg's PATH for an ssh command lacks `~/.npm-global/bin` and
   `~/.cargo/bin`; only its `~/.zshrc` adds them, so codex runs over `-H`
   fail there until the operator moves the PATH setup into `~/.zshenv`.

@@ -5,6 +5,13 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- Run `hrafnar finish` inside a brokered Claude Code tool call to close the
+  launch to messages and end successfully after the tool batch.
+
+- End an agy run after eight minutes without conversation progress while
+  no tool is reported active. The digest reports a stall, and an established
+  session can be continued with `hrafnar message --cold`.
+
 - End an agy 1.6.1 turn that stays open after the main conversation records
   an individual quota refusal. The run reports `blocked: quota` and keeps
   its session ID.
