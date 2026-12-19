@@ -44,7 +44,7 @@ exits 7 (`hrafnar man deadline`).
 
 Inside a session hrafnar launched, a `hrafnar` command that reaches the
 launching hrafnar's socket is run by it outside the session's sandbox, as if
-typed, and its result relayed (`hrafnar man run`). An agy entry without
+typed, and its result relayed (`hrafnar man nested`). An agy entry without
 `sandbox` runs on agy's own settings, which can hide that socket from agy's
 shell; a nested call then fails `cannot reach the hrafnar that launched this
 session` (`hrafnar man sandbox`). A run whose socket cannot start warns and

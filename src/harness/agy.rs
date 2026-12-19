@@ -20,10 +20,14 @@
 //!   history. Each line agy reads is one turn of the same process; a
 //!   continuation after a permission denial still goes to a new process
 //!   (`run_agy` says why).
-//! - The `result` event decides the turn; the exit status is forensics, kept
-//!   on the digest (exit 2 is a usage error with no stream, exit 3 a model or
-//!   API failure with an `AGY_ERROR: {...}` line on stderr, exit 1 a signal
-//!   or a malformed input line).
+//! - The `result` event and an `AGY_ERROR:` stderr line decide the turn; the
+//!   exit status is forensics, kept on the digest once `init` was seen (a
+//!   usage error exits before it, so it is an error with no digest).
+//!   `reference/agy.md` holds what each status means. `docs/` deliberately
+//!   carries no agy exit table: the user acts on the `turn failed:` or
+//!   `stopped:` line those statuses come with, the meanings are agy's
+//!   changelog rather than a probe, and hrafnar passes no `--print-timeout`,
+//!   so an exit from that comes only from the operator's own agy setup.
 //! - agy cuts a turn short the moment a tool call needs a permission headless
 //!   mode cannot ask for, and still reports `status: SUCCESS` with an empty
 //!   `response` and exit 0. The only sign is the result's `denied_actions`,
