@@ -54,7 +54,7 @@ pub async fn run(session_id: &str) -> Result<()> {
                 "{}",
                 crate::harness::resume_hint(outcome.harness, session_id)
             ),
-            Some(why) => outln!("{}", crate::harness::blocked_hint(session_id, &why)),
+            Some(why) => outln!("{}", crate::harness::kept_claims_hint(session_id, &why)),
         }
     } else {
         // The run finished before the signal took effect; its answer is in the

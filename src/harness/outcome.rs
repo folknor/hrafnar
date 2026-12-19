@@ -413,14 +413,19 @@ impl Outcome {
         }
     }
 
-    /// The outcome lines of a digest, live or persisted, in reading order: what
-    /// was stated, what `hrafnar` diagnosed, the status note, who ended the run,
-    /// and how the missing answer (if any) should be read. The one renderer, so
+    /// The outcome lines of a digest, live or persisted, in reading order:
+    /// whether the harness reported a final answer, what was stated, what
+    /// `hrafnar` diagnosed, the status note, who ended the run, and how the
+    /// missing answer (if any) should be read. They follow the harness's exit
+    /// status in a fixed order: a reason that led the digest would sit above
+    /// `captured: true` whenever a stated error, or a watchdog kill after the
+    /// answer, comes beside an answer that stands. The one renderer, so
     /// `hrafnar sessions` says what the run printed.
     pub fn lines(&self, f: &StatusFacts<'_>) -> Vec<String> {
         let mut out = vec![format!("captured: {}", self.answer == Answer::Captured)];
-        // Ahead of everything else: the harness said why the turn ended,
-        // which reframes the exit code, and the next move follows from it.
+        // Right after `captured`, ahead of every other outcome line: the
+        // harness said why the turn ended, which reframes the exit code above,
+        // and the next move follows from it.
         // A refusal the harness classified takes the place of the stated
         // failure it was read from: the verdict, its text, and for quota
         // when it resets.

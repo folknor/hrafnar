@@ -576,7 +576,7 @@ struct Inner {
     terminal: Mutex<Terminal>,
     sealed: tokio::sync::watch::Sender<bool>,
     /// Why the claims were kept, once decided.
-    blocked: Mutex<Option<Option<String>>>,
+    claims_kept: Mutex<Option<Option<String>>>,
     /// The launch's task panicked (`reconcile_panic`).
     panicked: std::sync::atomic::AtomicBool,
 }
@@ -729,7 +729,7 @@ impl Launch {
             unbindable: Mutex::new(std::collections::HashSet::new()),
             terminal: Mutex::new(Terminal::Open),
             sealed: tokio::sync::watch::channel(false).0,
-            blocked: Mutex::new(None),
+            claims_kept: Mutex::new(None),
             panicked: std::sync::atomic::AtomicBool::new(false),
         })))
     }
@@ -934,11 +934,11 @@ impl Launch {
     }
 
     /// Decide every claim: lifted only when everything the launch started
-    /// is over and recorded, otherwise kept as blocked with why. Call once,
-    /// after the last receipt and the broker's shutdown. Returns why the
-    /// claims were kept, if they were.
+    /// is over and recorded, otherwise kept, refusing continuation, with
+    /// why. Call once, after the last receipt and the broker's shutdown.
+    /// Returns why the claims were kept, if they were.
     pub fn release_claims(&self) -> Option<String> {
-        if let Some(decided) = lock(&self.0.blocked).clone() {
+        if let Some(decided) = lock(&self.0.claims_kept).clone() {
             return decided;
         }
         // Held for the whole decision: a forced exit either came first and
@@ -982,15 +982,9 @@ impl Launch {
                 kept.get_or_insert_with(|| format!("its claim could not be updated: {e}"));
             }
         }
-        *lock(&self.0.blocked) = Some(kept.clone());
+        *lock(&self.0.claims_kept) = Some(kept.clone());
         drop(terminal);
         kept
-    }
-
-    /// Why this launch's sessions may not be continued, once
-    /// `release_claims` decided; `None` when they may, or before.
-    pub fn blocked(&self) -> Option<String> {
-        lock(&self.0.blocked).clone().flatten()
     }
 
     pub fn tags(&self) -> &Tags {

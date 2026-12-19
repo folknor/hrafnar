@@ -23,7 +23,10 @@ party:
   when that launch has positive evidence that everything it started is over
   and recorded; otherwise it becomes `blocked` with the reason. A claim whose
   owner is gone, a blocked one, an unknown file and unreadable state all
-  refuse until the operator removes them. Nothing ever reclaims one.
+  refuse until the operator removes them. Nothing ever reclaims one. The
+  claim state `blocked` is the file's word only; outside `claims` the code
+  calls it a kept claim (`claims_kept`), since `blocked` there is the
+  provider's auth or quota verdict.
 - **In-flight marker**: one file per invocation (`inflight::Guard`), written
   before the harness spawns whenever the session id is known. It names the
   owning `hrafnar`, its launch, the keeper pid once there is one, the run id,

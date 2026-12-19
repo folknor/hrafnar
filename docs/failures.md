@@ -8,8 +8,15 @@ A failed run exits `1`, or `3` when something it started was left running
 (see "Processes left running"). `hrafnar man run` lists every status.
 
 Most failures still print a session ID and a digest, because the session
-exists and you can inspect it or message it. Read the digest top down:
+exists and you can inspect it or message it. The digest opens with the
+harness's exit status, then whether it reported a final answer, then the
+reason. What its lines say:
 
+- **`harness exit: N`** and **`harness signal: NAME`**: how the harness's own
+  process ended, `-` when unknown. This is never `hrafnar`'s exit status: the
+  numbers overlap (agy exits `3` on a model or API failure, where `hrafnar`'s
+  `3` means something was left running), and a non-zero one beside a captured
+  answer doesn't fail the run.
 - **`turn failed: reason`**: the harness stated why it ended the turn. See
   "A stated failure".
 - **`stopped: kind (word)`**: the turn ended without an answer for a reason
@@ -53,8 +60,8 @@ exists and you can inspect it or message it. Read the digest top down:
 
 A stated failure means the harness refused or could not run the request: the
 content was flagged, a rate limit or quota ran out, authentication failed, or
-the model name is unknown. The reason comes first in the digest, because the
-next move follows from it.
+the model name is unknown. The reason comes right after `captured`, ahead of
+every other outcome line, because the next move follows from it.
 
 `hrafnar` never retries a stated failure, since resending the same request
 gets the same refusal. Fix the cause (model name, credentials, quota or

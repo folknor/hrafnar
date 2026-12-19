@@ -2,23 +2,24 @@
 //! continue the session. Live and persisted summaries share this rendering;
 //! harness-specific evidence keeps its adapter's renderer.
 //!
-//! Everything renders into strings first. A brokered run's result goes back
-//! to the nested `hrafnar` that asked for it rather than to this process's
-//! stdout, and both must read the same.
+//! A result renders into strings before it prints, so what a run prints is
+//! tested as text, with no process output to capture.
 
 use super::*;
 use std::fmt::Write as _;
 
 /// A result as the two streams it prints to: the digest and answer for
 /// stdout, an error for stderr.
-pub struct Rendered {
-    pub stdout: String,
-    pub stderr: String,
+struct Rendered {
+    stdout: String,
+    stderr: String,
 }
 
-/// `blocked` is why the session may not be continued, once the launch decided
-/// its claims (`crate::claims`): then no continuation command is printed.
-pub fn render_result(result: &HarnessResult, unresolved: Option<&str>) -> Rendered {
+/// `claims_kept` is why the session may not be continued, once the launch
+/// decided its claims (`crate::claims`): then no continuation command is
+/// printed. It is a different thing from the provider's verdict,
+/// `result.blocked`, which says the provider refused the invocation.
+fn render_result(result: &HarnessResult, claims_kept: Option<&str>) -> Rendered {
     let mut stdout = String::new();
     let mut stderr = String::new();
     let verdict = result.blocked.as_ref();
@@ -30,10 +31,11 @@ pub fn render_result(result: &HarnessResult, unresolved: Option<&str>) -> Render
             }
             // A clean answer prints no digest; any other outcome does, with or
             // without forensics behind it. A refused invocation has no
-            // accepted answer, so it is never clean.
+            // accepted answer, so it is never clean; the verdict is checked
+            // too, so no outcome built wrongly can drop it.
             match &result.digest {
                 Some(d) => render_digest(&mut stdout, &turn.outcome, d, verdict),
-                None if !turn.outcome.is_clean() => {
+                None if !turn.outcome.is_clean() || verdict.is_some() => {
                     render_digest(&mut stdout, &turn.outcome, &Digest::default(), verdict);
                 }
                 None => {}
@@ -42,7 +44,7 @@ pub fn render_result(result: &HarnessResult, unresolved: Option<&str>) -> Render
             match (
                 result.session_id.as_deref(),
                 turn.outcome.interrupted(),
-                unresolved,
+                claims_kept,
             ) {
                 (Some(sid), true, None) => {
                     let _ = writeln!(stdout, "\n{}", resume_hint(result.harness, sid));
@@ -59,7 +61,7 @@ pub fn render_result(result: &HarnessResult, unresolved: Option<&str>) -> Render
                     let _ = writeln!(stdout, "\n{}", stall_hint(result.harness, sid));
                 }
                 (Some(sid), true, Some(why)) => {
-                    let _ = writeln!(stdout, "\n{}", blocked_hint(sid, why));
+                    let _ = writeln!(stdout, "\n{}", kept_claims_hint(sid, why));
                 }
                 // An answer stands, but the session it ran in is refused:
                 // say so, or the next message is the first to find out.
@@ -106,7 +108,7 @@ pub fn render_result(result: &HarnessResult, unresolved: Option<&str>) -> Render
             }
             let _ = writeln!(stderr, "--- {} ---", result.harness);
             let _ = writeln!(stderr, "error: {err}");
-            if let Some(why) = unresolved {
+            if let Some(why) = claims_kept {
                 let session = result
                     .session_id
                     .as_deref()
@@ -121,9 +123,9 @@ pub fn render_result(result: &HarnessResult, unresolved: Option<&str>) -> Render
     Rendered { stdout, stderr }
 }
 
-/// `unresolved`: why the session's claims keep it from being continued.
-pub fn print_result(result: &HarnessResult, unresolved: Option<&str>) {
-    let rendered = render_result(result, unresolved);
+/// `claims_kept`: why the session's claims keep it from being continued.
+pub fn print_result(result: &HarnessResult, claims_kept: Option<&str>) {
+    let rendered = render_result(result, claims_kept);
     crate::out::stdout(&rendered.stdout);
     crate::out::stderr(&rendered.stderr);
 }
@@ -150,9 +152,9 @@ pub fn stall_hint(harness: Harness, session_id: &str) -> String {
     )
 }
 
-/// Why an interrupted session cannot be continued yet: shared by the run's
-/// own output and `hrafnar interrupt`.
-pub fn blocked_hint(session_id: &str, why: &str) -> String {
+/// Why an interrupted session cannot be continued yet, its claims kept:
+/// shared by the run's own output and `hrafnar interrupt`.
+pub fn kept_claims_hint(session_id: &str, why: &str) -> String {
     format!(
         "interrupted, but session {session_id} cannot be continued until this is \
          resolved: {why}"
@@ -326,6 +328,158 @@ mod tests {
             out.starts_with("harness exit: -\nharness signal: SIGKILL\n"),
             "{out}"
         );
+    }
+
+    /// A claude result for session `sid` with `output`, no digest of its own.
+    fn result_of(sid: Option<&str>, output: anyhow::Result<Turn>) -> HarnessResult {
+        HarnessResult {
+            sent: super::super::Sent {
+                kind: crate::sessions::SessionKind::Run,
+                prompt: "prompt".into(),
+            },
+            credential: None,
+            prompt_cache_ttl: None,
+            context_window: None,
+            claudemd: None,
+            harness_version: None,
+            run_id: None,
+            _reservation: None,
+            harness: Harness::Claude,
+            output,
+            session_id: sid.map(str::to_owned),
+            blocked: None,
+            harness_home: None,
+            transcript_span: None,
+            digest: None,
+            completed_epoch: 0,
+            started_epoch: None,
+            permissions: None,
+            writable_roots: Vec::new(),
+            model: None,
+            effort: None,
+            served: super::super::Served::default(),
+            grok_trust: None,
+            leftovers: crate::contained::Leftovers::default(),
+        }
+    }
+
+    fn turn(outcome: Outcome) -> anyhow::Result<Turn> {
+        Ok(Turn {
+            text: "the text".into(),
+            outcome,
+            model_evidence: None,
+        })
+    }
+
+    fn quota() -> super::super::Blocked {
+        super::super::Blocked {
+            kind: super::super::BlockKind::Quota,
+            text: "You've hit your limit".into(),
+            reset: None,
+        }
+    }
+
+    /// A refused turn prints its verdict in the digest, even with no digest
+    /// of its own, and no hint to continue a session that would refuse again.
+    #[test]
+    fn a_refused_turn_prints_its_verdict_and_no_continuation() {
+        let mut outcome = Outcome::no_answer();
+        outcome.stated = Some("You've hit your limit".into());
+        let mut result = result_of(Some("s1"), turn(outcome));
+        result.blocked = Some(quota());
+        let r = render_result(&result, None);
+        assert!(
+            r.stdout.starts_with("--- claude ---\nsession: s1\n"),
+            "{}",
+            r.stdout
+        );
+        assert!(
+            r.stdout.contains(
+                "captured: false\nblocked: quota\n  You've hit your limit\nresets: unknown\n"
+            ),
+            "{}",
+            r.stdout
+        );
+        for absent in ["turn failed", "run died", "hrafnar message", "stalled"] {
+            assert!(!r.stdout.contains(absent), "{absent}: {}", r.stdout);
+        }
+        assert!(r.stderr.is_empty(), "{}", r.stderr);
+
+        // The verdict alone forces a digest, whatever the outcome claims.
+        let mut result = result_of(Some("s1"), turn(Outcome::answered(Answer::Captured)));
+        result.blocked = Some(quota());
+        let r = render_result(&result, None);
+        assert!(r.stdout.contains("blocked: quota\n"), "{}", r.stdout);
+    }
+
+    /// A refusal that established no turn owes its verdict to stdout; the
+    /// error goes to stderr, and without a verdict stdout stays empty.
+    #[test]
+    fn a_refusal_with_no_turn_prints_its_verdict_on_stdout() {
+        let mut result = result_of(None, Err(anyhow::anyhow!("not logged in")));
+        result.blocked = Some(super::super::Blocked {
+            kind: super::super::BlockKind::Auth,
+            text: "Not logged in".into(),
+            reset: None,
+        });
+        let r = render_result(&result, None);
+        assert_eq!(r.stdout, "--- claude ---\nblocked: auth\n  Not logged in\n");
+        assert_eq!(r.stderr, "--- claude ---\nerror: not logged in\n");
+
+        result.blocked = None;
+        let r = render_result(&result, Some("teardown unconfirmed"));
+        assert!(r.stdout.is_empty(), "{}", r.stdout);
+        assert_eq!(
+            r.stderr,
+            "--- claude ---\nerror: not logged in\nthe session cannot be continued until \
+             this is resolved: teardown unconfirmed\n"
+        );
+        result.session_id = Some("s1".into());
+        let r = render_result(&result, Some("teardown unconfirmed"));
+        assert!(
+            r.stderr.ends_with(
+                "session s1 cannot be continued until this is resolved: teardown unconfirmed\n"
+            ),
+            "{}",
+            r.stderr
+        );
+    }
+
+    /// Kept claims replace the continuation hint on every arm, and the
+    /// resume hint prints only when the claims were released.
+    #[test]
+    fn kept_claims_replace_the_continuation_hint() {
+        let interrupted = || turn(Outcome::no_answer().ended(true, false, None));
+        let r = render_result(&result_of(Some("s1"), interrupted()), None);
+        assert!(r.stdout.contains("hrafnar message s1"), "{}", r.stdout);
+
+        let r = render_result(&result_of(Some("s1"), interrupted()), Some("why"));
+        assert!(
+            r.stdout
+                .ends_with(&format!("\n{}\n", kept_claims_hint("s1", "why"))),
+            "{}",
+            r.stdout
+        );
+        assert!(!r.stdout.contains("hrafnar message"), "{}", r.stdout);
+
+        let answered = || turn(Outcome::answered(Answer::Captured));
+        let r = render_result(&result_of(Some("s1"), answered()), Some("why"));
+        assert!(
+            r.stdout
+                .ends_with("\nsession s1 cannot be continued until this is resolved: why\n"),
+            "{}",
+            r.stdout
+        );
+
+        let r = render_result(&result_of(None, answered()), Some("why"));
+        assert!(
+            r.stdout.ends_with(
+                "\nthe session this ran in cannot be continued until this is resolved: why\n"
+            ),
+            "{}",
+            r.stdout
+        );
+        assert!(r.stderr.is_empty(), "{}", r.stderr);
     }
 
     /// An unclean outcome with no digest renders a default one, which

@@ -886,8 +886,8 @@ async fn dispatch(
     }
     // Every receipt is published and the broker is down: decide the claims,
     // so the result says whether the session can be continued.
-    let blocked = launch.and_then(crate::launches::Launch::release_claims);
-    harness::print_result(&result, blocked.as_deref());
+    let claims_kept = launch.and_then(crate::launches::Launch::release_claims);
+    harness::print_result(&result, claims_kept.as_deref());
     let left_running = print_left_running(lifecycle, launch);
 
     outln!("\nruntime: {}", format_runtime(started.elapsed()));

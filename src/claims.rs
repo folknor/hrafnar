@@ -35,7 +35,11 @@ const SCHEMA: u32 = 1;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
-pub enum State {
+/// Private: `Blocked` here is the on-disk claim state, named as the claim
+/// file spells it. Outside this module a kept claim is `claims_kept`, so it
+/// never reads as the provider's `blocked: auth|quota` verdict
+/// (`crate::harness::Blocked`).
+enum State {
     /// The launch is working on the session, or recording it.
     Held,
     /// The launch ended without positive evidence; it will never release.

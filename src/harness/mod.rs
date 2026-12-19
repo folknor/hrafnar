@@ -57,7 +57,7 @@ pub use outcome::{
     Answer, AuthFailure, Basis, BlockKind, Blocked, EndedBy, Outcome, Reset, StatusFacts, Stop,
     StopKind, Termination, Turn, WatchdogTermination,
 };
-pub use output::{Rendered, blocked_hint, print_result, render_result, resume_hint};
+pub use output::{kept_claims_hint, print_result, resume_hint};
 pub use permissions::Permissions;
 pub use result::{
     CodexForensics, Denials, Digest, DigestSummary, HarnessForensics, HarnessResult, ModelEvidence,
