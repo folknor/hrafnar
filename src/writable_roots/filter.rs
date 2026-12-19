@@ -1,25 +1,71 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
+use super::host::EntryKind;
 use super::{GrantedRoot, Host};
 
 /// Add one candidate root, applying every filter a grant must pass.
 ///
 /// Parent components are rejected on the spelling before resolution. The
-/// remaining reachability filters use the **resolved** path when possible: a
-/// lexical check answers "what does this say", and the sandbox binds "what
-/// does this reach". `/srv/cache` may be a symlink to `/`, in which case
-/// granting it grants the filesystem while passing every string test. The
-/// resolved form is what gets emitted, so the log names the directory that
-/// actually becomes writable. A path that does not exist yet cannot be
-/// resolved and is taken at its word: codex will fail on it if it is wrong,
-/// and refusing it outright would break granting a cache directory the build
-/// itself creates.
+/// remaining reachability filters use the **resolved** path: a lexical check
+/// answers "what does this say", and the sandbox binds "what does this
+/// reach". `/srv/cache` may be a symlink to `/`, in which case granting it
+/// grants the filesystem while passing every string test. The resolved form
+/// is what gets emitted, so the log names the directory that actually becomes
+/// writable. A path that does not exist yet, such as a cache the build itself
+/// creates, is judged by its deepest existing ancestor, resolved, with the
+/// missing rest appended: a symlinked parent is followed to where it leads.
 pub(super) fn push_root(
     out: &mut Vec<GrantedRoot>,
     cwd: &Path,
     host: &impl Host,
     path: &Path,
     why: &'static str,
+) {
+    push_root_as(out, cwd, host, path, why, false);
+}
+
+/// `path` with every existing component resolved. Only components that are
+/// genuinely absent may stay unresolved: an entry that exists but does not
+/// resolve (a dangling symlink, a loop, an unreadable or non-directory
+/// ancestor) refuses the root, since its unresolved spelling says nothing
+/// about what the sandbox would bind.
+pub(super) fn resolve(host: &impl Host, path: &Path) -> Option<PathBuf> {
+    // Rebuilt from components to drop a trailing slash: `/srv/cache/`
+    // follows a final symlink under `symlink_metadata`, so a dangling one
+    // would read as absent and be granted.
+    let path: PathBuf = path.components().collect();
+    let path = path.as_path();
+    if let Some(resolved) = host.canonicalize(path) {
+        return Some(resolved);
+    }
+    let mut missing = Vec::new();
+    let mut at = path;
+    while host.entry_kind(at) == EntryKind::Missing {
+        missing.push(at.file_name()?);
+        at = at.parent()?;
+    }
+    if at == path {
+        return None;
+    }
+    let mut resolved = host.canonicalize(at)?;
+    if !host.is_dir(&resolved) && host.entry_kind(&resolved) != EntryKind::Dir {
+        return None;
+    }
+    for component in missing.iter().rev() {
+        resolved.push(component);
+    }
+    Some(resolved)
+}
+
+/// As `push_root`, marking whether hrafnar may create the root when a harness
+/// cannot grant a missing directory: only a tool root resolved from defaults.
+pub(super) fn push_root_as(
+    out: &mut Vec<GrantedRoot>,
+    cwd: &Path,
+    host: &impl Host,
+    path: &Path,
+    why: &'static str,
+    creatable: bool,
 ) {
     // `..` defeats every lexical check below: `/..` is absolute, is not a
     // prefix of cwd and is not empty, so it would sail through and codex would
@@ -37,8 +83,30 @@ pub(super) fn push_root(
         );
         return;
     }
-    let resolved = host.canonicalize(path);
-    let path: &Path = resolved.as_deref().unwrap_or(path);
+    let Some(resolved) = resolve(host, path) else {
+        errln!(
+            "warning: ignoring writable root that does not resolve: {}",
+            path.display()
+        );
+        return;
+    };
+    let path: &Path = &resolved;
+    // The home directory and its ancestors hold every repo, `~/.ssh` and
+    // hrafnar's own logs. The workspace check below catches them only when
+    // the workspace sits under `$HOME`; a project under `/srv` with an
+    // override pointing at `$HOME` would pass it.
+    if let Some(home) = host.var("HOME").map(PathBuf::from) {
+        // Resolved as roots are, so a home not yet created under a
+        // symlinked parent still matches where that parent leads.
+        let homes = [resolve(host, &home), Some(home)];
+        if homes.iter().flatten().any(|h| h.starts_with(path)) {
+            errln!(
+                "warning: ignoring writable root that contains the home directory: {}",
+                path.display()
+            );
+            return;
+        }
+    }
     // An *ancestor* of the workspace is the mirror image of the check below and
     // just as wrong: `~` or a `$HOME` whose intended subdirectory was dropped
     // resolves to the home directory, and granting it hands over every repo,
@@ -77,12 +145,17 @@ pub(super) fn push_root(
         // `/` is not a target dir; it is the whole filesystem.
         return;
     }
-    if out.iter().any(|g| g.path == text) {
+    if let Some(existing) = out.iter_mut().find(|g| g.path == text) {
+        // Two sources naming one path: if either may create it, it may be
+        // created, or a default that qualifies is lost to an override that
+        // happened to arrive first.
+        existing.creatable |= creatable;
         return;
     }
     out.push(GrantedRoot {
         path: text.to_string(),
         why,
+        creatable,
     });
 }
 
@@ -236,6 +309,35 @@ mod tests {
         let host = FakeHost::new().var("CARGO_HOME", "/home/dev/.cargo\nx");
         let grants = derive(&cwd(), &host);
         assert!(grants.is_empty(), "{grants:?}");
+    }
+
+    /// A cache not yet created under a symlinked parent is granted where the
+    /// parent leads, not as spelled.
+    #[test]
+    fn a_missing_leaf_is_judged_by_its_resolved_ancestor() {
+        let host = FakeHost::new()
+            .missing("/srv/alias/cache")
+            .link("/srv/alias", "/media/disk")
+            .resolves("/srv/alias", "/media/disk")
+            .dir("/media/disk");
+        let grants = derive_with(&cwd(), &host, &["/srv/alias/cache/x".to_string()]);
+        assert_eq!(grants.len(), 1, "{grants:?}");
+        assert_eq!(grants[0].path, "/media/disk/cache/x");
+    }
+
+    /// A workspace outside `$HOME` does not make the home directory
+    /// grantable: the ancestor-of-workspace check cannot see it.
+    #[test]
+    fn the_home_directory_is_refused_for_a_workspace_outside_it() {
+        let host = FakeHost::new().var("HOME", "/home/dev");
+        let cwd = std::path::PathBuf::from("/srv/project");
+        for entry in ["/home/dev", "/home", "$HOME"] {
+            let grants: Vec<_> = derive_with(&cwd, &host, &[entry.to_string()])
+                .into_iter()
+                .filter(|g| g.why == "profile writable_roots")
+                .collect();
+            assert!(grants.is_empty(), "{entry} produced {grants:?}");
+        }
     }
 
     /// Granting `/` would hand the run the entire filesystem, which is the one

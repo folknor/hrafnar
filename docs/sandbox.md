@@ -95,10 +95,10 @@ profile that doesn't.
 ## Workspace-write
 
 A `workspace-write` run can write inside the project directory, plus the
-roots in Writable roots below, plus what the harness always grants:
-temporary directories on codex, grok and agy, and grok's own home on
-grok. A codex write run also has network access, which lets build and
-test suites use unix sockets.
+writable roots (`hrafnar man writable-roots`), plus what the harness
+always grants: temporary directories on codex, grok and agy, and grok's
+own home on grok. A codex write run also has network access, which lets
+build and test suites use unix sockets.
 
 Codex keeps some paths inside the project read-only on its own account:
 `.git`, `.agents`, `.codex` and `.aws`, and agy's sandbox keeps `.git`
@@ -126,40 +126,11 @@ grants it says so. The run is refused instead when the project:
 
 ## Writable roots
 
-A build needs to write outside the project, so a `workspace-write` run on
-codex, grok or agy is also granted these paths, when they lie outside the
-project:
-
-- brokkr's build lock and worktree directory, `$HOME/.brokkr`
-- the cargo home, `$CARGO_HOME`, else `$HOME/.cargo`
-- brokkr's command history, `brokkr` under `$XDG_DATA_HOME`, else under
-  `$HOME/.local/share`
-- `$CARGO_TARGET_DIR`, and the target of a `./target` symlink, granted by
-  its real path
-- the `.git/lfs` store of a sibling checkout that holds a path dependency,
-  when that store exists
-
-A path that doesn't exist yet is granted as written, since a build may
-create it. Agy can't grant a directory that doesn't exist, so an agy run
-drops it with a note, and a fresh launch grants it once it exists. Every
-root is printed at launch with its reason, and recorded with the run;
-the harness's own grants and the nested-call socket's directory aren't.
-
-A profile's `writable_roots` adds to these and never replaces them. Each
-entry may use bare `~`, `~/`, `$VAR` and `${VAR}`, and must be absolute
-after expansion; `~user` isn't supported. An entry with an unset variable,
-an unsupported form or a relative path is dropped with a warning.
-
-Every root, derived or from the profile, passes the same filters. A root
-spelled with `..` is refused. An existing root is resolved through its
-symlinks first, and the rest of the filters apply to where it leads. A
-root is refused when it is `/`, or is the project or one of its parents.
-A root inside the project is skipped, since the project is writable
-already. A sibling of the project is allowed.
-
-A codex profile whose `config` sets `sandbox_workspace_write.writable_roots`
-**replaces** the whole set, project `.git` included, with exactly what it
-lists. Those paths pass none of the filters. The run records what it got.
+A `workspace-write` run on codex, grok or agy is also granted the paths a
+build writes outside the project: brokkr's and cargo's, and the stores of
+the package managers the project uses. A profile's `writable_roots` adds
+more. Which paths, and the filters each passes:
+`hrafnar man writable-roots`.
 
 ## Git metadata
 

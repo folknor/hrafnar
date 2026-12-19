@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
 use super::Host;
+use super::host::EntryKind;
 
 pub(super) struct FakeHost {
     vars: HashMap<String, String>,
@@ -9,6 +10,8 @@ pub(super) struct FakeHost {
     canon: HashMap<PathBuf, PathBuf>,
     files: HashMap<PathBuf, String>,
     dirs: Vec<PathBuf>,
+    missing: Vec<PathBuf>,
+    markers: Result<Vec<PathBuf>, String>,
 }
 
 impl FakeHost {
@@ -19,7 +22,24 @@ impl FakeHost {
             canon: HashMap::new(),
             files: HashMap::new(),
             dirs: Vec::new(),
+            missing: Vec::new(),
+            markers: Ok(Vec::new()),
         }
+    }
+    /// What the project scan lists, relative to the project root.
+    pub(super) fn listed(mut self, rel: &[&str]) -> Self {
+        self.markers = Ok(rel.iter().map(PathBuf::from).collect());
+        self
+    }
+    pub(super) fn scan_fails(mut self, error: &str) -> Self {
+        self.markers = Err(error.to_string());
+        self
+    }
+    /// A path that does not exist, nor does anything below it, so it cannot
+    /// be canonicalized: the case a build cache not yet created is in.
+    pub(super) fn missing(mut self, at: &str) -> Self {
+        self.missing.push(PathBuf::from(at));
+        self
     }
     pub(super) fn file(mut self, at: &str, contents: &str) -> Self {
         self.files.insert(PathBuf::from(at), contents.to_string());
@@ -56,6 +76,9 @@ impl Host for FakeHost {
     /// Normalize dot components; paths whose symlink resolution matters use
     /// `resolves` to provide the destination explicitly.
     fn canonicalize(&self, path: &Path) -> Option<PathBuf> {
+        if self.missing.iter().any(|m| path.starts_with(m)) {
+            return None;
+        }
         Some(
             self.canon
                 .get(path)
@@ -68,6 +91,30 @@ impl Host for FakeHost {
     }
     fn is_dir(&self, path: &Path) -> bool {
         self.dirs.iter().any(|d| d == path)
+    }
+    /// Mapped entries answer for themselves; an unmapped path is a directory
+    /// when something mapped lies below it, else missing.
+    fn entry_kind(&self, path: &Path) -> EntryKind {
+        if self.missing.iter().any(|m| path.starts_with(m)) {
+            EntryKind::Missing
+        } else if self.links.contains_key(path) {
+            EntryKind::Symlink
+        } else if self.files.contains_key(path) {
+            EntryKind::File
+        } else if self.dirs.iter().any(|d| d == path)
+            || self
+                .files
+                .keys()
+                .chain(self.dirs.iter())
+                .any(|p| p.starts_with(path))
+        {
+            EntryKind::Dir
+        } else {
+            EntryKind::Missing
+        }
+    }
+    fn find_markers(&self, _root: &Path, _names: &[&str]) -> Result<Vec<PathBuf>, String> {
+        self.markers.clone()
     }
 }
 

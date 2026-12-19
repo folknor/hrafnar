@@ -13,6 +13,136 @@ pub trait Host {
     /// The contents of a file, or `None` if it cannot be read.
     fn read_to_string(&self, path: &Path) -> Option<String>;
     fn is_dir(&self, path: &Path) -> bool;
+    /// What `path` itself is, without following a final symlink.
+    fn entry_kind(&self, path: &Path) -> EntryKind;
+    /// Every file under `root` whose basename is one of `names`, relative to
+    /// `root`. In a git checkout that is git's view of the working tree
+    /// (tracked plus untracked-not-ignored), so ignored output never counts;
+    /// outside one, a bounded walk. A git listing that fails is an error,
+    /// never a silent switch to the walk and its different semantics.
+    fn find_markers(&self, root: &Path, names: &[&str]) -> Result<Vec<PathBuf>, String>;
+}
+
+/// The kind of one directory entry, by `symlink_metadata`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    File,
+    Dir,
+    Symlink,
+    Other,
+    Missing,
+    /// It exists but could not be inspected (permissions, I/O).
+    Unreadable,
+}
+
+/// How deep the walk of a project outside git descends.
+const WALK_DEPTH: usize = 8;
+
+/// How long the git listing may take before the launch gives up on it.
+const GIT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn in_git_checkout(root: &Path) -> bool {
+    root.ancestors()
+        .any(|dir| std::fs::symlink_metadata(dir.join(".git")).is_ok())
+}
+
+/// `git ls-files` from `root`, which prints paths relative to it and only
+/// below it, also when `root` sits below the repository's top level.
+fn git_markers(root: &Path, names: &[&str]) -> Result<Vec<PathBuf>, String> {
+    use std::io::Read;
+    use std::os::unix::ffi::OsStrExt;
+    let mut command = std::process::Command::new("git");
+    command
+        .arg("-C")
+        .arg(root)
+        .args([
+            "--no-pager",
+            "ls-files",
+            "--cached",
+            "--others",
+            "--exclude-standard",
+            "-z",
+            "--",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null());
+    // One pathspec per name and per nesting: `:(glob)**/NAME` matches at any
+    // depth, including the root.
+    for name in names {
+        command.arg(format!(":(glob)**/{name}"));
+    }
+    let mut child = command
+        .spawn()
+        .map_err(|e| format!("cannot run git ls-files: {e}"))?;
+    let mut stdout = child.stdout.take().ok_or("git stdout unavailable")?;
+    let (sent, received) = std::sync::mpsc::channel();
+    // Not joined: a wedged git must not hold the launch past the deadline.
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = sent.send(stdout.read_to_end(&mut out).map(|_| out));
+    });
+    // One deadline over both the output and the exit: a git that closes
+    // stdout and then stalls must not hold the launch either.
+    let started = std::time::Instant::now();
+    let give_up = |mut child: std::process::Child| {
+        let _ = child.kill();
+        // Reaped off this thread, in case the kill does not take at once.
+        std::thread::spawn(move || child.wait());
+        Err("git ls-files did not finish".to_string())
+    };
+    let Ok(Ok(out)) = received.recv_timeout(GIT_DEADLINE) else {
+        return give_up(child);
+    };
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if started.elapsed() < GIT_DEADLINE => {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            Ok(None) => return give_up(child),
+            Err(e) => return Err(format!("git ls-files: {e}")),
+        }
+    };
+    if !status.success() {
+        return Err(format!("git ls-files exited {status}"));
+    }
+    Ok(out
+        .split(|b| *b == 0)
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| PathBuf::from(std::ffi::OsStr::from_bytes(entry)))
+        .collect())
+}
+
+/// A walk that never follows a symlink and skips dot directories,
+/// `node_modules` and `target`.
+fn walk_markers(root: &Path, names: &[&str]) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![(PathBuf::new(), 0usize)];
+    while let Some((rel, depth)) = pending.pop() {
+        let Ok(entries) = std::fs::read_dir(root.join(&rel)) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name();
+            let Some(text) = name.to_str() else {
+                continue;
+            };
+            if kind.is_dir() {
+                let skip = text.starts_with('.') || text == "node_modules" || text == "target";
+                if !skip && depth < WALK_DEPTH {
+                    pending.push((rel.join(text), depth + 1));
+                }
+            } else if kind.is_file() && names.contains(&text) {
+                found.push(rel.join(text));
+            }
+        }
+    }
+    found.sort();
+    found
 }
 
 /// The real host.
@@ -46,6 +176,25 @@ impl Host for RealHost {
     fn is_dir(&self, path: &Path) -> bool {
         path.is_dir()
     }
+
+    fn entry_kind(&self, path: &Path) -> EntryKind {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) if meta.is_symlink() => EntryKind::Symlink,
+            Ok(meta) if meta.is_dir() => EntryKind::Dir,
+            Ok(meta) if meta.is_file() => EntryKind::File,
+            Ok(_) => EntryKind::Other,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => EntryKind::Missing,
+            Err(_) => EntryKind::Unreadable,
+        }
+    }
+
+    fn find_markers(&self, root: &Path, names: &[&str]) -> Result<Vec<PathBuf>, String> {
+        if in_git_checkout(root) {
+            git_markers(root, names)
+        } else {
+            Ok(walk_markers(root, names))
+        }
+    }
 }
 
 #[cfg(test)]
@@ -64,5 +213,63 @@ mod tests {
         unsafe { std::env::set_var("HRAFNAR_EMPTY_PROBE", "x") };
         assert_eq!(RealHost.var("HRAFNAR_EMPTY_PROBE").as_deref(), Some("x"));
         unsafe { std::env::remove_var("HRAFNAR_EMPTY_PROBE") };
+    }
+
+    fn scratch() -> PathBuf {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        std::fs::create_dir_all(&dir).expect("scratch");
+        dir
+    }
+
+    fn write(path: &Path) {
+        std::fs::create_dir_all(path.parent().expect("parent")).expect("dirs");
+        std::fs::write(path, "").expect("write");
+    }
+
+    /// The pathspecs against real git: a root and a nested marker are found,
+    /// untracked included, and an ignored one is not. Run from a project
+    /// below the repository top, paths come back relative to the project.
+    #[test]
+    fn git_lists_nested_untracked_markers_and_skips_ignored_ones() {
+        let repo = scratch();
+        let status = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["init", "-q"])
+            .status()
+            .expect("git init");
+        assert!(status.success());
+        let project = repo.join("sub");
+        write(&project.join("go.mod"));
+        write(&project.join("bins/portal/app/pnpm-lock.yaml"));
+        write(&project.join("gen/package-lock.json"));
+        write(&repo.join("uv.lock"));
+        std::fs::write(project.join(".gitignore"), "gen/\n").expect("ignore");
+        let names = ["go.mod", "pnpm-lock.yaml", "package-lock.json", "uv.lock"];
+        let mut found = RealHost.find_markers(&project, &names).expect("listing");
+        found.sort();
+        assert_eq!(
+            found,
+            vec![
+                PathBuf::from("bins/portal/app/pnpm-lock.yaml"),
+                PathBuf::from("go.mod"),
+            ]
+        );
+    }
+
+    /// Outside git, the walk finds nested markers and skips dot directories
+    /// and `node_modules`.
+    #[test]
+    fn the_walk_outside_git_finds_nested_markers() {
+        let dir = scratch();
+        write(&dir.join("a/b/pnpm-lock.yaml"));
+        write(&dir.join("node_modules/x/pnpm-lock.yaml"));
+        write(&dir.join(".hidden/pnpm-lock.yaml"));
+        assert_eq!(
+            walk_markers(&dir, &["pnpm-lock.yaml"]),
+            vec![PathBuf::from("a/b/pnpm-lock.yaml")]
+        );
     }
 }

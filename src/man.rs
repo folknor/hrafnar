@@ -82,6 +82,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/sandbox.md"),
     },
     Topic {
+        name: "writable-roots",
+        summary: "the paths outside the project a write run may write: build, cargo and package manager stores",
+        path: "docs/writable-roots.md",
+        content: include_str!("../docs/writable-roots.md"),
+    },
+    Topic {
         name: "message",
         summary: "steering a session: interrupt, resume, queued messages, exit status",
         path: "docs/message.md",

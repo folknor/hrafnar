@@ -421,6 +421,7 @@ fn project_git_grant(harness: Harness, root: &Path) -> Option<GrantedRoot> {
     Some(GrantedRoot {
         path,
         why: "git commit (the project's .git)",
+        creatable: false,
     })
 }
 
@@ -497,6 +498,21 @@ impl PermissionPlan {
         // and agy's start is still announced and recorded; agy reports
         // nothing that could confirm the grant.
         if matches!(permissions.0, NativePermissions::Agy(_)) {
+            // Left missing, a default package manager store would be dropped
+            // on every launch, since the sandboxed tool cannot create it
+            // either. So a root resolved from `$HOME` defaults alone is
+            // created first, as the tool would on its first run. An
+            // override, or a path under an overridden XDG base, is never
+            // created: a typo there must not become a host-side write.
+            for grant in granted.iter().filter(|g| g.creatable) {
+                let path = Path::new(&grant.path);
+                if !path.is_dir() {
+                    match std::fs::create_dir_all(path) {
+                        Ok(()) => errln!("note: agy: created {} so it can be granted", grant.path),
+                        Err(e) => errln!("note: agy: cannot create {}: {e}", grant.path),
+                    }
+                }
+            }
             paths.retain(|p| {
                 let exists = Path::new(p).is_dir();
                 if !exists {

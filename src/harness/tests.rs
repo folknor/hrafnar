@@ -88,6 +88,7 @@ fn grant(path: &str, why: &'static str) -> crate::writable_roots::GrantedRoot {
     crate::writable_roots::GrantedRoot {
         path: path.to_string(),
         why,
+        creatable: false,
     }
 }
 

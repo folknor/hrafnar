@@ -21,6 +21,11 @@
 //!   package-cache lock degrades silently on a read-only filesystem. The first
 //!   build that has to fetch a crate dies before compiling, naming the
 //!   registry cache rather than the sandbox.
+//! - Other package managers keep per-user stores and caches too. Without
+//!   them `pnpm install` fails or drops a store into the checkout, and agents
+//!   redirect stores into ignored directories, leaving copies of a large
+//!   store across one checkout. Those come from the keyed map in `tools`,
+//!   granted only for a tool whose marker file the project holds.
 //!
 //! Requiring each `.hrafnar.toml` to restate those paths would put a
 //! machine-shaped fact in every project file, and get it wrong on the hosts
@@ -62,6 +67,7 @@ mod derivation;
 mod filter;
 mod host;
 mod profile;
+mod tools;
 
 #[cfg(test)]
 mod test_host;
@@ -75,4 +81,8 @@ pub use profile::derive_with;
 pub struct GrantedRoot {
     pub path: String,
     pub why: &'static str,
+    /// hrafnar may create this root before a launch on a harness that cannot
+    /// grant a missing directory. True only for a package manager root
+    /// resolved from `$HOME` defaults alone (see `tools`).
+    pub creatable: bool,
 }

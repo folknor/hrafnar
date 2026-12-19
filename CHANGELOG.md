@@ -5,6 +5,14 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A codex, grok or agy `workspace-write` run in a project that uses pnpm,
+  npm, bun, uv, pip or Go, detected by a lockfile or manifest anywhere in
+  the project, is also granted that tool's default store and caches
+  (`hrafnar man writable-roots`). Drop any store redirects you added to work
+  around it. Agy runs create a missing default store first.
+- A writable root that is your home directory or contains it, or that
+  exists but does not resolve, is refused.
+
 - `HOME` in a maki or agy entry's `env`, and `XDG_STATE_HOME` in a maki one,
   is an error, as `HOME` is for claude: a message could not find the session.
   Remove it, or run `hrafnar` with it.

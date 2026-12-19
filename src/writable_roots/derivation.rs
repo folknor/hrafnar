@@ -1,7 +1,7 @@
 use std::path::{Path, PathBuf};
 
 use super::dependencies::path_dependency_repos;
-use super::filter::push_root;
+use super::filter::{push_root, push_root_as};
 use super::{GrantedRoot, Host};
 
 /// Resolve an environment-derived root through its final `..` component
@@ -14,12 +14,23 @@ fn push_environment_root(
     path: &Path,
     why: &'static str,
 ) {
+    push_environment_root_as(out, cwd, host, path, why, false);
+}
+
+fn push_environment_root_as(
+    out: &mut Vec<GrantedRoot>,
+    cwd: &Path,
+    host: &impl Host,
+    path: &Path,
+    why: &'static str,
+    creatable: bool,
+) {
     let components: Vec<_> = path.components().collect();
     let Some(last_parent) = components
         .iter()
         .rposition(|component| *component == std::path::Component::ParentDir)
     else {
-        push_root(out, cwd, host, path, why);
+        push_root_as(out, cwd, host, path, why, creatable);
         return;
     };
 
@@ -29,13 +40,13 @@ fn push_environment_root(
     }
     let Some(mut resolved) = host.canonicalize(&prefix) else {
         // Leave unresolved parent components for push_root to refuse.
-        push_root(out, cwd, host, path, why);
+        push_root_as(out, cwd, host, path, why, creatable);
         return;
     };
     for component in &components[last_parent + 1..] {
         resolved.push(component.as_os_str());
     }
-    push_root(out, cwd, host, &resolved, why);
+    push_root_as(out, cwd, host, &resolved, why, creatable);
 }
 
 /// Paths outside `cwd` that a build needs write access to.
@@ -188,6 +199,12 @@ pub fn derive(cwd: &Path, host: &impl Host) -> Vec<GrantedRoot> {
             &repo.join(".git").join("lfs"),
             "git lfs store of a path dependency's checkout",
         );
+    }
+
+    // The stores and caches of every package manager the project uses, from
+    // the keyed map in `tools`.
+    for root in super::tools::detect(cwd, host) {
+        push_environment_root_as(&mut out, cwd, host, &root.path, root.why, root.default);
     }
 
     out
