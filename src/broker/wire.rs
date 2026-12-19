@@ -5,8 +5,9 @@
 //! working directory) and carrying its stdin, stdout and stderr as
 //! descriptors (`SCM_RIGHTS`), which the relayed command then uses as its
 //! own. The `Hello` is authenticated by its sender (`peer`). After it, the
-//! client sends a `Signal` for each signal it receives, which goes to the
-//! command that `Hello` started and nowhere else. The server answers with
+//! client sends a `Signal` for the first two signals it receives (a third
+//! ends the client itself), each going to the command that `Hello` started
+//! and nowhere else. The server answers with
 //! `Stderr` chunks only for what it has to say itself (a refusal, a relay
 //! failure), and a final `Exit`.
 

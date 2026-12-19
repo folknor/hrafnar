@@ -103,11 +103,11 @@ async fn relay(
     deadline: Option<Deadline>,
 ) -> Result<i32> {
     let hello = crate::broker::wire::Hello {
-        args: std::env::args_os()
-            .skip(1)
-            .map(|a| a.to_string_lossy().into_owned())
-            .collect(),
-        cwd: std::env::current_dir()?.to_string_lossy().into_owned(),
+        args: relayed_args(std::env::args_os().skip(1))?,
+        cwd: relayed_text(
+            std::env::current_dir()?.into_os_string(),
+            "working directory",
+        )?,
         deadline: deadline.map(Deadline::at_ns),
     };
     // The relayed command gets this process's own stdio and reads, writes
@@ -141,6 +141,22 @@ async fn relay(
         limit,
     )
     .await
+}
+
+/// The arguments of a relayed command, each as it was typed. One that is
+/// not UTF-8 refuses the relay: the wire carries text, and a lossy copy would
+/// run a different command than the one typed, without a word.
+fn relayed_args(args: impl Iterator<Item = std::ffi::OsString>) -> Result<Vec<String>> {
+    args.map(|a| relayed_text(a, "argument")).collect()
+}
+
+fn relayed_text(text: std::ffi::OsString, what: &str) -> Result<String> {
+    text.into_string().map_err(|raw| {
+        anyhow::anyhow!(
+            "nested run refused: its {what} {} is not UTF-8, and is relayed only as written",
+            raw.to_string_lossy()
+        )
+    })
 }
 
 /// Close this process's copy of its stdin: point fd 0 at /dev/null, or,
@@ -303,11 +319,10 @@ async fn supervised(
     {
         provision::ensure_hook();
     }
-    // Forward SIGINT/SIGTERM to any running codex process groups before exiting.
-    // codex runs in its own process group (so we can kill it and its children as
-    // a unit), which means it no longer receives a terminal Ctrl-C implicitly;
-    // without this, killing `hrafnar` would leave codex running detached.
-    // Installed once, process-wide, and before any harness can be spawned; see
+    // Every harness runs under a keeper in a process group of its own, so a
+    // terminal's Ctrl-C or hangup reaches only this process; the supervisor
+    // turns it into a recorded stop of every turn and keeper, and seals the
+    // launch. Installed once, process-wide, and before any harness can be spawned; see
     // `supervisor::install_signal_supervisor` for why it cannot be per-run.
     crate::supervisor::install_signal_supervisor(
         lifecycle.clone(),
@@ -901,5 +916,25 @@ fn selected_root(sel: &str) -> Result<project::ProjectRoot> {
                 discover.dir().display()
             )
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::ffi::OsStringExt;
+
+    /// A relayed command is the command typed, or none: an argument that is
+    /// not UTF-8 refuses the relay instead of being replaced by a lossy copy.
+    #[test]
+    fn a_relayed_argument_is_exact_or_refused() {
+        let typed = ["-p", "review", "\u{e9}t\u{e9}"].map(std::ffi::OsString::from);
+        assert_eq!(
+            relayed_args(typed.into_iter()).expect("utf-8"),
+            ["-p", "review", "\u{e9}t\u{e9}"]
+        );
+        let raw = std::ffi::OsString::from_vec(vec![b'a', 0xff]);
+        let err = relayed_args(std::iter::once(raw)).expect_err("not utf-8");
+        assert!(err.to_string().contains("not UTF-8"), "{err}");
     }
 }

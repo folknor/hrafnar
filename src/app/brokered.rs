@@ -480,7 +480,8 @@ mod tests {
             Some(crate::launches::RefusalDetail::SocketPathTooLong)
         );
         assert!(format!("{err:#}").contains("socket path too long"));
-        // `main` prints `{:?}`: the cause chain must reach it unflattened.
+        // An error is printed as `{:?}` (`exit::error_text`): the cause chain
+        // must reach it unflattened.
         assert!(format!("{err:?}").contains("Caused by:"), "{err:?}");
         let _ = std::fs::remove_dir_all(long);
     }
