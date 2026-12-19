@@ -150,6 +150,33 @@ fn the_token_command_leaves_nothing_behind_a_retry_or_a_message() {
             "daemon {pid} outlived the command that started it"
         );
     }
+
+    // With the command gone from the config, the session cannot be continued
+    // on its token: a dry run says so, and the real message refuses.
+    std::fs::write(
+        root.join("config/hrafnar/config.toml"),
+        "[_defaults]\nprofile = \"p\"\n[profiles.p]\nclaude = { model = \"opus\" }\n",
+    )
+    .expect("global config");
+    for (args, ok_expected, tail) in [
+        (
+            vec!["message", "--dry-run", &sid],
+            true,
+            "The real command would be refused.",
+        ),
+        (
+            vec!["message", &sid],
+            false,
+            "Nothing was interrupted or sent.",
+        ),
+    ] {
+        let (ok, stdout, stderr) = hrafnar(&args);
+        assert_eq!(ok, ok_expected, "{args:?}: {stdout}\n{stderr}");
+        assert!(
+            stderr.contains("the global config does not set") && stderr.contains(tail),
+            "{args:?}: {stderr}"
+        );
+    }
     let _ = std::fs::remove_dir_all(&root);
 }
 

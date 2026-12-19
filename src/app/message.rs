@@ -243,18 +243,33 @@ impl Prepared {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn prepare(
+/// The vetoes against continuing a session that need nothing run to decide,
+/// and what they leave for the effectful part to do. One definition for
+/// `prepare` and for the dry run's preview, so the preview cannot drift from
+/// the refusals it previews.
+struct Plan {
+    harness: harness::Harness,
+    /// The saved home's selector, for the version check.
+    env: std::collections::BTreeMap<String, String>,
+    token_command: bool,
+    /// The token command to run; `None` when no token is needed or the
+    /// environment already has one.
+    fetch: Option<String>,
+    refuse_undeclared: bool,
+}
+
+/// The side-effect-free vetoes of `prepare`, in its order; `tail` is the
+/// line each refusal ends on. All of them come before the version probe and
+/// the token command: neither is worth running for a message refused anyway.
+fn plan(
     session_id: &str,
     marker: Option<&inflight::Marker>,
     snapshot: &sessions::query::Snapshot,
     record: Option<&sessions::SessionRecord>,
     project_root: &std::path::Path,
     cfg: &config::HrafnarConfig,
-    lifecycle: &crate::supervisor::Lifecycle,
-    launch: &crate::launches::Launch,
-) -> Result<Prepared> {
-    const NOTHING: &str = "Nothing was interrupted or sent.";
+    tail: &str,
+) -> Result<Plan> {
     let named = marker
         .map(|m| m.harness.as_str())
         .or(record.map(|r| r.harness.as_str()))
@@ -262,15 +277,15 @@ async fn prepare(
     let Ok(harness_name) = named.parse::<harness::Harness>() else {
         bail!(
             "session {session_id} runs on harness '{named}', which hrafnar does not support\n  \
-             {NOTHING}"
+             {tail}"
         );
     };
     let home = session_home(harness_name, marker, record);
-    refuse_continuation(harness_name, project_root, session_id, home, NOTHING)?;
+    refuse_continuation(harness_name, project_root, session_id, home, tail)?;
     // The saved home must be selectable before the turn is signalled;
     // `RunSettings::from_inherited` checks again on the row as it is then.
     let env = harness::home_selector(harness_name, home, project_root)
-        .map_err(|e| anyhow::anyhow!("{e}\n  {NOTHING}"))?;
+        .map_err(|e| anyhow::anyhow!("{e}\n  {tail}"))?;
     let claude = harness_name == harness::Harness::Claude;
     // The marker decides, but a run row already on record can contradict a
     // marker declaring the session's own login, and the session's source
@@ -284,9 +299,72 @@ async fn prepare(
     {
         bail!(
             "session {session_id}: its turn in flight declares claude's own login, but the \
-             session was created with a claude_token_command token\n  {NOTHING}"
+             session was created with a claude_token_command token\n  {tail}"
         );
     }
+    let token_command = claude && token_command_session(marker, snapshot, record, project_root);
+    let refuse_undeclared = claude
+        && record.is_none()
+        && !token_command
+        && cfg.claude_token_command().is_some()
+        && !harness::claude_token::env_has_token(None);
+    // A token in this process's environment still wins, as on any launch
+    // (`hrafnar man claude-token`); the session keeps its recorded source either way.
+    let fetch = if token_command && !harness::claude_token::env_has_token(None) {
+        let Some(command) = cfg.claude_token_command().map(str::to_owned) else {
+            if cfg.files().pinned {
+                bail!(
+                    "session {session_id} was created with a token from claude_token_command, \
+                     which {} keeps out of reach by not reading the global config\n  \
+                     Set CLAUDE_CODE_OAUTH_TOKEN in the environment instead. {tail}",
+                    crate::project::PIN_ENV
+                );
+            }
+            bail!(
+                "session {session_id} was created with a token from claude_token_command, which \
+                 the global config does not set\n  {tail}"
+            );
+        };
+        Some(command)
+    } else {
+        None
+    };
+    Ok(Plan {
+        harness: harness_name,
+        env,
+        token_command,
+        fetch,
+        refuse_undeclared,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn prepare(
+    session_id: &str,
+    marker: Option<&inflight::Marker>,
+    snapshot: &sessions::query::Snapshot,
+    record: Option<&sessions::SessionRecord>,
+    project_root: &std::path::Path,
+    cfg: &config::HrafnarConfig,
+    lifecycle: &crate::supervisor::Lifecycle,
+    launch: &crate::launches::Launch,
+) -> Result<Prepared> {
+    const NOTHING: &str = "Nothing was interrupted or sent.";
+    let Plan {
+        harness: harness_name,
+        env,
+        token_command,
+        fetch,
+        refuse_undeclared,
+    } = plan(
+        session_id,
+        marker,
+        snapshot,
+        record,
+        project_root,
+        cfg,
+        NOTHING,
+    )?;
     // For the turn this command may start itself, checked here and never
     // again: refused now, it has interrupted and taken nothing.
     let admission = super::admission::admit(
@@ -300,29 +378,7 @@ async fn prepare(
         NOTHING,
     )
     .await?;
-    let token_command = claude && token_command_session(marker, snapshot, record, project_root);
-    let refuse_undeclared = claude
-        && record.is_none()
-        && !token_command
-        && cfg.claude_token_command().is_some()
-        && !harness::claude_token::env_has_token(None);
-    // A token in this process's environment still wins, as on any launch
-    // (`hrafnar man claude-token`); the session keeps its recorded source either way.
-    let token = if token_command && !harness::claude_token::env_has_token(None) {
-        let Some(command) = cfg.claude_token_command().map(str::to_owned) else {
-            if cfg.files().pinned {
-                bail!(
-                    "session {session_id} was created with a token from claude_token_command, \
-                     which {} keeps out of reach by not reading the global config\n  \
-                     Set CLAUDE_CODE_OAUTH_TOKEN in the environment instead. {NOTHING}",
-                    crate::project::PIN_ENV
-                );
-            }
-            bail!(
-                "session {session_id} was created with a token from claude_token_command, which \
-                 the global config does not set\n  {NOTHING}"
-            );
-        };
+    let token = if let Some(command) = fetch {
         let source = harness::claude_token::TokenSource::new(command);
         let teardown = crate::contained::Settings::default();
         match source.fetch(lifecycle, &teardown, Some(launch)).await {
@@ -382,45 +438,29 @@ fn refuse_continuation(
 }
 
 /// A dry run's warning that the message it previews would be refused, when
-/// this command had to start the turn itself: the session's harness
-/// unsupported or not found, the session lost, its home unselectable, or the
-/// harness's version refused. These are the vetoes `prepare` applies, in its order,
-/// so the preview names the refusal the real message would give.
+/// this command had to start the turn itself: `prepare`'s vetoes in its
+/// order, up to the token command, which is not run for a preview.
 async fn warn_unsupported(
     session_id: &str,
     marker: Option<&inflight::Marker>,
+    snapshot: &sessions::query::Snapshot,
     record: Option<&sessions::SessionRecord>,
     project: &std::path::Path,
+    cfg: &config::HrafnarConfig,
     lifecycle: &crate::supervisor::Lifecycle,
 ) {
     const REFUSED: &str = "The real command would be refused.";
-    let named = marker
-        .map(|m| m.harness.as_str())
-        .or(record.map(|r| r.harness.as_str()))
-        .unwrap_or_default();
-    let Ok(harness) = named.parse::<harness::Harness>() else {
-        errln!(
-            "warning: session {session_id} runs on harness '{named}', which hrafnar does not \
-             support\n  {REFUSED}"
-        );
-        return;
+    let plan = match plan(session_id, marker, snapshot, record, project, cfg, REFUSED) {
+        Ok(plan) => plan,
+        Err(e) => {
+            errln!("warning: {e}");
+            return;
+        }
     };
-    let home = session_home(harness, marker, record);
-    let env =
-        match refuse_continuation(harness, project, session_id, home, REFUSED).and_then(|()| {
-            harness::home_selector(harness, home, project)
-                .map_err(|e| anyhow::anyhow!("{e}\n  {REFUSED}"))
-        }) {
-            Ok(env) => env,
-            Err(e) => {
-                errln!("warning: {e}");
-                return;
-            }
-        };
     super::admission::warn_unsupported(&super::admission::Target {
-        harness,
+        harness: plan.harness,
         project,
-        env: Some(&env),
+        env: Some(&plan.env),
         lifecycle,
     })
     .await;
@@ -822,8 +862,10 @@ pub(super) async fn run_message(
             warn_unsupported(
                 session_id,
                 marker.as_ref().map(|live| &live.marker),
+                &snapshot,
                 None,
                 target.config.require_project_root()?.as_path(),
+                &target.config,
                 lifecycle,
             )
             .await;
@@ -1056,8 +1098,10 @@ pub(super) async fn run_message(
             warn_unsupported(
                 session_id,
                 marker.as_ref().map(|live| &live.marker),
+                &snapshot,
                 Some(&record),
                 &project_root,
+                &cfg,
                 lifecycle,
             )
             .await;
