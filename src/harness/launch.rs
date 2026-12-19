@@ -249,6 +249,20 @@ impl RunSettings {
         super::claude_token::env_has_token(self.env.as_ref())
     }
 
+    /// The tracked credential variables the child is launched with a usable
+    /// value in (`credentials::TRACKED`). The token fallback does not inject
+    /// an OAuth token beside any of them: the child already had an explicit
+    /// credential, and it is that one that was refused.
+    pub fn own_claude_credentials(&self) -> Vec<&'static str> {
+        super::credentials::ChildCredentials::of(
+            self.env.as_ref(),
+            self.claude_token
+                .as_ref()
+                .map(super::claude_token::ClaudeToken::value),
+        )
+        .usable_vars()
+    }
+
     /// The credential source this launch records for its session, on its
     /// marker and rows: `None` for anything but claude.
     pub fn credential_policy(&self, harness: Harness) -> Option<&'static str> {

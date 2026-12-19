@@ -134,7 +134,16 @@ damaged line that names neither a session nor a run refuses nothing.
   `basis` (`exact` or `estimated`). Absent when it was not refused. The
   audit log and the launch journal record the same field
 - **`credential`**: `token_command` on every row of a claude session created
-  with a token from the global `claude_token_command`
+  with a token from the global `claude_token_command`. The audit log records
+  it too
+- **`auth_inputs`**: claude only. Which of `CLAUDE_CODE_OAUTH_TOKEN` and
+  `ANTHROPIC_API_KEY` `hrafnar` gave the invocation, each as `var` and
+  `origin`: `ambient` (from `hrafnar`'s environment), `profile` (the
+  profile's `env`) or `token_command` (the command's token, for this
+  invocation), with `"empty": true` for a blank value. Names only, never a
+  value, and not which credential claude used or the provider refused. `[]`
+  when it gave neither; `null` when nothing was started. The audit log and
+  the launch journal record the same field
 - **`hrafnar_version`**: the `hrafnar` version that wrote the row
 
 Some rows on disk lack the optional fields; a missing field means it wasn't

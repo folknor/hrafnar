@@ -27,8 +27,9 @@
 //!
 //! A claude, or a wrapper around it, can echo its environment, and that risk
 //! does not depend on where its token came from. So `Redactor` removes
-//! whichever token the child was given, from the command, the profile or
-//! `hrafnar`'s own environment, from what the adapter takes out of the run.
+//! whichever credential the child was given (`credentials::TRACKED`: the
+//! token or an API key), from the command, the profile or `hrafnar`'s own
+//! environment, from what the adapter takes out of the run.
 //! It works on decoded values, never on the raw stream: replacing text in
 //! JSON can break an escape and lose a valid result.
 
@@ -202,60 +203,77 @@ fn parse_token(out: &[u8]) -> Result<ClaudeToken, String> {
 /// Whether the claude child would already have a token: inherited from this
 /// process, or set by the profile. Retrying with the command then cannot help:
 /// it is that token that was refused.
+///
+/// Only `CLAUDE_CODE_OAUTH_TOKEN`: this decides whether a token-command
+/// session's continuation already has its token, not whether to retry. The
+/// token fallback asks `ChildCredentials::usable_vars` instead, which counts
+/// an API key too.
 pub fn env_has_token(profile_env: Option<&std::collections::BTreeMap<String, String>>) -> bool {
-    let set = |v: &str| !v.trim().is_empty();
-    match profile_env.and_then(|env| env.get(TOKEN_VAR)) {
-        Some(value) => set(value),
-        None => std::env::var(TOKEN_VAR).is_ok_and(|v| set(&v)),
+    super::credentials::ChildCredentials::of(profile_env, None).has_usable(TOKEN_VAR)
+}
+
+/// The mark put in place of a value, by the variable it came from.
+fn mark(var: &str) -> &'static str {
+    if var == TOKEN_VAR {
+        "<redacted claude token>"
+    } else {
+        "<redacted anthropic api key>"
     }
 }
 
-const REDACTED: &str = "<redacted claude token>";
-
-/// Removes the token one claude child was given from text about its run; does
-/// nothing when it had none, or one shorter than `incident::SECRET_MIN`.
+/// Removes the credentials one child was given (`credentials::TRACKED`)
+/// from text about its run; does nothing for a value shorter than
+/// `incident::SECRET_MIN`. Longest value first, so one value that contains
+/// another is not left half replaced.
 #[derive(Clone, Default)]
-pub(super) struct Redactor(Option<String>);
+pub(super) struct Redactor(Vec<(String, &'static str)>);
+
+impl std::fmt::Debug for Redactor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Redactor({} values)", self.0.len())
+    }
+}
 
 impl Redactor {
     /// For a child launched with `env` over this process's environment, as
     /// the child sees it: a value in `env`, an empty one too, shadows the
     /// inherited one.
     pub(super) fn for_child(env: Option<&std::collections::BTreeMap<String, String>>) -> Self {
-        let value = match env.and_then(|env| env.get(TOKEN_VAR)) {
-            Some(value) => Some(value.clone()),
-            None => std::env::var_os(TOKEN_VAR).map(|v| v.to_string_lossy().into_owned()),
-        };
-        Self::of(value.as_deref().unwrap_or_default())
+        Self::of(&super::credentials::ChildCredentials::of(env, None))
     }
 
     /// Padding is left out of the search and of the length, so a copy without
     /// it is found too.
-    fn of(value: &str) -> Self {
-        let value = value.trim();
-        Self((value.len() >= crate::incident::SECRET_MIN).then(|| value.to_owned()))
+    pub(super) fn of(credentials: &super::credentials::ChildCredentials) -> Self {
+        let mut secrets: Vec<(String, &'static str)> = credentials
+            .iter()
+            .map(|c| (c.value.trim(), c.var))
+            .filter(|(value, _)| value.len() >= crate::incident::SECRET_MIN)
+            .map(|(value, var)| (value.to_owned(), mark(var)))
+            .collect();
+        secrets.sort_by_key(|(value, _)| std::cmp::Reverse(value.len()));
+        secrets.dedup_by(|a, b| a.0 == b.0);
+        Self(secrets)
     }
 
     /// A whole text.
     pub(super) fn redact(&self, text: String) -> String {
-        match &self.0 {
-            Some(token) => text.replace(token.as_str(), REDACTED),
-            None => text,
-        }
+        self.0.iter().fold(text, |text, (secret, mark)| {
+            text.replace(secret.as_str(), mark)
+        })
     }
 
-    /// A text that may have been cut part-way through the token.
+    /// A text that may have been cut part-way through a value.
     pub(super) fn redact_cut(&self, text: &str) -> String {
-        match &self.0 {
-            Some(token) => crate::incident::redact_cut(text, token, REDACTED),
-            None => text.to_owned(),
-        }
+        self.0.iter().fold(text.to_owned(), |text, (secret, mark)| {
+            crate::incident::redact_cut(&text, secret, mark)
+        })
     }
 
     /// Every string and object key in a decoded JSON value.
     pub(super) fn redact_json(&self, value: &mut serde_json::Value) {
         use serde_json::Value;
-        if self.0.is_none() {
+        if self.0.is_empty() {
             return;
         }
         match value {
@@ -278,9 +296,14 @@ impl Redactor {
     /// returned as it is, type and causes kept.
     pub(super) fn redact_error(&self, error: anyhow::Error) -> anyhow::Error {
         let shown = format!("{error:#}");
-        match &self.0 {
-            Some(token) if shown.contains(token.as_str()) => anyhow::anyhow!(self.redact(shown)),
-            _ => error,
+        if self
+            .0
+            .iter()
+            .any(|(secret, _)| shown.contains(secret.as_str()))
+        {
+            anyhow::anyhow!(self.redact(shown))
+        } else {
+            error
         }
     }
 }
@@ -316,8 +339,40 @@ mod tests {
         // Too short to search for, and an empty value shadows the inherited one.
         for value in ["short", "", "   "] {
             let none = Redactor::for_child(Some(&env(value)));
-            assert!(none.0.is_none(), "{value:?}");
+            assert!(
+                !none
+                    .0
+                    .iter()
+                    .any(|(_, mark)| *mark == "<redacted claude token>"),
+                "{value:?}"
+            );
         }
+    }
+
+    #[test]
+    fn an_api_key_is_redacted_beside_the_token_longest_first() {
+        let token = "sk-ant-oat01-0123456789abcdefghijklmnop";
+        // A key that contains the token is still replaced whole.
+        let key = format!("{token}-and-more-of-a-key");
+        let env = std::collections::BTreeMap::from([
+            (TOKEN_VAR.to_owned(), token.to_owned()),
+            (
+                super::super::credentials::API_KEY_VAR.to_owned(),
+                key.clone(),
+            ),
+        ]);
+        let redactor = Redactor::for_child(Some(&env));
+        assert_eq!(
+            redactor.redact(format!("{key} {token}")),
+            "<redacted anthropic api key> <redacted claude token>"
+        );
+        let cut = &key[..key.len() - 3];
+        assert_eq!(
+            redactor.redact_cut(&format!("x {cut}")),
+            "x <redacted anthropic api key>"
+        );
+        let shown = redactor.redact_error(anyhow::anyhow!("{key}"));
+        assert!(!format!("{shown:#}").contains(token), "{shown:#}");
     }
 
     #[test]

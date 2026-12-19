@@ -97,10 +97,11 @@ fn a_turn_count_is_known_apart_from_usage() {
 #[test]
 fn a_no_turn_digest_is_kept_apart_from_a_turn_and_its_stop() {
     use crate::supervisor::{StopCause, Stopped};
+    let none = crate::harness::claude_token::Redactor::default();
     let spawned = |no_turn| super::Spawned {
         exit: crate::process::Exit::Code(1),
         no_turn,
-        stderr: super::Spawned::excerpt("  refused\n"),
+        stderr: super::Spawned::excerpt("  refused\n", &none),
         leftovers: Default::default(),
         blocked: None,
     };
@@ -109,15 +110,26 @@ fn a_no_turn_digest_is_kept_apart_from_a_turn_and_its_stop() {
     assert_eq!(digest.stderr.as_deref(), Some("refused"));
     assert!(digest.usage.is_none());
     assert_eq!(spawned(super::NoTurn::Unknown).digest().turns, None);
-    assert_eq!(super::Spawned::excerpt(" \n "), None);
+    assert_eq!(super::Spawned::excerpt(" \n ", &none), None);
     let long = "x".repeat(super::Spawned::STDERR_MAX * 2);
     assert!(
-        super::Spawned::excerpt(&long)
+        super::Spawned::excerpt(&long, &none)
             .expect("kept")
             .chars()
             .count()
             <= super::Spawned::STDERR_MAX + 3
     );
+    // A key that the bound would cut through is redacted before the cut,
+    // so no piece of it survives beside the `...` mark.
+    let key = "sk-ant-api03-0123456789abcdefghijklmnopqrstuvwxyz";
+    let env = std::collections::BTreeMap::from([(
+        crate::harness::credentials::API_KEY_VAR.to_owned(),
+        key.to_owned(),
+    )]);
+    let redactor = crate::harness::claude_token::Redactor::for_child(Some(&env));
+    let straddling = format!("{}{key}", "x".repeat(super::Spawned::STDERR_MAX - 10));
+    let kept = super::Spawned::excerpt(&straddling, &redactor).expect("kept");
+    assert!(!kept.contains(&key[..10]), "{kept}");
 
     let mut result = crate::app::panicked_result(crate::harness::Harness::Agy, "refused");
     assert!(

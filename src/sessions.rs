@@ -233,6 +233,15 @@ pub struct SessionRow<T = String> {
     /// (`harness::claude_token::CREDENTIAL_TOKEN_COMMAND`). Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<String>,
+    /// Claude: the tracked credential variables hrafnar supplied to this
+    /// invocation, by name and origin, never a value
+    /// (`harness::credentials::AuthInputs`): `[]` none, `null` nothing was
+    /// spawned, absent for other harnesses and older rows.
+    #[serde(
+        default,
+        skip_serializing_if = "crate::harness::credentials::AuthInputs::is_untracked"
+    )]
+    pub auth_inputs: crate::harness::credentials::AuthInputs,
     /// Claude: what this invocation spent, per model (`harness::UsageLedger`).
     /// Absent for other harnesses, on older rows, and when no result stated
     /// its usage. `cost_usd` is its sum when present.
@@ -462,6 +471,7 @@ impl SessionRow {
             parent_run: None,
             launch: None,
             credential: None,
+            auth_inputs: Default::default(),
             usage_ledger: None,
             prompt_cache_ttl: None,
             context_window: None,

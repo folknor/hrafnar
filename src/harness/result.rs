@@ -103,9 +103,11 @@ pub struct Digest {
     /// Set only for a process that spawned but established no turn: whether
     /// that is confirmed or could not be told. `None` for every turn.
     pub no_turn: Option<NoTurn>,
-    /// The head of such a process's stderr, bounded and redacted
-    /// (`Spawned::stderr`). `None` for every turn, whose stderr the adapter
-    /// reads into its outcome instead.
+    /// The bounded head of the process's stderr (`Spawned::excerpt`),
+    /// redacted where its adapter redacts: for such a process
+    /// (`Spawned::stderr`), and for an agy turn that died with nothing else
+    /// saying why (`death_stderr` in the agy adapter), where it is the only
+    /// account of the death. `None` for every other turn.
     pub stderr: Option<String>,
 
     pub harness: Option<HarnessForensics>,
@@ -135,6 +137,11 @@ pub(super) struct NotEstablished {
     /// launch failure. Boxed: the evidence is large beside the error, and
     /// it rides every adapter's `Result`.
     pub process: Option<Box<Spawned>>,
+    /// The adapter asked its keeper to start the harness: the environment
+    /// it built was handed over, so the record lists its credential inputs
+    /// (`credentials::AuthInputs::Supplied`) even when the launch then
+    /// failed. False for a refusal before that, `AuthInputs::NotSpawned`.
+    pub spawn_requested: bool,
 }
 
 /// The process evidence of a run that spawned and established no turn.
@@ -158,6 +165,18 @@ impl NotEstablished {
         Self {
             error,
             process: None,
+            spawn_requested: false,
+        }
+    }
+
+    /// The keeper was told to start the harness (`Run::launch`) and that
+    /// failed: nothing came back to keep, but the environment was supplied.
+    /// A failure before (`Run::spawn`: a refused claim, a stop, a bad
+    /// argument) is `before_spawn`, since a keeper forks nothing until told.
+    pub fn launch_failed(error: anyhow::Error) -> Self {
+        Self {
+            spawn_requested: true,
+            ..Self::before_spawn(error)
         }
     }
 
@@ -165,6 +184,7 @@ impl NotEstablished {
         Self {
             error,
             process: Some(Box::new(process)),
+            spawn_requested: true,
         }
     }
 }
@@ -173,12 +193,14 @@ impl Spawned {
     /// How much of a no-turn process's stderr is kept.
     pub const STDERR_MAX: usize = 2000;
 
-    /// The kept head of `stderr`, `None` when it holds nothing but
-    /// whitespace. Callers that redact pass the redacted text, so the bound
-    /// is applied after redaction.
-    pub fn excerpt(stderr: &str) -> Option<String> {
+    /// The kept head of `stderr` without the child's credentials, `None`
+    /// when it holds nothing but whitespace. Redacted before it is cut: a
+    /// cut through a value, followed by the `...` mark, could not be found
+    /// after.
+    pub fn excerpt(stderr: &str, redactor: &super::claude_token::Redactor) -> Option<String> {
         let trimmed = stderr.trim();
-        (!trimmed.is_empty()).then(|| super::truncate(trimmed, Self::STDERR_MAX))
+        (!trimmed.is_empty())
+            .then(|| super::truncate(redactor.redact_cut(trimmed).trim(), Self::STDERR_MAX))
     }
 
     /// The digest of the process: usage unreported, and turns a known zero
@@ -357,7 +379,8 @@ pub struct DigestSummary {
     /// was recorded: `jq 'select(.digest.no_turn)'`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_turn: Option<NoTurn>,
-    /// The head of such a process's stderr (`Spawned::excerpt`).
+    /// The head of such a process's stderr, or of an agy turn's that died
+    /// with nothing else saying why (`Digest::stderr`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
 }
@@ -487,6 +510,9 @@ pub struct HarnessResult {
     /// `claude_token::CREDENTIAL_TOKEN_COMMAND` when this run's session is a
     /// token-command session (`RunSettings::credential_policy`). The fact only.
     pub credential: Option<&'static str>,
+    /// Claude: the tracked credential variables hrafnar supplied to this
+    /// invocation's child, by name and origin (`credentials::AuthInputs`).
+    pub auth_inputs: super::credentials::AuthInputs,
     /// Claude: the prompt cache TTL hrafnar set for the run.
     pub prompt_cache_ttl: Option<super::PromptCacheTtl>,
     /// Claude and codex: the context window hrafnar set for the run.

@@ -724,9 +724,12 @@ async fn dispatch(
         lifecycle,
     };
 
-    // Dry run: print what would be sent and exit. It launches nothing, so a
-    // missing or unsupported harness only warns.
+    // Dry run: print what would be sent and exit. It launches nothing, so
+    // whatever a real run would refuse before its harness starts only warns:
+    // the harness missing or unsupported, `harness::vet`'s vetoes (the
+    // claudemd files among them), and a required broker that cannot start.
     if cli.dry_run {
+        const REFUSED: &str = "A real run would be refused.";
         errln!("harness: {prov_name} ({})", definition.table);
         if installed {
             admission::warn_unsupported(&target).await;
@@ -734,6 +737,21 @@ async fn dispatch(
             errln!(
                 "warning: {prov_name} is not installed on this host; a real run would fail{path_note}"
             );
+        }
+        if let Err(e) = harness::vet(prov_name, &settings, &project_root) {
+            errln!("warning: {e:#}\n  {REFUSED}");
+        }
+        // Only a start says whether the broker can start, so the preview
+        // starts one and drops it at once, never marking this process as
+        // requiring it (`broker::require_nested`), as the real run does.
+        if profile_def.nested.required()
+            && let Err(e) = brokered::start(
+                crate::data::DataDir::process(),
+                lifecycle,
+                crate::config::Nested::Required,
+            )
+        {
+            errln!("warning: {e:#}\n  {REFUSED}");
         }
         outln!("{assembled}");
         return Ok(CommandExit::Success);
@@ -905,6 +923,9 @@ pub(crate) fn panicked_result(harness: harness::Harness, why: &str) -> harness::
         // Only printed, as `started_epoch` below.
         sent: harness::Sent::default(),
         credential: None,
+        // Nobody knows whether the panicked attempt spawned anything, so its
+        // credential inputs are not recorded: absent, never `null` or `[]`.
+        auth_inputs: Default::default(),
         prompt_cache_ttl: None,
         context_window: None,
         claudemd: None,

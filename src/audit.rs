@@ -58,6 +58,16 @@ pub(crate) struct AuditEntry {
     /// writes no session row keeps its verdict here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked: Option<crate::harness::Blocked>,
+    /// The session's credential source and this invocation's credential
+    /// inputs, as in the session log: an invocation that writes no session
+    /// row keeps them here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "crate::harness::credentials::AuthInputs::is_untracked"
+    )]
+    pub auth_inputs: crate::harness::credentials::AuthInputs,
 }
 
 pub(crate) fn log_result(
@@ -100,6 +110,8 @@ pub(crate) fn log_result(
         caller: row.caller.clone(),
         started_epoch: row.started_epoch,
         blocked: row.blocked.clone(),
+        credential: row.credential.clone(),
+        auth_inputs: row.auth_inputs.clone(),
     };
 
     let line = match serde_json::to_string(&entry) {
@@ -197,8 +209,33 @@ mod tests {
         });
         let entry: AuditEntry = serde_json::from_value(legacy.clone()).expect("legacy line");
         assert!(entry.blocked.is_none());
+        assert!(entry.auth_inputs.is_untracked());
         let written = serde_json::to_value(&entry).expect("serialize");
         assert!(written.get("blocked").is_none(), "{written}");
+        assert!(written.get("auth_inputs").is_none(), "{written}");
+        assert!(written.get("credential").is_none(), "{written}");
+
+        // A claude line refused before anything spawned keeps that apart
+        // from one whose child had no tracked variable.
+        for (inputs, json) in [
+            (
+                crate::harness::credentials::AuthInputs::NotSpawned,
+                serde_json::Value::Null,
+            ),
+            (
+                crate::harness::credentials::AuthInputs::Supplied(Vec::new()),
+                serde_json::json!([]),
+            ),
+        ] {
+            let mut with = legacy.clone();
+            with["auth_inputs"] = json.clone();
+            with["credential"] = "token_command".into();
+            let entry: AuditEntry = serde_json::from_value(with).expect("claude line");
+            assert_eq!(entry.auth_inputs, inputs);
+            assert_eq!(entry.credential.as_deref(), Some("token_command"));
+            let written = serde_json::to_value(&entry).expect("serialize");
+            assert_eq!(written["auth_inputs"], json);
+        }
 
         let mut with = legacy;
         with["blocked"] = serde_json::json!({"kind": "auth", "text": "Not logged in"});

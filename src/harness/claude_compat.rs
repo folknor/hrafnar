@@ -275,6 +275,7 @@ fn redacted_leftovers(
 
 pub(super) async fn run_claude_compat(
     dialect: Dialect,
+    claudemd: Option<String>,
     launch: &super::LaunchSpec,
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
@@ -296,22 +297,9 @@ pub(super) async fn run_claude_compat(
         .settings
         .context_window
         .filter(|_| dialect == Dialect::Claude);
-    // The profile's instruction files, read before anything is spawned so an
-    // unreadable one refuses the launch (`claudemd`).
-    let claudemd = match launch
-        .settings
-        .claudemd
-        .as_ref()
-        .filter(|_| dialect == Dialect::Claude)
-    {
-        Some(files) => Some(
-            files
-                .resolve(&launch.root)
-                .and_then(|files| super::claudemd::assemble(&files))
-                .map_err(NotEstablished::before_spawn)?,
-        ),
-        None => None,
-    };
+    // The profile's instruction files, read by `harness::vet` before anything
+    // was prepared, so an unreadable one refused the launch (`claudemd`).
+    let claudemd = claudemd.filter(|_| dialect == Dialect::Claude);
     let overlaid =
         (dialect == Dialect::Claude || launch.settings.claude_token.is_some()).then(|| {
             let mut env = launch.settings.env.clone().unwrap_or_default();
@@ -349,10 +337,9 @@ pub(super) async fn run_claude_compat(
             env
         });
     let env = overlaid.as_ref().or(launch.settings.env.as_ref());
-    let redactor = match dialect {
-        Dialect::Claude => super::claude_token::Redactor::for_child(env),
-        Dialect::Maki => super::claude_token::Redactor::default(),
-    };
+    // maki too: the token command's token reaches it when set, and it
+    // inherits an API key like any child.
+    let redactor = super::claude_token::Redactor::for_child(env);
     let prompt = launch.prompt.as_str();
     let project_root = launch.root.as_path();
 
@@ -468,7 +455,7 @@ pub(super) async fn run_claude_compat(
     run.track(&stderr_task);
     run.launch(launched)
         .await
-        .map_err(NotEstablished::before_spawn)?;
+        .map_err(NotEstablished::launch_failed)?;
 
     // Wait for the harness, but end the turn if `hrafnar` is signalled to
     // stop. Probed on Claude Code 2.1.284 mid-command: a SIGINT to claude ends
@@ -631,9 +618,7 @@ pub(super) async fn run_claude_compat(
                     // Escapes stripped first, since one can split the token,
                     // and a token cut off at the end of the capture removed
                     // too.
-                    stderr: Spawned::excerpt(
-                        &redactor.redact_cut(&super::claude_stream::strip_ansi(&stderr)),
-                    ),
+                    stderr: Spawned::excerpt(&super::claude_stream::strip_ansi(&stderr), &redactor),
                     leftovers: redacted_leftovers(leftovers, &redactor),
                     // claude refuses inside a turn, so its verdicts arrive
                     // with a result, never here.

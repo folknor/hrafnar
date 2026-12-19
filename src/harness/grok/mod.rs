@@ -271,7 +271,7 @@ pub(super) async fn run_grok(
         .await
         {
             Ok(next) => next,
-            Err(NotEstablished { error, process }) => {
+            Err(NotEstablished { error, process, .. }) => {
                 // Nothing shows this wake's turn ran, so what the run already
                 // has stands: `invoke` drops the session id on `Err`, which
                 // would cost the sidecar row and any resume. What the wake's
@@ -692,7 +692,10 @@ async fn run_grok_turn(
                 Spawned {
                     exit: status,
                     no_turn,
-                    stderr: Spawned::excerpt(&stderr),
+                    stderr: Spawned::excerpt(
+                        &stderr,
+                        &super::claude_token::Redactor::for_child(env),
+                    ),
                     leftovers,
                     blocked,
                 },
@@ -1127,6 +1130,12 @@ pub(super) struct Prepared {
     grok: state::Grok,
     trust_grant: Option<PathBuf>,
     verified_grant: Option<String>,
+}
+
+/// Whether grok's home can be located from `env` and this process's
+/// environment, as `prepare` will locate it (`harness::vet`).
+pub(super) fn vet(env: Option<&std::collections::BTreeMap<String, String>>) -> Result<()> {
+    state::Grok::resolve(env).map(|_| ())
 }
 
 pub(super) async fn prepare(

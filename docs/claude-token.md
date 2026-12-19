@@ -36,7 +36,8 @@ under another account").
 - **A fresh claude run fails to authenticate** before doing anything else:
   the model produced nothing, no tool ran, the whole output was read, the run
   ended on that failure, every process it started was torn down, and it had
-  no token of its own (inherited, or set in the profile's `env`). `hrafnar`
+  no credential of its own: no `CLAUDE_CODE_OAUTH_TOKEN` or
+  `ANTHROPIC_API_KEY`, inherited or set in the profile's `env`. `hrafnar`
   then launches the run once more as a new session, with the token as
   `CLAUDE_CODE_OAUTH_TOKEN`. This is routine recovery, and `hrafnar` says
   nothing about it; the run's output is the replacement's. The failed
@@ -59,9 +60,12 @@ under another account").
 Once `hrafnar` decides to retry, `hrafnar interrupt` no longer targets the
 failed attempt; stopping `hrafnar` itself still prevents the retry.
 
-`hrafnar` passes the command's token only to that claude process. The session
-records only that the command was used, and only when claude accepted the
-token. The command's own stderr goes to your terminal unfiltered.
+`hrafnar` passes the command's token only to that claude process. The
+session's `credential` records that the command was used, and only when
+claude accepted the token; each attempt's `auth_inputs` names the credential
+variables it was given and where each came from, never a value
+(`hrafnar man session-log`). The command's own stderr goes to your terminal
+unfiltered.
 
 ## Messages under another account
 
@@ -115,17 +119,20 @@ nested `hrafnar` runs with the outermost `hrafnar`'s environment, so a claude
 it starts gets a token set there, whatever harness the session that asked for
 it runs on.
 
-Whatever gave a claude run its token, the command, the profile's `env` or
-`hrafnar`'s own environment, `hrafnar` puts a `<redacted ...>` mark in its
-place in what it takes from the run to print and record: the answer, the
-errors and diagnostics claude gave, the refused tool calls, the model names
-and the command lines of processes left at teardown. A value shorter than 16
-bytes, padding aside, is not looked for. The token is not looked for in:
+Whatever gave a claude run its token or `ANTHROPIC_API_KEY`, the command,
+the profile's `env` or `hrafnar`'s own environment, `hrafnar` puts a
+`<redacted ...>` mark in its place in what it takes from the run to print
+and record: the answer, the errors and diagnostics claude gave, the refused
+tool calls, the model names and the command lines of processes left at
+teardown. A value shorter than 16 bytes, padding aside, is not looked for.
+Neither is looked for in:
 
 - your prompts, and the session id claude reports
 - the transcript claude keeps, and so `hrafnar transcript`
 - what `hrafnar` finds itself, such as a changed git hook's path
 - records already on disk: nothing is rewritten
 
-Runs on other harnesses are not searched, only the command lines of processes
-they left.
+On other harnesses, only what `hrafnar` adds about a run is searched: the
+command lines of processes it left, the provider's refusal text, and the
+error and stderr excerpt of a run that never started a turn, and agy's
+quoted error payload. Their answers are kept as the harness gave them.

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
 const TOKEN: &str = "sk-ant-oat01-made-up-0123456789abcdefghijklmnop";
+const KEY: &str = "sk-ant-api03-made-up-0123456789abcdefghijklmnop";
 
 /// Echoes its token in every place the adapter reads text from. With
 /// `die` in the prompt it exits before `init`, the token on stderr split by a
@@ -27,11 +28,11 @@ for a in "$@"; do
   prev="$a"
 done
 case "$prompt" in
-  *die*) printf 'cannot use s\033[31m%s\033[0m\n' "$rest" >&2; exit 1 ;;
+  *die*) printf 'cannot use s\033[31m%s\033[0m or %s\n' "$rest" "$ANTHROPIC_API_KEY" >&2; exit 1 ;;
   *cut*) printf '{"type":"note","text":"\\u0073%s"}\n' "$rest"; exit 1 ;;
 esac
 printf '%s\n' "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$SID\"}"
-printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"$SID\",\"num_turns\":1,\"result\":\"ANSWER $T and \\u0073$rest\",\"permission_denials\":[{\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\",\"tool_input\":{\"command\":\"echo $T\"}}]}"
+printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"$SID\",\"num_turns\":1,\"result\":\"ANSWER $T and \\u0073$rest with $ANTHROPIC_API_KEY\",\"permission_denials\":[{\"tool_name\":\"Bash\",\"tool_use_id\":\"t1\",\"tool_input\":{\"command\":\"echo $T\"}}]}"
 "#;
 
 struct Fixture {
@@ -83,6 +84,7 @@ impl Fixture {
             .env(hrafnar::lock::TEST_PATH_ENV, tmp.join("launch.lock"))
             .env("PATH", path)
             .env("CLAUDE_CODE_OAUTH_TOKEN", TOKEN)
+            .env("ANTHROPIC_API_KEY", KEY)
             .env_remove("CLAUDE_CONFIG_DIR")
             .env_remove("HRAFNAR_BROKER")
             .env_remove("HRAFNAR_CONFIG_FILE")
@@ -98,11 +100,13 @@ impl Fixture {
     }
 }
 
-/// Whether `bytes` hold the token, as it is or in the spelling that stood in
-/// the stub's output.
+/// Whether `bytes` hold the token or the key, as it is or in the spelling
+/// that stood in the stub's output.
 fn holds_token(bytes: &[u8]) -> bool {
-    let tail = &TOKEN.as_bytes()[1..];
-    bytes.windows(tail.len()).any(|w| w == tail)
+    [TOKEN, KEY].iter().any(|secret| {
+        let tail = &secret.as_bytes()[1..];
+        bytes.windows(tail.len()).any(|w| w == tail)
+    })
 }
 
 fn files_under(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -136,7 +140,10 @@ fn an_inherited_token_leaves_no_trace_and_claudemd_is_in_the_json_views() {
     let (ok, shown) = run("answered", "review");
     assert!(ok, "{shown}");
     assert!(
-        shown.contains("ANSWER <redacted claude token> and <redacted claude token>"),
+        shown.contains(
+            "ANSWER <redacted claude token> and <redacted claude token> with \
+             <redacted anthropic api key>"
+        ),
         "{shown}"
     );
     assert!(
@@ -163,6 +170,16 @@ fn an_inherited_token_leaves_no_trace_and_claudemd_is_in_the_json_views() {
         let bytes = std::fs::read(file).expect("record");
         assert!(!holds_token(&bytes), "{}", file.display());
     }
+    // Every attempt records which tracked variables it was given and from
+    // where, by name only.
+    let audit = files
+        .iter()
+        .filter(|f| f.ends_with("audit.jsonl"))
+        .map(|f| std::fs::read_to_string(f).expect("audit"))
+        .collect::<String>();
+    let inputs = r#""auth_inputs":[{"var":"CLAUDE_CODE_OAUTH_TOKEN","origin":"ambient"},{"var":"ANTHROPIC_API_KEY","origin":"ambient"}]"#;
+    assert_eq!(audit.lines().count(), 3, "{audit}");
+    assert!(audit.lines().all(|line| line.contains(inputs)), "{audit}");
 
     let view = |args: &[&str]| -> serde_json::Value {
         let out = fixture.hrafnar(args, "");

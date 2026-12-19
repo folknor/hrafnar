@@ -959,7 +959,7 @@ async fn run_codex_json(
             Spawned {
                 exit: status,
                 no_turn,
-                stderr: Spawned::excerpt(&stderr),
+                stderr: Spawned::excerpt(&stderr, &super::claude_token::Redactor::for_child(env)),
                 leftovers,
                 blocked,
             },

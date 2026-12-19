@@ -24,6 +24,7 @@ fn result(run: &RunId, session: &str) -> crate::harness::HarnessResult {
     crate::harness::HarnessResult {
         sent: crate::harness::Sent::default(),
         credential: None,
+        auth_inputs: Default::default(),
         prompt_cache_ttl: None,
         context_window: None,
         claudemd: None,

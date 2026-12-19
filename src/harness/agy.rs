@@ -125,12 +125,15 @@ pub(super) struct AgyStderr {
     /// whether any other non-blank line followed: the missing-login shape.
     opening: Vec<String>,
     more: bool,
-    /// Lines over the cap, discarded unread.
+    /// Lines discarded unread, over the cap or cut off by a failed read.
     skipped: u32,
     /// stderr reached its end. A read that failed or was cut off before it
-    /// never sets this, though its unterminated tail is still offered as a
-    /// line, so nothing is classified from it.
+    /// never sets this, and the reader reports such a read's unfinished last
+    /// line as skipped, never as a line, so nothing is classified from it.
     eof: bool,
+    /// The child's credentials, taken out of a quoted payload before it is
+    /// cut.
+    redactor: super::claude_token::Redactor,
 }
 
 impl AgyStderr {
@@ -147,12 +150,28 @@ impl AgyStderr {
         }
         if let Some(payload) = trimmed.strip_prefix(AGY_ERROR_MARKER.as_bytes()) {
             let payload = payload.trim_ascii();
+            let parsed: Option<serde_json::Value> = serde_json::from_slice(payload).ok();
             self.payloads.push(AgyPayload {
-                quoted: truncate(&String::from_utf8_lossy(payload), AGY_DETAIL_MAX),
-                parsed: serde_json::from_slice(payload).ok(),
+                quoted: truncate(&self.quote(payload, parsed.as_ref()), AGY_DETAIL_MAX),
+                parsed,
                 read_at,
             });
         }
+    }
+
+    /// A payload as quoted, without the child's credentials, whole so the
+    /// caller can cut it after. A payload whose decoded form held one (it
+    /// may be JSON-escaped in the raw text) is quoted decoded and redacted.
+    fn quote(&self, payload: &[u8], parsed: Option<&serde_json::Value>) -> String {
+        if let Some(value) = parsed {
+            let mut redacted = value.clone();
+            self.redactor.redact_json(&mut redacted);
+            if &redacted != value {
+                return redacted.to_string();
+            }
+        }
+        self.redactor
+            .redact(String::from_utf8_lossy(payload).into_owned())
     }
 
     /// The whole stream was read and no line of it was dropped.
@@ -365,8 +384,8 @@ pub(super) struct AgyStream {
     last_tool: Option<(String, serde_json::Value)>,
     /// The tool step as it stood when each result arrived, one per result.
     tool_before_result: Vec<Option<(String, serde_json::Value)>>,
-    /// Lines over the observer's cap, discarded unread: any of them could
-    /// have been a tool step or a result.
+    /// Lines discarded unread, over the observer's cap or cut off by a
+    /// failed read: any of them could have been a tool step or a result.
     skipped: u32,
     /// stdout reached its end, so no line is missing after the last one.
     eof: bool,
@@ -1217,7 +1236,7 @@ pub(super) async fn run_agy(
                 continued += 1;
                 run.absorb(next);
             }
-            Err(NotEstablished { error, process }) => {
+            Err(NotEstablished { error, process, .. }) => {
                 // Keep what the run already has: `invoke` drops the session
                 // id on `Err`, which would cost its row and any later message.
                 run.fail(format!(
@@ -1289,6 +1308,33 @@ struct AgyProcess {
     /// process replaces it, including a continuation refused before its
     /// turn, whose verdict the run keeps beside the session it preserves.
     blocked: Option<Blocked>,
+    /// The last process's stderr head, kept only when that process died
+    /// with nothing else saying why (`death_stderr`).
+    stderr: Option<String>,
+}
+
+/// The stderr head of a turn that died with nothing else saying why: no
+/// answer, no stated or diagnosed reason, no stop, no refusal, not ended by
+/// hrafnar, and a failed exit. agy's stderr is then the only account of the
+/// death, and without it the digest says only that the run died. Anything
+/// else already explains the turn; an interrupted agy's `error: interrupted`
+/// would only restate the interrupt.
+fn death_stderr(
+    outcome: &Outcome,
+    blocked: Option<&Blocked>,
+    status: crate::process::Exit,
+    stderr: &str,
+) -> Option<String> {
+    let died = !outcome.has_answer()
+        && outcome.stated.is_none()
+        && outcome.unverified.is_none()
+        && outcome.stopped.is_none()
+        && blocked.is_none()
+        && outcome.termination().is_none()
+        && !status.success();
+    // The caller passes stderr already without the child's credentials.
+    died.then(|| Spawned::excerpt(stderr, &super::claude_token::Redactor::default()))
+        .flatten()
 }
 
 impl AgyProcess {
@@ -1352,6 +1398,7 @@ impl AgyProcess {
             turns: self.results,
             usage: self.usage,
             denials: self.denials,
+            stderr: self.stderr,
             ..status_digest(self.status)
         };
         RunOutput {
@@ -1415,7 +1462,11 @@ async fn run_agy_process(
     ));
     let stdout_shared = new_shared_buf();
     let stderr_shared = new_shared_buf();
-    let framed = std::sync::Arc::new(std::sync::Mutex::new(AgyStderr::default()));
+    let redactor = super::claude_token::Redactor::for_child(launch.settings.env.as_ref());
+    let framed = std::sync::Arc::new(std::sync::Mutex::new(AgyStderr {
+        redactor: redactor.clone(),
+        ..AgyStderr::default()
+    }));
     let stderr_task = tokio::spawn(read_stream(
         pipes.stderr,
         Capture::head(std::sync::Arc::clone(&stderr_shared), STDERR_CAPTURE_CAP),
@@ -1486,7 +1537,7 @@ async fn run_agy_process(
                 Spawned {
                     exit: status,
                     no_turn: stream.no_turn(),
-                    stderr: Spawned::excerpt(&stderr),
+                    stderr: Spawned::excerpt(&stderr, &redactor),
                     leftovers,
                     blocked,
                 },
@@ -1512,11 +1563,18 @@ async fn run_agy_process(
     let cut = cut.filter(|_| {
         status.success() && stdin_ok && !interrupt_requested && !stopped_by_signal && framed.whole()
     });
+    let stderr = death_stderr(
+        &outcome,
+        blocked.as_ref(),
+        status,
+        &redactor.redact_cut(&stderr),
+    );
     Ok(AgyProcess {
         text,
         outcome,
         denials,
         cut,
+        stderr,
         usage: stream.own_usage(interrupt_requested || stopped_by_signal),
         results: Some(u32::try_from(stream.results.len()).unwrap_or(u32::MAX)),
         status,
@@ -1751,6 +1809,7 @@ mod tests {
             usage,
             results: Some(1),
             status: crate::process::Exit::Code(0),
+            stderr: None,
             model_evidence: Some(u64::from(denied)),
             session: Some(SID.into()),
             leftovers: crate::contained::Leftovers::default(),
@@ -2060,6 +2119,44 @@ mod tests {
                 .unverified
                 .expect("contract")
                 .contains("without a result")
+        );
+    }
+
+    /// A death's stderr is its only account, so the digest keeps its head;
+    /// any other account of the turn, or a clean exit, keeps none.
+    #[test]
+    fn only_a_death_keeps_its_stderr() {
+        use crate::process::Exit;
+        let trace = "panic: boom\n  at main\n";
+        let dead = Outcome::no_answer();
+        assert_eq!(
+            death_stderr(&dead, None, Exit::Code(2), trace).as_deref(),
+            Some("panic: boom\n  at main")
+        );
+        assert_eq!(death_stderr(&dead, None, Exit::Code(2), "  \n"), None);
+        assert_eq!(death_stderr(&dead, None, Exit::Code(0), trace), None);
+        let explained = [
+            Outcome::answered(Answer::Captured),
+            Outcome::no_answer().stated("quota".into()),
+            Outcome::no_answer().unverified("two results".into()),
+            Outcome::no_answer().stop(Stop::new(StopKind::Other, "print_timeout")),
+            Outcome::no_answer().ended(true, false, None),
+        ];
+        for outcome in &explained {
+            assert_eq!(
+                death_stderr(outcome, None, Exit::Code(3), trace),
+                None,
+                "{outcome:?}"
+            );
+        }
+        let refused = Blocked {
+            kind: BlockKind::Auth,
+            text: "x".into(),
+            reset: None,
+        };
+        assert_eq!(
+            death_stderr(&dead, Some(&refused), Exit::Code(1), trace),
+            None
         );
     }
 

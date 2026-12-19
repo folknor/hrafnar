@@ -129,6 +129,7 @@ impl RecordCtx {
             // An attempt refused before it did any work leaves no session
             // row (`record`), so a refused token sets no policy there.
             credential: result.credential.map(str::to_owned),
+            auth_inputs: result.auth_inputs.clone(),
             usage_ledger: result.served.ledger.clone(),
             prompt_cache_ttl: result.prompt_cache_ttl,
             context_window: result.context_window,
@@ -594,6 +595,13 @@ async fn claude_auth_retry(
         errln!("{prov} ended the turn without a final answer: {why}");
         return Err(Box::new(first));
     };
+    let own = launch.spec.settings.own_claude_credentials();
+    // Names what the child had, never which one claude used or refused:
+    // claude reports neither.
+    let own_hint = format!(
+        "claude could not authenticate with {} set; not retrying with claude_token_command.",
+        own.join(" and ")
+    );
     let hint = if launch.runtime.claude_token.is_none() {
         Some(
             "claude could not authenticate. If claude is logged in through \
@@ -602,10 +610,8 @@ async fn claude_auth_retry(
              session lacks it. Launch from a terminal, or set claude_token_command \
              in the global hrafnar config (`hrafnar man claude-token`).",
         )
-    } else if launch.spec.settings.has_own_claude_token() {
-        Some(
-            "claude refused the CLAUDE_CODE_OAUTH_TOKEN it was given; not retrying with claude_token_command.",
-        )
+    } else if !own.is_empty() {
+        Some(own_hint.as_str())
     } else if auth != harness::AuthFailure::BeforeWork {
         Some(
             "claude failed to authenticate after it may have done work, or its output was not \
@@ -1031,6 +1037,7 @@ mod tests {
         harness::HarnessResult {
             sent: sent(sessions::SessionKind::Run, "assembled".into()),
             credential: None,
+            auth_inputs: Default::default(),
             prompt_cache_ttl: None,
             context_window: None,
             claudemd: None,

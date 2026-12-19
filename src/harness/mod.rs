@@ -16,6 +16,7 @@ mod claude_stream;
 pub mod claude_token;
 pub(crate) mod claudemd;
 pub(crate) mod codex;
+pub mod credentials;
 mod grok;
 mod home;
 mod kind;
@@ -290,6 +291,32 @@ impl Drop for RemoveOnDrop {
 /// is what tells the caller it is safe to release.
 pub type LaunchSignal = tokio::sync::oneshot::Sender<()>;
 
+/// The vetoes a launch of `harness` with `settings` in `root` makes before
+/// anything is prepared or spawned, none of which writes or starts anything:
+/// the model selection, an environment claude would hide its sessions in,
+/// the `claudemd` files (whose text it returns, for claude), and grok's home.
+/// `invoke` acts on what this returns and a run's dry run warns on its error,
+/// so what the preview says a real run would refuse is what it refuses.
+pub(crate) fn vet(
+    harness: Harness,
+    settings: &RunSettings,
+    root: &std::path::Path,
+) -> Result<Option<String>> {
+    settings.selection.validate(harness)?;
+    match harness {
+        Harness::Claude => {
+            claude_compat::refuse_config_dir_in(|name| std::env::var_os(name))?;
+            settings
+                .claudemd
+                .as_ref()
+                .map(|files| files.resolve(root).and_then(|f| claudemd::assemble(&f)))
+                .transpose()
+        }
+        Harness::Grok => grok::vet(settings.env.as_ref()).map(|()| None),
+        Harness::Codex | Harness::Maki | Harness::Agy => Ok(None),
+    }
+}
+
 /// Run one invocation of the harness `admission` admitted, on the command it
 /// was admitted with.
 pub async fn invoke(
@@ -366,6 +393,34 @@ pub async fn invoke(
         .as_ref()
         .filter(|_| harness == Harness::Claude)
         .and_then(|files| files.resolve(project_root).ok());
+    // The tracked credential variables the child is launched with, computed
+    // as the claude adapter computes them for its environment. Recorded for
+    // claude only, and only once a spawn was requested; for every harness,
+    // the values are taken out of the text this invocation adds to its
+    // records (below), since any child can be given them by its profile or
+    // inherit an API key.
+    let credentials = credentials::ChildCredentials::of(
+        launch.settings.env.as_ref(),
+        launch
+            .settings
+            .claude_token
+            .as_ref()
+            .map(claude_token::ClaudeToken::value),
+    );
+    let redactor = claude_token::Redactor::of(&credentials);
+    let auth_inputs = |spawn_requested: bool| match (harness, spawn_requested) {
+        (Harness::Claude, true) => credentials::AuthInputs::Supplied(credentials.inputs()),
+        (Harness::Claude, false) => credentials::AuthInputs::NotSpawned,
+        _ => credentials::AuthInputs::Untracked,
+    };
+    // The refusal text is the verdict's own copy of the harness's words and
+    // is never cut, so it is redacted whole here, once for every adapter.
+    let redacted = |blocked: Option<Blocked>| {
+        blocked.map(|b| Blocked {
+            text: redactor.redact(b.text),
+            ..b
+        })
+    };
     if permissions.harness() != harness
         || admitted_harness != harness
         || selection_check.is_err()
@@ -381,6 +436,7 @@ pub async fn invoke(
         return HarnessResult {
             sent,
             credential,
+            auth_inputs: auth_inputs(false),
             // Launch settings, like the model below: nothing was launched
             // with them, so none is recorded.
             prompt_cache_ttl: None,
@@ -427,17 +483,20 @@ pub async fn invoke(
         profile_roots,
         &launch.settings.standing_roots,
     );
-    let setup = match launch.start.prepare(harness) {
+    let setup = match launch
+        .start
+        .prepare(harness)
+        .and_then(|()| vet(harness, &launch.settings, project_root))
+    {
         Err(e) => Err(e),
-        Ok(()) => match harness {
-            Harness::Claude => claude_compat::refuse_config_dir_in(|name| std::env::var_os(name))
-                .map(|()| {
-                    claude_compat::prepare(&launch);
-                    prepare::Prepared::ClaudeCompat(Dialect::Claude)
-                }),
+        Ok(claudemd) => match harness {
+            Harness::Claude => {
+                claude_compat::prepare(&launch);
+                Ok(prepare::Prepared::ClaudeCompat(Dialect::Claude, claudemd))
+            }
             Harness::Maki => {
                 claude_compat::prepare(&launch);
-                Ok(prepare::Prepared::ClaudeCompat(Dialect::Maki))
+                Ok(prepare::Prepared::ClaudeCompat(Dialect::Maki, claudemd))
             }
             Harness::Codex => {
                 codex::prepare(&launch, &mut plan);
@@ -532,9 +591,10 @@ pub async fn invoke(
             // beside it (a grok wake that failed after one) is not blocked.
             // Judged once here, after the adapter's own answer and stop rules
             // have run, so no adapter repeats it.
-            blocked: run.blocked.take().filter(|_| !run.outcome.has_answer()),
+            blocked: redacted(run.blocked.take().filter(|_| !run.outcome.has_answer())),
             sent,
             credential,
+            auth_inputs: auth_inputs(true),
             prompt_cache_ttl,
             context_window,
             claudemd: claudemd.clone(),
@@ -561,9 +621,14 @@ pub async fn invoke(
             grok_trust: None,
             leftovers: run.leftovers,
         },
-        Err(NotEstablished { error, process }) => HarnessResult {
+        Err(NotEstablished {
+            error,
+            process,
+            spawn_requested,
+        }) => HarnessResult {
             sent,
             credential,
+            auth_inputs: auth_inputs(spawn_requested),
             prompt_cache_ttl,
             context_window,
             claudemd: claudemd.clone(),
@@ -571,7 +636,10 @@ pub async fn invoke(
             run_id: Some(runtime.run_id.clone()),
             _reservation: runtime.reservation.clone(),
             harness,
-            output: Err(error),
+            // The pre-turn sentence quotes the harness's own first line: a
+            // whole text, so redacted whole, its type kept when nothing in it
+            // is a credential.
+            output: Err(redactor.redact_error(error)),
             // A requested resume ID identifies the audit attempt, not proof
             // that a turn ran. Recording keeps Err resumes out of the sidecar.
             // Caller-minted fresh IDs likewise do not prove harness storage.
@@ -580,7 +648,7 @@ pub async fn invoke(
                 SessionStart::Fresh { .. } => None,
             },
             // A refusal before any turn: there is no answer to veto it.
-            blocked: process.as_ref().and_then(|p| p.blocked.clone()),
+            blocked: redacted(process.as_ref().and_then(|p| p.blocked.clone())),
             harness_home: None,
             transcript_span: None,
             // A process that spawned keeps its evidence, so the record has a

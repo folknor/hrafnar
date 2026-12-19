@@ -187,11 +187,18 @@ fn render_digest(
     if let Some(ref path) = d.incident_path {
         let _ = writeln!(out, "incident: {}", path.display());
     }
+    render_stderr(out, d.stderr.as_deref());
 }
 
 /// Print a persisted `DigestSummary` (from the sidecar) in the same shape as the
 /// inline post-mortem, so `hrafnar sessions <id>` reads like a live run.
 pub(crate) fn print_digest_summary(d: &super::DigestSummary, harness: Option<super::Harness>) {
+    crate::out::stdout(&render_digest_summary(d, harness));
+}
+
+/// A persisted digest in the live digest's order: status, denials, usage,
+/// codex's `task_complete`, incident, stderr.
+fn render_digest_summary(d: &super::DigestSummary, harness: Option<super::Harness>) -> String {
     let mut out = String::new();
     render_status(
         &mut out,
@@ -201,9 +208,6 @@ pub(crate) fn print_digest_summary(d: &super::DigestSummary, harness: Option<sup
         &d.status_facts(),
     );
     render_denials(&mut out, &d.denials());
-    if let Some(false) = d.task_complete {
-        let _ = writeln!(out, "task_complete: false");
-    }
     render_usage(
         &mut out,
         d.turns_known(harness),
@@ -216,18 +220,27 @@ pub(crate) fn print_digest_summary(d: &super::DigestSummary, harness: Option<sup
             })
             .as_ref(),
     );
+    if let Some(false) = d.task_complete {
+        let _ = writeln!(out, "task_complete: false");
+    }
     if let Some(ref path) = d.incident_path {
         let _ = writeln!(out, "incident: {path}");
     }
-    // Indented under its label: the excerpt is often several lines (a
-    // backtrace), and unindented they would read as digest fields.
-    if let Some(stderr) = &d.stderr {
+    render_stderr(&mut out, d.stderr.as_deref());
+    out
+}
+
+/// The harness's stderr head, last, for a process whose stderr is the only
+/// account of how it ended. Indented under its label: the excerpt is often
+/// several lines (a backtrace), and unindented they would read as digest
+/// fields.
+fn render_stderr(out: &mut String, stderr: Option<&str>) {
+    if let Some(stderr) = stderr {
         let _ = writeln!(out, "stderr:");
         for line in stderr.lines() {
             let _ = writeln!(out, "  {line}");
         }
     }
-    out!("{out}");
 }
 
 fn render_status(
@@ -346,6 +359,7 @@ mod tests {
                 prompt: "prompt".into(),
             },
             credential: None,
+            auth_inputs: Default::default(),
             prompt_cache_ttl: None,
             context_window: None,
             claudemd: None,
@@ -488,6 +502,84 @@ mod tests {
             r.stdout
         );
         assert!(r.stderr.is_empty(), "{}", r.stderr);
+    }
+
+    fn row(fields: &serde_json::Value) -> super::super::DigestSummary {
+        let mut base = serde_json::json!({
+            "exit_code": 1, "captured": false, "turns": 1,
+            "input_tokens": 0, "cached_input_tokens": 0,
+            "output_tokens": 0, "reasoning_output_tokens": 0
+        });
+        if let (Some(base), Some(fields)) = (base.as_object_mut(), fields.as_object()) {
+            for (k, v) in fields {
+                base.insert(k.clone(), v.clone());
+            }
+        }
+        serde_json::from_value(base).expect("row")
+    }
+
+    /// A persisted digest prints in the live digest's order, its stderr
+    /// indented last, so `hrafnar sessions ID` reads as the run did.
+    #[test]
+    fn a_persisted_digest_renders_in_the_live_order() {
+        let d = row(&serde_json::json!({
+            "exit_code": 2, "signal": "SIGKILL",
+            "input_tokens": 6, "cached_input_tokens": 3,
+            "output_tokens": 4, "reasoning_output_tokens": 5,
+            "task_complete": false,
+            "permission_denials": 1, "denied": ["Bash (rm)"],
+            "incident_path": "/inc/1",
+            "stderr": "panic: boom\nat main"
+        }));
+        let out = render_digest_summary(&d, Some(Harness::Codex));
+        let denials = d.denials().line().expect("denial line");
+        assert_eq!(
+            out,
+            format!(
+                "harness exit: 2\nharness signal: SIGKILL\ncaptured: false\n\
+                 note: run died without a final answer; the text below is the last \
+                 interim note, not a conclusion\n{denials}\nturns: 1\n\
+                 usage: input=6 cached=3 output=4 reasoning=5\ntask_complete: false\n\
+                 incident: /inc/1\nstderr:\n  panic: boom\n  at main\n"
+            )
+        );
+        let quiet = render_digest_summary(&row(&serde_json::json!({})), None);
+        assert!(!quiet.contains("stderr:"), "{quiet}");
+        assert!(!quiet.contains("task_complete"), "{quiet}");
+    }
+
+    /// A legacy claude or maki row's zero turns beside unreported usage
+    /// reads as unknown; a confirmed no-turn row's zero stands.
+    #[test]
+    fn a_persisted_digest_reads_legacy_turns_as_unknown() {
+        let legacy = row(&serde_json::json!({ "turns": 0, "usage_unreported": true }));
+        let out = render_digest_summary(&legacy, Some(Harness::Claude));
+        assert!(
+            out.contains("turns: unreported\nusage: unreported\n"),
+            "{out}"
+        );
+        let no_turn = row(&serde_json::json!({
+            "turns": 0, "usage_unreported": true, "no_turn": "confirmed"
+        }));
+        let out = render_digest_summary(&no_turn, Some(Harness::Claude));
+        assert!(out.contains("turns: 0\nusage: unreported\n"), "{out}");
+    }
+
+    /// A live digest carrying stderr prints it as the persisted one does.
+    #[test]
+    fn a_live_digest_prints_its_stderr_last() {
+        let d = Digest {
+            exit: crate::process::Exit::Code(1),
+            stderr: Some("panic: boom\nat main".into()),
+            ..Digest::default()
+        };
+        let mut out = String::new();
+        render_digest(&mut out, &Outcome::no_answer(), &d, None);
+        assert!(
+            out.ends_with("usage: unreported\nstderr:\n  panic: boom\n  at main\n"),
+            "{out}"
+        );
+        assert!(out.contains("run died"), "{out}");
     }
 
     /// An unclean outcome with no digest renders a default one, which
