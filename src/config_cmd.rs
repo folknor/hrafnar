@@ -222,6 +222,17 @@ pub fn render_list(cfg: &HrafnarConfig, avail: Availability, checks: &Checks) ->
     out
 }
 
+/// Under `__serve`, when a harness hrafnar supports was not found, a line
+/// saying whose PATH was searched: the listing here is that of an ssh command,
+/// which can lack harnesses an interactive shell on this host finds.
+fn write_path_note(out: &mut String, avail: Availability) -> std::fmt::Result {
+    let note = crate::remote::ssh_path_note();
+    if note.is_empty() || Harness::all().iter().all(|h| avail(*h)) {
+        return Ok(());
+    }
+    writeln!(out, "  {}", note.trim_start())
+}
+
 fn write_list(
     out: &mut String,
     cfg: &HrafnarConfig,
@@ -246,6 +257,7 @@ fn write_list(
     for (harness, check) in checks {
         writeln!(out, "  {:<vw$}  {}", harness.as_str(), version_note(check))?;
     }
+    write_path_note(out, avail)?;
 
     writeln!(out)?;
     writeln!(out, "profiles:")?;
@@ -488,6 +500,7 @@ fn write_text(
              a run without -p will fail"
         )?;
     }
+    write_path_note(out, avail)?;
 
     writeln!(out)?;
     writeln!(out, "archetypes:")?;

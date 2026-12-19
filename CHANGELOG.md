@@ -5,6 +5,9 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- Over `-H`, a refusal that a harness is not installed, and `list` when one
+  is missing, say they searched the PATH an ssh command gets on that host;
+  `hrafnar man remote` says harnesses must be on it and where to set it.
 - The global config keeps per-host settings in one `[_hosts.HOST]` table:
   `[_projects.HOST]` is now `[_hosts.HOST.projects]`, and
   `[_sandbox.HOST]`'s `writable_roots` moves into `[_hosts.HOST]`. The old

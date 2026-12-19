@@ -282,6 +282,25 @@ pub fn served() -> Option<&'static Served> {
     SERVED.get_or_init(|| None).as_ref()
 }
 
+/// A line to add where a harness was not found on this process's PATH, when
+/// `__serve` started it, and empty otherwise. That PATH is the one an ssh
+/// command gets on this host, run by the user's shell non-interactively, so it
+/// lacks whatever only an interactive shell's startup file adds; an operator
+/// who sees the harness in their own shell here would otherwise read the
+/// refusal as false. A harness looked up on a profile entry's `env.PATH`
+/// instead must not get it.
+pub fn ssh_path_note() -> String {
+    match served() {
+        Some(served) => format!(
+            "\n  This command came over ssh from {}, so it has the PATH an ssh command \
+             gets on this host, which lacks what only an interactive shell adds. \
+             See `hrafnar man remote`.",
+            served.origin_host
+        ),
+        None => String::new(),
+    }
+}
+
 /// The lifeline's read end, once: whoever takes it watches it.
 pub fn take_lifeline() -> Option<std::os::fd::OwnedFd> {
     use std::os::fd::FromRawFd;

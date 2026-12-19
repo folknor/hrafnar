@@ -266,8 +266,16 @@ async fn prepare(
         );
     };
     let home = session_home(harness_name, marker, record);
-    harness::refuse_continuation(harness_name, project_root, session_id, home)
-        .map_err(|e| anyhow::anyhow!("{e}\n  {NOTHING}"))?;
+    harness::refuse_continuation(harness_name, project_root, session_id, home).map_err(|e| {
+        // The same lookup `refuse_continuation` made, so the note never
+        // lands on its other refusal, a session the harness lost.
+        let note = if harness::is_available_to(harness_name, project_root, None) {
+            String::new()
+        } else {
+            crate::remote::ssh_path_note()
+        };
+        anyhow::anyhow!("{e}\n  {NOTHING}{note}")
+    })?;
     // The saved home must be selectable before the turn is signalled;
     // `RunSettings::from_inherited` checks again on the row as it is then.
     let env = harness::home_selector(harness_name, home, project_root)

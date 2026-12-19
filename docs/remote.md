@@ -60,6 +60,21 @@ host.
   connection sharing. `HRAFNAR_SSH` names another program to run in its
   place, with the same arguments.
 
+- every harness you run there, and what it needs (`node` for codex, a
+  `claude_token_command`'s tools), on that same PATH.
+
+That PATH is what the user's shell on HOST sets for a command run over ssh,
+not interactively and not as a login: a directory added only in an
+interactive shell's startup file is missing, so a harness your own shell
+there finds is not installed as far as `-H` goes, and a profile without
+`--harness` picks among the harnesses that are found. When `hrafnar` was
+found only in `~/.cargo/bin`, that directory is added to it. For zsh, set
+PATH in `~/.zshenv`, which every zsh reads. bash reads no user file for
+such a command on most systems, so on a bash host it is set system-wide or
+by sshd. A profile entry's `env.PATH` replaces it for that entry's runs.
+Over `-H`, a refusal that a harness is not installed says which PATH it
+searched.
+
 To see which harnesses HOST has, and whether its `hrafnar` supports them,
 run `hrafnar -H HOST list --json`.
 

@@ -679,17 +679,31 @@ async fn dispatch(
         );
     };
     let profile_def = cfg.require_profile(profile_name)?;
-    let prov_name = config::choose_harness(
-        profile_name,
-        profile_def,
-        cli.harness,
-        cfg.prefer(),
-        // On the PATH each entry's run would have.
-        &|h| {
-            let env = profile_def.entries.get(&h).and_then(|p| p.env.as_ref());
-            harness::is_available_to(h, &project_root, env)
-        },
-    )?;
+    let entry_path = |h: harness::Harness| {
+        profile_def
+            .entries
+            .get(&h)
+            .and_then(|p| p.env.as_ref())
+            .is_some_and(|env| env.contains_key("PATH"))
+    };
+    // On the PATH each entry's run would have.
+    let avail = |h: harness::Harness| {
+        let env = profile_def.entries.get(&h).and_then(|p| p.env.as_ref());
+        harness::is_available_to(h, &project_root, env)
+    };
+    let prov_name =
+        config::choose_harness(profile_name, profile_def, cli.harness, cfg.prefer(), &avail)
+            .map_err(|e| {
+                // Only the refusal that none is installed is about this PATH.
+                let none_found = cli.harness.is_none()
+                    && !profile_def.harnesses().any(avail)
+                    && profile_def.harnesses().any(|h| !entry_path(h));
+                if none_found {
+                    anyhow::anyhow!("{e}{}", crate::remote::ssh_path_note())
+                } else {
+                    e
+                }
+            })?;
     let definition = profile_def
         .entry(prov_name)
         .expect("choose_harness returns a harness the profile defines");
@@ -698,6 +712,11 @@ async fn dispatch(
     let settings =
         harness::RunSettings::from_profile(prov_name, Some(&definition)).with_standing_roots(&cfg);
     let installed = harness::is_available_to(prov_name, &project_root, settings.env());
+    let path_note = if settings.env().is_some_and(|env| env.contains_key("PATH")) {
+        String::new()
+    } else {
+        crate::remote::ssh_path_note()
+    };
     let target = admission::Target {
         harness: prov_name,
         project: &project_root,
@@ -712,7 +731,9 @@ async fn dispatch(
         if installed {
             admission::warn_unsupported(&target).await;
         } else {
-            errln!("warning: {prov_name} is not installed on this host; a real run would fail");
+            errln!(
+                "warning: {prov_name} is not installed on this host; a real run would fail{path_note}"
+            );
         }
         outln!("{assembled}");
         return Ok(CommandExit::Success);
@@ -726,7 +747,7 @@ async fn dispatch(
         bail!(
             "{prov_name} is not installed on this host (not found on the run's PATH)\n  \
              Nothing was launched. Install it, or pick another of the profile's \
-             harnesses with --harness, or another profile with -p."
+             harnesses with --harness, or another profile with -p.{path_note}"
         );
     }
 
