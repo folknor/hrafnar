@@ -1601,22 +1601,25 @@ fn journal_spawned_nothing(data: &DataDir, id: &LaunchId) -> bool {
             let Some(path) = journal_path(data, family, id) else {
                 return false;
             };
-            match crate::fsutil::read_jsonl(&path) {
-                Ok(bytes) => bytes
-                    .split(|b| *b == b'\n')
-                    .filter(|l| !l.is_empty())
-                    .all(|line| match serde_json::from_slice::<Event>(line) {
-                        Ok(
-                            Event::Resolved { .. }
-                            | Event::Interrupting { .. }
-                            | Event::Interrupted { .. }
-                            | Event::Outcome { .. }
-                            | Event::Disposition { .. },
-                        ) => true,
-                        Ok(Event::Attempt { .. } | Event::PreflightStarted { .. }) | Err(_) => {
-                            false
-                        }
-                    }),
+            let read = crate::fsutil::for_each_jsonl_line(&path, |_, line| {
+                if line.is_empty() {
+                    return std::ops::ControlFlow::Continue(());
+                }
+                match serde_json::from_slice::<Event>(line) {
+                    Ok(
+                        Event::Resolved { .. }
+                        | Event::Interrupting { .. }
+                        | Event::Interrupted { .. }
+                        | Event::Outcome { .. }
+                        | Event::Disposition { .. },
+                    ) => std::ops::ControlFlow::Continue(()),
+                    Ok(Event::Attempt { .. } | Event::PreflightStarted { .. }) | Err(_) => {
+                        std::ops::ControlFlow::Break(())
+                    }
+                }
+            });
+            match read {
+                Ok(flow) => flow.is_continue(),
                 Err(e) => e.kind() == std::io::ErrorKind::NotFound,
             }
         })
@@ -1729,17 +1732,26 @@ fn read_events(data: &DataDir, id: &LaunchId, unreadable: &mut Vec<String>) -> V
         let Some(path) = journal_path(data, family, id) else {
             continue;
         };
-        match crate::fsutil::read_jsonl(&path) {
-            Ok(bytes) => {
-                for line in bytes.split(|b| *b == b'\n').filter(|l| !l.is_empty()) {
-                    match serde_json::from_slice::<Event>(line) {
-                        Ok(event) => events.push(event),
-                        Err(e) => unreadable.push(format!("{}: {e}", path.display())),
-                    }
+        // A file that fails part way is named once, as unread, with nothing
+        // taken from its lines.
+        let (events_before, unreadable_before) = (events.len(), unreadable.len());
+        let read = crate::fsutil::for_each_jsonl_line(&path, |_, line| {
+            if !line.is_empty() {
+                match serde_json::from_slice::<Event>(line) {
+                    Ok(event) => events.push(event),
+                    Err(e) => unreadable.push(format!("{}: {e}", path.display())),
                 }
             }
+            std::ops::ControlFlow::Continue(())
+        });
+        match read {
+            Ok(_) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => unreadable.push(format!("{}: {e}", path.display())),
+            Err(e) => {
+                events.truncate(events_before);
+                unreadable.truncate(unreadable_before);
+                unreadable.push(format!("{}: {e}", path.display()));
+            }
         }
     }
     events

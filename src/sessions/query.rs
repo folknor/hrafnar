@@ -39,6 +39,13 @@ impl Snapshot {
         Self::of(Vec::new())
     }
 }
+impl Snapshot<super::FirstLine> {
+    /// As `read`, keeping only the first line of each prompt and response
+    /// (`FirstLine`): the same rows, and the same lines left out.
+    pub fn read_first_lines() -> Self {
+        Self::reported(super::read_log_in(crate::data::DataDir::process()).into())
+    }
+}
 impl Snapshot<Elided> {
     /// As `read`, without the prompts and response: the same rows, and the
     /// same lines left out (`Elided`).
@@ -75,9 +82,15 @@ impl<T> Snapshot<T> {
         }
         groups.into_values().filter_map(Session::new).collect()
     }
-    pub fn retain_project(&mut self, root: &std::path::Path) {
-        self.rows
-            .retain(|r| crate::project::same_project(&r.project, root));
+    /// Filters rows already decoded, deliberately: a listing reads every
+    /// project's rows first, because a session's latest row can lie in
+    /// another project (whether a queued message is this project's depends
+    /// on it) and labels resolve across projects. Filtering while decoding
+    /// would answer those from a partial log; `FirstLine` and `Elided` are
+    /// what keep the whole read small. Runs after the reader is known to be
+    /// there, since matching can canonicalize recorded paths.
+    pub fn retain_project(&mut self, matcher: &crate::project::ProjectMatch) {
+        self.rows.retain(|r| matcher.holds(&r.project));
     }
     pub fn latest(&self, id: &str) -> Option<&SessionRow<T>> {
         self.find(id).map(|s| s.latest())

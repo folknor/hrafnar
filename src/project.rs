@@ -284,6 +284,45 @@ pub fn same_project(recorded: &str, root: &Path) -> bool {
     rec == root || ProjectRoot::observe(rec) == ProjectRoot::observe(root)
 }
 
+/// `same_project` against one root over many recorded strings, as a listing
+/// filters a whole log: the root is observed once and each distinct recorded
+/// string once, rather than both canonicalized again for every row. A log
+/// names few projects and many rows, and each observation is filesystem IO,
+/// slow on a dead mount. The answers hold for one command, not across a
+/// change to the filesystem made while it runs.
+pub struct ProjectMatch {
+    root: PathBuf,
+    observed: std::cell::OnceCell<ProjectRoot>,
+    seen: std::cell::RefCell<std::collections::HashMap<String, bool>>,
+}
+
+impl ProjectMatch {
+    pub fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            observed: std::cell::OnceCell::new(),
+            seen: std::cell::RefCell::default(),
+        }
+    }
+
+    /// `same_project(recorded, root)`.
+    pub fn holds(&self, recorded: &str) -> bool {
+        let rec = Path::new(recorded);
+        if rec == self.root {
+            return true;
+        }
+        if let Some(known) = self.seen.borrow().get(recorded) {
+            return *known;
+        }
+        let root = self
+            .observed
+            .get_or_init(|| ProjectRoot::observe(&self.root));
+        let holds = ProjectRoot::observe(rec) == *root;
+        self.seen.borrow_mut().insert(recorded.to_owned(), holds);
+        holds
+    }
+}
+
 /// Where to look for the project's `.hrafnar.toml`.
 ///
 /// The two cases are kept apart because they permit different things, and a
@@ -487,5 +526,33 @@ mod tests {
     fn a_vanished_recorded_project_keeps_its_raw_identity() {
         assert!(same_project("/no/such/dir", Path::new("/no/such/dir")));
         assert!(!same_project("/no/such/dir", Path::new("/no/such/other")));
+    }
+
+    #[test]
+    fn a_project_match_answers_as_same_project_does() {
+        use std::os::unix::fs::symlink;
+        let base = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        std::fs::create_dir_all(base.join("one")).expect("one");
+        std::fs::create_dir_all(base.join("two")).expect("two");
+        symlink(base.join("one"), base.join("alias")).expect("alias");
+        let root = base.join("one");
+        let matcher = ProjectMatch::new(root.clone());
+        let path = |name: &str| base.join(name).to_str().expect("utf8 fixture").to_owned();
+        for recorded in [
+            path("one"),
+            path("alias"),
+            path("two"),
+            path("gone"),
+            path("alias"),
+        ] {
+            assert_eq!(
+                matcher.holds(&recorded),
+                same_project(&recorded, &root),
+                "{recorded}"
+            );
+        }
+        std::fs::remove_dir_all(&base).expect("cleanup");
     }
 }

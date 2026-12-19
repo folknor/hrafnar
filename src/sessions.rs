@@ -117,7 +117,8 @@ impl fmt::Display for Age {
 
 /// One row of the session log. `T` is how the row holds its two prompts and
 /// its response: `String` for the row as written and for a reader that shows
-/// them, `Elided` for a reader that never does (`query::Snapshot::read_elided`).
+/// them, `FirstLine` for one that shows only their first line, `Elided` for a
+/// reader that never does (`query::Snapshot::read_elided`).
 #[derive(Serialize, Deserialize, Clone)]
 pub struct SessionRow<T = String> {
     pub timestamp: String,
@@ -354,6 +355,58 @@ impl<'de> Deserialize<'de> for Elided {
     }
 }
 
+/// A row's prompt or response cut to its first line, at most
+/// `FirstLine::CHARS` characters and `...` when cut: what a listing shows,
+/// without the rest of the text held. Validated as `Elided` is, so a row
+/// decodes or fails exactly as it would whole, and likewise not `Serialize`:
+/// the cut text must never pass for the row's.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FirstLine(String);
+
+impl FirstLine {
+    pub const CHARS: usize = 80;
+
+    pub fn of(text: &str) -> Self {
+        let line = text.lines().next().unwrap_or("");
+        let mut chars = line.chars();
+        let mut cut: String = chars.by_ref().take(Self::CHARS).collect();
+        // One char past the limit says whether it was cut, without counting
+        // the rest of a line that can run to the whole response.
+        if chars.next().is_some() {
+            cut.push_str("...");
+        }
+        Self(cut)
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for FirstLine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl<'de> Deserialize<'de> for FirstLine {
+    fn deserialize<D: serde::Deserializer<'de>>(
+        deserializer: D,
+    ) -> std::result::Result<Self, D::Error> {
+        struct Cut;
+        impl serde::de::Visitor<'_> for Cut {
+            type Value = FirstLine;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a string")
+            }
+            fn visit_str<E>(self, text: &str) -> std::result::Result<FirstLine, E> {
+                Ok(FirstLine::of(text))
+            }
+        }
+        deserializer.deserialize_str(Cut)
+    }
+}
+
 impl<T> SessionRow<T> {
     /// The directory the run recorded its session under, when the row is one
     /// of `harness` and recorded it.
@@ -447,18 +500,18 @@ pub fn may_have_row(data: &crate::data::DataDir, session_id: &str) -> std::io::R
         let Some(path) = data.sessions(family) else {
             continue;
         };
-        let content = match crate::fsutil::read_jsonl(&path) {
-            Ok(content) => content,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+        let found = crate::fsutil::for_each_jsonl_line(&path, |_, line| {
+            if !line.iter().all(u8::is_ascii_whitespace) && Names::of(line).may_be(session_id) {
+                std::ops::ControlFlow::Break(())
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        });
+        match found {
+            Ok(std::ops::ControlFlow::Break(())) => return Ok(true),
+            Ok(std::ops::ControlFlow::Continue(())) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e),
-        };
-        for line in content.split(|byte| *byte == b'\n') {
-            if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
-            }
-            if Names::of(line).may_be(session_id) {
-                return Ok(true);
-            }
         }
     }
     Ok(false)
@@ -784,26 +837,17 @@ pub fn read_log_in<T: serde::de::DeserializeOwned>(data: &crate::data::DataDir) 
             Some(p) => p,
             None => continue,
         };
-        let content = match crate::fsutil::read_jsonl(&path) {
-            Ok(c) => c,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(e) => {
-                unread.problems.push(LogProblem::Unreadable {
-                    path,
-                    error: e.to_string(),
-                });
-                continue;
-            }
-        };
+        // A file that fails part way is unread as a whole: nothing taken
+        // from its lines stays behind to pass for what it holds.
+        let (rows_before, lines_before) = (rows.len(), unread.lines.len());
         let mut skipped: Option<(usize, usize, usize, RowFault)> = None;
-        for (index, line) in content.split(|byte| *byte == b'\n').enumerate() {
+        let read = crate::fsutil::for_each_jsonl_line(&path, |number, line| {
             if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
+                return std::ops::ControlFlow::Continue(());
             }
             match serde_json::from_slice::<SessionRow<T>>(line) {
                 Ok(r) => rows.push(r),
                 Err(e) => {
-                    let number = index + 1;
                     let fault = RowFault::of(&e);
                     unread.lines.push(SkippedLine {
                         path: path.clone(),
@@ -819,6 +863,20 @@ pub fn read_log_in<T: serde::de::DeserializeOwned>(data: &crate::data::DataDir) 
                         None => skipped = Some((1, number, number, fault)),
                     }
                 }
+            }
+            std::ops::ControlFlow::Continue(())
+        });
+        match read {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                rows.truncate(rows_before);
+                unread.lines.truncate(lines_before);
+                unread.problems.push(LogProblem::Unreadable {
+                    path,
+                    error: e.to_string(),
+                });
+                continue;
             }
         }
         if let Some((count, first_line, last_line, first_fault)) = skipped {
@@ -1087,7 +1145,23 @@ mod tests {
                 "{}",
                 String::from_utf8_lossy(&line)
             );
+            assert_eq!(
+                outcome::<FirstLine>(&line),
+                outcome::<String>(&line),
+                "{}",
+                String::from_utf8_lossy(&line)
+            );
         }
+    }
+
+    #[test]
+    fn a_first_line_keeps_the_first_line_cut_to_its_limit() {
+        assert_eq!(FirstLine::of("one\ntwo").as_str(), "one");
+        assert_eq!(FirstLine::of("").as_str(), "");
+        let exact = "é".repeat(FirstLine::CHARS);
+        assert_eq!(FirstLine::of(&exact).as_str(), exact);
+        let long = format!("{exact}x\nmore");
+        assert_eq!(FirstLine::of(&long).as_str(), format!("{exact}..."));
     }
 
     #[test]

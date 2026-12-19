@@ -441,42 +441,44 @@ impl Index {
                     }
                 }
                 let path = dir.path().join("audit.jsonl");
-                let content = match crate::fsutil::read_jsonl(&path) {
-                    Ok(content) => content,
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(e) => {
-                        self.unread.problems.push(LogProblem::Unreadable {
-                            path,
-                            error: e.to_string(),
-                        });
-                        continue;
-                    }
-                };
-                self.read_audit_lines(&path, &content, &mut out);
+                match self.read_audit_file(&path, &mut out) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => self.unread.problems.push(LogProblem::Unreadable {
+                        path,
+                        error: e.to_string(),
+                    }),
+                }
             }
         }
         out
     }
 
-    fn read_audit_lines(
+    /// One project's audit log into `out`. On an error nothing read from the
+    /// file stays in `out` or among the skipped lines: the caller records the
+    /// whole file as unread.
+    fn read_audit_file(
         &mut self,
         path: &std::path::Path,
-        content: &[u8],
         out: &mut Vec<crate::audit::AuditEntry>,
-    ) {
+    ) -> std::io::Result<()> {
+        use std::ops::ControlFlow::Continue;
+        let (out_before, lines_before) = (out.len(), self.unread.lines.len());
+        let nodes = &self.nodes;
+        let lines = &mut self.unread.lines;
         let mut skipped: Option<(usize, usize, usize, RowFault)> = None;
-        for (index, line) in content.split(|byte| *byte == b'\n').enumerate() {
+        let read = crate::fsutil::for_each_jsonl_line(path, |number, line| {
             if line.iter().all(u8::is_ascii_whitespace) {
-                continue;
+                return Continue(());
             }
             let fault = match RunNames::of(line) {
-                RunNames::Before => continue,
-                RunNames::Run(run) if self.nodes.contains_key(&run) => continue,
+                RunNames::Before => return Continue(()),
+                RunNames::Run(run) if nodes.contains_key(&run) => return Continue(()),
                 RunNames::Run(run) => {
                     match serde_json::from_slice::<crate::audit::AuditEntry>(line) {
                         Ok(entry) => {
                             out.push(entry);
-                            continue;
+                            return Continue(());
                         }
                         Err(e) => (audit_fault(&e), RunNames::Run(run)),
                     }
@@ -485,8 +487,7 @@ impl Index {
                 any @ RunNames::Any(_) => (RowFault::NotJson, any),
             };
             let (fault, names) = fault;
-            let number = index + 1;
-            self.unread.lines.push(SkippedAudit {
+            lines.push(SkippedAudit {
                 path: path.to_path_buf(),
                 number,
                 fault,
@@ -499,6 +500,12 @@ impl Index {
                 }
                 None => skipped = Some((1, number, number, fault)),
             }
+            Continue(())
+        });
+        if let Err(e) = read {
+            out.truncate(out_before);
+            self.unread.lines.truncate(lines_before);
+            return Err(e);
         }
         if let Some((count, first_line, last_line, first_fault)) = skipped {
             self.unread.problems.push(LogProblem::SkippedRows {
@@ -509,6 +516,7 @@ impl Index {
                 first_fault,
             });
         }
+        Ok(())
     }
 }
 

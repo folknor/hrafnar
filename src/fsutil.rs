@@ -130,17 +130,59 @@ fn append_jsonl_with(
     write(&mut file, &encoded)
 }
 
-/// Snapshot bytes, not UTF-8: a failed append may stop inside a character.
-/// Content readers split physical lines so one damaged fragment cannot hide
-/// the earlier or later valid records. Old unlocked writers cannot participate
-/// in this cooperative protocol; no cross-version atomicity is claimed.
-pub(crate) fn read_jsonl(path: &Path) -> std::io::Result<Vec<u8>> {
-    use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
+/// Hand `each` every physical line of a JSONL log, numbered from 1 with blank
+/// lines counted, until it breaks. Bytes, not UTF-8: a failed append may stop
+/// inside a character, and splitting physical lines keeps one damaged fragment
+/// from hiding the valid records around it. A final fragment with no newline
+/// is a line too.
+///
+/// One line is held at a time, so memory is bounded by the longest row, not
+/// the log. The snapshot is the length seen under `LOCK_SH`: with no writer
+/// mid-append, the bytes before it end on a row boundary or a historical
+/// damaged tail, and since `append_jsonl` only ever appends (`O_APPEND` puts
+/// even its repair separator at the end), they cannot change after the lock is
+/// released. So the lock is held for an `fstat`, never across the parse, and
+/// rows appended meanwhile are left for the next read. Old unlocked writers
+/// cannot participate in this cooperative protocol; no cross-version
+/// atomicity is claimed.
+///
+/// An error part way through means the lines handed over so far are not the
+/// file: the caller drops what it took from them and records the file as
+/// unread.
+pub(crate) fn for_each_jsonl_line(
+    path: &Path,
+    mut each: impl FnMut(usize, &[u8]) -> std::ops::ControlFlow<()>,
+) -> std::io::Result<std::ops::ControlFlow<()>> {
+    use std::io::{BufRead, Read};
+    let file = std::fs::File::open(path)?;
+    // Before the lock: on a directory, `flock` can fail with an error that
+    // would hide what is wrong, and a zero length would read as an empty log.
+    let kind = file.metadata()?.file_type();
+    if kind.is_dir() {
+        return Err(std::io::Error::from_raw_os_error(libc::EISDIR));
+    }
+    if !kind.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
     log_lock(&file, libc::LOCK_SH)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok(bytes)
+    // Under the lock, never the length from before it: that one could cut
+    // through a row a writer was appending.
+    let len = file.metadata()?.len();
+    log_lock(&file, libc::LOCK_UN)?;
+    let mut reader = std::io::BufReader::new(file.take(len));
+    let mut line = Vec::new();
+    let mut number = 0;
+    loop {
+        line.clear();
+        if reader.read_until(b'\n', &mut line)? == 0 {
+            return Ok(std::ops::ControlFlow::Continue(()));
+        }
+        number += 1;
+        let body = line.strip_suffix(b"\n").unwrap_or(&line);
+        if each(number, body).is_break() {
+            return Ok(std::ops::ControlFlow::Break(()));
+        }
+    }
 }
 
 #[cfg(test)]

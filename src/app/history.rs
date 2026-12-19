@@ -673,23 +673,21 @@ pub(super) fn run_sessions(
     selector: Option<&str>,
     selection: &super::usage::Selection,
 ) -> Result<()> {
-    let project_filter: Option<std::path::PathBuf> = if all {
+    let project_filter: Option<project::ProjectMatch> = if all {
         None
     } else {
         // Only which project we are in matters here, so no project config is
         // parsed: a broken one must not stop the operator listing sessions.
         // (A registered `-C` name does read the global file, to find it.)
         let sel = project::select(selector)?;
-        Some(match config::project_root(&sel)? {
-            Some(root) => root.to_path_buf(),
-            None => sel.dir().to_path_buf(),
-        })
+        Some(project::ProjectMatch::new(
+            match config::project_root(&sel)? {
+                Some(root) => root.to_path_buf(),
+                None => sel.dir().to_path_buf(),
+            },
+        ))
     };
-    let in_filter = |p: &str| {
-        project_filter
-            .as_ref()
-            .is_none_or(|root| project::same_project(p, root))
-    };
+    let in_filter = |p: &str| project_filter.as_ref().is_none_or(|m| m.holds(p));
 
     // Runs that are happening *right now*. The sidecar is only written when a
     // run returns, so without this a session with a turn in flight is
@@ -697,7 +695,9 @@ pub(super) fn run_sessions(
     // touch count that has not moved. During the codex hang that motivated the
     // watchdog, that ambiguity is what made a wedged 10-hour run look like
     // nothing was happening at all.
-    let snapshot = sessions::query::Snapshot::read();
+    // Every project's rows, with only the opener's first line shown of any
+    // text (`retain_project` says why the filter comes after).
+    let snapshot = sessions::query::Snapshot::read_first_lines();
     // A selection matches recorded invocations, which a turn in flight or a
     // queued message does not have yet: with one, those are left out.
     let selecting = !selection.is_empty();
@@ -805,7 +805,8 @@ pub(super) fn run_sessions(
     }
 
     // The reader is gone: the project filter below can canonicalize the path
-    // of every recorded row, slow on a dead mount, for output nobody reads.
+    // of every project the log names, slow on a dead mount, for output nobody
+    // reads.
     if !crate::out::stdout_open() {
         return Ok(());
     }
@@ -827,8 +828,8 @@ pub(super) fn run_sessions(
             .rows
             .retain(|row| selected.contains(&row.session_id));
     }
-    if let Some(root) = &project_filter {
-        snapshot.retain_project(root);
+    if let Some(matcher) = &project_filter {
+        snapshot.retain_project(matcher);
     }
 
     if snapshot.rows.is_empty() {
@@ -846,8 +847,8 @@ pub(super) fn run_sessions(
 
     struct Row<'a> {
         latest_secs: Option<u64>,
-        opener: &'a sessions::SessionRow,
-        latest: &'a sessions::SessionRow,
+        opener: &'a sessions::SessionRow<sessions::FirstLine>,
+        latest: &'a sessions::SessionRow<sessions::FirstLine>,
         touches: usize,
     }
     let mut rows: Vec<_> = snapshot
@@ -875,8 +876,7 @@ pub(super) fn run_sessions(
             row.touches
         );
         outln!("       session: {}", row.latest.session_id);
-        let opened = first_line_truncated(&row.opener.operator_prompt, 80);
-        outln!("       opened:  {opened}");
+        outln!("       opened:  {}", row.opener.operator_prompt);
         if all {
             outln!("       project: {}", row.opener.project);
         }
@@ -908,20 +908,20 @@ pub(super) fn run_invocation_list(
         None
     } else {
         let sel = project::select(selector)?;
-        Some(match config::project_root(&sel)? {
-            Some(root) => root.to_path_buf(),
-            None => sel.dir().to_path_buf(),
-        })
+        Some(project::ProjectMatch::new(
+            match config::project_root(&sel)? {
+                Some(root) => root.to_path_buf(),
+                None => sel.dir().to_path_buf(),
+            },
+        ))
     };
-    let snapshot = sessions::query::Snapshot::read();
+    // No prompt or response is listed.
+    let snapshot = sessions::query::Snapshot::read_elided();
     let index = sessions::labels::Index::new(&snapshot.rows);
-    let mut rows: Vec<&sessions::SessionRow> = snapshot
+    let mut rows: Vec<&sessions::SessionRow<sessions::Elided>> = snapshot
         .rows
         .iter()
-        .filter(|row| {
-            root.as_ref()
-                .is_none_or(|root| project::same_project(&row.project, root))
-        })
+        .filter(|row| root.as_ref().is_none_or(|m| m.holds(&row.project)))
         .filter(|row| selection.matches(row, &index))
         .collect();
     // Stable: equal epochs keep recording order.
@@ -998,7 +998,7 @@ struct Listed<'a> {
 }
 
 impl<'a> Listed<'a> {
-    fn of(row: &'a sessions::SessionRow, index: &sessions::labels::Index) -> Self {
+    fn of<T>(row: &'a sessions::SessionRow<T>, index: &sessions::labels::Index<'_, T>) -> Self {
         Self {
             run_id: row.run_id.as_deref(),
             session: &row.session_id,
@@ -1019,17 +1019,6 @@ impl<'a> Listed<'a> {
             started_epoch: row.started_epoch,
         }
     }
-}
-
-fn first_line_truncated(s: &str, max_chars: usize) -> String {
-    let line = s.lines().next().unwrap_or("");
-    let count = line.chars().count();
-    if count <= max_chars {
-        return line.to_string();
-    }
-    let mut out: String = line.chars().take(max_chars).collect();
-    out.push_str("...");
-    out
 }
 
 #[cfg(test)]

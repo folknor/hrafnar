@@ -336,14 +336,12 @@ pub(super) fn run_usage(
             None => sel.dir().to_path_buf(),
         })
     };
+    let matcher = root.clone().map(project::ProjectMatch::new);
     let cutoff = window.map(|w| crate::harness::now_epoch_secs().saturating_sub(w.as_secs()));
     let snapshot = sessions::query::Snapshot::read_elided();
     let mut report = build(
         &snapshot,
-        |p| {
-            root.as_ref()
-                .is_none_or(|root| project::same_project(p, root))
-        },
+        |p| matcher.as_ref().is_none_or(|m| m.holds(p)),
         cutoff,
         selection,
         group_by,
