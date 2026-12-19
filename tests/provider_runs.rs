@@ -4136,7 +4136,10 @@ interrupted() {
     printf 'error: interrupted\n' >&2
     exit 1
 }
-case "$STUB_MODE" in await-interrupt|denied-then-await) trap interrupted INT ;; esac
+case "$STUB_MODE" in
+    await-interrupt|denied-then-await) trap interrupted INT ;;
+    quota-db) trap interrupted TERM ;;
+esac
 # agy without a login, in agy 1.6.1's words: refused on stderr before
 # `init`, nothing on stdout. `denied-then-logged-out` is refused so on the
 # continuation after a denial.
@@ -4145,6 +4148,11 @@ if [ "$STUB_MODE" = logged-out ] || { [ "$STUB_MODE" = denied-then-logged-out ] 
     exit 1
 fi
 printf '{"event":"init","conversation_id":"%s","init":{}}\n' "$sid"
+if [ "$STUB_MODE" = quota-db ]; then
+    printf '%s' "$sid" > "$STUB_DIR/quota-db-sid"
+    : > "$STUB_DIR/quota-db-ready"
+    while :; do sleep 0.05; done
+fi
 # Out of quota mid-turn, as agy 1.6.1 recorded it: the result's error, the
 # payload on stderr, exit 3.
 if [ "$STUB_MODE" = quota ]; then
@@ -4176,7 +4184,11 @@ printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","r
 "#
         }
     };
-    let answer = version::answer(harness);
+    let answer = if mode == "quota-db" {
+        "if [ \"$1\" = --version ]; then echo 1.6.1; exit 0; fi".to_owned()
+    } else {
+        version::answer(harness)
+    };
     let script = scratch.write_stub(&format!(
         r#"
 [ "$1" = 'prefix with spaces' ] || exit 81
@@ -4730,6 +4742,88 @@ async fn an_agy_quota_refusal_is_blocked_with_an_estimated_reset() {
         "{} not in {before}..{after} + {secs}",
         reset.at
     );
+}
+
+/// An executor refusal persisted only in agy's conversation database.
+#[tokio::test]
+async fn an_agy_quota_database_refusal_ends_the_hung_process() {
+    use hrafnar::harness::{Basis, BlockKind, Termination, WatchdogTermination};
+    use prost::encoding::{bytes, uint64};
+    use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+    let scratch = Scratch::new();
+    let (launch, runtime) = protocol_fixture(&scratch, Harness::Agy, false, None, "quota-db");
+    let publish = async {
+        while !scratch.root.join("quota-db-ready").exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let sid = std::fs::read_to_string(scratch.root.join("quota-db-sid")).expect("agy id");
+        let dir = scratch
+            .root
+            .join("agy-home/.gemini/antigravity-cli/conversations");
+        std::fs::create_dir_all(&dir).expect("conversation directory");
+        let db = rusqlite::Connection::open(dir.join(format!("{sid}.db"))).expect("database");
+        db.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0;
+             CREATE TABLE trajectory_meta (trajectory_id TEXT, cascade_id TEXT);
+             CREATE TABLE steps (idx INTEGER PRIMARY KEY, step_type INTEGER,
+                 status INTEGER, step_format INTEGER, step_payload BLOB);",
+        )
+        .expect("schema");
+        db.execute(
+            "INSERT INTO trajectory_meta VALUES ('trajectory', ?1)",
+            [&sid],
+        )
+        .expect("metadata");
+
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).expect("clock");
+        let mut stamp = Vec::new();
+        uint64::encode(1, &now.as_secs(), &mut stamp);
+        uint64::encode(2, &u64::from(now.subsec_nanos()), &mut stamp);
+        let mut reference = Vec::new();
+        bytes::encode(1, &b"trajectory".to_vec(), &mut reference);
+        uint64::encode(2, &79, &mut reference);
+        bytes::encode(4, &sid.into_bytes(), &mut reference);
+        let mut metadata = Vec::new();
+        bytes::encode(1, &stamp, &mut metadata);
+        bytes::encode(20, &reference, &mut metadata);
+        let mut status = Vec::new();
+        let error = b"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h32m11s.";
+        bytes::encode(2, &error.to_vec(), &mut status);
+        uint64::encode(7, &429, &mut status);
+        let mut provider_error = Vec::new();
+        bytes::encode(3, &status, &mut provider_error);
+        let mut step = Vec::new();
+        uint64::encode(1, &17, &mut step);
+        uint64::encode(4, &3, &mut step);
+        bytes::encode(5, &metadata, &mut step);
+        bytes::encode(24, &provider_error, &mut step);
+        db.execute("INSERT INTO steps VALUES (79, 17, 3, 0, ?1)", [&step])
+            .expect("refusal");
+        (db, now.as_secs())
+    };
+    // Keep the writer open, so the refusal lives in the WAL when observed.
+    let (result, (_db, created)) = tokio::time::timeout(Duration::from_secs(12), async {
+        tokio::join!(invoke(launch, None, &runtime, None), publish)
+    })
+    .await
+    .expect("agy was reaped within seconds of publication");
+    let turn = result.output.expect("a turn ran");
+    assert!(!turn.outcome.has_answer());
+    assert_eq!(
+        turn.outcome.termination(),
+        Some(&Termination::Watchdog(WatchdogTermination::QuotaRefusal)),
+    );
+    let blocked = result.blocked.expect("blocked");
+    assert_eq!(blocked.kind, BlockKind::Quota);
+    assert_eq!(
+        blocked.text.as_bytes(),
+        b"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 2h32m11s."
+    );
+    let reset = blocked.reset.expect("estimated reset");
+    assert_eq!(reset.basis, Basis::Estimated);
+    assert_eq!(reset.at, created + 2 * 3600 + 32 * 60 + 11);
 }
 
 /// A denial continuation refused for a missing login: the run keeps the

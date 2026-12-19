@@ -20,7 +20,8 @@
 //!   history. Each line agy reads is one turn of the same process; a
 //!   continuation after a permission denial still goes to a new process
 //!   (`run_agy` says why).
-//! - The `result` event and an `AGY_ERROR:` stderr line decide the turn; the
+//! - The `result` event and an `AGY_ERROR:` stderr line decide the turn.
+//!   A live quota watchdog can end an open turn using its database. The
 //!   exit status is forensics, kept on the digest once `init` was seen (a
 //!   usage error exits before it, so it is an error with no digest).
 //!   `reference/agy.md` holds what each status means. `docs/` deliberately
@@ -73,6 +74,8 @@
 //!   host paths for the shell, the host's `/tmp` and some tool caches
 //!   writable among them; a sandboxed shell write outside its writable
 //!   mounts is no denial, just a filesystem error the model sees.
+
+mod quota_watch;
 
 use super::stream::{Capture, Observer, read_stream};
 use super::*;
@@ -250,12 +253,13 @@ fn quota_short_error(payload: &serde_json::Value) -> Option<&str> {
     let short_error = payload
         .get("short_error")
         .and_then(serde_json::Value::as_str)?;
-    let quota = status == Some(AGY_QUOTA_STATUS)
-        && code == Some(429)
-        && short_error
-            .strip_prefix(AGY_QUOTA_PREFIX)
-            .is_some_and(|rest| rest.starts_with(AGY_QUOTA_LITERAL));
+    let quota = status == Some(AGY_QUOTA_STATUS) && code == Some(429) && quota_text(short_error);
     quota.then_some(short_error)
+}
+
+fn quota_text(text: &str) -> bool {
+    text.strip_prefix(AGY_QUOTA_PREFIX)
+        .is_some_and(|rest| rest.starts_with(AGY_QUOTA_LITERAL))
 }
 
 /// The seconds in `Resets in <N>h<N>m<N>s.`: at least one component, in
@@ -417,6 +421,9 @@ pub(super) struct AgyStream {
     /// agy prints a result with an empty `conversation_id` when it fails
     /// before `init`), but it vetoes attributing a refusal to this run.
     unattributed: bool,
+    watch_updates: u64,
+    watch_index: Option<u64>,
+    active_tools: std::collections::BTreeSet<u64>,
 }
 
 /// What a line told the reader to do beyond recording it.
@@ -550,7 +557,28 @@ impl AgyStream {
         }
     }
 
+    fn quota_progress(&self) -> Option<(String, u64)> {
+        let session = self.session.as_ref()?;
+        (self.quota_attributable() && self.results.is_empty() && self.active_tools.is_empty())
+            .then(|| (session.clone(), self.watch_updates))
+    }
+
+    fn quota_attributable(&self) -> bool {
+        self.protocol.is_empty() && !self.unattributed && self.results.len() <= 1 && !self.lost()
+    }
+
     fn step(&mut self, step: &serde_json::Value) {
+        self.watch_updates = self.watch_updates.saturating_add(1);
+        if let Some(index) = step.get("step_index").and_then(serde_json::Value::as_u64) {
+            self.watch_index = self.watch_index.max(Some(index));
+            if step.get("step_type").and_then(|t| t.as_str()) == Some("tool") {
+                if step.get("state").and_then(|s| s.as_str()) == Some("ACTIVE") {
+                    self.active_tools.insert(index);
+                } else {
+                    self.active_tools.remove(&index);
+                }
+            }
+        }
         match step.get("step_type").and_then(|t| t.as_str()) {
             Some("agent_response") => {}
             Some("tool") => {
@@ -786,11 +814,7 @@ fn refusal(stream: &AgyStream, stderr: &AgyStderr) -> Option<Blocked> {
     // A lost stdout line could have been a second result or another
     // conversation's output, either of which vetoes. stdout's end is not
     // required: a leftover process holding the pipe hides nothing agy wrote.
-    let attributable = stream.protocol.is_empty()
-        && !stream.unattributed
-        && stream.results.len() <= 1
-        && !stream.lost();
-    stderr.quota().filter(|_| attributable)
+    stderr.quota().filter(|_| stream.quota_attributable())
 }
 
 /// Classify a finished process from its decoded stream and stderr: `stderr`
@@ -1468,6 +1492,14 @@ async fn run_agy_process(
         &[],
         Stdin::Pipe(prompt_line(prompt)),
     );
+    let watch = if admission.check().version.as_deref() == Some("1.6.1")
+        && let Some(dir) =
+            crate::transcript::agy_dir(launch.settings.env.as_ref(), launch.root.as_path())
+    {
+        quota_watch::Watch::new(dir, start).await
+    } else {
+        None
+    };
     let (mut run, pipes) = Run::spawn(
         harness,
         &spec,
@@ -1504,10 +1536,16 @@ async fn run_agy_process(
     run.track(&stdout_task);
     run.track(&stderr_task);
     run.launch(launched).await?;
-    // agy's executor error in the CLI log carries no conversation id.
-    // A child and its parent can both fail before the child's completion
-    // is logged on another thread, so proximity cannot attribute the 429.
-    run.wait(std::future::pending::<()>()).await;
+    // Executor log lines carry no conversation id. Timing and silence
+    // cannot distinguish the main conversation's refusal from a child's.
+    let quota = run
+        .wait(async {
+            match watch {
+                Some(watch) => watch.wait(&decoded, &framed).await,
+                None => std::future::pending().await,
+            }
+        })
+        .await;
     let ended = run.finish().await;
     let status = ended.status;
     let leftovers = ended.leftovers;
@@ -1541,10 +1579,28 @@ async fn run_agy_process(
         .unwrap_or_default();
     // Read before the outcome is settled, so nothing that later clears the
     // stated reason (an interrupt) can clear the refusal with it.
-    let blocked = refusal(&stream, &framed);
+    let ended_on_quota = quota.is_some();
+    let blocked = refusal(&stream, &framed).or_else(|| {
+        // A result produced by the signal can confirm the interruption.
+        // A genuine result or conflicting stderr gets the normal verdict.
+        let only_interrupted = stream
+            .results
+            .iter()
+            .all(|result| result.finished_reason.as_deref() == Some("interrupted"));
+        quota.filter(|_| {
+            stream.quota_attributable()
+                && only_interrupted
+                && framed.whole()
+                && framed.payloads.is_empty()
+        })
+    });
     let stdin_ok = ended.stdin.is_ok();
-    let (text, outcome, denials, cut) = match interpret(&stream, &framed, &stderr, status.success())
-    {
+    let (text, outcome, denials, cut) = match interpret(
+        &stream,
+        &framed,
+        &stderr,
+        status.success() && !ended_on_quota,
+    ) {
         AgyTurn::Turn {
             text,
             outcome,
@@ -1576,7 +1632,11 @@ async fn run_agy_process(
         }
     };
     let outcome = {
-        let outcome = outcome.ended(interrupt_requested, stopped_by_signal, None);
+        let outcome = outcome.ended(
+            interrupt_requested,
+            stopped_by_signal,
+            ended_on_quota.then_some(Termination::Watchdog(WatchdogTermination::QuotaRefusal)),
+        );
         if outcome.interrupted() {
             Outcome {
                 stated: None,
@@ -1592,7 +1652,12 @@ async fn run_agy_process(
     // was read whole with no line dropped, so no `AGY_ERROR` line can have
     // gone unseen.
     let cut = cut.filter(|_| {
-        status.success() && stdin_ok && !interrupt_requested && !stopped_by_signal && framed.whole()
+        status.success()
+            && stdin_ok
+            && !ended_on_quota
+            && !interrupt_requested
+            && !stopped_by_signal
+            && framed.whole()
     });
     let stderr = death_stderr(&outcome, blocked.as_ref(), &stderr, &redactor);
     Ok(AgyProcess {
@@ -1601,7 +1666,7 @@ async fn run_agy_process(
         denials,
         cut,
         stderr,
-        usage: stream.own_usage(interrupt_requested || stopped_by_signal),
+        usage: stream.own_usage(interrupt_requested || stopped_by_signal || ended_on_quota),
         results: Some(u32::try_from(stream.results.len()).unwrap_or(u32::MAX)),
         status,
         model_evidence: stream.evidence.at(),

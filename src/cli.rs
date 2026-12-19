@@ -136,9 +136,9 @@ grok run omits it when it captured a clean answer and exited 0:
                     the run fails even if an answer was captured
   terminated by hrafnar
                     why hrafnar ended the turn: an interrupt, a signal, its
-                    deadline, or the stall watchdog, which stops a codex run
-                    that makes no progress, retrying a model at capacity
-                    included
+                    deadline, an agy quota refusal that left the turn open,
+                    or the codex stall watchdog, which also covers retries
+                    of a model at capacity
   last retry notice on a run with no answer, the latest request codex said
                     it was retrying, and how long before the end; codex may
                     have recovered since. Never a turn failure

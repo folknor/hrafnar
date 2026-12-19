@@ -423,9 +423,21 @@ the writing behaviour below.
   with `--mode auto`). In the conversations on disk,
   checked against the call each step holds in `conversations/<id>.db`,
   no result stood at another call's position.
-- A step can be missing from the transcript and present in that database:
-  the one opened was a provider error (HTTP 429, quota exhausted). It leaves
-  a hole in `step_index`.
+- In an agy 1.6.1 quota hang, the main transcript ended at step 78. Its
+  provider quota errors are in the main conversation database at steps
+  67, 69, 72, 75, 77 and 79, absent from both JSONL transcripts. After the
+  first refusal the remaining steps were system messages and further
+  refusals. The database file was last modified 30 seconds after step 79
+  and over 17 minutes before interrupt. The WAL was unavailable for
+  inspection, so the exact live publication delay is unknown.
+- The CLI's executor error lines are shared by the main conversation and
+  its children and carry no conversation identifier. The database's
+  provider-error step carries the conversation, trajectory and step index,
+  the HTTP status, a short error and a creation timestamp. The adapter
+  accepts this source for 1.6.1. It reads committed rows without
+  checkpointing and checks that the new tail is still a refusal after a
+  short quiet window. A reset duration in the row is relative to that
+  step's creation time.
 
 ## Prompt cache
 

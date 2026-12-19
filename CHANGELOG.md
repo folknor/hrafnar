@@ -5,6 +5,10 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- End an agy 1.6.1 turn that stays open after the main conversation records
+  an individual quota refusal. The run reports `blocked: quota` and keeps
+  its session ID.
+
 - Authentication and quota refusals print one digest on stdout, including
   before the harness starts a turn. Live errors include their causes.
   Follow the next-move advice after

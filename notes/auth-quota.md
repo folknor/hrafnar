@@ -553,7 +553,7 @@ Only the harness's own classification, only by positive match.
 |---|---|---|
 | claude | today's predicate in full (`auth_error`, a stated reason, `terminal_reason: api_error`, a readable last result, no work after it), except a result whose `api_error` is the string `usage_limit_reached`; that field is read by a tolerant decoder separate from `ClaudeResult`, so a non-string value changes nothing | a positively failed terminal result (`is_error: true`, `terminal_reason: api_error`) with `api_error` the string `usage_limit_reached`; it wins over a latched auth event, clears `auth` entirely, and bars the auth fallback |
 | codex | pre-turn: exit 1, `thread.started` absent on a complete read, and stderr's first line exactly `Error: Not logged in. Run `codex login` or set CODEX_API_KEY.`, alone or followed only by codex's own ` Could not remove unused checkout at ` continuation, with or without a backtrace after; in-turn: the terminal record (below) with `codex_error_info: unauthorized`; the forced-login-method mismatches of `enforce_login_restrictions` (fixed strings, no ids), as their own subtype | the terminal record with a `codex_error_info` among the five wire strings `usage_limit_exceeded`, `gateway_spend_limit_exceeded`, `api_key_spend_limit_exceeded`, `project_spend_limit_exceeded`, `organization_spend_limit_exceeded` (a provider `usage_not_included` arrives as `usage_limit_exceeded`) |
-| agy | the adapter's existing "did not start a turn" detail exactly the "authentication required" line | at least one `AGY_ERROR` payload, and every one has `status: RESOURCE_EXHAUSTED`, `error_code: 429`, and a `short_error` that after the `RESOURCE_EXHAUSTED (code 429): ` prefix starts with "Individual quota reached." |
+| agy | the adapter's existing "did not start a turn" detail exactly the "authentication required" line | at least one `AGY_ERROR` payload, and every one has `status: RESOURCE_EXHAUSTED`, `error_code: 429`, and a `short_error` that after the `RESOURCE_EXHAUSTED (code 429): ` prefix starts with "Individual quota reached."; or a fresh terminal main-conversation database provider error carrying HTTP 429 and the same short-error shape |
 | grok | the anchored startup shape grok's headless mode emits for a missing login (`headless.rs`), not a bare "Not signed in." prefix | unclassified |
 
 `auth` means this invocation needs a different or renewed sign-in; `quota`
@@ -618,7 +618,7 @@ means unknown.
 - agy, basis `estimated`: "Resets in" then at least one of `Nh`, `Nm`,
   `Ns` in that order, then ".", with checked arithmetic, from the last
   matching payload, anchored at the instant hrafnar read that payload's
-  line, captured in the reader, never recomputed. A missing or unparsable
+  line, or at the creation time on the conversation database step. A missing or unparsable
   duration: unknown, quota kept.
 - codex: unknown. No rollout field ties a reset to the failure. On Dec 8
   the last `token_count` before `task_complete` is `limit_id: premium`,
@@ -841,18 +841,11 @@ Built from complete wire records, the real outputs above where they exist:
 
 These are [verified] against bygg's records, except where marked.
 
-- L74 [probe, plantasjen, agy 1.6.1]. The main conversation can hang
-  after an executor quota 429 with no result or `AGY_ERROR`. In the
-  captured CLI log, two executor 429s occurred 158 ms apart before one
-  child completion. The executor lines carry neither conversation id
-  nor agent role. A per-run log isolates the process, which includes
-  its subagents. The main conversation's SQLite database contains the
-  final 429 at step 79. The database file was modified 30 seconds after
-  the error, and the original WAL is unavailable. Its internal schema
-  and live publication timing are unverified. The fast path needs agy
-  to identify the owning conversation on the live error. Retain the
-  silence fallback as open work. Its progress signal must account for
-  quiet active tools and ignore periodic model-list refreshes.
+- L74 [residue]. agy hangs without a positively attributable quota refusal
+  still have no stall watchdog. Establish a progress signal that accounts
+  for quiet active tools and ignores periodic model-list refreshes. The
+  conversation database's publication delay for quota steps is unmeasured
+  before checkpoint. Recheck the decoding and delay after an agy upgrade.
 - [probe] bygg's PATH for an ssh command lacks `~/.npm-global/bin` and
   `~/.cargo/bin`; only its `~/.zshrc` adds them, so codex runs over `-H`
   fail there until the operator moves the PATH setup into `~/.zshenv`.

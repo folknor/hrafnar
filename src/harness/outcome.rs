@@ -70,6 +70,8 @@ pub enum Termination {
 pub enum WatchdogTermination {
     /// The answer was on disk and the process would not exit.
     Stranded,
+    /// agy persisted a quota refusal but left the turn open.
+    QuotaRefusal,
     /// No answer, and progress stayed unchanged this long. Rows written
     /// before progress replaced rollout length say `silent`, and are kept as
     /// `Termination::Recorded`.
@@ -77,6 +79,7 @@ pub enum WatchdogTermination {
 }
 
 const OPERATOR_TEXT: &str = "operator interrupt (`hrafnar interrupt`)";
+const QUOTA_REFUSAL_TEXT: &str = "watchdog: agy conversation refused on quota";
 const STRANDED_TEXT: &str = "watchdog: stranded completion";
 
 impl std::fmt::Display for Termination {
@@ -84,6 +87,7 @@ impl std::fmt::Display for Termination {
         match self {
             Self::Stop(cause) => cause.fmt(f),
             Self::OperatorInterrupt => f.write_str(OPERATOR_TEXT),
+            Self::Watchdog(WatchdogTermination::QuotaRefusal) => f.write_str(QUOTA_REFUSAL_TEXT),
             Self::Watchdog(WatchdogTermination::Stranded) => f.write_str(STRANDED_TEXT),
             // Named a stall *timeout* on purpose: it is one, and saying so
             // keeps a future codex cadence change diagnosable.
@@ -118,6 +122,7 @@ impl Termination {
             StopCause::SIGNAL_TEXT => Self::Stop(StopCause::Signal),
             StopCause::CALLER_LOST_TEXT => Self::Stop(StopCause::CallerLost),
             OPERATOR_TEXT => Self::OperatorInterrupt,
+            QUOTA_REFUSAL_TEXT => Self::Watchdog(WatchdogTermination::QuotaRefusal),
             STRANDED_TEXT => Self::Watchdog(WatchdogTermination::Stranded),
             _ => match stalled.or(deadline) {
                 // Exactness: the parsed form must render back to the text.

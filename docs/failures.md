@@ -40,9 +40,9 @@ reason. What its lines say:
   result hrafnar could not verify". It fails the run even when an answer was
   captured, and `hrafnar` never retries it.
 - **`terminated by hrafnar: reason`**: `hrafnar` ended the process, for an
-  interrupt, a signal or the codex stall watchdog. This isn't always a
-  failure: the watchdog also ends a codex process that wrote its answer and
-  then hung, and that answer is kept.
+  interrupt, a signal, an agy quota refusal or the codex stall watchdog.
+  The codex watchdog also ends a process that wrote its answer and then
+  hung, and that answer is kept.
 - **`last retry notice: ...`**: codex was retrying a request (a model at
   capacity, a rate limit, a dropped connection) and the run ended without an
   answer. See "A stall". A retry notice is never a `turn failed`.
@@ -130,7 +130,10 @@ resumes a death of theirs. A turn of theirs that ends without an answer
 is reported with the reason the harness gave. A run of theirs killed or
 crashed after it started is a death, and keeps its session ID. An agy model
 or API failure is a stated failure whose reason quotes agy's `AGY_ERROR`
-line.
+line. With agy 1.6.1, hrafnar also ends a quiet turn as `blocked: quota`
+when agy records an individual quota refusal for that conversation and
+leaves the turn open. This can stop work the run started, including
+subagents. Check for effects before replaying the prompt.
 
 A run that never started has no session. A grok turn that died before any
 usage was counted also shows none if grok's event log can't be read. Maki
