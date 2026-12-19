@@ -51,27 +51,57 @@ pub(super) fn start(
 ) -> anyhow::Result<Option<broker::Broker>> {
     match try_start(data, lifecycle) {
         Ok(broker) => Ok(Some(broker)),
-        Err(e) if nested.required() => {
-            let detail = broker::server::SocketPathTooLong::in_chain(&e)
-                .then_some(crate::launches::RefusalDetail::SocketPathTooLong);
-            // As context, so the cause chain stays as it was printed.
-            Err(e.context(Refused {
-                refusal: crate::launches::Refusal {
-                    reason: crate::launches::RefusalReason::RequiredNestedBrokerUnavailable,
-                    detail,
-                    harness_version: None,
-                },
-                message: "this session's profile has nested = \"required\", and the broker \
-                          that serves nested hrafnar calls could not start; nothing was \
-                          launched"
-                    .into(),
-            }))
-        }
+        Err(e) if nested.required() => Err(unavailable(e)),
         Err(e) => {
             errln!("warning: nested hrafnar calls unavailable for this run: {e:#}");
             Ok(None)
         }
     }
+}
+
+/// Whether `start` could start a required broker, for a dry run: the same
+/// directory and socket, bound and let go at once, refused as `start`
+/// refuses. It serves nothing and clears no dead broker's leftovers, but it
+/// does create the directory, since whether that can be done is part of the
+/// answer; it never marks this process as requiring nested calls
+/// (`broker::require_nested`).
+pub(super) fn probe(data: &crate::data::DataDir) -> anyhow::Result<()> {
+    let dir = broker_dir(data)?;
+    broker::Broker::probe(&dir)
+        .map_err(|e| unavailable(e.context(format!("serving from {}", dir.display()))))
+}
+
+/// A required broker that could not start, as the typed refusal the launch
+/// records.
+fn unavailable(e: anyhow::Error) -> anyhow::Error {
+    let detail = broker::server::SocketPathTooLong::in_chain(&e)
+        .then_some(crate::launches::RefusalDetail::SocketPathTooLong);
+    // As context, so the cause chain stays as it was printed.
+    e.context(Refused {
+        refusal: crate::launches::Refusal {
+            reason: crate::launches::RefusalReason::RequiredNestedBrokerUnavailable,
+            detail,
+            harness_version: None,
+        },
+        message: "this session's profile has nested = \"required\", and the broker that \
+                  serves nested hrafnar calls could not start; nothing was launched"
+            .into(),
+    })
+}
+
+/// The broker directory under `data`'s absolute base. Absolute, because the
+/// socket path is handed to a harness whose cwd is the project root, not
+/// this process's cwd (`-C`): a relative data base would name a different
+/// socket there, and agy's `--add-dir` grant of this directory
+/// (`harness::agy`) a different directory.
+fn broker_dir(data: &crate::data::DataDir) -> anyhow::Result<std::path::PathBuf> {
+    let base = data
+        .absolute_base()
+        .ok_or_else(|| anyhow::anyhow!("no absolute data directory to serve it from"))?;
+    Ok(crate::data::DataDir::at(base)
+        .root()
+        .ok_or_else(|| anyhow::anyhow!("no data directory to serve it from"))?
+        .join("broker"))
 }
 
 /// A command that refused before its harness started, for a reason its
@@ -122,18 +152,8 @@ pub(super) fn reword(why: &anyhow::Error, text: String) -> anyhow::Error {
 }
 
 fn try_start(data: &crate::data::DataDir, lifecycle: &Lifecycle) -> anyhow::Result<broker::Broker> {
-    // Absolute, because the socket path is handed to a harness whose cwd is
-    // the project root, not this process's cwd (`-C`): a relative data base
-    // would name a different socket there, and agy's `--add-dir` grant of
-    // this directory (`harness::agy`) a different directory.
-    let base = data
-        .absolute_base()
-        .ok_or_else(|| anyhow::anyhow!("no absolute data directory to serve it from"))?;
-    let dir = crate::data::DataDir::at(base.clone())
-        .root()
-        .ok_or_else(|| anyhow::anyhow!("no data directory to serve it from"))?
-        .join("broker");
-    let base = Some(base);
+    let dir = broker_dir(data)?;
+    let base = data.absolute_base();
     let exec: Executor = Arc::new(move |request, caller, scope, signals| {
         let base = base.clone();
         Box::pin(async move { relay(request, &caller, base.as_deref(), scope, signals).await })

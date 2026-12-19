@@ -78,6 +78,15 @@ impl Harness {
     /// This contains that accident and isolates nothing: the processes above
     /// the harness still hold the token, and have to, since a nested
     /// `hrafnar` is relayed to the outer one and its claude needs it.
+    ///
+    /// Only that token, which is Claude Code's login alone and which claude
+    /// itself hides from its commands. A general vendor key such as
+    /// `ANTHROPIC_API_KEY` or `OPENAI_API_KEY` stays, as any other variable
+    /// does: other harnesses read it as their own credential (maki's
+    /// Anthropic provider reads `ANTHROPIC_API_KEY`, and a codex provider
+    /// can name any variable as its key), and claude passes it to its
+    /// commands anyway, so withholding it would break their ambient sign-in
+    /// and contain nothing.
     pub(crate) fn withheld_env(self) -> std::collections::BTreeMap<String, Option<String>> {
         let names: &[&str] = match self {
             Harness::Claude => &[],

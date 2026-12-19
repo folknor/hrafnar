@@ -29,8 +29,9 @@ fn scratch() -> std::path::PathBuf {
 
 /// A claude whose fresh turn runs until SIGINT, ending it as claude does, and
 /// whose resumed turn answers with the prompt it got and the `MARK` in its
-/// environment.
+/// environment. Every turn it starts adds a line to `$HOME/turns`.
 const STUB: &str = r#"#!/bin/sh
+echo turn >> "$HOME/turns"
 SID=""
 RESUME=""
 prev=""
@@ -144,6 +145,23 @@ fn a_message_to_a_run_in_flight_is_continued_by_that_run_in_its_environment() {
     let env = Env::new();
     let owner = env.spawn(&["--harness", "claude"], "owner", b"the task");
     let sid = env.signalable();
+    // A run in flight that can take it: a handing-over dry run previews the
+    // message and exits 0.
+    let previewed = env
+        .spawn(
+            &["message", "--no-continue", "--dry-run", &sid],
+            "sender",
+            b"the follow-up",
+        )
+        .wait_with_output()
+        .expect("dry run exits");
+    assert_eq!(
+        previewed.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&previewed.stderr)
+    );
+    assert!(String::from_utf8_lossy(&previewed.stdout).contains("the follow-up"));
     let sender = env.spawn(&["message", &sid], "sender", b"the follow-up");
 
     let sent = sender.wait_with_output().expect("message exits");
@@ -226,7 +244,7 @@ fn an_unreadable_row_refuses_a_message_before_the_turn_is_interrupted() {
     for (args, code) in [
         (vec!["message", &sid], 1),
         (vec!["message", "--no-continue", &sid], 4),
-        (vec!["message", "--no-continue", "--dry-run", &sid], 0),
+        (vec!["message", "--no-continue", "--dry-run", &sid], 4),
     ] {
         let sent = env
             .spawn(&args, "sender", b"more")
@@ -328,6 +346,23 @@ fn a_missing_claudemd_file_is_named_by_a_messages_dry_run_and_refused_by_the_rea
         err.contains("claudemd file") && err.contains("A real run would be refused."),
         "{err}"
     );
+    // And the real run refuses before claude starts a turn or a row is
+    // written for it.
+    let lines = |path: std::path::PathBuf| {
+        std::fs::read_to_string(path).map_or(0, |text| text.lines().count())
+    };
+    let turns = env.root.join("home/turns");
+    let rows = env.root.join("data/hrafnar/sessions.jsonl");
+    let (turns_before, rows_before) = (lines(turns.clone()), lines(rows.clone()));
+    let refused = env
+        .spawn(&["--harness", "claude"], "sender", b"a task")
+        .wait_with_output()
+        .expect("run exits");
+    let err = String::from_utf8_lossy(&refused.stderr);
+    assert_eq!(refused.status.code(), Some(1), "{err}");
+    assert!(err.contains("claudemd file"), "{err}");
+    assert_eq!(lines(turns), turns_before, "no turn started: {err}");
+    assert_eq!(lines(rows), rows_before, "no row recorded: {err}");
 
     for (args, code, tail) in [
         (

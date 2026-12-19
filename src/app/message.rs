@@ -242,12 +242,18 @@ struct Prepared {
 impl Prepared {
     /// The credential source a claude marker of this session must declare.
     fn credential(&self) -> Option<&'static str> {
-        (self.harness == harness::Harness::Claude).then_some(if self.token_command {
-            harness::claude_token::CREDENTIAL_TOKEN_COMMAND
-        } else {
-            harness::claude_token::CREDENTIAL_LOGIN
-        })
+        credential_source(self.harness, self.token_command)
     }
+}
+
+/// The credential source a claude marker of a session must declare, from
+/// whether it is a token-command session; none for another harness.
+fn credential_source(kind: harness::Harness, token_command: bool) -> Option<&'static str> {
+    (kind == harness::Harness::Claude).then_some(if token_command {
+        harness::claude_token::CREDENTIAL_TOKEN_COMMAND
+    } else {
+        harness::claude_token::CREDENTIAL_LOGIN
+    })
 }
 
 /// The vetoes against continuing a session that need nothing run to decide,
@@ -484,7 +490,7 @@ async fn prepare<T>(
                 errln!("credential: claude_token_command (inherited from the session record)");
                 Some(token)
             }
-            Err(_) if lifecycle.stop_requested() => {
+            Err(harness::claude_token::NoToken::Stopped(_)) => {
                 return Err(lifecycle.stopped(|cause| format!("{cause}.\n  {NOTHING}")));
             }
             Err(why) => bail!(
@@ -548,29 +554,27 @@ async fn warn_unsupported<T>(
     project: &std::path::Path,
     cfg: &config::HrafnarConfig,
     lifecycle: &crate::supervisor::Lifecycle,
-) {
+) -> Option<(Option<&'static str>, bool)> {
     const REFUSED: &str = "The real command would be refused.";
     let plan = match plan(session_id, marker, snapshot, record, project, cfg, REFUSED) {
         Ok(plan) => plan,
         Err(e) => {
             errln!("warning: {e:#}");
-            return;
+            return None;
         }
     };
-    // Only a start says whether the broker can start, so the preview starts
-    // one and drops it at once: in hrafnar's own data directory, and never
-    // marked required for this process (`broker::require_nested`), as a
-    // message that holds the requirement does.
-    if plan.nested {
-        let started = super::brokered::start(
-            crate::data::DataDir::process(),
-            lifecycle,
-            crate::config::Nested::Required,
-        );
-        if let Err(e) = started {
-            errln!("warning: {e:#}\n  {REFUSED}");
-            return;
-        }
+    let checks = (
+        credential_source(plan.harness, plan.token_command),
+        plan.refuse_undeclared,
+    );
+    // Only binding says whether the broker can start, so the preview binds
+    // one in hrafnar's own data directory and lets it go
+    // (`brokered::probe`).
+    if plan.nested
+        && let Err(e) = super::brokered::probe(crate::data::DataDir::process())
+    {
+        errln!("warning: {e:#}\n  {REFUSED}");
+        return Some(checks);
     }
     super::admission::warn_unsupported(&super::admission::Target {
         harness: plan.harness,
@@ -579,6 +583,85 @@ async fn warn_unsupported<T>(
         lifecycle,
     })
     .await;
+    Some(checks)
+}
+
+/// The dry run's preview of what `steer` would refuse on the session as
+/// first observed, through the checks `steer` itself makes
+/// (`refuse_marker`, `refuse_credential`, `on_running`). What ends the real
+/// command with an error (a relay cycle, a run being cleaned up, a claim or
+/// closure that cannot be read, another project) ends the preview with it;
+/// `Some` is a reason a `--no-continue` send would not be delivered, which
+/// the preview answers as the send does. A continuing send's refusals of the
+/// turn itself (its credential, a harness it cannot interrupt) warn, as
+/// `plan`'s do. `checks` is `plan`'s credential source and
+/// `refuse_undeclared`, absent under `--no-continue` or when `plan` refused.
+fn preview_steer(
+    session_id: &str,
+    sid: &harness::SessionId,
+    observation: &sessions::query::Observation,
+    project: &std::path::Path,
+    no_continue: bool,
+    checks: Option<(Option<&'static str>, bool)>,
+) -> Result<Option<String>> {
+    const REFUSED: &str = "The real command would be refused.";
+    let data = crate::data::DataDir::process();
+    match observation.state(session_id) {
+        sessions::query::State::Ambiguous => {
+            bail!("{}", observation.ambiguous_reason(session_id))
+        }
+        sessions::query::State::CleanupPending(m) => {
+            bail!("{}", interrupt_cmd::cleanup_pending_message(session_id, m))
+        }
+        sessions::query::State::InFlight(m) | sessions::query::State::HandoffPending(m) => {
+            refuse_marker(session_id, m, project)?;
+            if let Some((credential, undeclared)) = checks
+                && let Err(e) = refuse_credential(session_id, m, credential, undeclared)
+            {
+                errln!("warning: {e:#}\n  {REFUSED}");
+            }
+            if m.phase != inflight::Phase::Running {
+                errln!(
+                    "session {session_id} is being recorded; a real message would wait for its \
+                     handoff and look again"
+                );
+                return Ok(None);
+            }
+            if !no_continue && !interrupt_cmd::interruptible(&m.harness) {
+                errln!(
+                    "warning: session {session_id} has a {} turn in flight, which cannot be \
+                     interrupted\n  {REFUSED}",
+                    m.harness
+                );
+                return Ok(None);
+            }
+            Ok(match on_running(session_id, data, m, no_continue)? {
+                OnRunning::Refused(why) => Some(why),
+                OnRunning::Proceed { .. } => None,
+            })
+        }
+        sessions::query::State::Queued | sessions::query::State::Inactive => {
+            match crate::claims::observe(data, sid, None) {
+                crate::claims::Seen::Refused(why) => bail!("{why}"),
+                crate::claims::Seen::Held { launch, .. }
+                    if crate::broker::relay_context().claim_cycle(&launch) =>
+                {
+                    bail!("{}", interrupt_cmd::cycle_message(session_id))
+                }
+                crate::claims::Seen::Held { launch, owner } => {
+                    errln!(
+                        "session {session_id} is held by launch {launch} (hrafnar pid {owner}); \
+                         a real message would wait for it"
+                    );
+                    Ok(None)
+                }
+                crate::claims::Seen::Free if no_continue => {
+                    Ok(Some("no run in flight could take it".into()))
+                }
+                crate::claims::Seen::Free => Ok(None),
+            }
+        }
+    }
 }
 
 /// When `id` names no session but is a launch on this host: the session it
@@ -963,7 +1046,8 @@ pub(super) async fn run_message(
         // A dry run steers nothing, so the session is as read above: the
         // checks a sent message repeats after steering would see the same
         // rows and config. What it would refuse before steering is `plan`'s,
-        // previewed as a warning in `prepare`'s order, the marker's harness
+        // previewed as a warning in `prepare`'s order, then what steering
+        // would refuse on the run in flight (`preview_steer`); the marker's harness
         // before the row's; a row naming a harness this build does not drive
         // is one of those warnings, not an error of the preview's own.
         let live = marker.as_ref().map(|live| &live.marker);
@@ -982,7 +1066,9 @@ pub(super) async fn run_message(
         }
         let project_root = target.config.require_project_root()?.as_path();
         errln!("project: {}", project_root.display());
-        if !no_continue {
+        let checks = if no_continue {
+            None
+        } else {
             warn_unsupported(
                 session_id,
                 live,
@@ -992,7 +1078,25 @@ pub(super) async fn run_message(
                 &target.config,
                 lifecycle,
             )
-            .await;
+            .await
+        };
+        // Then what steering would refuse on the run in flight; a
+        // `--no-continue` send that would not be delivered is answered as
+        // the send answers it.
+        if let Some(why) = preview_steer(
+            session_id,
+            &validated_id,
+            &observation,
+            project_root,
+            no_continue,
+            checks,
+        )? {
+            return Ok(not_delivered(
+                &format!("session: {session_id}"),
+                false,
+                &why,
+                started,
+            ));
         }
         outln!("{instructions}");
         return Ok(crate::exit::CommandExit::Success);
@@ -1090,18 +1194,12 @@ pub(super) async fn run_message(
                 return Ok(delivered(session_id, owner, started));
             }
             Steered::Refused { interrupted, why } => {
-                outln!("session: {session_id}");
-                if interrupted {
-                    outln!("not delivered: {why}; its turn was interrupted and nothing was sent");
-                } else {
-                    outln!("not delivered: {why}; nothing was sent");
-                }
-                outln!("\nruntime: {}", format_runtime(started.elapsed()));
-                return Ok(if interrupted {
-                    crate::exit::CommandExit::InterruptedNotDelivered
-                } else {
-                    crate::exit::CommandExit::NotDelivered
-                });
+                return Ok(not_delivered(
+                    &format!("session: {session_id}"),
+                    interrupted,
+                    &why,
+                    started,
+                ));
             }
         },
         None => {
@@ -1514,6 +1612,100 @@ fn auth_warning(
     ))
 }
 
+/// What `steer` refuses on any turn in flight it finds, before it waits on,
+/// publishes to or signals it: one running in another project than the one
+/// validated, or one this command was itself started under (a relay cycle).
+/// One definition for `steer` and the dry run's preview.
+fn refuse_marker(
+    session_id: &str,
+    marker: &inflight::Live,
+    project: &std::path::Path,
+) -> Result<()> {
+    if !crate::project::same_project(&marker.project, project) {
+        bail!(
+            "session {session_id}: its turn in flight runs in {}, not {}\n  \
+             Nothing was interrupted or sent.",
+            marker.project,
+            project.display()
+        );
+    }
+    by_launch::refuse_cycle(session_id, marker)
+}
+
+/// The credential checks on a turn in flight, which guard a turn this
+/// command would start itself, so a `--no-continue` send makes none:
+/// `credential` is the source the message prepared (`Prepared::credential`),
+/// `refuse_undeclared` `Plan`'s. Only a running turn is refused as
+/// undeclared; one being recorded is waited for.
+fn refuse_credential(
+    session_id: &str,
+    marker: &inflight::Live,
+    credential: Option<&str>,
+    refuse_undeclared: bool,
+) -> Result<()> {
+    if let Some(declared) = marker.credential.as_deref()
+        && Some(declared) != credential
+    {
+        bail!(
+            "session {session_id}: its turn in flight declares credential source \
+             {declared}, not the one this message prepared\n  \
+             Nothing was interrupted or sent."
+        );
+    }
+    if refuse_undeclared
+        && marker.credential.is_none()
+        && marker.harness == harness::Harness::Claude.as_str()
+        && marker.phase == inflight::Phase::Running
+    {
+        bail!(
+            "session {session_id}: its first turn in flight was started by an older \
+             hrafnar that does not say whether it runs on a claude_token_command \
+             token, and interrupting it could lose that\n  \
+             Nothing was interrupted or sent. Send the message once the turn ends."
+        );
+    }
+    Ok(())
+}
+
+/// What `steer` makes of a running turn in flight before it publishes.
+enum OnRunning {
+    /// A `--no-continue` send it can never be handed to: not delivered.
+    Refused(String),
+    /// Go on, with the launch's closure (`launch_closure`): a closed launch
+    /// is not handed the message, which this command then continues itself.
+    Proceed { closed: Option<String> },
+}
+
+/// The refusals on a running turn in flight. A `--no-continue` send refuses
+/// what `--launch` refuses (`run_refusal`) and a launch closed to messages,
+/// since it can only hand the message over; a continuing send refuses only
+/// a harness it cannot interrupt, and otherwise interrupts the turn and
+/// continues the session itself. Which of several true reasons is named
+/// does not matter. One definition for `steer` and the dry run's preview.
+fn on_running(
+    session_id: &str,
+    data: &crate::data::DataDir,
+    marker: &inflight::Live,
+    no_continue: bool,
+) -> Result<OnRunning> {
+    if no_continue {
+        if let Some(why) = by_launch::run_refusal(marker) {
+            return Ok(OnRunning::Refused(why));
+        }
+    } else if !interrupt_cmd::interruptible(&marker.harness) {
+        bail!(
+            "session {session_id} has a {} turn in flight, which cannot be interrupted\n  \
+             send the message once it has finished",
+            marker.harness
+        );
+    }
+    let closed = launch_closure(data, marker).map_err(|why| anyhow::anyhow!(why))?;
+    match closed {
+        Some(why) if no_continue => Ok(OnRunning::Refused(why)),
+        closed => Ok(OnRunning::Proceed { closed }),
+    }
+}
+
 #[path = "message_launch.rs"]
 mod by_launch;
 
@@ -1551,7 +1743,12 @@ pub(super) async fn run_launch_message(
                     .then(|| by_launch::run_refusal(&marker))
                     .flatten();
                 if let Some(why) = refused {
-                    return Ok(not_delivered(&target, false, &why, started));
+                    return Ok(not_delivered(
+                        &format!("launch: {target}"),
+                        false,
+                        &why,
+                        started,
+                    ));
                 }
                 errln!("launch: {target}");
                 if recording {
@@ -1570,7 +1767,9 @@ pub(super) async fn run_launch_message(
                 outln!("{instructions}");
                 crate::exit::CommandExit::Success
             }
-            by_launch::Route::Never(why) => not_delivered(&target, false, &why, started),
+            by_launch::Route::Never(why) => {
+                not_delivered(&format!("launch: {target}"), false, &why, started)
+            }
             by_launch::Route::NotYet(why) => not_yet(&target, &why, started),
         });
     }
@@ -1612,7 +1811,7 @@ pub(super) async fn run_launch_message(
                 delivered(&session, Some(target.to_string()), started)
             }
             by_launch::Steered::Refused { interrupted, why } => {
-                not_delivered(&target, interrupted, &why, started)
+                not_delivered(&format!("launch: {target}"), interrupted, &why, started)
             }
             by_launch::Steered::NotYet(why) => not_yet(&target, &why, started),
         }),
@@ -1622,12 +1821,12 @@ pub(super) async fn run_launch_message(
 
 /// Report a launch-addressed message no run took.
 fn not_delivered(
-    target: &crate::launches::LaunchId,
+    head: &str,
     interrupted: bool,
     why: &str,
     started: std::time::Instant,
 ) -> crate::exit::CommandExit {
-    outln!("launch: {target}");
+    outln!("{head}");
     if interrupted {
         outln!("not delivered: {why}; its turn was interrupted and nothing was sent");
     } else {
@@ -1893,38 +2092,9 @@ async fn steer(
             Step::Run(marker) => {
                 // Validated before anything is signalled: the run seen now
                 // need not be the one whose project was checked at the start.
-                if !crate::project::same_project(&marker.project, project) {
-                    bail!(
-                        "session {session_id}: its turn in flight runs in {}, not {}\n  \
-                         Nothing was interrupted or sent.",
-                        marker.project,
-                        project.display()
-                    );
-                }
-                // The credential checks guard a turn this command would
-                // start itself; under `no_continue` it starts none.
-                if !no_continue
-                    && let Some(declared) = marker.credential.as_deref()
-                    && Some(declared) != credential
-                {
-                    bail!(
-                        "session {session_id}: its turn in flight declares credential source \
-                         {declared}, not the one this message prepared\n  \
-                         Nothing was interrupted or sent."
-                    );
-                }
-                if !no_continue
-                    && refuse_undeclared
-                    && marker.credential.is_none()
-                    && marker.harness == harness::Harness::Claude.as_str()
-                    && marker.phase == inflight::Phase::Running
-                {
-                    bail!(
-                        "session {session_id}: its first turn in flight was started by an older \
-                         hrafnar that does not say whether it runs on a claude_token_command \
-                         token, and interrupting it could lose that\n  \
-                         Nothing was interrupted or sent. Send the message once the turn ends."
-                    );
+                refuse_marker(session_id, &marker, project)?;
+                if !no_continue {
+                    refuse_credential(session_id, &marker, credential, refuse_undeclared)?;
                 }
                 // A turn that may end with this command continuing the
                 // session needs the session's broker first: a requirement
@@ -1952,16 +2122,6 @@ async fn steer(
                             super::brokered::reword(&e, text)
                         })?;
                     }
-                }
-                if lineage.cycle(
-                    &marker.run_id,
-                    marker
-                        .predecessor
-                        .as_ref()
-                        .map(crate::sessions::handoff::RunId::as_str),
-                    marker.launch.as_deref(),
-                ) {
-                    bail!("{}", interrupt_cmd::cycle_message(session_id));
                 }
                 held_since = None;
                 let running = marker.phase == inflight::Phase::Running;
@@ -1993,22 +2153,6 @@ async fn steer(
                          waited; nothing was sent. Retry to interrupt that one."
                     );
                 }
-                if !interrupt_cmd::interruptible(&marker.harness) {
-                    if no_continue {
-                        return Ok(Steered::Refused {
-                            interrupted: false,
-                            why: format!(
-                                "the turn in flight runs on {}, which cannot be interrupted",
-                                marker.harness
-                            ),
-                        });
-                    }
-                    bail!(
-                        "session {session_id} has a {} turn in flight, which cannot be interrupted\n  \
-                         send the message once it has finished",
-                        marker.harness
-                    );
-                }
                 // A turn in flight is handed the message, so the run that owns
                 // the session continues it (`launch::take_message`). One
                 // already holding a message for this run is waited out: the
@@ -2016,15 +2160,15 @@ async fn steer(
                 // the one to hand this message to. An owner older than the
                 // mailbox protocol (`inflight::MAILBOX`) is never handed one:
                 // whether it took it could not be told.
-                let closed = launch_closure(&data, &marker).map_err(|why| anyhow::anyhow!(why))?;
-                if let Some(why) = &closed
-                    && no_continue
-                {
-                    return Ok(Steered::Refused {
-                        interrupted: false,
-                        why: why.clone(),
-                    });
-                }
+                let closed = match on_running(session_id, &data, &marker, no_continue)? {
+                    OnRunning::Refused(why) => {
+                        return Ok(Steered::Refused {
+                            interrupted: false,
+                            why,
+                        });
+                    }
+                    OnRunning::Proceed { closed } => closed,
+                };
                 if marker.mailbox >= inflight::MAILBOX && closed.is_none() {
                     let open = || launch_closure(&data, &marker).map(|c| c.is_none());
                     match publish(session_id, &marker, &data, message, open) {
@@ -2066,13 +2210,6 @@ async fn steer(
                         }
                         Some((false, _)) => {}
                     }
-                } else if no_continue {
-                    return Ok(Steered::Refused {
-                        interrupted: false,
-                        why: "the run in flight was started by a hrafnar build that cannot \
-                              confirm taking a message"
-                            .into(),
-                    });
                 }
                 errln!("session {session_id} has a turn in flight; interrupting it first");
                 // After publishing: a failure here leaves the message for

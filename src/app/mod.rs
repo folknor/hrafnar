@@ -49,11 +49,40 @@ fn format_runtime(d: std::time::Duration) -> String {
 /// when the command's deadline is the reason. Retries are decided
 /// separately: an unverified answer is a failure, but resending the request
 /// would not verify it.
+///
+/// A run the provider refused (`HarnessResult::blocked`, set only when there
+/// is no accepted answer) exits 8 or 9 instead of 1, unless a stop of
+/// `hrafnar`'s ended it: then the stop's rules govern the status, as they
+/// do the interrupted bit and the handoff, and the refusal is only recorded.
+/// So an interrupt keeps 1, a deadline 7, and a signal or a lost caller the
+/// status the supervisor fixes. The codex stall watchdog reaping a process
+/// after its refusal is not such a stop: the refusal is why there is no
+/// answer, and it stands.
 fn run_exit(r: &harness::HarnessResult) -> CommandExit {
+    let refused = || {
+        r.blocked
+            .as_ref()
+            .map_or(CommandExit::Failed, |b| match b.kind {
+                harness::BlockKind::Auth => CommandExit::AuthRefused,
+                harness::BlockKind::Quota => CommandExit::QuotaRefused,
+            })
+    };
     match &r.output {
-        Err(e) => CommandExit::of_error(e),
+        Err(e) if e.downcast_ref::<crate::supervisor::Stopped>().is_some() => {
+            CommandExit::of_error(e)
+        }
+        Err(_) => refused(),
         Ok(turn) if !turn.outcome.failed() => CommandExit::Success,
         Ok(turn) if turn.outcome.deadline_passed() => CommandExit::DeadlinePassed,
+        Ok(turn)
+            if !turn.outcome.interrupted()
+                && matches!(
+                    turn.outcome.termination(),
+                    None | Some(harness::Termination::Watchdog(_))
+                ) =>
+        {
+            refused()
+        }
         Ok(_) => CommandExit::Failed,
     }
 }
@@ -741,15 +770,10 @@ async fn dispatch(
         if let Err(e) = harness::vet(prov_name, &settings, &project_root) {
             errln!("warning: {e:#}\n  {REFUSED}");
         }
-        // Only a start says whether the broker can start, so the preview
-        // starts one and drops it at once, never marking this process as
-        // requiring it (`broker::require_nested`), as the real run does.
+        // Only binding says whether the broker can start, so the preview
+        // binds one and lets it go (`brokered::probe`).
         if profile_def.nested.required()
-            && let Err(e) = brokered::start(
-                crate::data::DataDir::process(),
-                lifecycle,
-                crate::config::Nested::Required,
-            )
+            && let Err(e) = brokered::probe(crate::data::DataDir::process())
         {
             errln!("warning: {e:#}\n  {REFUSED}");
         }

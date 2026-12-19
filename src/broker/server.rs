@@ -561,40 +561,60 @@ fn sweep_dead(dir: &Path) {
     }
 }
 
+/// A listening socket in `dir`, created private if missing, with its claim.
+/// The socket path's length is checked before anything is created, so a
+/// data directory too deep to serve from is refused without leaving a
+/// `broker` directory behind. `sweep` clears dead brokers' leftovers first;
+/// a probe (`Broker::probe`) skips it, since only a start needs the room.
+fn listen(dir: &Path, sweep: bool) -> anyhow::Result<(AsyncFd<OwnedFd>, PathBuf, Claim)> {
+    use std::os::unix::fs::DirBuilderExt;
+    let path = dir.join(format!(
+        "{}-{}.sock",
+        std::process::id(),
+        &crate::ids::generate_uuid()[..8]
+    ));
+    let (addr, len) = sockaddr(&path)?;
+    std::fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(dir)?;
+    if sweep {
+        sweep_dead(dir);
+    }
+    let listener = seqpacket(true)?;
+    // Before the bind: from the moment the socket has a name, its claim
+    // tells a sweep it is live.
+    let mut claim = Claim::take(&path)?;
+    // SAFETY: addr is a valid sockaddr_un of length len.
+    sys(unsafe { libc::bind(listener.as_raw_fd(), (&raw const addr).cast(), len) })?;
+    // Bound, the socket is this broker's: a failure from here returns no
+    // `Broker`, and the claim's drop removes the socket, then itself.
+    claim.bound = true;
+    let listening = (|| {
+        // Before listen: an accepted socket inherits it, so no packet can
+        // be queued without its sender's pidfd.
+        peer::pass_pidfds(listener.as_raw_fd())?;
+        // SAFETY: listen on a bound socket we own.
+        sys(unsafe { libc::listen(listener.as_raw_fd(), 16) })?;
+        async_fd(listener)
+    })();
+    Ok((listening?, path, claim))
+}
+
 impl Broker {
+    /// Whether a broker could start in `dir`: everything `start` does up to
+    /// listening, then let go at once, so a dry run answers for the real
+    /// start. It serves nothing and sweeps nothing; it does create `dir`,
+    /// since whether the directory can be made and bound in is the question.
+    pub fn probe(dir: &Path) -> anyhow::Result<()> {
+        listen(dir, false).map(drop)
+    }
+
     /// Listen in `dir`, created private if missing, serving requests through
     /// `exec` in scopes under `lifecycle`.
     pub fn start(dir: &Path, lifecycle: &Lifecycle, exec: Executor) -> anyhow::Result<Broker> {
-        use std::os::unix::fs::DirBuilderExt;
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        sweep_dead(dir);
+        let (listener, path, claim) = listen(dir, true)?;
         let own_pid = std::process::id();
-        let path = dir.join(format!(
-            "{own_pid}-{}.sock",
-            &crate::ids::generate_uuid()[..8]
-        ));
-        let listener = seqpacket(true)?;
-        let (addr, len) = sockaddr(&path)?;
-        // Before the bind: from the moment the socket has a name, its claim
-        // tells a sweep it is live.
-        let mut claim = Claim::take(&path)?;
-        // SAFETY: addr is a valid sockaddr_un of length len.
-        sys(unsafe { libc::bind(listener.as_raw_fd(), (&raw const addr).cast(), len) })?;
-        // Bound, the socket is this broker's: a failure from here returns no
-        // `Broker`, and the claim's drop removes the socket, then itself.
-        claim.bound = true;
-        let listening = (|| {
-            // Before listen: an accepted socket inherits it, so no packet can
-            // be queued without its sender's pidfd.
-            peer::pass_pidfds(listener.as_raw_fd())?;
-            // SAFETY: listen on a bound socket we own.
-            sys(unsafe { libc::listen(listener.as_raw_fd(), 16) })?;
-            async_fd(listener)
-        })();
-        let listener = listening?;
         let handle = Handle(Arc::new(Inner {
             path,
             own_pid,

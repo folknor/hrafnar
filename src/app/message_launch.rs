@@ -156,7 +156,8 @@ fn closed(data: &crate::data::DataDir, launch: &LaunchId) -> Result<Option<Route
 /// Why the launch's run in flight, recording no handoff, can never take a
 /// message, from its marker alone: `steer` refuses on it after the cycle
 /// check and the wait for a run being recorded, and the dry run answers it
-/// the same way.
+/// the same way. A session-addressed `--no-continue` send refuses the same
+/// (`super::on_running`).
 pub(super) fn run_refusal(marker: &inflight::Live) -> Option<String> {
     if !interrupt_cmd::interruptible(&marker.harness) {
         return Some(format!(

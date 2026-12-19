@@ -116,8 +116,8 @@ Whatever a real run would refuse before its harness starts gets a warning,
 not an error: a harness that isn't installed or whose version isn't
 supported, a `claudemd` entry or file that can't be read, the environment
 claude is refused in, and a `nested = "required"` profile whose broker can't
-start (the dry run starts one to find out, and stops it at once). A dry run
-exits 0.
+start (the dry run binds one to find out, which creates its directory in
+`hrafnar`'s data directory, and lets it go at once). A dry run exits 0.
 
 ## Reading the output
 
@@ -153,7 +153,8 @@ prompt is a short nudge to finish.
 - **Otherwise**: the original death is reported.
 
 A run is never auto-resumed when it was interrupted, when its harness stated
-why it failed, or when its teardown left processes running.
+why it failed, when the provider refused it (exit 8 or 9), or when its
+teardown left processes running.
 `hrafnar man failures` explains each of those outcomes.
 
 ## Exit status
@@ -165,7 +166,8 @@ it:
   running. A dry run also exits 0.
 - **1**: the run produced no answer, or `hrafnar` could not verify the
   answer. This covers a run that died, stalled, stated a failure or was
-  interrupted, and any error before launch. It also covers an answer that
+  interrupted, and any error before launch. An interrupt keeps 1 even when
+  the provider had also refused the run. It also covers an answer that
   could not be written to stdout, a full disk say: the turn ran and was
   recorded, so read it with `hrafnar sessions ID` rather than sending it
   again. A reader that closes the pipe early (`| head`) changes nothing.
@@ -173,7 +175,13 @@ it:
 - **3**: something the run started was left running, or its teardown could
   not be confirmed. This outranks 1, because those processes may still be
   changing the tree, so check them before retrying.
-- **7**: its `--deadline-secs` passed first (`hrafnar man deadline`).
+- **7**: its `--deadline-secs` passed first (`hrafnar man deadline`). This
+  outranks 8 and 9 when the deadline is why there is no answer.
+- **8**: the provider refused the run's sign-in, as the harness itself
+  reported it: sign in again, or differently.
+- **9**: the provider refused the run on usage or plan limits, as the harness
+  itself reported it. Some limits never reset, so waiting is not always the
+  answer.
 - **128 plus the signal number**: `hrafnar` was stopped by a signal.
 
 A failed run still prints its session ID when the harness created one, so

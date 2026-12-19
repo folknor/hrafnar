@@ -54,9 +54,12 @@ pointing at `hrafnar sessions --launch ID` when it can't tell which.
 
 `hrafnar message --dry-run` prints the message and sends nothing. It makes
 the checks under "Where a message runs" but does not run
-`claude_token_command`: a failed project check ends it with exit 1, any other
+`claude_token_command`, then those on the turn in flight. A failed project
+check, or a turn it can't steer from here, ends it with exit 1; any other
 is a warning that the real message would be refused, and it exits 0. With
-`--no-continue` it makes only the project checks.
+`--no-continue` it makes only the project and turn checks, and answers as
+the real send would before handing it over: exit 4 for a message no run in
+flight would take.
 
 A message is a launch, like a run: `--launch-id ID` names it, and
 `hrafnar sessions --launch ID` shows what it did, including the turn it
@@ -233,6 +236,8 @@ reported its process waits briefly rather than failing.
 - **6**: with `--launch`, the launch has no run to take the message now, or
   no launch of that id is recorded yet; nothing was sent
 - **7**: its `--deadline-secs` passed first (`hrafnar man deadline`)
+- **8**, **9**: the provider refused the turn, on sign-in or on limits, as
+  for a run (`hrafnar man run`)
 
 `hrafnar` never resumes an interrupted run on its own; `hrafnar man failures`
 covers automatic retries.
