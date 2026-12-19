@@ -605,7 +605,7 @@ async fn run_grok_turn(
         ..digest
     };
 
-    let (text, outcome, echoed) = match interpret_grok_output(&stdout, &stderr) {
+    let (text, outcome, echoed) = match interpret_grok_output(&stdout) {
         GrokOutcome::Answered { text, session_id } => {
             (text, Outcome::answered(Answer::Captured), session_id)
         }
@@ -959,17 +959,13 @@ fn missing_login(stdout: &str) -> Option<Blocked> {
 /// One without it still counts as a turn's result when it names its session:
 /// nothing else prints that. Fields are read one by one, so one of an
 /// unexpected shape cannot make an object look like no output at all.
-fn interpret_grok_output(stdout: &str, stderr: &str) -> GrokOutcome {
+fn interpret_grok_output(stdout: &str) -> GrokOutcome {
     let detail = || {
-        let said = if stderr.trim().is_empty() {
-            stdout.trim()
+        let stdout = stdout.trim();
+        if stdout.is_empty() {
+            "nothing on stdout".to_string()
         } else {
-            stderr.trim()
-        };
-        if said.is_empty() {
-            "it printed nothing".to_string()
-        } else {
-            said.to_string()
+            stdout.to_string()
         }
     };
     let Ok(serde_json::Value::Object(raw)) = serde_json::from_str(stdout.trim()) else {

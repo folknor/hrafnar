@@ -171,6 +171,35 @@ async fn codex_first_byte_and_session_facts_survive_reader_abort() {
     assert_eq!(lease.session().as_deref(), Some("safe"));
 }
 
+#[tokio::test]
+async fn reader_cancellation_reports_only_a_pending_line_as_skipped() {
+    use tokio::io::AsyncReadExt;
+
+    for (tail, skipped) in [(b"".as_slice(), 0), (b"tail", 1), (b"oversized", 1)] {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let (_writer, held) = tokio::io::duplex(32);
+        let reader = b"whole\n".as_slice().chain(tail).chain(held);
+        let mut stream = Box::pin(read_stream(
+            reader,
+            Capture::head(new_shared_buf(), 0),
+            Recording {
+                seen: Arc::clone(&seen),
+                stop: false,
+            },
+        ));
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(stream.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        })
+        .await;
+        drop(stream);
+        let seen = seen.lock().expect("observations");
+        assert_eq!(seen.lines, [b"whole".to_vec()]);
+        assert_eq!(seen.skipped, skipped);
+        assert!(!seen.read_error);
+    }
+}
+
 struct ErrorAfter(std::io::Cursor<Vec<u8>>);
 impl tokio::io::AsyncRead for ErrorAfter {
     fn poll_read(

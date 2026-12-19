@@ -890,9 +890,6 @@ These are [verified] against bygg's records, except where marked.
 - One caller (same `parent_run`) resumed agy session `5526c978` into a
   quota wall at 09:53:07Z and again at 09:55:16Z, after being told it reset
   in nearly three hours.
-- [read] On a no-turn codex error, `stdin_write_error` goes only to the
-  incident bundle, which the no-turn path never writes. Keep the prompt
-  write failure under the no-turn sentence, as claude_compat and agy do.
 - [read] The live view of an `Err` (`render_result`) does not print the
   no-turn digest or include the causes now recorded by the audit error.
   Both belong to chunk 10's renderer.
@@ -902,8 +899,7 @@ These are [verified] against bygg's records, except where marked.
   match those fixed texts or `Blocked` gains a subtype then.
 - [read] Outside claude, only the copies hrafnar adds are redacted (the
   refusal text, a no-turn error and stderr excerpt, agy's quoted payload).
-  Answers and stated reasons (codex `turn.failed`, grok's stated failure
-  and the raw stderr its unrecognised-object reason embeds, uncut, agy's
+  Answers and stated reasons (codex `turn.failed`, grok's stated failure and agy's
   `result.error`), the
   live lines of a failed agy or grok continuation, and maki's denials pass
   as the harness gave them, so a credential a profile hands one of those
@@ -926,16 +922,10 @@ These are [verified] against bygg's records, except where marked.
   `--launch` while its run is in flight; the relay cycle, uninterruptible
   harness and pre-mailbox owner refusals are covered in
   `tests/message_delivery.rs`.
-- [read] `collect_reader` aborts a reader whose pipe a leftover process
-  still holds; `stream::read_stream` is then cancelled mid-`read`, so
-  `Lines::finish` never runs and an unterminated last line the harness
-  wrote is dropped with no `skipped()`. Harmless for claude, codex and agy,
-  which end every line, but nothing records the loss.
-- [read] A codex, claude or grok turn that ended on a stated reason or an
-  operator stop keeps its stderr nowhere but a codex incident bundle; the
-  digest keeps it only for a death. A stated failure whose
-  stderr explains more than its reason (a backtrace beside `turn.failed`)
-  is visible only in the bundle, and only for a suspicious codex run.
+- [read] Consider a bounded, redacted audit-only stderr excerpt for a turn
+  with a stated or unverified failure reason, such as a backtrace beside
+  codex's `turn.failed` or diagnostics beside grok's unrecognised result.
+  Today any such stderr survives only when codex writes an incident bundle.
 - [read] `RecordCtx::note_outcome`, journaling a dead codex run's outcome
   before its auto-resume, is best effort (`Launch::outcome` warns and marks
   `Failed`), so a resume still runs when that line could not be written;

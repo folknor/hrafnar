@@ -2,14 +2,14 @@
 use super::{SharedBuf, push_capped};
 
 /// Observations must publish to shared owners synchronously: a reader may be
-/// cancelled at its next read. Unfinished lines are not observations on abort.
+/// cancelled at its next read. A pending line is reported skipped on abort.
 pub(super) trait Observer {
     fn first_bytes(&mut self) {}
     /// None disables scanning permanently. The cap excludes the newline.
     fn line_cap(&self) -> Option<usize>;
     fn line(&mut self, line: &[u8]);
     /// A line was discarded unobserved: longer than the cap, or an
-    /// unterminated tail cut short by a read error.
+    /// unterminated tail cut short by a read error or cancellation.
     fn skipped(&mut self) {}
     /// The stream reached end of file. Not called after a read error, nor on
     /// a reader cancelled before the end, so an observer that never sees it
@@ -18,8 +18,7 @@ pub(super) trait Observer {
     /// A read failed, so the stream ended at an unknown point. Called after
     /// any torn tail is reported skipped. A reader cancelled after its child
     /// was reaped, because something else still holds the pipe, does not
-    /// call it: the child's own output was read by then, so an observer can
-    /// tell that partial view from a lost one.
+    /// call it. Any pending line is reported through `skipped` instead.
     fn read_error(&mut self) {}
 }
 
@@ -67,7 +66,7 @@ impl Capture {
 /// offered only up to the observer's cap (codex: 1 MiB). An oversized line is
 /// discarded through its newline and never reparsed from a suffix, which could
 /// otherwise read as a fabricated event. A final unterminated line is offered
-/// at EOF only; after a read error it is skipped.
+/// at EOF only. A read error or cancellation skips it.
 #[derive(Default)]
 struct Lines {
     pending: Vec<u8>,
@@ -108,7 +107,7 @@ impl Lines {
         self.pending = Vec::new();
     }
 
-    /// After a read error the tail is cut at an unknown point: parsed, it
+    /// Without EOF the tail is cut at an unknown point: parsed, it
     /// could read as an event the harness never printed, so it is reported
     /// discarded instead of offered.
     fn finish(&mut self, reached_eof: bool, observer: &mut impl Observer) {
@@ -119,6 +118,20 @@ impl Lines {
             observer.skipped();
         } else if !self.pending.is_empty() {
             observer.line(&self.pending);
+        }
+    }
+}
+
+/// Armed only across the read. Joining an aborted reader waits for this
+/// publication before the caller inspects the observer's facts.
+struct PendingRead<'a, O: Observer> {
+    framing: Option<(&'a mut Lines, &'a mut O)>,
+}
+
+impl<O: Observer> Drop for PendingRead<'_, O> {
+    fn drop(&mut self) {
+        if let Some((lines, observer)) = self.framing.take() {
+            lines.finish(false, observer);
         }
     }
 }
@@ -134,7 +147,15 @@ where
     let mut reached_eof = false;
     let mut failed = false;
     loop {
-        match reader.read(&mut chunk).await {
+        let read = {
+            let mut pending = PendingRead {
+                framing: Some((&mut lines, &mut observer)),
+            };
+            let read = reader.read(&mut chunk).await;
+            pending.framing = None;
+            read
+        };
+        match read {
             Ok(0) => {
                 reached_eof = true;
                 break;

@@ -6,7 +6,7 @@ use crate::process::Exit;
 // grok output classification
 //
 // These need no child process: grok reports the outcome of a turn in its own
-// result object, so the whole decision is a pure function of the two streams.
+// result object, so the whole decision is a pure function of stdout.
 // That is the substantive difference from codex, where the equivalent question
 // ("is this text an answer?") can only be settled by reading the rollout, and
 // where the tests consequently have to drive a real process.
@@ -23,8 +23,7 @@ const GROK_OK: &str = r#"{
 
 #[test]
 fn grok_end_turn_is_an_answer() {
-    let super::GrokOutcome::Answered { text, session_id } =
-        super::interpret_grok_output(GROK_OK, "")
+    let super::GrokOutcome::Answered { text, session_id } = super::interpret_grok_output(GROK_OK)
     else {
         panic!("end_turn must classify as an answer");
     };
@@ -73,7 +72,7 @@ fn grok_cancelled_turn_is_not_an_answer() {
         stop_reason,
         text,
         session_id,
-    } = super::interpret_grok_output(cut_off, "Error: max turns reached")
+    } = super::interpret_grok_output(cut_off)
     else {
         panic!("a cancelled turn is not an answer");
     };
@@ -168,7 +167,7 @@ fn grok_counts_it_cannot_read_are_unknown_not_zero() {
     assert_eq!((counts.turns, counts.usage), (None, None));
     assert!(counts.generated, "positive output is model work");
     // A mistyped count does not reject the result itself.
-    let outcome = super::interpret_grok_output(partial, "");
+    let outcome = super::interpret_grok_output(partial);
     assert!(matches!(outcome, super::GrokOutcome::Answered { .. }));
     // Four of five counters: the cache writes are unknown, so the usage is.
     let no_writes = r#"{"numTurns":1,"usage":{"input_tokens":5,"cache_read_input_tokens":0,"output_tokens":3,"reasoning_tokens":0}}"#;
@@ -242,7 +241,6 @@ fn grok_missing_stop_reason_is_not_an_answer() {
     // id), so the turn demonstrably ran; it just did not say how it ended.
     let super::GrokOutcome::NoAnswer { stop_reason, .. } = super::interpret_grok_output(
         r#"{"text": "half a thought", "sessionId": "019ffbc5-2b48-7611-a7f2-48db1fa2b0ed"}"#,
-        "",
     ) else {
         panic!("an unlabelled turn is not a proven answer");
     };
@@ -259,25 +257,25 @@ fn grok_missing_stop_reason_is_not_an_answer() {
 /// one. None of these is a turn's result, and each keeps what grok said.
 #[test]
 fn what_is_not_a_result_says_what_grok_printed() {
-    let no_result = |stdout: &str, stderr: &str| {
-        let super::GrokOutcome::NoResult(why) = super::interpret_grok_output(stdout, stderr) else {
+    let no_result = |stdout: &str| {
+        let super::GrokOutcome::NoResult(why) = super::interpret_grok_output(stdout) else {
             panic!("no turn's result: {stdout}");
         };
         why
     };
-    let why = no_result(r#"{"unexpected": "shape"}"#, "Error: something else");
+    let why = no_result(r#"{"unexpected": "shape"}"#);
     assert!(matches!(why, super::NoResult::Unrecognised { .. }));
     let error = why.into_error().to_string();
     assert!(error.contains("no recognisable result"), "{error}");
-    assert!(error.contains("something else"), "{error}");
+    assert!(error.contains(r#"{"unexpected": "shape"}"#), "{error}");
 
-    let why = no_result("", "Error: Couldn't set model 'nope-9000'");
+    let why = no_result("");
     assert!(matches!(why, super::NoResult::Silent(_)));
     let error = why.into_error().to_string();
     assert!(error.contains("no result object"), "{error}");
-    assert!(error.contains("nope-9000"), "{error}");
+    assert!(error.contains("nothing on stdout"), "{error}");
 
-    let why = no_result(r#"{"type":"error","message":"boom"}"#, "noise");
+    let why = no_result(r#"{"type":"error","message":"boom"}"#);
     assert!(matches!(&why, super::NoResult::Stated(m) if m == "grok reported an error: boom"));
 
     // A field of an unexpected shape is not silence, and loses nothing said.
@@ -285,7 +283,7 @@ fn what_is_not_a_result_says_what_grok_printed() {
         r#"{"type":"error","message":{"code":500}}"#,
         r#"{"type":"error","message":" "}"#,
     ] {
-        let why = no_result(line, "");
+        let why = no_result(line);
         assert!(matches!(&why, super::NoResult::Stated(m) if m.contains(line)));
     }
     for line in [
@@ -293,7 +291,7 @@ fn what_is_not_a_result_says_what_grok_printed() {
         r#"{"text":null,"stopReason":"end_turn","sessionId":"s"}"#,
     ] {
         assert!(matches!(
-            no_result(line, ""),
+            no_result(line),
             super::NoResult::Unrecognised { .. }
         ));
     }

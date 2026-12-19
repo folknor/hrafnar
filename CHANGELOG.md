@@ -5,6 +5,13 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- Codex no-turn audit errors include a failed prompt write when one occurred.
+  Grok reports stderr through its diagnostic excerpt paths, without copying
+  it into errors about missing or unrecognised result objects.
+- A reader whose pipe stays open after the harness exits now counts any
+  unfinished line as lost evidence. A result that depends on observing
+  that line can no longer be treated as fully verified.
+
 - Failed launches retain the keeper's process status and teardown details
   in audit when there is process evidence. Audit errors include causes
   such as a failed prompt write.

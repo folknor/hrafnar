@@ -229,7 +229,9 @@ impl Spawned {
 /// explain: it saw only silence. stderr is then the only account of the
 /// death, kept here and never in the turn's text or reasons. Anything else
 /// already explains the turn; an interrupted harness's own complaint would
-/// only restate the interrupt. A clean exit is no explanation either: a
+/// only restate the interrupt. A backtrace beside a stated failure belongs
+/// in diagnostics, such as a codex incident bundle, outside the turn digest.
+/// A clean exit is no explanation either: a
 /// harness that exits 0 with no answer and nothing stated is as unexplained
 /// as a crash.
 pub(super) fn death_stderr(

@@ -808,9 +808,6 @@ async fn run_codex_json(
     // this run's id, though it no longer puts a marker up.
     let watched_session_id = lease.session();
     let duration_ms = start.elapsed().as_millis();
-    // A failed prompt write (e.g. broken pipe because codex exited first) is a
-    // forensic signal, not a fatal error: the digest still reports what ran.
-    let stdin_write_error = write_res.err().map(|e| e.to_string());
 
     // Parse the NDJSON stream: session id, streamed final message, turn count
     // and any non-JSON log lines. We do NOT bail on a non-zero
@@ -958,12 +955,17 @@ async fn run_codex_json(
             (None, Some(line)) => anyhow::anyhow!("codex did not start a turn: {}", line.trim()),
             (None, None) => anyhow::anyhow!("codex did not start a turn and printed nothing"),
         };
+        let error = match write_res {
+            Err(write_err) => write_err.context(error.to_string()),
+            Ok(()) => error,
+        };
+        let redactor = super::claude_token::Redactor::for_child(env);
         return Err(NotEstablished::spawned(
-            error,
+            redactor.redact_error(error),
             Spawned {
                 exit: status,
                 no_turn,
-                stderr: Spawned::excerpt(&stderr, &super::claude_token::Redactor::for_child(env)),
+                stderr: Spawned::excerpt(&stderr, &redactor),
                 leftovers,
                 blocked,
             },
@@ -1049,6 +1051,8 @@ async fn run_codex_json(
     // reason is known, and `invoke` records it as the verdict.
     let refused = blocked.is_some() && !outcome.has_answer();
     let incident_path = if suspicious && !interrupted && !refused {
+        // A prompt write failure is incident evidence when the run reported a turn.
+        let stdin_write_error = write_res.err().map(|e| e.to_string());
         match crate::incident::write_bundle(&crate::incident::Incident {
             harness_version: admission.check().version.clone(),
             harness: Harness::Codex,
