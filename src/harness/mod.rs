@@ -71,7 +71,8 @@ pub use version::{Bounds, Cause, HarnessVersion, Triple, Verdict, VersionCheck};
 
 use codex::run_codex;
 use result::{
-    NotEstablished, RunOutput, Spawned, answered_status_digest, result_served, status_digest,
+    NotEstablished, RunOutput, Spawned, answered_status_digest, death_stderr, result_served,
+    status_digest,
 };
 
 #[cfg(test)]

@@ -651,6 +651,13 @@ async fn run_grok_turn(
                     None,
                 ),
                 // A death: grok stated nothing, so neither does the outcome.
+                // stderr goes to the digest (`death_stderr`); the text names
+                // what grok printed instead only when stderr was blank.
+                NoResult::Silent(_) if !stderr.trim().is_empty() => (
+                    "(grok ended without a result)".to_owned(),
+                    Outcome::no_answer(),
+                    None,
+                ),
                 NoResult::Silent(detail) => (
                     format!("(grok ended without a result: {detail})"),
                     Outcome::no_answer(),
@@ -709,7 +716,15 @@ async fn run_grok_turn(
         // the turn finished.
         answered_status_digest(status)
     } else {
-        Some(status_digest(status))
+        Some(Digest {
+            stderr: death_stderr(
+                &outcome,
+                None,
+                &stderr,
+                &super::claude_token::Redactor::for_child(env),
+            ),
+            ..status_digest(status)
+        })
     };
     let run = RunOutput {
         text,

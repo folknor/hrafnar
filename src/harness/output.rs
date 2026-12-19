@@ -230,7 +230,7 @@ fn render_digest_summary(d: &super::DigestSummary, harness: Option<super::Harnes
     out
 }
 
-/// The harness's stderr head, last, for a process whose stderr is the only
+/// The harness's stderr excerpt, last, for a process whose stderr is the only
 /// account of how it ended. Indented under its label: the excerpt is often
 /// several lines (a backtrace), and unindented they would read as digest
 /// fields.

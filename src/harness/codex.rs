@@ -923,7 +923,12 @@ async fn run_codex_json(
 
     // A process that ended on its own having printed no exec event and left
     // no answer established no turn. A stop by hrafnar (watchdog, interrupt,
-    // signal) keeps the turn path, which owns how a stopped run reads.
+    // signal) keeps the turn path, which owns how a stopped run reads, even
+    // before `thread.started`: its termination and `quiet_secs` live on the
+    // `Outcome`, a stall reaped there is bundled, and an interrupt or signal
+    // explains itself. Moving it to the no-turn `Err` would copy the stop
+    // into `Spawned` for no better record; a resume stopped there names the
+    // session it was asked for, which exists.
     let establishment = {
         let facts = start_facts.lock().ok();
         let turn_seen = facts.as_ref().is_none_or(|f| f.thread_started || f.event);
@@ -948,7 +953,8 @@ async fn run_codex_json(
         .flatten();
         // The pre-turn sentence: codex's own when it refused, else its
         // first stderr line. The excerpt keeps the rest. No incident bundle:
-        // the record could not point at one, and the excerpt is the evidence.
+        // the record could not point at one, and the excerpt, which keeps
+        // stderr's tail where a crash trace sits, is the evidence.
         let error = match (&blocked, stderr.lines().find(|l| !l.trim().is_empty())) {
             (Some(blocked), _) => anyhow::anyhow!("codex did not start a turn: {}", blocked.text),
             (None, Some(line)) => anyhow::anyhow!("codex did not start a turn: {}", line.trim()),
@@ -1118,7 +1124,14 @@ async fn run_codex_json(
         denials: super::Denials::default(),
         // A process that established no turn returned above.
         no_turn: None,
-        stderr: None,
+        // A turn that died with nothing else saying why, a watchdog's stall
+        // included, keeps its stderr here rather than in its text.
+        stderr: death_stderr(
+            &outcome,
+            blocked.as_ref(),
+            &String::from_utf8_lossy(&stderr_buf),
+            &super::claude_token::Redactor::for_child(env),
+        ),
         harness: Some(super::HarnessForensics::Codex(super::CodexForensics {
             log_lines,
             transcript,
@@ -1132,16 +1145,9 @@ async fn run_codex_json(
     // Even when no message came back (a hard freeze before any agent_message,
     // the very case forensics exist to explain), return the digest rather than a
     // bare error; otherwise `invoke` would drop the session id and transcript.
-    let text = final_message.unwrap_or_else(|| {
-        let base = outcome.placeholder(Harness::Codex);
-        let stderr = String::from_utf8_lossy(&stderr_buf);
-        let detail = stderr.trim();
-        if detail.is_empty() {
-            base
-        } else {
-            format!("{base}\n{detail}")
-        }
-    });
+    // A death's stderr is on the digest; codex's stated failure and a stop
+    // say why the rest ended, and a suspicious run's bundle keeps it whole.
+    let text = final_message.unwrap_or_else(|| outcome.placeholder(Harness::Codex));
     Ok(RunOutput {
         text,
         outcome,

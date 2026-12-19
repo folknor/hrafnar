@@ -103,11 +103,11 @@ pub struct Digest {
     /// Set only for a process that spawned but established no turn: whether
     /// that is confirmed or could not be told. `None` for every turn.
     pub no_turn: Option<NoTurn>,
-    /// The bounded head of the process's stderr (`Spawned::excerpt`),
-    /// redacted where its adapter redacts: for such a process
-    /// (`Spawned::stderr`), and for an agy turn that died with nothing else
-    /// saying why (`death_stderr` in the agy adapter), where it is the only
-    /// account of the death. `None` for every other turn.
+    /// The process's stderr, bounded to its head and tail and without the
+    /// child's credentials (`Spawned::excerpt`): for such a process
+    /// (`Spawned::stderr`), and for a turn that died with nothing else saying
+    /// why (`death_stderr`), where it is the only account of the death.
+    /// `None` for every other turn.
     pub stderr: Option<String>,
 
     pub harness: Option<HarnessForensics>,
@@ -148,7 +148,7 @@ pub(super) struct NotEstablished {
 pub(super) struct Spawned {
     pub exit: crate::process::Exit,
     pub no_turn: NoTurn,
-    /// The head of the process's stderr (`Spawned::excerpt`), `None` when it
+    /// The process's stderr excerpt (`Spawned::excerpt`), `None` when it
     /// printed nothing there.
     pub stderr: Option<String>,
     pub leftovers: crate::contained::Leftovers,
@@ -190,17 +190,38 @@ impl NotEstablished {
 }
 
 impl Spawned {
-    /// How much of a no-turn process's stderr is kept.
+    /// How many characters of a process's stderr are kept, the elision mark
+    /// included.
     pub const STDERR_MAX: usize = 2000;
+    /// Stands between the kept head and tail of a longer stderr.
+    const ELIDED: &str = "\n...\n";
 
-    /// The kept head of `stderr` without the child's credentials, `None`
-    /// when it holds nothing but whitespace. Redacted before it is cut: a
-    /// cut through a value, followed by the `...` mark, could not be found
+    /// `stderr` without the child's credentials, bounded to `STDERR_MAX`
+    /// characters: whole when it fits, else its head and its tail around
+    /// `ELIDED`, since a long run's warnings come first and the crash trace
+    /// that ended it last. `None` when it holds nothing but whitespace.
+    /// Redacted before it is cut: a value cut through could not be found
     /// after.
     pub fn excerpt(stderr: &str, redactor: &super::claude_token::Redactor) -> Option<String> {
         let trimmed = stderr.trim();
-        (!trimmed.is_empty())
-            .then(|| super::truncate(redactor.redact_cut(trimmed).trim(), Self::STDERR_MAX))
+        if trimmed.is_empty() {
+            return None;
+        }
+        let redacted = redactor.redact_cut(trimmed);
+        let redacted = redacted.trim();
+        let chars = redacted.chars().count();
+        if chars <= Self::STDERR_MAX {
+            return Some(redacted.to_owned());
+        }
+        let keep = Self::STDERR_MAX - Self::ELIDED.len();
+        let head: String = redacted.chars().take(keep / 2).collect();
+        let tail: String = redacted.chars().skip(chars - (keep - keep / 2)).collect();
+        Some(format!(
+            "{}{}{}",
+            head.trim_end(),
+            Self::ELIDED,
+            tail.trim_start()
+        ))
     }
 
     /// The digest of the process: usage unreported, and turns a known zero
@@ -213,6 +234,35 @@ impl Spawned {
             ..status_digest(self.exit)
         }
     }
+}
+
+/// The stderr excerpt of a turn that died with nothing else saying why, the
+/// one rule every adapter keeps a turn's stderr by: no answer, no stated or
+/// diagnosed reason, no stop, no refusal, and not ended by an operator
+/// interrupt or a stop of `hrafnar` itself. A watchdog's kill does not
+/// explain: it saw only silence. stderr is then the only account of the
+/// death, kept here and never in the turn's text or reasons. Anything else
+/// already explains the turn; an interrupted harness's own complaint would
+/// only restate the interrupt. A clean exit is no explanation either: a
+/// harness that exits 0 with no answer and nothing stated is as unexplained
+/// as a crash.
+pub(super) fn death_stderr(
+    outcome: &super::Outcome,
+    blocked: Option<&super::Blocked>,
+    stderr: &str,
+    redactor: &super::claude_token::Redactor,
+) -> Option<String> {
+    let explained_end = !matches!(
+        outcome.termination(),
+        None | Some(super::Termination::Watchdog(_))
+    );
+    let died = !outcome.has_answer()
+        && outcome.stated.is_none()
+        && outcome.unverified.is_none()
+        && outcome.stopped.is_none()
+        && blocked.is_none()
+        && !explained_end;
+    died.then(|| Spawned::excerpt(stderr, redactor)).flatten()
 }
 
 /// Refused tool calls, bounded: the total count, and a short description of
@@ -379,8 +429,8 @@ pub struct DigestSummary {
     /// was recorded: `jq 'select(.digest.no_turn)'`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub no_turn: Option<NoTurn>,
-    /// The head of such a process's stderr, or of an agy turn's that died
-    /// with nothing else saying why (`Digest::stderr`).
+    /// The stderr excerpt of such a process, or of a turn that died with
+    /// nothing else saying why (`Digest::stderr`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stderr: Option<String>,
 }

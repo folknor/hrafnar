@@ -66,10 +66,12 @@ damaged line that names neither a session nor a run refuses nothing.
   `hrafnar sessions --run` and `--launch` show, has a digest beside its
   `error`. There `no_turn` is `confirmed` when nothing the process printed
   could have been a turn (its `turns` is then 0) or `unknown` when that
-  could not be told, and `stderr` holds the head of what it printed there,
-  if anything. Neither is present for a turn. `turns` is null when the
-  turn count is unknown, and on a claude or maki row a `turns` of 0 beside
-  `usage_unreported` also means unknown, unless `no_turn` is `confirmed`.
+  could not be told, and `stderr` holds an excerpt of what it printed
+  there, if anything. `no_turn` is never present for a turn, and `stderr`
+  only for one that died with nothing else saying why. `turns` is null
+  when the turn count is unknown, and on a claude or maki row a `turns` of
+  0 beside `usage_unreported` also means unknown, unless `no_turn` is
+  `confirmed`.
   `usage_unreported` is true when the invocation's
   whole token usage could not be established, so the zeros beside it mean
   unknown. This includes missing or unreadable counters and token totals

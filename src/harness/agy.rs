@@ -131,6 +131,8 @@ pub(super) struct AgyStderr {
     /// never sets this, and the reader reports such a read's unfinished last
     /// line as skipped, never as a line, so nothing is classified from it.
     eof: bool,
+    /// A read of stderr failed, so lines past it are lost (`Observer::read_error`).
+    read_failed: bool,
     /// The child's credentials, taken out of a quoted payload before it is
     /// cut.
     redactor: super::claude_token::Redactor,
@@ -177,6 +179,13 @@ impl AgyStderr {
     /// The whole stream was read and no line of it was dropped.
     fn whole(&self) -> bool {
         self.eof && self.skipped == 0
+    }
+
+    /// A line agy wrote was lost: skipped unread, or past a failed read.
+    /// Unlike `!whole()`, a reader stopped short of the end because a
+    /// leftover process still held the pipe is not a loss.
+    fn lost(&self) -> bool {
+        self.skipped > 0 || self.read_failed
     }
 
     /// The first payload, quoted: the stated reason it has always been.
@@ -298,6 +307,12 @@ impl Observer for AgyStderrObserver {
             stderr.eof = true;
         }
     }
+
+    fn read_error(&mut self) {
+        if let Ok(mut stderr) = self.stderr.lock() {
+            stderr.read_failed = true;
+        }
+    }
 }
 
 /// One `result` event, as decoded. Every field is optional on the wire: a
@@ -389,6 +404,8 @@ pub(super) struct AgyStream {
     skipped: u32,
     /// stdout reached its end, so no line is missing after the last one.
     eof: bool,
+    /// A read of stdout failed, so lines past it are lost (`Observer::read_error`).
+    read_failed: bool,
     /// stdout carried a non-blank line, of any kind: one that is not an
     /// accepted `init` could still have belonged to a turn.
     printed: bool,
@@ -418,6 +435,11 @@ impl AgyStream {
 
     fn started(&self) -> bool {
         self.session.is_some()
+    }
+
+    /// A line agy wrote was lost (`AgyStderr::lost`).
+    fn lost(&self) -> bool {
+        self.skipped > 0 || self.read_failed
     }
 
     /// Whether this process certainly established no turn: stdout was read
@@ -759,8 +781,13 @@ fn refusal(stream: &AgyStream, stderr: &AgyStderr) -> Option<Blocked> {
     {
         return Some(auth);
     }
-    let attributable =
-        stream.protocol.is_empty() && !stream.unattributed && stream.results.len() <= 1;
+    // A lost stdout line could have been a second result or another
+    // conversation's output, either of which vetoes. stdout's end is not
+    // required: a leftover process holding the pipe hides nothing agy wrote.
+    let attributable = stream.protocol.is_empty()
+        && !stream.unattributed
+        && stream.results.len() <= 1
+        && !stream.lost();
     stderr.quota().filter(|_| attributable)
 }
 
@@ -853,9 +880,25 @@ fn interpret(stream: &AgyStream, stderr: &AgyStderr, head: &str, clean_exit: boo
             }
             match result.status.as_deref() {
                 Some("SUCCESS") => {
-                    let failed = !stated.is_empty() || !unverified.is_empty() || stop.is_some();
+                    let failed = !stated.is_empty()
+                        || !unverified.is_empty()
+                        || stop.is_some()
+                        || error_line.is_some();
                     if !failed {
-                        if text.trim().is_empty() {
+                        // An answer needs every line agy wrote: a lost one
+                        // could have been the `AGY_ERROR` line or second
+                        // result that vetoes it. The end of either stream is
+                        // not needed: a reader stopped short because a
+                        // leftover process held the pipe had already read
+                        // all agy wrote before it exited, and requiring the
+                        // end would fail every answered run that left one.
+                        if stream.lost() || stderr.lost() {
+                            unverified.push(
+                                "agy's output was not read whole, so an AGY_ERROR line or a \
+                                 second result may have gone unseen"
+                                    .to_owned(),
+                            );
+                        } else if text.trim().is_empty() {
                             unverified
                                 .push("agy reported success with no response text".to_owned());
                         } else {
@@ -1015,6 +1058,12 @@ impl Observer for AgyObserver {
     fn eof(&mut self) {
         if let Ok(mut stream) = self.stream.lock() {
             stream.eof = true;
+        }
+    }
+
+    fn read_error(&mut self) {
+        if let Ok(mut stream) = self.stream.lock() {
+            stream.read_failed = true;
         }
     }
 }
@@ -1313,30 +1362,6 @@ struct AgyProcess {
     stderr: Option<String>,
 }
 
-/// The stderr head of a turn that died with nothing else saying why: no
-/// answer, no stated or diagnosed reason, no stop, no refusal, not ended by
-/// hrafnar, and a failed exit. agy's stderr is then the only account of the
-/// death, and without it the digest says only that the run died. Anything
-/// else already explains the turn; an interrupted agy's `error: interrupted`
-/// would only restate the interrupt.
-fn death_stderr(
-    outcome: &Outcome,
-    blocked: Option<&Blocked>,
-    status: crate::process::Exit,
-    stderr: &str,
-) -> Option<String> {
-    let died = !outcome.has_answer()
-        && outcome.stated.is_none()
-        && outcome.unverified.is_none()
-        && outcome.stopped.is_none()
-        && blocked.is_none()
-        && outcome.termination().is_none()
-        && !status.success();
-    // The caller passes stderr already without the child's credentials.
-    died.then(|| Spawned::excerpt(stderr, &super::claude_token::Redactor::default()))
-        .flatten()
-}
-
 impl AgyProcess {
     fn absorb(&mut self, next: AgyProcess) {
         let mut denials = std::mem::take(&mut self.denials);
@@ -1499,7 +1524,10 @@ async fn run_agy_process(
         "agy stderr",
     )
     .await;
-    let stderr = String::from_utf8_lossy(&stderr_buf).into_owned();
+    // Without the child's credentials before anything cuts it: the head
+    // `interpret` quotes for a process that never started is cut there, and
+    // a continuation's failure carries that quote past `invoke`'s redaction.
+    let stderr = redactor.redact_cut(&String::from_utf8_lossy(&stderr_buf));
     let stream = decoded
         .lock()
         .map(|stream| stream.clone())
@@ -1563,12 +1591,7 @@ async fn run_agy_process(
     let cut = cut.filter(|_| {
         status.success() && stdin_ok && !interrupt_requested && !stopped_by_signal && framed.whole()
     });
-    let stderr = death_stderr(
-        &outcome,
-        blocked.as_ref(),
-        status,
-        &redactor.redact_cut(&stderr),
-    );
+    let stderr = death_stderr(&outcome, blocked.as_ref(), &stderr, &redactor);
     Ok(AgyProcess {
         text,
         outcome,
@@ -2126,38 +2149,114 @@ mod tests {
     /// any other account of the turn, or a clean exit, keeps none.
     #[test]
     fn only_a_death_keeps_its_stderr() {
-        use crate::process::Exit;
+        let none = super::super::claude_token::Redactor::default();
+        let death_stderr = |outcome: &Outcome, blocked: Option<&Blocked>, stderr: &str| {
+            death_stderr(outcome, blocked, stderr, &none)
+        };
         let trace = "panic: boom\n  at main\n";
         let dead = Outcome::no_answer();
         assert_eq!(
-            death_stderr(&dead, None, Exit::Code(2), trace).as_deref(),
+            death_stderr(&dead, None, trace).as_deref(),
             Some("panic: boom\n  at main")
         );
-        assert_eq!(death_stderr(&dead, None, Exit::Code(2), "  \n"), None);
-        assert_eq!(death_stderr(&dead, None, Exit::Code(0), trace), None);
+        assert_eq!(death_stderr(&dead, None, "  \n"), None);
+        // A watchdog's kill saw only silence: it explains nothing.
+        let stalled = Outcome::no_answer().ended(
+            false,
+            false,
+            Some(Termination::Watchdog(WatchdogTermination::Stalled {
+                quiet_secs: 9,
+            })),
+        );
+        assert!(death_stderr(&stalled, None, trace).is_some());
         let explained = [
             Outcome::answered(Answer::Captured),
             Outcome::no_answer().stated("quota".into()),
             Outcome::no_answer().unverified("two results".into()),
             Outcome::no_answer().stop(Stop::new(StopKind::Other, "print_timeout")),
             Outcome::no_answer().ended(true, false, None),
+            Outcome::no_answer().ended(
+                false,
+                true,
+                Some(Termination::Stop(crate::supervisor::StopCause::Signal)),
+            ),
         ];
         for outcome in &explained {
-            assert_eq!(
-                death_stderr(outcome, None, Exit::Code(3), trace),
-                None,
-                "{outcome:?}"
-            );
+            assert_eq!(death_stderr(outcome, None, trace), None, "{outcome:?}");
         }
         let refused = Blocked {
             kind: BlockKind::Auth,
             text: "x".into(),
             reset: None,
         };
-        assert_eq!(
-            death_stderr(&dead, Some(&refused), Exit::Code(1), trace),
-            None
+        assert_eq!(death_stderr(&dead, Some(&refused), trace), None);
+    }
+
+    /// A lost line on either stream could have vetoed the answer, so a
+    /// `SUCCESS` beside one is unverified; a stream merely not read to its
+    /// end (a leftover process holding the pipe) loses nothing agy wrote.
+    #[test]
+    fn a_lost_line_unseats_an_answer_but_a_missing_end_does_not() {
+        let answered = decode(
+            None,
+            &[init(SID), result(r#""status":"SUCCESS","response":"done""#)],
         );
+        let interpret_with =
+            |stream: &AgyStream, stderr: &AgyStderr| match interpret(stream, stderr, "", true) {
+                AgyTurn::Turn { outcome, .. } => outcome,
+                AgyTurn::NotStarted(why) => panic!("not started: {why}"),
+            };
+        let whole = framed("");
+        assert!(interpret_with(&answered, &whole).has_answer());
+        let mut open = answered.clone();
+        open.eof = false;
+        let mut unended = whole.clone();
+        unended.eof = false;
+        assert!(interpret_with(&open, &unended).has_answer());
+
+        let mut skipped = answered.clone();
+        skipped.skipped = 1;
+        let mut failed = answered.clone();
+        failed.read_failed = true;
+        let mut stderr_skipped = whole.clone();
+        stderr_skipped.skipped = 1;
+        let mut stderr_failed = whole.clone();
+        stderr_failed.read_failed = true;
+        for (stream, stderr) in [
+            (&skipped, &whole),
+            (&failed, &whole),
+            (&answered, &stderr_skipped),
+            (&answered, &stderr_failed),
+        ] {
+            let outcome = interpret_with(stream, stderr);
+            assert!(!outcome.has_answer());
+            assert!(
+                outcome
+                    .unverified
+                    .as_deref()
+                    .is_some_and(|u| u.contains("not read whole")),
+                "{outcome:?}"
+            );
+        }
+    }
+
+    /// A pre-`init` stderr quote is cut from text already without the
+    /// child's credentials, so a value straddling the cut leaves no head.
+    #[test]
+    fn a_pre_init_quote_is_redacted_before_it_is_cut() {
+        let secret = "sk-ant-api03-0123456789abcdefghijklmnopqrstuvwxyz";
+        let env = std::collections::BTreeMap::from([(
+            super::super::credentials::API_KEY_VAR.to_owned(),
+            secret.to_owned(),
+        )]);
+        let redactor = super::super::claude_token::Redactor::for_child(Some(&env));
+        let raw = format!("{}{secret}", "x".repeat(AGY_DETAIL_MAX - 10));
+        let head = redactor.redact_cut(&raw);
+        let stream = decode(None, &[]);
+        let AgyTurn::NotStarted(detail) = interpret(&stream, &framed(""), &head, false) else {
+            panic!("expected no turn");
+        };
+        assert!(!detail.contains(&secret[..10]), "{detail}");
     }
 
     #[test]

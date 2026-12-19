@@ -68,6 +68,12 @@ impl Observer for ClaudeObserver {
             metrics.eof();
         }
     }
+
+    fn read_error(&mut self) {
+        if let Ok(mut metrics) = self.metrics.lock() {
+            metrics.read_error();
+        }
+    }
 }
 
 /// How long `hrafnar` lets a claude shell command run in the foreground: 20
@@ -541,6 +547,8 @@ pub(super) async fn run_claude_compat(
     // session behind it; no stream event tells the two apart, and maki
     // refuses a resume of such an id cleanly ("not found", exit 1).
     let started = lease.is_ready();
+    let stripped_stderr = super::claude_stream::strip_ansi(&stderr);
+    let stderr_said = !stripped_stderr.trim().is_empty();
 
     let mut blocked = None;
     let (text, outcome, session_id) = match concluded {
@@ -575,10 +583,13 @@ pub(super) async fn run_claude_compat(
         // setting none) makes the one turn most worth resuming unresumable.
         // A death is `Ok` with no stated reason, as for codex, because the
         // harness stated none. An interrupted one shows the interrupt text
-        // instead of the error.
+        // instead of the error. The text names the stream's last line only
+        // when stderr was blank: stderr itself goes to the digest below.
         Err(e) if started => (
             if interrupt_requested {
                 String::new()
+            } else if stderr_said {
+                format!("({harness} ended without a result)")
             } else {
                 format!("({harness} ended without a result: {e})")
             },
@@ -618,7 +629,7 @@ pub(super) async fn run_claude_compat(
                     // Escapes stripped first, since one can split the token,
                     // and a token cut off at the end of the capture removed
                     // too.
-                    stderr: Spawned::excerpt(&super::claude_stream::strip_ansi(&stderr), &redactor),
+                    stderr: Spawned::excerpt(&stripped_stderr, &redactor),
                     leftovers: redacted_leftovers(leftovers, &redactor),
                     // claude refuses inside a turn, so its verdicts arrive
                     // with a result, never here.
@@ -628,6 +639,12 @@ pub(super) async fn run_claude_compat(
         }
     };
     let outcome = settle(outcome);
+    // A death's stderr, escapes stripped first since one can split the
+    // token, the only account of it (`death_stderr`).
+    let digest = Digest {
+        stderr: death_stderr(&outcome, blocked.as_ref(), &stripped_stderr, &redactor),
+        ..digest
+    };
     // A run whose end hrafnar did not see as clean may have spent more than
     // its last result stated. Read from the termination evidence hrafnar
     // observed, not the outcome: an earlier answer wins the outcome over a

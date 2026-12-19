@@ -1270,6 +1270,27 @@ fn work_after_the_last_result_unseats_it() {
             metrics.conclude(""),
             Ok(ClaudeOutcome::NoAnswer { .. })
         ));
+        // A read that failed on a line boundary skips nothing, but what
+        // followed is lost: no answer and no verdict. A stream merely not
+        // read to its end (a leftover process holding the pipe) still
+        // answers.
+        let mut unended = ClaudeMetrics::new(dialect);
+        unended.record_line(ok.as_bytes());
+        assert!(matches!(
+            unended.conclude(""),
+            Ok(ClaudeOutcome::Answered { .. })
+        ));
+        unended.read_error();
+        let Ok(ClaudeOutcome::NoAnswer {
+            unverified: Some(reason),
+            blocked: None,
+            auth: None,
+            ..
+        }) = unended.conclude("")
+        else {
+            panic!("a failed read leaves the result unverified");
+        };
+        assert!(reason.contains("could not read"), "{reason}");
     }
 }
 

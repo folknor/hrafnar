@@ -340,6 +340,8 @@ struct ResultsRead {
     /// for another turn, or a line too long to be anything else: work no
     /// result has accounted for.
     work_after_result: bool,
+    /// A read failed, so whatever followed the last line read is lost.
+    read_failed: bool,
 }
 
 impl ResultsRead {
@@ -707,6 +709,12 @@ impl ClaudeMetrics {
         self.auth.eof = true;
         self.results_read.eof = true;
         self.ledger.ended = true;
+    }
+
+    /// A read of the stream failed: lines after it, a later turn's work or a
+    /// later result, are lost (`Observer::read_error`).
+    pub(super) fn read_error(&mut self) {
+        self.results_read.read_failed = true;
     }
 
     /// Whether a line that is not a result shows work, or a credential
@@ -1203,9 +1211,23 @@ impl ClaudeMetrics {
         // A turn that began after the last result and was never closed by one
         // is how the run ended. Its events are the sign; a stray line that is
         // no event is not, and only bars a replay (`AuthEvidence::skipped`).
-        let unfinished = self.results_read.work_after_result.then(|| {
-            format!("{harness} went on after its last result and never said how that turn ended")
-        });
+        // A failed read is the same doubt seen from the reader: whatever
+        // followed the last line read is lost. The stream's end alone is not
+        // required: a reader stopped short because a leftover process held
+        // the pipe had already read all the harness wrote before it exited,
+        // and requiring the end would fail every answered run that left one.
+        let unfinished = if self.results_read.work_after_result {
+            Some(format!(
+                "{harness} went on after its last result and never said how that turn ended"
+            ))
+        } else if self.results_read.read_failed {
+            Some(format!(
+                "hrafnar could not read {harness}'s stream to its end, so its last result may \
+                 not be how the run ended"
+            ))
+        } else {
+            None
+        };
         // Neither a turn that went on after the result nor a result that
         // cannot be read says why the run was refused: no verdict for either.
         let (verdict, auth, blocked) = match (unfinished, last) {

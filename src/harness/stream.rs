@@ -15,6 +15,12 @@ pub(super) trait Observer {
     /// a reader cancelled before the end, so an observer that never sees it
     /// knows its view of the stream is partial.
     fn eof(&mut self) {}
+    /// A read failed, so the stream ended at an unknown point. Called after
+    /// any torn tail is reported skipped. A reader cancelled after its child
+    /// was reaped, because something else still holds the pipe, does not
+    /// call it: the child's own output was read by then, so an observer can
+    /// tell that partial view from a lost one.
+    fn read_error(&mut self) {}
 }
 
 pub(super) struct Ignore;
@@ -126,13 +132,17 @@ where
     let mut lines = Lines::default();
     let mut first = true;
     let mut reached_eof = false;
+    let mut failed = false;
     loop {
         match reader.read(&mut chunk).await {
             Ok(0) => {
                 reached_eof = true;
                 break;
             }
-            Err(_) => break,
+            Err(_) => {
+                failed = true;
+                break;
+            }
             Ok(n) => {
                 if first {
                     observer.first_bytes();
@@ -146,6 +156,9 @@ where
     lines.finish(reached_eof, &mut observer);
     if reached_eof {
         observer.eof();
+    }
+    if failed {
+        observer.read_error();
     }
 }
 

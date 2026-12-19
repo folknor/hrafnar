@@ -111,14 +111,17 @@ fn a_no_turn_digest_is_kept_apart_from_a_turn_and_its_stop() {
     assert!(digest.usage.is_none());
     assert_eq!(spawned(super::NoTurn::Unknown).digest().turns, None);
     assert_eq!(super::Spawned::excerpt(" \n ", &none), None);
-    let long = "x".repeat(super::Spawned::STDERR_MAX * 2);
-    assert!(
-        super::Spawned::excerpt(&long, &none)
-            .expect("kept")
-            .chars()
-            .count()
-            <= super::Spawned::STDERR_MAX + 3
+    // A long stderr keeps its head and its tail, where a crash trace sits
+    // behind a run's warnings, within the bound.
+    let long = format!(
+        "first warning\n{}\npanic: the crash",
+        "w".repeat(super::Spawned::STDERR_MAX * 2)
     );
+    let kept = super::Spawned::excerpt(&long, &none).expect("kept");
+    assert!(kept.chars().count() <= super::Spawned::STDERR_MAX, "{kept}");
+    assert!(kept.starts_with("first warning"), "{kept}");
+    assert!(kept.ends_with("panic: the crash"), "{kept}");
+    assert!(kept.contains("\n...\n"), "{kept}");
     // A key that the bound would cut through is redacted before the cut,
     // so no piece of it survives beside the `...` mark.
     let key = "sk-ant-api03-0123456789abcdefghijklmnopqrstuvwxyz";

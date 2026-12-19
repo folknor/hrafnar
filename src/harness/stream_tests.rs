@@ -9,6 +9,7 @@ struct Seen {
     lines: Vec<Vec<u8>>,
     first: bool,
     skipped: usize,
+    read_error: bool,
 }
 struct Recording {
     seen: Arc<Mutex<Seen>>,
@@ -33,6 +34,12 @@ impl Observer for Recording {
     }
     fn skipped(&mut self) {
         self.seen.lock().expect("test operation succeeds").skipped += 1;
+    }
+    fn read_error(&mut self) {
+        self.seen
+            .lock()
+            .expect("test operation succeeds")
+            .read_error = true;
     }
 }
 
@@ -193,6 +200,35 @@ async fn read_error_skips_the_torn_tail_and_offers_whole_lines() {
     let seen = seen.lock().expect("test operation succeeds");
     assert_eq!(seen.lines, [b"whole".to_vec()]);
     assert_eq!(seen.skipped, 1);
+    assert!(seen.read_error);
+}
+
+/// A read error on a line boundary skips nothing, so only `read_error`
+/// tells the observer its view is cut; a clean end never reports one.
+#[tokio::test]
+async fn read_error_is_reported_even_on_a_line_boundary() {
+    for (failing, expected) in [(true, true), (false, false)] {
+        let seen = Arc::new(Mutex::new(Seen::default()));
+        let recording = Recording {
+            seen: std::sync::Arc::clone(&seen),
+            stop: false,
+        };
+        let bytes = std::io::Cursor::new(b"whole\n".to_vec());
+        if failing {
+            read_stream(
+                ErrorAfter(bytes),
+                Capture::head(new_shared_buf(), 0),
+                recording,
+            )
+            .await;
+        } else {
+            read_stream(bytes, Capture::head(new_shared_buf(), 0), recording).await;
+        }
+        let seen = seen.lock().expect("test operation succeeds");
+        assert_eq!(seen.lines, [b"whole".to_vec()]);
+        assert_eq!(seen.skipped, 0);
+        assert_eq!(seen.read_error, expected);
+    }
 }
 
 /// Codex usage is read live: a completion past the capture cap still counts,
