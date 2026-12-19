@@ -74,7 +74,7 @@
 //!   writable among them; a sandboxed shell write outside its writable
 //!   mounts is no denial, just a filesystem error the model sees.
 
-use super::stream::{Capture, Observer, read_stream};
+use super::stream::{Capture, Observer, ReadToEnd, read_stream};
 use super::*;
 
 /// How much of an `AGY_ERROR` payload or stderr is quoted in a reason.
@@ -173,6 +173,9 @@ pub(super) struct AgyStream {
     skipped: u32,
     /// stdout reached its end, so no line is missing after the last one.
     eof: bool,
+    /// stdout carried a non-blank line, of any kind: one that is not an
+    /// accepted `init` could still have belonged to a turn.
+    printed: bool,
 }
 
 /// What a line told the reader to do beyond recording it.
@@ -195,7 +198,22 @@ impl AgyStream {
         self.session.is_some()
     }
 
+    /// Whether this process certainly established no turn: stdout was read
+    /// to its end, nothing was skipped, and it printed nothing at all, so no
+    /// line that could have been a turn's went unseen or unread. agy prints
+    /// its missing-login refusal on stderr, so that case qualifies.
+    fn no_turn(&self) -> NoTurn {
+        if self.eof && self.skipped == 0 && !self.printed {
+            NoTurn::Confirmed
+        } else {
+            NoTurn::Unknown
+        }
+    }
+
     fn record(&mut self, line: &[u8]) -> Seen {
+        if !line.iter().all(u8::is_ascii_whitespace) {
+            self.printed = true;
+        }
         let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
             return Seen::Nothing;
         };
@@ -769,20 +787,6 @@ impl Observer for AgyObserver {
 /// last denial as its stated reason.
 const AGY_MAX_CONTINUATIONS: u32 = 5;
 
-/// Notes that stderr was read to its end, so the capture's prefix is all of
-/// it when it is under the cap.
-struct StderrEnd(std::sync::Arc<std::sync::atomic::AtomicBool>);
-
-impl Observer for StderrEnd {
-    fn line_cap(&self) -> Option<usize> {
-        None
-    }
-    fn line(&mut self, _: &[u8]) {}
-    fn eof(&mut self) {
-        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
-    }
-}
-
 /// Run agy, and continue the session past every turn agy cuts short on a
 /// permission denial, up to `AGY_MAX_CONTINUATIONS`.
 ///
@@ -818,11 +822,17 @@ pub(super) async fn run_agy(
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
     admission: &Admission,
-) -> Result<RunOutput> {
+) -> Result<RunOutput, NotEstablished> {
     let harness = Harness::Agy;
     let session = &launch.start;
-    launch.settings.selection.validate(harness)?;
-    session.validate(harness)?;
+    launch
+        .settings
+        .selection
+        .validate(harness)
+        .map_err(NotEstablished::before_spawn)?;
+    session
+        .validate(harness)
+        .map_err(NotEstablished::before_spawn)?;
     // The effective paths, the same list the launch announces and records,
     // and the same flags on every continuation, which share this
     // invocation's broker.
@@ -830,7 +840,10 @@ pub(super) async fn run_agy(
         .broker
         .as_ref()
         .and_then(|broker| broker.path().parent());
-    let permission_args = plan.permissions.agy_args(&plan.paths, broker_dir)?;
+    let permission_args = plan
+        .permissions
+        .agy_args(&plan.paths, broker_dir)
+        .map_err(NotEstablished::before_spawn)?;
     let project_root = launch.root.as_path();
     // Where this child keeps its conversations, resolved once: the marker,
     // the span and the row all name the same directory. One span covers the
@@ -984,14 +997,26 @@ pub(super) async fn run_agy(
                 continued += 1;
                 run.absorb(next);
             }
-            Err(e) => {
+            Err(NotEstablished { error, process }) => {
                 // Keep what the run already has: `invoke` drops the session
                 // id on `Err`, which would cost its row and any later message.
-                run.fail(format!("agy continuation of session {sid} failed: {e:#}"));
+                run.fail(format!(
+                    "agy continuation of session {sid} failed: {error:#}"
+                ));
                 // The continuation may have run a turn before it failed
                 // (an `init` naming another conversation, say), and nothing
-                // it printed is credited.
+                // it printed is credited: its spend is unknown, and so is
+                // the run's result count unless no turn is confirmed.
                 run.usage = None;
+                match process {
+                    Some(spawned) => {
+                        if spawned.no_turn != NoTurn::Confirmed {
+                            run.results = None;
+                        }
+                        run.leftovers.merge(spawned.leftovers);
+                    }
+                    None => run.results = None,
+                }
                 break;
             }
         }
@@ -1028,7 +1053,10 @@ struct AgyProcess {
     /// or a continuation failed after it may have run: a partial sum would
     /// read as the whole.
     usage: Option<Usage>,
-    results: u32,
+    /// The `result` events credited to the run; `None` once a continuation
+    /// failed in a way that could hide one (one not confirmed to have
+    /// established no turn).
+    results: Option<u32>,
     status: crate::process::Exit,
     model_evidence: Option<u64>,
     session: Option<String>,
@@ -1050,7 +1078,10 @@ impl AgyProcess {
             denials,
             leftovers,
             usage,
-            results: self.results + next.results,
+            results: self
+                .results
+                .zip(next.results)
+                .and_then(|(a, b)| a.checked_add(b)),
             model_evidence: self.model_evidence.max(next.model_evidence),
             session: self.session.take(),
             ..next
@@ -1088,9 +1119,9 @@ impl AgyProcess {
             self.text
         };
         let digest = Digest {
-            // Known even when `usage` is not: a process that returned
-            // `Err` printed no `init`, so no result went uncounted.
-            turns: Some(self.results),
+            // Known even when `usage` is not, unless a failed continuation
+            // may have printed a result nobody counted.
+            turns: self.results,
             usage: self.usage,
             denials: self.denials,
             ..status_digest(self.status)
@@ -1123,7 +1154,7 @@ async fn run_agy_process(
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
     admission: &Admission,
-) -> Result<AgyProcess> {
+) -> Result<AgyProcess, NotEstablished> {
     let harness = Harness::Agy;
     let spec = ProcessSpec::new(
         admission,
@@ -1140,7 +1171,8 @@ async fn run_agy_process(
         start,
         LeaseUse::Shared(lease.clone()),
         runtime,
-    )?;
+    )
+    .map_err(NotEstablished::before_spawn)?;
     let decoded = std::sync::Arc::new(std::sync::Mutex::new(AgyStream::new(start.id())));
     // Every line is decoded as it arrives; nothing is read back from the
     // captured bytes, so the capture keeps none.
@@ -1158,11 +1190,13 @@ async fn run_agy_process(
     let stderr_task = tokio::spawn(read_stream(
         pipes.stderr,
         Capture::head(std::sync::Arc::clone(&stderr_shared), STDERR_CAPTURE_CAP),
-        StderrEnd(std::sync::Arc::clone(&stderr_whole)),
+        ReadToEnd(std::sync::Arc::clone(&stderr_whole)),
     ));
     run.track(&stdout_task);
     run.track(&stderr_task);
-    run.launch(launched).await?;
+    run.launch(launched)
+        .await
+        .map_err(NotEstablished::before_spawn)?;
     run.wait(std::future::pending::<()>()).await;
     let ended = run.finish().await;
     let status = ended.status;
@@ -1196,15 +1230,27 @@ async fn run_agy_process(
             denials,
             cut,
         } => (text, outcome, denials, cut),
-        AgyTurn::NotStarted(_) if stopped_by_signal => {
-            anyhow::bail!("not started: hrafnar was signalled to stop before agy's init event");
-        }
         AgyTurn::NotStarted(detail) => {
-            let error = anyhow::anyhow!("agy did not start a turn: {detail}");
-            return Err(match ended.stdin {
-                Err(write) => write.context(error.to_string()),
-                Ok(()) => error,
-            });
+            let error = if stopped_by_signal {
+                anyhow::anyhow!(
+                    "not started: hrafnar was signalled to stop before agy's init event"
+                )
+            } else {
+                let error = anyhow::anyhow!("agy did not start a turn: {detail}");
+                match ended.stdin {
+                    Err(write) => write.context(error.to_string()),
+                    Ok(()) => error,
+                }
+            };
+            return Err(NotEstablished::spawned(
+                error,
+                Spawned {
+                    exit: status,
+                    no_turn: stream.no_turn(),
+                    stderr: Spawned::excerpt(&stderr),
+                    leftovers,
+                },
+            ));
         }
     };
     let outcome = {
@@ -1236,7 +1282,7 @@ async fn run_agy_process(
         denials,
         cut,
         usage: stream.own_usage(interrupt_requested || stopped_by_signal),
-        results: u32::try_from(stream.results.len()).unwrap_or(u32::MAX),
+        results: Some(u32::try_from(stream.results.len()).unwrap_or(u32::MAX)),
         status,
         model_evidence: stream.evidence.at(),
         session: start.result_id(stream.session.clone()),
@@ -1448,7 +1494,7 @@ mod tests {
             },
             cut: None,
             usage,
-            results: 1,
+            results: Some(1),
             status: crate::process::Exit::Code(0),
             model_evidence: Some(u64::from(denied)),
             session: Some(SID.into()),

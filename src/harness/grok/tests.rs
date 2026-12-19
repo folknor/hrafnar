@@ -575,7 +575,10 @@ async fn grok_preparation_retains_request_and_rechecks_distrust_before_spawn() {
         )
         .await
     {
-        Err(e) => e,
+        Err(e) => {
+            assert!(e.process.is_none(), "refused before anything spawned");
+            e.error
+        }
         Ok(_) => panic!("intervening distrust must refuse launch"),
     };
     assert!(

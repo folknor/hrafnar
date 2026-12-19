@@ -65,23 +65,40 @@ impl EventScope {
     /// this process's own only if the session had none at all; beside an
     /// existing one it could be a copy that carries earlier turns. A log that
     /// shrank was rewritten, so nothing in it can be placed.
+    ///
+    /// Every log that cannot be placed or read, and every one that vanished,
+    /// leaves the result incomplete (`TurnLog::complete`): it says nothing
+    /// of the turns that log may hold.
     pub(in crate::harness::grok) fn turns(&self, grok_home: &Path) -> TurnLog {
         let (Some(before), Ok(now)) = (&self.before, event_logs(grok_home, &self.session)) else {
             return TurnLog::default();
         };
-        let mut turns = Vec::new();
+        let mut log = TurnLog {
+            turns: Vec::new(),
+            complete: before.keys().all(|path| now.contains_key(path)),
+        };
         for path in now.keys() {
             let start = match before.get(path) {
                 Some(len) => *len,
                 None if before.is_empty() => 0,
-                None => continue,
+                None => {
+                    log.complete = false;
+                    continue;
+                }
             };
             let (Ok(start), Ok(bytes)) = (usize::try_from(start), std::fs::read(path)) else {
+                log.complete = false;
                 continue;
             };
-            turns.extend(TurnLog::parse(bytes.get(start..).unwrap_or_default()).turns);
+            let Some(appended) = bytes.get(start..) else {
+                log.complete = false;
+                continue;
+            };
+            let parsed = TurnLog::parse(appended);
+            log.complete &= parsed.complete;
+            log.turns.extend(parsed.turns);
         }
-        TurnLog { turns }
+        log
     }
 
     pub(in crate::harness::grok) fn covers(&self, session: &str) -> bool {
@@ -122,6 +139,10 @@ fn event_logs(grok_home: &Path, session: &SessionId) -> std::io::Result<BTreeMap
 #[derive(Debug, Default)]
 pub(in crate::harness::grok) struct TurnLog {
     turns: Vec<LoggedTurn>,
+    /// Every line this process appended was read: no log went unplaced or
+    /// unread, and no non-blank line failed to parse. `false` by default, so
+    /// a log that could not be read at all is never taken as an empty one.
+    complete: bool,
 }
 
 #[derive(Debug, Default)]
@@ -145,8 +166,11 @@ impl TurnLog {
     /// for that turn, which is not this process's.
     fn parse(events: &[u8]) -> Self {
         let mut turns: Vec<LoggedTurn> = Vec::new();
+        let mut complete = true;
         for line in events.split(|b| *b == b'\n') {
             let Ok(ev) = serde_json::from_slice::<serde_json::Value>(line) else {
+                // A torn line could have been a `turn_started`.
+                complete &= line.iter().all(u8::is_ascii_whitespace);
                 continue;
             };
             let text = |key: &str| ev[key].as_str().map(str::to_string);
@@ -180,11 +204,17 @@ impl TurnLog {
                 _ => {}
             }
         }
-        Self { turns }
+        Self { turns, complete }
     }
 
     pub(in crate::harness::grok) fn ran(&self) -> bool {
         !self.turns.is_empty()
+    }
+
+    /// Whether the log is whole, so that no turn in it is a confirmed
+    /// absence (`EventScope::turns`).
+    pub(in crate::harness::grok) fn complete(&self) -> bool {
+        self.complete
     }
 
     pub(in crate::harness::grok) fn generated(&self) -> bool {

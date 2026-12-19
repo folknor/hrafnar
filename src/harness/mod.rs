@@ -61,7 +61,7 @@ pub use output::{kept_claims_hint, print_result, resume_hint};
 pub use permissions::Permissions;
 pub use result::{
     CodexForensics, Denials, Digest, DigestSummary, HarnessForensics, HarnessResult, ModelEvidence,
-    ModelUsage, PartialReason, Served, Usage, UsageLedger, now_epoch_secs,
+    ModelUsage, NoTurn, PartialReason, Served, Usage, UsageLedger, now_epoch_secs,
 };
 pub use runtime::{HarnessCommand, HarnessCommands, HarnessRuntime};
 pub use session::{SessionId, SessionStart};
@@ -69,7 +69,9 @@ pub use span::TranscriptSpan;
 pub use version::{Bounds, Cause, HarnessVersion, Triple, Verdict, VersionCheck};
 
 use codex::run_codex;
-use result::{RunOutput, answered_status_digest, result_served, status_digest};
+use result::{
+    NotEstablished, RunOutput, Spawned, answered_status_digest, result_served, status_digest,
+};
 
 #[cfg(test)]
 mod tests;
@@ -496,7 +498,7 @@ pub async fn invoke(
 
     let mut prepared = None;
     let result = match setup {
-        Err(e) => Err(e),
+        Err(e) => Err(NotEstablished::before_spawn(e)),
         Ok(mut state) => {
             // Taken here rather than earlier so preparation's own writes are
             // not attributed to the run. See `crate::git_watch`.
@@ -555,7 +557,7 @@ pub async fn invoke(
             grok_trust: None,
             leftovers: run.leftovers,
         },
-        Err(e) => HarnessResult {
+        Err(NotEstablished { error, process }) => HarnessResult {
             sent,
             credential,
             prompt_cache_ttl,
@@ -565,7 +567,7 @@ pub async fn invoke(
             run_id: Some(runtime.run_id.clone()),
             _reservation: runtime.reservation.clone(),
             harness,
-            output: Err(e),
+            output: Err(error),
             // A requested resume ID identifies the audit attempt, not proof
             // that a turn ran. Recording keeps Err resumes out of the sidecar.
             // Caller-minted fresh IDs likewise do not prove harness storage.
@@ -576,7 +578,9 @@ pub async fn invoke(
             blocked: None,
             harness_home: None,
             transcript_span: None,
-            digest: None,
+            // A process that spawned keeps its evidence, so the record has a
+            // digest for it; one that never spawned has none to keep.
+            digest: process.as_deref().map(Spawned::digest),
             completed_epoch,
             started_epoch: Some(started_epoch),
             // A launch that failed still launched with these permissions
@@ -589,10 +593,12 @@ pub async fn invoke(
             effort: selection.effort().map(str::to_string),
             served: Served::default(),
             grok_trust: None,
-            // A runner that failed after its launch left its verdict in the
-            // ledger (`contained::Contained`'s drop), which the exit status
-            // reads; this row has no outcome to carry.
-            leftovers: crate::contained::Leftovers::default(),
+            // What a spawned process left behind. A runner that failed
+            // before it could return that (a failed spawn or launch) left
+            // its verdict in the ledger (`contained::Contained`'s drop),
+            // which the exit status reads and the teardown check below
+            // copies here.
+            leftovers: process.map(|p| p.leftovers).unwrap_or_default(),
         },
     };
     if let Some(prepared) = prepared {

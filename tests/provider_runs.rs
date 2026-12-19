@@ -62,7 +62,7 @@ mod version;
 use anyhow::Result;
 use hrafnar::harness::{
     Admission, Candidate, Cause, Checked, Digest, Harness, HarnessCommand, HarnessCommands,
-    HarnessResult, HarnessRuntime, LaunchSpec, NotAdmitted, Verdict, VersionCheck,
+    HarnessResult, HarnessRuntime, LaunchSpec, NoTurn, NotAdmitted, Verdict, VersionCheck,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -1628,6 +1628,18 @@ async fn run_compat_stub_as(
     resume: Option<&str>,
     token_command: bool,
 ) -> Result<FixtureRun> {
+    fixture_run(invoke_compat_stub(harness, scratch, body, runtime, resume, token_command).await?)
+}
+
+/// `run_compat_stub_as`, keeping the whole result, a failed one included.
+async fn invoke_compat_stub(
+    harness: Harness,
+    scratch: &Scratch,
+    body: &str,
+    runtime: &Rig,
+    resume: Option<&str>,
+    token_command: bool,
+) -> Result<HarnessResult> {
     let settings = fixture_settings(
         harness,
         hrafnar::config::Profile {
@@ -1653,28 +1665,26 @@ async fn run_compat_stub_as(
             leading_args: vec![script],
         },
     );
-    fixture_run(
-        invoke(
-            hrafnar::harness::LaunchSpec {
-                harness,
-                start: {
-                    match resume {
-                        Some(id) => hrafnar::harness::SessionStart::Resume(
-                            hrafnar::harness::SessionId::parse(id)?,
-                        ),
-                        None => hrafnar::harness::SessionStart::Fresh { id: None },
-                    }
-                },
-                settings,
-                prompt: "review this".into(),
-                root: scratch.project(),
+    Ok(invoke(
+        hrafnar::harness::LaunchSpec {
+            harness,
+            start: {
+                match resume {
+                    Some(id) => hrafnar::harness::SessionStart::Resume(
+                        hrafnar::harness::SessionId::parse(id)?,
+                    ),
+                    None => hrafnar::harness::SessionStart::Fresh { id: None },
+                }
             },
-            None,
-            &runtime,
-            None,
-        )
-        .await,
+            settings,
+            prompt: "review this".into(),
+            root: scratch.project(),
+        },
+        None,
+        &runtime,
+        None,
     )
+    .await)
 }
 
 #[tokio::test]
@@ -2021,11 +2031,12 @@ async fn a_claude_compatible_run_stopped_before_its_first_event_names_no_session
             runtime.lifecycle.request_stop();
         };
         let body = "while :; do sleep 0.05; done";
-        let (run, ()) = tokio::join!(
-            run_compat_stub(harness, &scratch, body, &runtime, None),
+        let (result, ()) = tokio::join!(
+            invoke_compat_stub(harness, &scratch, body, &runtime, None, false),
             stopper
         );
-        let Err(err) = run else {
+        let result = result.expect("invoked");
+        let Err(err) = &result.output else {
             panic!("{harness}: a run stopped before it started has no session to report");
         };
         assert!(err.to_string().contains("not started"), "{harness}: {err}");
@@ -2033,6 +2044,15 @@ async fn a_claude_compatible_run_stopped_before_its_first_event_names_no_session
             err.to_string().contains(harness.as_str()),
             "{harness}: {err}"
         );
+        assert!(result.session_id.is_none(), "{harness}");
+        // hrafnar's stop is recorded as what ended it, never as the harness
+        // dying on a signal, and as a kill: there was no turn to interrupt.
+        let summary = result.summary().expect("digest");
+        assert!(summary.terminated_by_hrafnar.is_some(), "{harness}");
+        assert!(!summary.interrupted, "{harness}");
+        assert!(summary.no_turn.is_some(), "{harness}");
+        // The result holds the invocation's reservation until it goes.
+        drop(result);
         assert!(hrafnar::inflight::read_live(Some(&data_root)).is_empty());
     }
 }
@@ -2076,11 +2096,79 @@ async fn output_before_init_is_not_a_claude_compatible_start() {
     for harness in CLAUDE_COMPAT {
         let scratch = Scratch::new();
         let body = "printf 'booting'\nexit 1";
-        let run = run_compat_stub(harness, &scratch, body, &fast_runtime(&scratch), None).await;
+        let result = invoke_compat_stub(
+            harness,
+            &scratch,
+            body,
+            &fast_runtime(&scratch),
+            None,
+            false,
+        )
+        .await
+        .expect("invoked");
         assert!(
-            run.is_err(),
+            result.output.is_err(),
             "{harness}: no init event, no session: a launch failure, not a death"
         );
+        assert!(result.session_id.is_none(), "{harness}");
+        // The process's evidence is kept. It printed a line that is no
+        // event, which could have been part of a turn: not confirmed.
+        let summary = result.summary().expect("a spawned process has a digest");
+        assert_eq!(summary.exit_code, Some(1), "{harness}");
+        assert_eq!(summary.no_turn, Some(NoTurn::Unknown), "{harness}");
+        assert_eq!(summary.turns, None, "{harness}");
+        assert!(summary.usage_unreported, "{harness}");
+        assert!(!summary.captured, "{harness}");
+        assert!(
+            summary.turn_error.is_none(),
+            "{harness}: the error is the row's"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_claude_compatible_process_that_printed_nothing_confirms_no_turn() {
+    // Refused before it printed a line, its reason on stderr: no turn, and
+    // that is known, so its turn count is a known zero.
+    for harness in CLAUDE_COMPAT {
+        let scratch = Scratch::new();
+        let body = "printf 'Not logged in\\nPlease run /login\\n' >&2\nexit 1";
+        let result = invoke_compat_stub(
+            harness,
+            &scratch,
+            body,
+            &fast_runtime(&scratch),
+            None,
+            false,
+        )
+        .await
+        .expect("invoked");
+        let error = result.output.as_ref().expect_err("no turn is an Err");
+        assert!(
+            error.to_string().contains("Not logged in"),
+            "{harness}: {error}"
+        );
+        let summary = result.summary().expect("digest");
+        assert_eq!(summary.no_turn, Some(NoTurn::Confirmed), "{harness}");
+        assert_eq!(summary.turns, Some(0), "{harness}");
+        assert_eq!(summary.turns_known(Some(harness)), Some(0), "{harness}");
+        assert_eq!(summary.exit_code, Some(1), "{harness}");
+        assert_eq!(
+            summary.stderr.as_deref(),
+            Some("Not logged in\nPlease run /login"),
+            "{harness}"
+        );
+        assert!(summary.terminated_by_hrafnar.is_none(), "{harness}");
+        assert!(!summary.interrupted, "{harness}");
+        // The row reads it back as no turn, never as a death.
+        let lines =
+            hrafnar::harness::Outcome::interpret_summary(&summary).lines(&summary.status_facts());
+        let shown = lines.join("\n");
+        assert!(
+            shown.contains("no turn was established"),
+            "{harness}: {shown}"
+        );
+        assert!(!shown.contains("run died"), "{harness}: {shown}");
     }
 }
 
@@ -3459,8 +3547,30 @@ async fn a_grok_failure_keeps_its_session_exactly_when_a_turn_ran() {
     )
     .await;
     assert!(result.session_id.is_none());
+    // Every sign was read whole and showed none: confirmed, a known zero,
+    // and the process's exit kept.
+    let summary = result.summary().expect("a spawned process has a digest");
+    assert_eq!(summary.no_turn, Some(NoTurn::Confirmed));
+    assert_eq!((summary.turns, summary.exit_code), (Some(0), Some(1)));
+    assert!(summary.turn_error.is_none(), "the error is the row's own");
     let error = result.output.expect_err("no turn ran").to_string();
     assert!(error.contains("Rate limited"), "{error}");
+
+    // A torn log line could have been the turn's start: no turn is seen,
+    // but none is confirmed either.
+    let torn = Scratch::new();
+    let result = grok_run_logging(
+        &torn,
+        fresh(),
+        &[("STUB_EVENTS", r#"{"type":"turn_sta"#), ("STUB_OUT", bare)],
+    )
+    .await;
+    assert!(result.output.is_err());
+    let summary = result.summary().expect("digest");
+    assert_eq!(
+        (summary.no_turn, summary.turns),
+        (Some(NoTurn::Unknown), None)
+    );
 
     // A resume whose log already holds a turn, and whose load closes it.
     let dir = scratch.root.join("grok-home/sessions/fixture").join(sid);
@@ -3482,6 +3592,8 @@ async fn a_grok_failure_keeps_its_session_exactly_when_a_turn_ran() {
     )
     .await;
     assert!(result.output.is_err(), "the earlier turn is not this run's");
+    let summary = result.summary().expect("digest");
+    assert_eq!(summary.no_turn, Some(NoTurn::Confirmed));
 }
 
 /// `--max-turns` reads `cancelled` in the result; the log of this process,
@@ -3743,6 +3855,11 @@ interrupted() {
     exit 1
 }
 case "$STUB_MODE" in await-interrupt|denied-then-await) trap interrupted INT ;; esac
+# agy without a login: refused on stderr before `init`, nothing on stdout.
+if [ "$STUB_MODE" = logged-out ]; then
+    printf 'Error: authentication required. Run agy to sign in.\n' >&2
+    exit 1
+fi
 printf '{"event":"init","conversation_id":"%s","init":{}}\n' "$sid"
 [ "$STUB_MODE" != death ] || exit 7
 logs="$HOME/.gemini/antigravity-cli/brain/$sid/.system_generated/logs"
@@ -4251,6 +4368,31 @@ async fn agy_continues_a_turn_cut_short_on_a_denial_and_reports_it() {
     assert_eq!(digest.denials.count, 6);
     assert_eq!(digest.denials.continued, 5);
     assert_eq!(digest.turns, Some(6));
+}
+
+/// agy refused before `init`, its reason on stderr and nothing on stdout:
+/// no turn, confirmed, with the process's exit and stderr kept for the
+/// record, and the reason in the error, never as a stated turn failure.
+#[tokio::test]
+async fn an_agy_refused_before_init_records_a_confirmed_no_turn_digest() {
+    let scratch = Scratch::new();
+    let (launch, runtime) = protocol_fixture(&scratch, Harness::Agy, false, None, "logged-out");
+    let result = invoke(launch, None, &runtime, None).await;
+    let error = result.output.as_ref().expect_err("no turn").to_string();
+    assert!(error.contains("agy did not start a turn"), "{error}");
+    assert!(error.contains("authentication required"), "{error}");
+    assert!(result.session_id.is_none());
+    let summary = result.summary().expect("a spawned process has a digest");
+    assert_eq!(summary.no_turn, Some(NoTurn::Confirmed));
+    assert_eq!((summary.turns, summary.exit_code), (Some(0), Some(1)));
+    assert!(summary.usage_unreported && !summary.captured);
+    assert!(summary.turn_error.is_none());
+    assert_eq!(
+        summary.stderr.as_deref(),
+        Some("Error: authentication required. Run agy to sign in.")
+    );
+    let row = serde_json::to_value(&summary).expect("serializes");
+    assert_eq!(row["no_turn"], "confirmed");
 }
 
 /// Run the agy stub in `mode` as the owner and `hrafnar interrupt` against

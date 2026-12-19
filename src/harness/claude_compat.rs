@@ -257,13 +257,29 @@ fn forced_env(dialect: Dialect) -> Vec<(&'static str, String)> {
     }
 }
 
+/// The leftovers with the run's token removed from their command lines: a
+/// hook or wrapper can pass the token to a process as an argument.
+fn redacted_leftovers(
+    mut leftovers: crate::contained::Leftovers,
+    redactor: &super::claude_token::Redactor,
+) -> crate::contained::Leftovers {
+    for proc in leftovers
+        .killed
+        .iter_mut()
+        .chain(leftovers.survivors.iter_mut())
+    {
+        proc.cmdline = redactor.redact_cut(&proc.cmdline);
+    }
+    leftovers
+}
+
 pub(super) async fn run_claude_compat(
     dialect: Dialect,
     launch: &super::LaunchSpec,
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
     admission: &Admission,
-) -> Result<RunOutput> {
+) -> Result<RunOutput, NotEstablished> {
     let harness = dialect.harness();
     let session = &launch.start;
     let selection = &launch.settings.selection;
@@ -288,7 +304,12 @@ pub(super) async fn run_claude_compat(
         .as_ref()
         .filter(|_| dialect == Dialect::Claude)
     {
-        Some(files) => Some(super::claudemd::assemble(&files.resolve(&launch.root)?)?),
+        Some(files) => Some(
+            files
+                .resolve(&launch.root)
+                .and_then(|files| super::claudemd::assemble(&files))
+                .map_err(NotEstablished::before_spawn)?,
+        ),
         None => None,
     };
     let overlaid =
@@ -337,8 +358,12 @@ pub(super) async fn run_claude_compat(
 
     // The invocation owner supplies a fresh UUID; runners never mint IDs.
     // Entry validation also protects direct runner callers.
-    selection.validate(harness)?;
-    session.validate(harness)?;
+    selection
+        .validate(harness)
+        .map_err(NotEstablished::before_spawn)?;
+    session
+        .validate(harness)
+        .map_err(NotEstablished::before_spawn)?;
     let hook_settings = (dialect == Dialect::Claude)
         .then(|| worker_hook_settings(runtime))
         .flatten();
@@ -419,7 +444,8 @@ pub(super) async fn run_claude_compat(
         transcript_dir.as_deref(),
     );
     let lease = Lease::clone(&owner);
-    let (mut run, pipes) = Run::spawn(harness, &spec, session, LeaseUse::Owned(owner), runtime)?;
+    let (mut run, pipes) = Run::spawn(harness, &spec, session, LeaseUse::Owned(owner), runtime)
+        .map_err(NotEstablished::before_spawn)?;
 
     let claude_metrics = std::sync::Arc::new(std::sync::Mutex::new(
         ClaudeMetrics::new(dialect).redacting(redactor.clone()),
@@ -440,7 +466,9 @@ pub(super) async fn run_claude_compat(
     ));
     run.track(&stdout_task);
     run.track(&stderr_task);
-    run.launch(launched).await?;
+    run.launch(launched)
+        .await
+        .map_err(NotEstablished::before_spawn)?;
 
     // Wait for the harness, but end the turn if `hrafnar` is signalled to
     // stop. Probed on Claude Code 2.1.284 mid-command: a SIGINT to claude ends
@@ -567,22 +595,46 @@ pub(super) async fn run_claude_compat(
             Outcome::no_answer(),
             None,
         ),
-        // Stopped before the first event: the group was killed before the
-        // harness could have written anything, so there is no session to
-        // name. Recording one would print a resume command that fails.
-        Err(_) if stopped_by_signal => {
-            anyhow::bail!(
-                "not started: hrafnar was signalled to stop before {harness}'s first event"
-            );
+        // Stopped before the first event, or no result object and claude
+        // never started. A stopped group was killed before the harness could
+        // have written anything, so there is no session to name: recording
+        // one would print a resume command that fails. Otherwise the prompt
+        // may never have arrived, which is the more useful thing to say when
+        // it didn't.
+        // Either way the process's evidence goes back with the error, every
+        // output-bound copy of it without the token: the stderr excerpt
+        // redacted before it is cut, the leftover command lines as an
+        // answer's are.
+        Err(e) => {
+            let error = if stopped_by_signal {
+                anyhow::anyhow!(
+                    "not started: hrafnar was signalled to stop before {harness}'s first event"
+                )
+            } else {
+                match write_res {
+                    Err(write_err) => redactor.redact_error(write_err.context(e.to_string())),
+                    Ok(()) => redactor.redact_error(e),
+                }
+            };
+            let no_turn = claude_metrics
+                .lock()
+                .map(|metrics| metrics.no_turn())
+                .unwrap_or(NoTurn::Unknown);
+            return Err(NotEstablished::spawned(
+                error,
+                Spawned {
+                    exit: status,
+                    no_turn,
+                    // Escapes stripped first, since one can split the token,
+                    // and a token cut off at the end of the capture removed
+                    // too.
+                    stderr: Spawned::excerpt(
+                        &redactor.redact_cut(&super::claude_stream::strip_ansi(&stderr)),
+                    ),
+                    leftovers: redacted_leftovers(leftovers, &redactor),
+                },
+            ));
         }
-        // No result object and claude never started: the prompt may never
-        // have arrived, which is the more useful thing to say when it didn't.
-        Err(e) => match write_res {
-            Err(write_err) => {
-                return Err(redactor.redact_error(write_err.context(e.to_string())));
-            }
-            Ok(()) => return Err(redactor.redact_error(e)),
-        },
     };
     let outcome = settle(outcome);
     // A run whose end hrafnar did not see as clean may have spent more than
@@ -616,14 +668,7 @@ pub(super) async fn run_claude_compat(
         ..outcome
     };
     let served = served.redacted(&redactor);
-    let mut leftovers = leftovers;
-    for proc in leftovers
-        .killed
-        .iter_mut()
-        .chain(leftovers.survivors.iter_mut())
-    {
-        proc.cmdline = redactor.redact_cut(&proc.cmdline);
-    }
+    let leftovers = redacted_leftovers(leftovers, &redactor);
     // Sealed after teardown: nothing of this attempt writes to it any more.
     let transcript_span = match (&opening, session.id()) {
         (Some(opening), Some(id)) => {

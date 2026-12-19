@@ -84,6 +84,58 @@ fn a_turn_count_is_known_apart_from_usage() {
     assert_eq!(row(0.into()).turns_known(Some(Harness::Claude)), None);
     assert_eq!(row(0.into()).turns_known(Some(Harness::Maki)), None);
     assert_eq!(row(3.into()).turns_known(Some(Harness::Claude)), Some(3));
+    // A claude process confirmed to have established no turn says so, and
+    // its zero is a count; an unconfirmed one keeps its count unknown.
+    let mut confirmed = row(0.into());
+    confirmed.no_turn = Some(super::NoTurn::Confirmed);
+    assert_eq!(confirmed.turns_known(Some(Harness::Claude)), Some(0));
+    let mut unknown = row(0.into());
+    unknown.no_turn = Some(super::NoTurn::Unknown);
+    assert_eq!(unknown.turns_known(Some(Harness::Claude)), None);
+}
+
+#[test]
+fn a_no_turn_digest_is_kept_apart_from_a_turn_and_its_stop() {
+    use crate::supervisor::{StopCause, Stopped};
+    let spawned = |no_turn| super::Spawned {
+        exit: crate::process::Exit::Code(1),
+        no_turn,
+        stderr: super::Spawned::excerpt("  refused\n"),
+        leftovers: Default::default(),
+    };
+    let digest = spawned(super::NoTurn::Confirmed).digest();
+    assert_eq!(digest.turns, Some(0));
+    assert_eq!(digest.stderr.as_deref(), Some("refused"));
+    assert!(digest.usage.is_none());
+    assert_eq!(spawned(super::NoTurn::Unknown).digest().turns, None);
+    assert_eq!(super::Spawned::excerpt(" \n "), None);
+    let long = "x".repeat(super::Spawned::STDERR_MAX * 2);
+    assert!(
+        super::Spawned::excerpt(&long)
+            .expect("kept")
+            .chars()
+            .count()
+            <= super::Spawned::STDERR_MAX + 3
+    );
+
+    let mut result = crate::app::panicked_result(crate::harness::Harness::Agy, "refused");
+    assert!(
+        result.summary().is_none(),
+        "nothing spawned, nothing to summarise"
+    );
+    result.digest = Some(digest);
+    let summary = result.summary().expect("summary");
+    assert_eq!(summary.no_turn, Some(super::NoTurn::Confirmed));
+    assert!(summary.turn_error.is_none() && summary.hrafnar_error.is_none());
+    assert!(summary.terminated_by_hrafnar.is_none() && !summary.interrupted);
+    assert!(!summary.captured && summary.usage_unreported);
+
+    // A stop before the first event is hrafnar's termination, not an
+    // interrupt: there was no turn to interrupt.
+    result.output = Err(Stopped::new(StopCause::Signal, "not started".into()).into());
+    let summary = result.summary().expect("summary");
+    assert!(summary.terminated_by_hrafnar.is_some());
+    assert!(!summary.interrupted);
 }
 
 #[test]

@@ -59,9 +59,16 @@ its access restored. A damaged line that names no session refuses nothing.
   Its `exit_code` and `signal` are the harness process's, not hrafnar's own
   exit status.
   Codex, claude, maki and agy record it on every turn; grok only when
-  something went wrong. `turns` is null when the turn count is unknown,
-  and on a claude or maki row a `turns` of 0 beside `usage_unreported`
-  also means unknown. `usage_unreported` is true when the invocation's
+  something went wrong. A claude, maki, agy or grok process that started
+  but established no turn writes no row here; its audit log entry, which
+  `hrafnar sessions --run` and `--launch` show, has a digest beside its
+  `error`. There `no_turn` is `confirmed` when nothing the process printed
+  could have been a turn (its `turns` is then 0) or `unknown` when that
+  could not be told, and `stderr` holds the head of what it printed there,
+  if anything. Neither is present for a turn. `turns` is null when the
+  turn count is unknown, and on a claude or maki row a `turns` of 0 beside
+  `usage_unreported` also means unknown, unless `no_turn` is `confirmed`.
+  `usage_unreported` is true when the invocation's
   whole token usage could not be established, so the zeros beside it mean
   unknown. This includes missing or unreadable counters and token totals
   that exceed the counter range. The turn count can still be known. A

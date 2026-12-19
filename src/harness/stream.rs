@@ -24,6 +24,20 @@ impl Observer for Ignore {
     fn line(&mut self, _: &[u8]) {}
 }
 
+/// Notes that a stream was read to its end, so a capture of it is all of it
+/// when it is under the cap.
+pub(super) struct ReadToEnd(pub std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+impl Observer for ReadToEnd {
+    fn line_cap(&self) -> Option<usize> {
+        None
+    }
+    fn line(&mut self, _: &[u8]) {}
+    fn eof(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// The first `cap` bytes of a stream, raw. A cap of 0 keeps none of it: the
 /// runner decides everything from what its observer saw.
 #[derive(Clone)]

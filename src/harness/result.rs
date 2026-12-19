@@ -100,8 +100,94 @@ pub struct Digest {
     /// its adapter makes a cut turn a stated failure, and continues past it
     /// (`Denials::continued`) so a later turn can answer.
     pub denials: Denials,
+    /// Set only for a process that spawned but established no turn: whether
+    /// that is confirmed or could not be told. `None` for every turn.
+    pub no_turn: Option<NoTurn>,
+    /// The head of such a process's stderr, bounded and redacted
+    /// (`Spawned::stderr`). `None` for every turn, whose stderr the adapter
+    /// reads into its outcome instead.
+    pub stderr: Option<String>,
 
     pub harness: Option<HarnessForensics>,
+}
+
+/// A process that spawned and established no turn. The third state of turn
+/// establishment, a turn, is the adapter's `Ok`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoTurn {
+    /// Nothing the process printed could have been a turn: its stream was
+    /// read whole and showed none. Its turn count is a known zero.
+    Confirmed,
+    /// No turn was seen, but the evidence was not whole (a line skipped or
+    /// unreadable, a stream not read to its end, output that could have
+    /// belonged to a turn), so one may have begun. Its turn count is unknown.
+    Unknown,
+}
+
+/// Why an adapter established no turn: the error the row records as
+/// `error`, and the evidence of the process when one was spawned. Built
+/// explicitly at every site, never converted from a bare error, so a path
+/// past the spawn cannot drop its process's evidence by accident.
+pub(super) struct NotEstablished {
+    pub error: anyhow::Error,
+    /// `None` when nothing was spawned: a refused selection, a spawn or
+    /// launch failure. Boxed: the evidence is large beside the error, and
+    /// it rides every adapter's `Result`.
+    pub process: Option<Box<Spawned>>,
+}
+
+/// The process evidence of a run that spawned and established no turn.
+pub(super) struct Spawned {
+    pub exit: crate::process::Exit,
+    pub no_turn: NoTurn,
+    /// The head of the process's stderr (`Spawned::excerpt`), `None` when it
+    /// printed nothing there.
+    pub stderr: Option<String>,
+    pub leftovers: crate::contained::Leftovers,
+}
+
+impl NotEstablished {
+    /// Nothing was spawned, or the spawn or its launch failed. A failed
+    /// launch's own teardown verdict reaches the record through the ledger
+    /// (`HarnessRuntime::evidence`), not through here.
+    pub fn before_spawn(error: anyhow::Error) -> Self {
+        Self {
+            error,
+            process: None,
+        }
+    }
+
+    pub fn spawned(error: anyhow::Error, process: Spawned) -> Self {
+        Self {
+            error,
+            process: Some(Box::new(process)),
+        }
+    }
+}
+
+impl Spawned {
+    /// How much of a no-turn process's stderr is kept.
+    pub const STDERR_MAX: usize = 2000;
+
+    /// The kept head of `stderr`, `None` when it holds nothing but
+    /// whitespace. Callers that redact pass the redacted text, so the bound
+    /// is applied after redaction.
+    pub fn excerpt(stderr: &str) -> Option<String> {
+        let trimmed = stderr.trim();
+        (!trimmed.is_empty()).then(|| super::truncate(trimmed, Self::STDERR_MAX))
+    }
+
+    /// The digest of the process: usage unreported, and turns a known zero
+    /// only when no turn is confirmed.
+    pub fn digest(&self) -> Digest {
+        Digest {
+            turns: (self.no_turn == NoTurn::Confirmed).then_some(0),
+            no_turn: Some(self.no_turn),
+            stderr: self.stderr.clone(),
+            ..status_digest(self.exit)
+        }
+    }
 }
 
 /// Refused tool calls, bounded: the total count, and a short description of
@@ -263,6 +349,14 @@ pub struct DigestSummary {
     /// denial (`Denials::continued`).
     #[serde(default, skip_serializing_if = "is_zero")]
     pub denial_continuations: u32,
+    /// The process spawned and established no turn (`NoTurn`): `confirmed`
+    /// or `unknown`. Absent for every turn and on rows written before it
+    /// was recorded: `jq 'select(.digest.no_turn)'`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_turn: Option<NoTurn>,
+    /// The head of such a process's stderr (`Spawned::excerpt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr: Option<String>,
 }
 
 fn is_zero(n: &u32) -> bool {
@@ -312,6 +406,8 @@ impl Digest {
             permission_denials: self.denials.count,
             denied: self.denials.shown.clone(),
             denial_continuations: self.denials.continued,
+            no_turn: self.no_turn,
+            stderr: self.stderr.clone(),
         }
     }
 
@@ -332,6 +428,7 @@ impl Digest {
                 .and_then(|c| c.transcript.as_ref())
                 .map(|t| t.task_complete),
             blocked: None,
+            no_turn: self.no_turn,
         }
     }
 }
@@ -341,9 +438,12 @@ impl DigestSummary {
     /// be `null` wrote an unknown claude or maki count as `0` beside
     /// `usage_unreported`, so that pair on those harnesses reads as unknown.
     /// A current row writes that pair only when every result said
-    /// `num_turns: 0` and usage was not whole, which claude does not print.
+    /// `num_turns: 0` and usage was not whole, which claude does not print,
+    /// or for a process confirmed to have established no turn, which says
+    /// so in `no_turn` (no legacy row does).
     pub fn turns_known(&self, harness: Option<super::Harness>) -> Option<u32> {
-        let legacy_unknown = self.usage_unreported
+        let legacy_unknown = self.no_turn != Some(NoTurn::Confirmed)
+            && self.usage_unreported
             && self.turns == Some(0)
             && matches!(harness, Some(super::Harness::Claude | super::Harness::Maki));
         self.turns.filter(|_| !legacy_unknown)
@@ -373,6 +473,7 @@ impl DigestSummary {
             task_complete: self.task_complete,
             // The verdict is on the row, not in its digest.
             blocked: None,
+            no_turn: self.no_turn,
         }
     }
 }
@@ -419,7 +520,8 @@ pub struct HarnessResult {
     /// established.
     pub transcript_span: Option<super::TranscriptSpan>,
     /// Forensics: always for codex, for grok and claude only when the process
-    /// status is worth keeping.
+    /// status is worth keeping, and for a process that spawned but
+    /// established no turn (`Spawned::digest`), whatever the harness.
     pub digest: Option<Digest>,
     /// UNIX seconds when this run actually finished. Stamped here rather than at
     /// sidecar-record time so the row's time reflects completion, not the
@@ -466,6 +568,34 @@ pub struct HarnessResult {
     /// the audit and sidecar rows; never printed from here, since the closing
     /// report reads its command's Lifecycle ledger instead.
     pub leftovers: crate::contained::Leftovers,
+}
+
+impl HarnessResult {
+    /// The persisted summary of this invocation, absent only for a clean
+    /// answer with nothing to record and for a run that spawned nothing. A
+    /// process that established no turn is summarised from its own digest:
+    /// no answer, nothing the harness stated (the pre-turn error is the
+    /// row's `error`, never its `turn_error`), and hrafnar's stop as the
+    /// termination when a stop is why it ended. A stop kills a run that has
+    /// no turn to interrupt, so it is never recorded as interrupted, as its
+    /// handoff is not.
+    pub fn summary(&self) -> Option<DigestSummary> {
+        match &self.output {
+            Ok(turn) => turn.summary(self.digest.as_ref()),
+            Err(error) => {
+                let digest = self.digest.as_ref()?;
+                let outcome = match error.downcast_ref::<crate::supervisor::Stopped>() {
+                    Some(stopped) => super::Outcome::no_answer().ended(
+                        false,
+                        false,
+                        Some(super::outcome::Termination::Stop(stopped.cause())),
+                    ),
+                    None => super::Outcome::no_answer(),
+                };
+                Some(digest.summary(&outcome))
+            }
+        }
+    }
 }
 
 /// What a harness reports, after the fact, about what served a run, as

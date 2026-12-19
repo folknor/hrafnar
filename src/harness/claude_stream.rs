@@ -324,6 +324,8 @@ struct ResultsRead {
     /// A non-blank line was skipped by the framer or could not be read as
     /// an event at all: it may have been a result.
     unread: bool,
+    /// A non-blank line arrived, of any kind.
+    printed: bool,
     /// The stream reached end of file.
     eof: bool,
     /// claude numbers its results (`result_index`, from 0): the indexes
@@ -739,6 +741,7 @@ impl ClaudeMetrics {
         let text = String::from_utf8_lossy(line);
         let line = text.as_bytes();
         let blank = line.iter().all(u8::is_ascii_whitespace);
+        self.results_read.printed |= !blank;
         if self.last_result.is_none() && !blank {
             self.last_line.clear();
             self.last_line.extend_from_slice(line);
@@ -931,6 +934,19 @@ impl ClaudeMetrics {
                 continue;
             }
             self.denials.push(&denial.description);
+        }
+    }
+
+    /// For a process that showed no first event: whether it certainly
+    /// established no turn. Only when stdout was read to its end, no line
+    /// was skipped, and nothing at all was printed: any line, even one that
+    /// is no event, could have been part of a turn.
+    pub(super) fn no_turn(&self) -> crate::harness::NoTurn {
+        let r = &self.results_read;
+        if r.eof && !r.unread && !r.printed {
+            crate::harness::NoTurn::Confirmed
+        } else {
+            crate::harness::NoTurn::Unknown
         }
     }
 
@@ -1355,7 +1371,7 @@ fn maki_reasons(
 
 /// `s` without ANSI CSI escape sequences (`ESC [ ... final-byte`), which a
 /// harness's terminal-coloured stderr would otherwise carry into the audit log.
-fn strip_ansi(s: &str) -> String {
+pub(super) fn strip_ansi(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {

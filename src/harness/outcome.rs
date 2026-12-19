@@ -482,7 +482,16 @@ impl Outcome {
             // turns too), so the exit status sets the tone, and a kill by us
             // is never called a death.
             Answer::None => out.push(
-                if self.stated.is_some() || self.unverified.is_some() || f.blocked.is_some() {
+                // First: with no turn there is no text below to describe, no
+                // text produced by then, and no run that died in one. A
+                // verdict or a stop that explains it has its own line above.
+                if f.no_turn == Some(super::NoTurn::Confirmed) {
+                    "note: no turn was established; the error says why"
+                } else if f.no_turn == Some(super::NoTurn::Unknown) {
+                    "note: hrafnar could not confirm whether a turn began; the error says \
+                     what it saw"
+                } else if self.stated.is_some() || self.unverified.is_some() || f.blocked.is_some()
+                {
                     // "Not an answer" rather than "interim": for claude the
                     // text is the error message itself.
                     "note: no conclusion was produced; the text below is not an answer"
@@ -522,6 +531,8 @@ pub struct StatusFacts<'a> {
     /// The invocation's verdict (`HarnessResult::blocked`), which the digest
     /// reads alongside the forensics. Set only where the caller has it.
     pub blocked: Option<&'a Blocked>,
+    /// The process established no turn (`Digest::no_turn`).
+    pub no_turn: Option<super::NoTurn>,
 }
 
 /// Why the provider refused an invocation, as the harness itself classified
@@ -749,6 +760,7 @@ mod tests {
             rollout_unobserved: true,
             task_complete: None,
             blocked: None,
+            no_turn: None,
         };
         let stalled = Outcome::no_answer().ended(
             false,

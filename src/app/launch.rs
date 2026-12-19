@@ -4,10 +4,11 @@ use crate::exit::CommandExit;
 use crate::supervisor::{StopCause, Stopped};
 use crate::{audit, harness, sessions};
 
-/// The persisted summary of a run: its turn's outcome over its forensics,
-/// absent only for a clean answer with nothing to record.
+/// The persisted summary of a run (`HarnessResult::summary`): its turn's
+/// outcome over its forensics, or the evidence of a process that
+/// established no turn.
 pub(super) fn summary_of(r: &harness::HarnessResult) -> Option<harness::DigestSummary> {
-    r.output.as_ref().ok()?.summary(r.digest.as_ref())
+    r.summary()
 }
 
 /// The outcome of a run that established a turn.

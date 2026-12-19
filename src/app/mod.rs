@@ -900,7 +900,7 @@ async fn dispatch(
 }
 
 /// The result reported for a launch task that panicked.
-fn panicked_result(harness: harness::Harness, why: &str) -> harness::HarnessResult {
+pub(crate) fn panicked_result(harness: harness::Harness, why: &str) -> harness::HarnessResult {
     harness::HarnessResult {
         // Only printed, as `started_epoch` below.
         sent: harness::Sent::default(),

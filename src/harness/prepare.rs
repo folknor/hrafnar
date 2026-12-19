@@ -20,7 +20,7 @@ impl Prepared {
         launched: Option<LaunchSignal>,
         runtime: &HarnessRuntime,
         admission: &Admission,
-    ) -> Result<RunOutput> {
+    ) -> Result<RunOutput, NotEstablished> {
         let sandbox = plan.permissions.selector();
         let result = match self {
             Self::ClaudeCompat(dialect) => {
@@ -62,22 +62,25 @@ impl Prepared {
 /// Say why `hrafnar` was told to stop, wherever a runner says that it was.
 /// Runners see only the stop, and may call any of them a signal
 /// (`StopCause::SIGNAL_TEXT`); this is the one place they all return through,
-/// so it names the cause for them.
-fn name_stop(result: Result<RunOutput>, cause: StopCause) -> Result<RunOutput> {
+/// so it names the cause for them. Only the error is renamed: a stopped
+/// process's evidence is kept.
+fn name_stop(
+    result: Result<RunOutput, NotEstablished>,
+    cause: StopCause,
+) -> Result<RunOutput, NotEstablished> {
     match result {
         Ok(mut run) => {
             run.outcome = run.outcome.stopped_by(cause);
             Ok(run)
         }
-        Err(e) if e.is::<Stopped>() => Err(e),
-        Err(e) => {
-            let text = format!("{e:#}");
+        Err(failed) if failed.error.is::<Stopped>() => Err(failed),
+        Err(mut failed) => {
+            let text = format!("{:#}", failed.error);
             if text.contains(StopCause::SIGNAL_TEXT) {
                 let text = text.replace(StopCause::SIGNAL_TEXT, &cause.to_string());
-                Err(Stopped::new(cause, text).into())
-            } else {
-                Err(e)
+                failed.error = Stopped::new(cause, text).into();
             }
+            Err(failed)
         }
     }
 }

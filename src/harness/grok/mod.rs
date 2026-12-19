@@ -113,13 +113,17 @@ pub(super) async fn run_grok(
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
     admission: &Admission,
-) -> Result<RunOutput> {
+) -> Result<RunOutput, NotEstablished> {
     let session = &launch.start;
     let selection = &launch.settings.selection;
     let project_root = launch.root.as_path();
 
-    selection.validate(Harness::Grok)?;
-    session.validate(Harness::Grok)?;
+    selection
+        .validate(Harness::Grok)
+        .map_err(NotEstablished::before_spawn)?;
+    session
+        .validate(Harness::Grok)
+        .map_err(NotEstablished::before_spawn)?;
     let session_id = session.id().expect("validated grok identity").as_str();
     let data = &runtime.data;
     // In flight for the whole run, wake turns included. Never offered a pid:
@@ -267,11 +271,15 @@ pub(super) async fn run_grok(
         .await
         {
             Ok(next) => next,
-            Err(e) => {
+            Err(NotEstablished { error, process }) => {
                 // Nothing shows this wake's turn ran, so what the run already
                 // has stands: `invoke` drops the session id on `Err`, which
-                // would cost the sidecar row and any resume.
-                let reason = format!("wake-up turn for session {sid} failed: {e:#}");
+                // would cost the sidecar row and any resume. What the wake's
+                // process left behind stays on the run.
+                if let Some(spawned) = process {
+                    run.out.leftovers.merge(spawned.leftovers);
+                }
+                let reason = format!("wake-up turn for session {sid} failed: {error:#}");
                 errln!("grok: {reason}");
                 // That is no proof it did not run: the event log can have
                 // been unreadable. The run's counts are unknown, not the
@@ -390,7 +398,7 @@ async fn run_grok_turn(
     runtime: &HarnessRuntime,
     admission: &Admission,
     lease: &Lease,
-) -> Result<GrokTurn> {
+) -> Result<GrokTurn, NotEstablished> {
     // Grok prints one result at the end, with no time for the model's last
     // response, so a turn that shows model work is stamped at its start: the
     // only moment known not to be later than the cache write.
@@ -401,15 +409,20 @@ async fn run_grok_turn(
     let env = launch.settings.env.as_ref();
     let prompt = launch.prompt.as_str();
     let project_root = launch.root.as_path();
-    selection.validate(Harness::Grok)?;
-    session.validate(Harness::Grok)?;
+    selection
+        .validate(Harness::Grok)
+        .map_err(NotEstablished::before_spawn)?;
+    session
+        .validate(Harness::Grok)
+        .map_err(NotEstablished::before_spawn)?;
     // Grok takes no prompt on stdin: `-p` requires a value and `-p -` is read
     // literally as a one-character prompt. `--prompt-file` is the equivalent
     // escape from shell argument length limits, so the prompt goes via a temp
     // file instead of a pipe.
-    let prompt_path = new_temp_file("grok-prompt")?;
+    let prompt_path = new_temp_file("grok-prompt").map_err(NotEstablished::before_spawn)?;
     std::fs::write(&prompt_path, prompt)
-        .with_context(|| format!("failed to write grok prompt file {prompt_path}"))?;
+        .with_context(|| format!("failed to write grok prompt file {prompt_path}"))
+        .map_err(NotEstablished::before_spawn)?;
     let _prompt_file = RemoveOnDrop(prompt_path.clone());
 
     let known_id = session.id().expect("validated caller-minted identity");
@@ -503,7 +516,9 @@ async fn run_grok_turn(
     // outside grok, which offers no "grant unless declined" operation; it
     // shrinks the window from the whole setup to the time grok takes to start.
     if trust {
-        prepared.check_grant_target(project_root)?;
+        prepared
+            .check_grant_target(project_root)
+            .map_err(NotEstablished::before_spawn)?;
     }
     // Measured before grok can write: what its log holds beyond this is what
     // this process did.
@@ -518,16 +533,19 @@ async fn run_grok_turn(
         session,
         LeaseUse::Shared(lease.clone()),
         runtime,
-    )?;
+    )
+    .map_err(NotEstablished::before_spawn)?;
     // Read while the run goes, not after: the keeper is reaped only once the
     // teardown is done, and a reader started late could leave grok blocked on
-    // a full pipe.
+    // a full pipe. stdout notes its end, so a process that established no
+    // turn can be told from one whose output was cut short.
     let stdout_shared = new_shared_buf();
     let stderr_shared = new_shared_buf();
-    let stdout_task = tokio::spawn(read_capped(
+    let stdout_whole = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stdout_task = tokio::spawn(super::stream::read_stream(
         pipes.stdout,
-        STDOUT_CAPTURE_CAP,
-        std::sync::Arc::clone(&stdout_shared),
+        super::stream::Capture::head(std::sync::Arc::clone(&stdout_shared), STDOUT_CAPTURE_CAP),
+        super::stream::ReadToEnd(std::sync::Arc::clone(&stdout_whole)),
     ));
     let stderr_task = tokio::spawn(read_capped(
         pipes.stderr,
@@ -536,7 +554,9 @@ async fn run_grok_turn(
     ));
     run.track(&stdout_task);
     run.track(&stderr_task);
-    run.launch(launched).await?;
+    run.launch(launched)
+        .await
+        .map_err(NotEstablished::before_spawn)?;
     run.wait(std::future::pending::<()>()).await;
     let ended = run.finish().await;
     let leftovers = ended.leftovers;
@@ -638,12 +658,39 @@ async fn run_grok_turn(
                 ),
             }
         }
-        GrokOutcome::NoResult(NoResult::Silent(_)) if runtime.lifecycle.stop_requested() => {
-            return Err(runtime
-                .lifecycle
-                .stopped(|cause| format!("not started: {cause} before grok's turn began")));
+        // No turn ran by any sign. It is confirmed only when every sign was
+        // read whole: stdout to its end and under its cap, holding nothing or
+        // grok's typed error and nothing else, and the event log's part for
+        // this process complete. Anything less leaves a turn possible.
+        GrokOutcome::NoResult(no_result) => {
+            let stdout_complete = stdout_whole.load(std::sync::atomic::Ordering::SeqCst)
+                && stdout_buf.len() < STDOUT_CAPTURE_CAP;
+            let printed_nothing_else = match &no_result {
+                NoResult::Stated(_) => true,
+                NoResult::Silent(_) => stdout.trim().is_empty(),
+                NoResult::Unrecognised { .. } => false,
+            };
+            let no_turn = if stdout_complete && printed_nothing_else && log.complete() {
+                NoTurn::Confirmed
+            } else {
+                NoTurn::Unknown
+            };
+            let error = match no_result {
+                NoResult::Silent(_) if runtime.lifecycle.stop_requested() => runtime
+                    .lifecycle
+                    .stopped(|cause| format!("not started: {cause} before grok's turn began")),
+                no_result => no_result.into_error(),
+            };
+            return Err(NotEstablished::spawned(
+                error,
+                Spawned {
+                    exit: status,
+                    no_turn,
+                    stderr: Spawned::excerpt(&stderr),
+                    leftovers,
+                },
+            ));
         }
-        GrokOutcome::NoResult(no_result) => return Err(no_result.into_error()),
     };
     let digest = if outcome.has_answer() {
         // A real answer from a process that nonetheless exited non-zero is
@@ -1073,7 +1120,7 @@ impl Prepared {
         launched: Option<LaunchSignal>,
         runtime: &HarnessRuntime,
         admission: &Admission,
-    ) -> Result<RunOutput> {
+    ) -> Result<RunOutput, NotEstablished> {
         let result = run_grok(launch, sandbox, self, launched, runtime, admission).await;
         self.verify_trust(&launch.root);
         result

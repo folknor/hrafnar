@@ -285,16 +285,20 @@ pub(super) async fn run_codex(
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
     admission: &Admission,
-) -> Result<RunOutput> {
+) -> Result<RunOutput, NotEstablished> {
     let session = &launch.start;
     let selection = &launch.settings.selection;
 
-    selection.validate(Harness::Codex)?;
-    session.validate(Harness::Codex)?;
+    selection
+        .validate(Harness::Codex)
+        .map_err(NotEstablished::before_spawn)?;
+    session
+        .validate(Harness::Codex)
+        .map_err(NotEstablished::before_spawn)?;
     // The helper returns the exclusively-created path needed in argv. Cleanup
     // transfers to run_codex_json, which handles its pre-guard stop and guards
     // every fallible launch path after that.
-    let last_msg_path = new_output_file()?;
+    let last_msg_path = new_output_file().map_err(NotEstablished::before_spawn)?;
 
     // Exec-level options shared by both paths.
     let mut args: Vec<String> = vec![
@@ -486,7 +490,7 @@ async fn run_codex_json(
     launched: Option<LaunchSignal>,
     runtime: &HarnessRuntime,
     admission: &Admission,
-) -> Result<RunOutput> {
+) -> Result<RunOutput, NotEstablished> {
     let env = launch.settings.env.as_ref();
     let prompt = launch.prompt.as_str();
     let project_root = launch.root.as_path();
@@ -642,7 +646,8 @@ async fn run_codex_json(
         &session,
         LeaseUse::Owned(owner),
         runtime,
-    )?;
+    )
+    .map_err(NotEstablished::before_spawn)?;
 
     // Bound in-memory buffering: a runaway/noisy harness could otherwise OOM
     // `hrafnar` long before the 1 MiB forensic tail is applied. Buffer up to a
@@ -675,7 +680,9 @@ async fn run_codex_json(
     ));
     run.track(&stdout_task);
     run.track(&stderr_task);
-    run.launch(launched).await?;
+    run.launch(launched)
+        .await
+        .map_err(NotEstablished::before_spawn)?;
 
     // Records that *we* ended the run, and why. See `Outcome::ended`.
     let mut terminated_by_hrafnar: Option<crate::harness::Termination> = None;
@@ -1008,6 +1015,9 @@ async fn run_codex_json(
         usage,
         incident_path,
         denials: super::Denials::default(),
+        // Every codex process returns a turn today, whatever it printed.
+        no_turn: None,
+        stderr: None,
         harness: Some(super::HarnessForensics::Codex(super::CodexForensics {
             log_lines,
             transcript,

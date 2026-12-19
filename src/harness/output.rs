@@ -219,6 +219,14 @@ pub(crate) fn print_digest_summary(d: &super::DigestSummary, harness: Option<sup
     if let Some(ref path) = d.incident_path {
         let _ = writeln!(out, "incident: {path}");
     }
+    // Indented under its label: the excerpt is often several lines (a
+    // backtrace), and unindented they would read as digest fields.
+    if let Some(stderr) = &d.stderr {
+        let _ = writeln!(out, "stderr:");
+        for line in stderr.lines() {
+            let _ = writeln!(out, "  {line}");
+        }
+    }
     out!("{out}");
 }
 
