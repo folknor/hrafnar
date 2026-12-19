@@ -40,6 +40,11 @@ if [ -e "$HOME/hang" ]; then
   echo > "$HOME/hanging"
   while :; do sleep 0.05; done
 fi
+if [ -e "$HOME/refuse" ]; then
+  printf '%s\n' '{"type":"assistant","error":"authentication_failed","message":{"content":[{"type":"text","text":"Failed to authenticate"}]}}'
+  printf '%s\n' "{\"type\":\"result\",\"is_error\":true,\"terminal_reason\":\"api_error\",\"session_id\":\"$SID\",\"result\":\"Failed to authenticate\"}"
+  exit 0
+fi
 printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"$SID\",\"num_turns\":1,\"result\":\"DONE\"}"
 "#;
 
@@ -58,6 +63,34 @@ shift
 export SSH_CONNECTION="10.0.0.1 1 10.0.0.2 22"
 printf 'motd noise'
 exec /bin/sh -c "$1"
+"#;
+
+/// Relay the greeting and output, then lose the Exit frame after the far
+/// command has sealed. The caller cannot use the seal it has not seen.
+const SSH_WITHOUT_EXIT: &str = r#"#!/bin/sh
+while [ "$#" -gt 0 ]; do
+  if [ "$1" = "--" ]; then shift; break; fi
+  shift
+done
+shift
+exec python3 -c '
+import subprocess
+import sys
+
+with subprocess.Popen(["/bin/sh", "-c", sys.argv[1]], stdout=subprocess.PIPE) as server:
+    out = sys.stdout.buffer
+    for line in server.stdout:
+        out.write(line)
+        out.flush()
+        if line.startswith(b"hrafnar-serve "):
+            break
+    while head := server.stdout.read(5):
+        payload = server.stdout.read(int.from_bytes(head[1:], "big"))
+        if head[0] == 14:
+            break
+        out.write(head + payload)
+        out.flush()
+' "$1"
 "#;
 
 struct Env {
@@ -354,6 +387,26 @@ fn a_lost_link_is_an_unknown_outcome_and_stops_the_far_run() {
         let view = env.run(&["sessions", "--launch", "lost"]);
         String::from_utf8_lossy(&view.stdout).contains(&format!("submission: {nonce}"))
     });
+}
+
+#[test]
+fn an_unconfirmed_remote_refusal_keeps_the_far_seal_and_conditions_advice() {
+    let env = Env::with_ssh(SSH_WITHOUT_EXIT);
+    std::fs::write(env.root.join("home/refuse"), "").expect("refuse");
+    let out = env.run(&["-H", "far", "--harness", "claude", "--launch-id", "refused"]);
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_eq!(out.status.code(), Some(3), "{stdout}\n{}", stderr_of(&out));
+    assert!(stdout.contains("blocked: auth"), "{stdout}");
+    assert!(stdout.contains("wait for confirmed teardown"), "{stdout}");
+
+    let view = env.run(&["sessions", "--launch", "refused", "--json"]);
+    let view: serde_json::Value = serde_json::from_slice(&view.stdout).expect("launch view");
+    assert_eq!(view["end"]["exit_code"], 8, "{view}");
+    assert_eq!(view["end"]["settled"], true, "{view}");
+    assert_eq!(
+        view["end"]["selected"], view["attempts"][0]["run_id"],
+        "{view}"
+    );
 }
 
 /// A hook answers for this host's Claude Code session alone.

@@ -116,6 +116,11 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
     let session = snapshot.require(session_id)?;
     let records = &session.rows;
     let latest = session.latest();
+    let latest_refusal = harness::RefusalEvidence {
+        blocked: latest.blocked.clone(),
+        auth_inputs: latest.auth_inputs.clone(),
+        credential: latest.credential.clone(),
+    };
     if let Some(sel) = selector {
         let selected = selected_root(sel)?;
         sessions::query::assert_project(session_id, &latest.project, selected.as_path(), sel)?;
@@ -157,6 +162,7 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
             parent,
             transcript: artifacts.as_ref().map(harness::SessionArtifacts::view),
             digest: latest.digest.as_ref(),
+            refusal: latest_refusal.clone(),
             response: latest.response.as_deref(),
             error: latest.error.as_deref(),
             invocations: invocations
@@ -170,6 +176,7 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
                     launch: node.launch.as_deref(),
                     served_model: node.served_model.as_deref(),
                     digest: node.digest.as_ref(),
+                    refusal: &node.refusal,
                     claudemd: node.claudemd.as_deref(),
                     harness_version: node.harness_version.as_ref(),
                     reported_version: node.reported_version.as_deref(),
@@ -250,9 +257,34 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
         }
     }
 
-    if let Some(ref d) = latest.digest {
-        harness::print_digest_summary(d, latest.harness.parse().ok());
+    for node in invocations.iter().filter(|node| {
+        node.source == tree::Source::Audit
+            && node.refusal.blocked.is_some()
+            && node.project == latest.project
+            && node.harness == latest.harness
+            && (node.timestamp > latest.timestamp
+                || (node.timestamp == latest.timestamp
+                    && node
+                        .started_epoch
+                        .zip(latest.started_epoch)
+                        .is_some_and(|(attempt, row)| attempt > row)))
+    }) {
+        if let Some(blocked) = &node.refusal.blocked {
+            outln!(
+                "later attempt {} blocked: {} (hrafnar sessions --run {})",
+                node.run_id,
+                blocked.kind.token(),
+                node.run_id
+            );
+        }
     }
+    latest_refusal.print("");
+    harness::print_digest_summary(
+        latest.digest.as_ref(),
+        latest.harness.parse().ok(),
+        latest.blocked.as_ref(),
+        "",
+    );
     if latest
         .harness
         .parse::<harness::Harness>()
@@ -267,7 +299,11 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
     if let Some(artifacts) = &artifacts {
         artifacts.print();
     }
-    let recovered = artifacts.as_ref().and_then(|a| a.final_answer());
+    let recovered = if latest.blocked.is_none() {
+        artifacts.as_ref().and_then(|a| a.final_answer())
+    } else {
+        None
+    };
     outln!("--- response ---");
     match (recovered, &latest.response, &latest.error) {
         (Some(fa), sidecar, _) => {
@@ -275,6 +311,14 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
                 outln!("(recovered final answer from transcript)");
             }
             outln!("{fa}");
+        }
+        (None, Some(r), _) if latest.blocked.is_some() => {
+            print_recorded_interim(
+                r,
+                &latest.harness,
+                latest.digest.as_ref(),
+                latest.blocked.as_ref(),
+            );
         }
         (None, Some(r), _) => outln!("{r}"),
         (None, None, Some(e)) => outln!("(no response) error: {e}"),
@@ -348,16 +392,51 @@ fn show_run(index: &tree::Index, run_id: &str, json: bool, selector: Option<&str
     for child in &children {
         outln!("nested: {}", child.line());
     }
-    if let Some(d) = &node.digest {
-        harness::print_digest_summary(d, node.harness.parse().ok());
-    }
+    node.refusal.print("");
+    harness::print_digest_summary(
+        node.digest.as_ref(),
+        node.harness.parse().ok(),
+        node.refusal.blocked.as_ref(),
+        "",
+    );
     outln!("--- response ---");
     match (&node.response, &node.error) {
+        (Some(r), _) if node.refusal.blocked.is_some() => {
+            print_recorded_interim(
+                r,
+                &node.harness,
+                node.digest.as_ref(),
+                node.refusal.blocked.as_ref(),
+            );
+        }
         (Some(r), _) => outln!("{r}"),
         (None, Some(e)) => outln!("(no response) error: {e}"),
         (None, None) => outln!("(no response recorded)"),
     }
     Ok(())
+}
+
+fn print_recorded_interim(
+    text: &str,
+    harness: &str,
+    digest: Option<&harness::DigestSummary>,
+    blocked: Option<&harness::Blocked>,
+) {
+    // Older rows sometimes stored refusal text or a generated placeholder
+    // as the response. Neither is model output.
+    let placeholder = harness
+        .parse()
+        .ok()
+        .zip(digest)
+        .is_some_and(|(harness, digest)| {
+            text == harness::Outcome::interpret_summary(digest).placeholder(harness)
+        });
+    if !text.is_empty()
+        && !placeholder
+        && blocked.is_none_or(|verdict| text.trim() != verdict.text.trim())
+    {
+        outln!("interim model text:\n{text}");
+    }
 }
 
 /// `hrafnar sessions --launch <LAUNCH_ID>`: one launch and every launch
@@ -395,6 +474,17 @@ fn print_launch(view: &crate::launches::LaunchView, depth: usize) {
     outln!("{pad}launch: {} ({verb}, {state})", view.launch);
     if let Some(end) = &view.end {
         outln!("{pad}  exit: {}", end.exit_code);
+        if let Some(selected) = &end.selected {
+            outln!("{pad}  selected: {selected}");
+        }
+        outln!(
+            "{pad}  settlement: {}",
+            if end.settled {
+                "confirmed"
+            } else {
+                "unconfirmed"
+            }
+        );
         if let Some(check) = end
             .refusal
             .as_ref()
@@ -403,6 +493,32 @@ fn print_launch(view: &crate::launches::LaunchView, depth: usize) {
             for line in format!("refused: {}", check.describe()).lines() {
                 outln!("{pad}  {line}");
             }
+        }
+    }
+    if view.end.is_none() {
+        outln!("{pad}  settlement: unconfirmed");
+    }
+    for recovery in &view.recovery {
+        let kind = match recovery.kind {
+            Some(crate::launches::RecoveryKind::ClaudeToken) => "claude token",
+            Some(crate::launches::RecoveryKind::AutoResume) => "auto-resume",
+            _ => "unknown kind",
+        };
+        outln!("{pad}  recovery: {kind} from {}", recovery.source);
+        if let Some(outcome) = &recovery.outcome {
+            if let Some(replacement) = &outcome.replacement {
+                outln!("{pad}    replacement: {replacement}");
+            }
+            let entry = match outcome.entry {
+                Some(crate::launches::Entry::Entered) => "entered",
+                Some(crate::launches::Entry::NotStarted) => "not started",
+                Some(crate::launches::Entry::Uncertain) => "uncertain; possible execution",
+                _ => "unrecorded",
+            };
+            outln!("{pad}    entry: {entry}");
+            outln!("{pad}    replacement selected: {}", outcome.selected);
+        } else {
+            outln!("{pad}    outcome: unrecorded");
         }
     }
     if let Some(project) = &view.project {
@@ -496,8 +612,20 @@ fn print_launch(view: &crate::launches::LaunchView, depth: usize) {
         }
         // An attempt that answered past refused calls is not a clean one,
         // and this view's status alone would read as if it were.
-        if let Some(line) = a.digest.as_ref().and_then(|d| d.denials().line()) {
+        if a.refusal.blocked.is_none()
+            && let Some(line) = a.digest.as_ref().and_then(|d| d.denials().line())
+        {
             outln!("{pad}    {line}");
+        }
+        let evidence_pad = format!("{pad}    ");
+        a.refusal.print(&evidence_pad);
+        if a.refusal.blocked.is_some() {
+            harness::print_digest_summary(
+                a.digest.as_ref(),
+                a.harness.as_deref().and_then(|h| h.parse().ok()),
+                a.refusal.blocked.as_ref(),
+                &evidence_pad,
+            );
         }
         if let Some(e) = &a.error {
             outln!("{pad}    error: {e}");
@@ -618,6 +746,8 @@ struct InvocationView<'a> {
     launch: Option<&'a str>,
     served_model: Option<&'a str>,
     digest: Option<&'a harness::DigestSummary>,
+    #[serde(flatten)]
+    refusal: &'a harness::RefusalEvidence,
     /// The instruction files this invocation asked claude to read, by path.
     claudemd: Option<&'a [String]>,
     /// The version check its harness was admitted on, and what claude said
@@ -656,6 +786,8 @@ struct SessionView<'a> {
     parent: Option<ParentView>,
     transcript: Option<harness::TranscriptView>,
     digest: Option<&'a harness::DigestSummary>,
+    #[serde(flatten)]
+    refusal: harness::RefusalEvidence,
     response: Option<&'a str>,
     error: Option<&'a str>,
     invocations: Vec<InvocationView<'a>>,

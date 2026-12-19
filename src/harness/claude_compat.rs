@@ -605,7 +605,14 @@ pub(super) async fn run_claude_compat(
         // redacted before it is cut, the leftover command lines as an
         // answer's are.
         Err(e) => {
-            let error = if stopped_by_signal {
+            let error = if stopped_by_signal && harness == Harness::Claude {
+                // Run::wait observed the stop while the replacement was
+                // live. Keep its cause so fallback can distinguish a deadline
+                // from a wrapper that exited independently during teardown.
+                runtime
+                    .lifecycle
+                    .stopped(|cause| format!("not started: {cause} before {harness}'s first event"))
+            } else if stopped_by_signal {
                 anyhow::anyhow!(
                     "not started: hrafnar was signalled to stop before {harness}'s first event"
                 )

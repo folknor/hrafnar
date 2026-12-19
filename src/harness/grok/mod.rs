@@ -945,6 +945,7 @@ fn missing_login(stdout: &str) -> Option<Blocked> {
         && raw.get("type").and_then(serde_json::Value::as_str) == Some("error")
         && GROK_MISSING_LOGIN.contains(&message);
     shape.then(|| Blocked {
+        auth_reason: Some(crate::harness::AuthReason::MissingLogin),
         kind: BlockKind::Auth,
         text: message.to_owned(),
         reset: None,

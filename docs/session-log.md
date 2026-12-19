@@ -133,11 +133,13 @@ damaged line that names neither a session nor a run refuses nothing.
 - **`blocked`**: the provider refused the invocation, as the harness
   itself classified it: `kind` (`auth` or `quota`), `text` (the harness's
   words) and, when the reset is known, `resets_at` (UTC epoch seconds) with
-  `basis` (`exact` or `estimated`). Absent when it was not refused. The
-  audit log and the launch journal record the same field
-- **`credential`**: `token_command` on every row of a claude session created
-  with a token from the global `claude_token_command`. The audit log records
-  it too
+  `basis` (`exact` or `estimated`). An optional `auth_reason` records an
+  adapter-established sign-in cause: `missing_login`, `forced_method` or
+  `refresh_rejected`. An absent or unknown subtype leaves the cause
+  unspecified. The audit log and the launch journal record the same field.
+- **`credential`**: `token_command` for a claude session created with the
+  global `claude_token_command`, absent for the default login. The audit
+  log records it too.
 - **`auth_inputs`**: claude only. Which of `CLAUDE_CODE_OAUTH_TOKEN` and
   `ANTHROPIC_API_KEY` `hrafnar` gave the invocation, each as `var` and
   `origin`: `ambient` (from `hrafnar`'s environment), `profile` (the

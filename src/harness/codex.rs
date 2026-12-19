@@ -1149,7 +1149,13 @@ async fn run_codex_json(
     // bare error; otherwise `invoke` would drop the session id and transcript.
     // A death's stderr is on the digest; codex's stated failure and a stop
     // say why the rest ended, and a suspicious run's bundle keeps it whole.
-    let text = final_message.unwrap_or_else(|| outcome.placeholder(Harness::Codex));
+    let text = final_message.unwrap_or_else(|| {
+        if refused {
+            String::new()
+        } else {
+            outcome.placeholder(Harness::Codex)
+        }
+    });
     Ok(RunOutput {
         text,
         outcome,

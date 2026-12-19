@@ -811,6 +811,7 @@ fn an_attempt_outcome_keeps_its_blocked_verdict() {
         .resolve(LogFamily::Public, Path::new("/p"), None)
         .expect("resolve");
     let verdict = crate::harness::Blocked {
+        auth_reason: None,
         kind: crate::harness::BlockKind::Auth,
         text: "Not logged in".into(),
         reset: None,

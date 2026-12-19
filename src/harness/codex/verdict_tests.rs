@@ -22,6 +22,7 @@ fn the_missing_login_line_is_auth_with_or_without_a_backtrace() {
     ] {
         let blocked = login_refusal(&stderr).expect("classified");
         assert_eq!(blocked.kind, BlockKind::Auth);
+        assert_eq!(blocked.auth_reason, Some(AuthReason::MissingLogin));
         assert!(
             blocked.text.starts_with("Not logged in."),
             "{}",
@@ -34,7 +35,8 @@ fn the_missing_login_line_is_auth_with_or_without_a_backtrace() {
 #[test]
 fn the_forced_method_mismatches_are_auth() {
     for text in LOGIN_METHOD_MISMATCH {
-        assert!(login_refusal(&format!("{text}\n")).is_some());
+        let blocked = login_refusal(&format!("{text}\n")).expect("classified");
+        assert_eq!(blocked.auth_reason, Some(AuthReason::ForcedMethod));
         let failed = format!("{text}. Failed to remove stored credentials: denied\n");
         assert_eq!(
             login_refusal(&failed).expect("classified").text,
@@ -93,8 +95,8 @@ fn each_usage_value_is_quota_and_unauthorized_is_auth() {
         fx::turn_complete("A", "A", Some(("sign in again", "unauthorized"))),
     ]);
     assert_eq!(
-        terminal_refusal(&own, true).map(|b| b.kind),
-        Some(BlockKind::Auth)
+        terminal_refusal(&own, true).and_then(|b| b.auth_reason),
+        Some(AuthReason::RefreshRejected)
     );
 }
 

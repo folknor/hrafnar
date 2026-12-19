@@ -5,6 +5,14 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- Authentication and quota refusals print one digest on stdout, including
+  before the harness starts a turn. Live errors include their causes.
+  Follow the next-move advice after
+  checking any possible execution or unconfirmed teardown.
+- Session, run and launch details show recorded refusals and Claude
+  credential inputs. Launch details also show recovery and the selected
+  attempt.
+
 - Codex no-turn audit errors include a failed prompt write when one occurred.
   Grok reports stderr through its diagnostic excerpt paths, without copying
   it into errors about missing or unrecognised result objects.

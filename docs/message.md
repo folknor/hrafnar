@@ -181,6 +181,11 @@ behind the host-wide launch lock, `hrafnar sessions` shows it as `[queued]`.
 A message that arrives after the first launched but before the harness has
 reported its process waits briefly rather than failing.
 
+A failed Claude continuation can warn that its credential variables
+or their origins differ from the previous invocation. Inspect the
+session and check the supplied inputs before attempting another message.
+A prompt may already be recorded when a continuation refuses sign-in.
+
 ## Exit status
 
 `hrafnar message` exits with one of these codes:

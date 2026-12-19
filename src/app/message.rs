@@ -2,7 +2,7 @@
 
 use anyhow::{Result, bail};
 
-use super::{format_runtime, print_left_running, run_exit, selected_root};
+use super::{format_runtime, run_exit, selected_root};
 // Interrupt remains a separate verb owner; message composes its signalling
 // and wording without duplicating it or moving storage policy into the app.
 use crate::supervisor::StopCause;
@@ -1567,11 +1567,45 @@ pub(super) async fn run_message(
     // Every receipt is published and the broker is down: decide the claims,
     // so the result says whether the session can be continued.
     let claims_kept = launch.and_then(crate::launches::Launch::release_claims);
-    if let Some(warning) = auth_warning(&result.output, session_id, acted.interrupted()) {
+    if result.blocked.is_none()
+        && run_exit(&result) == crate::exit::CommandExit::Failed
+        && result.output.as_ref().map_or_else(
+            |error| error.downcast_ref::<crate::supervisor::Stopped>().is_none(),
+            |turn| !turn.outcome.has_answer() && !turn.outcome.interrupted(),
+        )
+        && matches!(
+            record.auth_inputs,
+            harness::credentials::AuthInputs::Supplied(_)
+        )
+        && matches!(
+            result.auth_inputs,
+            harness::credentials::AuthInputs::Supplied(_)
+        )
+        && record.auth_inputs != result.auth_inputs
+    {
+        errln!(
+            "Claude credential inputs differ from the previous invocation. Check the supplied variables and inspect the session before sending again."
+        );
+    }
+    let auth = auth_warning(&result.output, session_id, acted.interrupted());
+    if result.blocked.is_none()
+        && let Some(warning) = &auth
+    {
         errln!("{warning}");
     }
-    harness::print_result(&result, claims_kept.as_deref());
-    let left_running = print_left_running(lifecycle, launch);
+    let warnings = super::left_running(lifecycle, launch);
+    let left_running = !warnings.is_empty();
+    harness::print_result(
+        &result,
+        claims_kept.as_deref(),
+        &harness::NextMove {
+            unsettled: left_running,
+            interrupted_other_turn: acted.interrupted(),
+            recorded_message: auth.as_ref().map(|_| session_id),
+            ..Default::default()
+        },
+    );
+    super::print_teardown_warnings(&warnings);
     outln!("\nruntime: {}", format_runtime(started.elapsed()));
 
     // A stalled or dead resume comes back as `Ok` (so its session id, digest and

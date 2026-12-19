@@ -123,6 +123,11 @@ grok run omits it when it captured a clean answer and exited 0:
                     the harness process's exit status, not hrafnar's own
   captured          true if a final answer was captured directly; false also
                     appears when a final answer was recovered from a transcript
+  blocked           auth or quota, followed by the harness's refusal text;
+                    shown even if the harness established no turn
+  resets            the quota reset in UTC (exact or estimated), or unknown
+  next              follow-up advice for the refusal; inspect possible effects
+                    before replaying, and wait for any unconfirmed teardown
   turn failed       the reason the harness gave for ending the turn
   stopped           why the turn ended without an answer, when the harness
                     said so in a field: turn_limit, output_limit,
@@ -150,7 +155,8 @@ grok run omits it when it captured a clean answer and exited 0:
                     shown as unreported when unknown or too large to count
   transcript        codex's rollout file and its last events
   incident          a forensic bundle for the run (see `hrafnar incidents`)
-The output ends with a `runtime:` line. The exit status is 1 when the run
+The output ends with a `runtime:` line. A provider refusal exits 8 for sign-in
+or 9 for quota, subject to stop and teardown status. The exit status is 1 when the run
 produced no answer, including runs that died, stalled or were interrupted, or
 an answer that came with `hrafnar failed`. It is also 1 when an answer could
 not be written to stdout (a full disk, say): the turn ran and was recorded, so

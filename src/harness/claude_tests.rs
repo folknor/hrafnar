@@ -1615,6 +1615,28 @@ fn denials_survive_the_persisted_digest() {
 const QUOTA_EVENT: &str = r#"{"type":"rate_limit_event","rate_limit_info":{"status":"rejected","resetsAt":1797732000,"rateLimitType":"seven_day","overageStatus":"rejected"},"session_id":"s"}"#;
 const QUOTA_SYNTHETIC: &str = r#"{"type":"assistant","parent_tool_use_id":null,"error":"rate_limit","message":{"model":"<synthetic>","content":[{"type":"text","text":"You've hit your weekly limit"}]},"api_error_status":429,"api_error":"usage_limit_reached","api_error_type":"rate_limit_error","api_error_params":{"rate_limit_info":{"status":"rejected","resetsAt":1797732000,"rateLimitType":"seven_day"},"limit_kind":"weekly","plan_limit_line":"resets 3am (Europe/Oslo)"},"session_id":"s"}"#;
 const QUOTA_RESULT: &str = r#"{"type":"result","subtype":"success","is_error":true,"terminal_reason":"api_error","api_error_status":429,"api_error":"usage_limit_reached","api_error_type":"rate_limit_error","result":"You've hit your weekly limit - resets 3am (Europe/Oslo)","session_id":"s","credential_expires_at":1797800000}"#;
+
+#[test]
+fn a_quota_result_keeps_real_interim_text_apart_from_the_refusal() {
+    let mut metrics = ClaudeMetrics::new(Dialect::Claude);
+    for line in [
+        r#"{"type":"assistant","message":{"model":"claude","content":[{"type":"text","text":"I started reviewing the patch."}]}}"#,
+        QUOTA_SYNTHETIC,
+        QUOTA_RESULT,
+    ] {
+        metrics.record_line(line.as_bytes());
+    }
+    let ClaudeOutcome::NoAnswer {
+        text,
+        blocked: Some(blocked),
+        ..
+    } = metrics.conclude("").expect("terminal result")
+    else {
+        panic!("expected the refusal");
+    };
+    assert_eq!(text, "I started reviewing the patch.");
+    assert!(blocked.text.starts_with("You've hit your weekly limit"));
+}
 /// A reader skip (an over-long line), in place of a line.
 const SKIP: &str = "<skipped>";
 
@@ -1665,6 +1687,7 @@ fn a_usage_limit_is_quota_with_the_reset_of_its_one_synthetic_message() {
     assert_eq!(
         blocked,
         Some(crate::harness::Blocked {
+            auth_reason: None,
             kind: crate::harness::BlockKind::Quota,
             text: "You've hit your weekly limit - resets 3am (Europe/Oslo)".into(),
             reset: EXACT,
@@ -1799,6 +1822,7 @@ fn a_credential_refusal_is_blocked_auth_in_claudes_words() {
     assert_eq!(
         blocked,
         Some(crate::harness::Blocked {
+            auth_reason: None,
             kind: crate::harness::BlockKind::Auth,
             text: "Failed to authenticate: OAuth session expired and could not be refreshed".into(),
             reset: None,
@@ -1865,6 +1889,7 @@ fn the_refusal_text_leaves_without_the_runs_token() {
         token.to_owned(),
     )]);
     let blocked = crate::harness::Blocked {
+        auth_reason: None,
         kind: crate::harness::BlockKind::Auth,
         text: format!("bad token {token}"),
         reset: None,

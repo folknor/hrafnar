@@ -68,8 +68,10 @@ failed attempt; stopping `hrafnar` itself still prevents the retry.
 `hrafnar` passes the command's token only to that claude process. The
 session's `credential` records that the command was used, and only when
 claude accepted the token; each attempt's `auth_inputs` names the credential
-variables it was given and where each came from, never a value
-(`hrafnar man session-log`). The command's own stderr goes to your terminal
+variables it was given and where each came from, never a value.
+`hrafnar sessions --launch` shows each attempt's inputs and whether
+a replacement was selected. See `hrafnar man session-log`. The
+command's own stderr goes to your terminal
 unfiltered.
 
 ## Messages under another account

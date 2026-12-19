@@ -113,7 +113,8 @@ output has:
 - `parent:`, the run that started the session, when it was started from
   inside another session
 - one `nested:` line for each run the session's turns started
-- the run digest, when one was recorded
+- the run digest, when one was recorded, including a provider refusal
+  and any quota reset
 - for a claude or codex session, what each of its invocations spent, oldest
   first
 - the transcript, for codex, claude and agy sessions

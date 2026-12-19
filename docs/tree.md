@@ -42,6 +42,11 @@ that is not found is never reported as unrecorded when an audit line or a
 session-log row naming it could not be read, or when an audit or session log
 file could not be read at all: the error says which, and where.
 
+A recorded refusal shows its `blocked:` line and quota reset, when
+applicable. The session view uses its latest session row and shows a
+later audit-only refusal separately, with a run ID to look up. A
+blocked row does not recover an answer from the transcript.
+
 ## Machine-readable output
 
 `--json` prints a session, a run or a listing as one JSON object instead of
@@ -62,6 +67,14 @@ text:
   `assembled_prompt`, with its `parent` and `children`
 - **the invocations a listing selects**: under "Listing invocations" below
 - **a launch**: `hrafnar man launches`
+
+The session's latest row, its invocation list and the run view expose
+`blocked`, `credential` and `auth_inputs` when recorded. Text views show
+these facts for the displayed row or run. `auth_inputs: null` means no
+spawn was requested, and an empty array means a spawn was requested
+with neither tracked variable. Text names the credential source, then
+each supplied variable and its origin, or says no tracked variables
+were supplied. See `hrafnar man session-log`.
 
 `operator_prompt` is what was asked: the brief a run was launched with, or
 the text of a message. `assembled_prompt` is what the invocation was sent,

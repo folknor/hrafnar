@@ -157,7 +157,10 @@ prompt is a short nudge to finish.
 A run is never auto-resumed when it was interrupted, when its harness stated
 why it failed, when the provider refused it (exit 8 or 9), or when its
 teardown left processes running.
-`hrafnar man failures` explains each of those outcomes.
+Provider refusals print a `blocked:` digest and follow-up advice even
+when the harness established no turn. If a refusal follows possible
+work, check its effects before replaying. See `hrafnar man failures`
+for the digest and quota reset lines.
 
 ## Exit status
 

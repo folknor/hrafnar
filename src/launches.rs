@@ -1768,9 +1768,26 @@ pub struct LaunchView {
     pub session: Option<String>,
     pub interrupted: Vec<InterruptView>,
     pub attempts: Vec<AttemptView>,
+    pub recovery: Vec<RecoveryView>,
     /// Files this query could not read; any entry makes `complete` false.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub unreadable: Vec<String>,
+}
+
+/// Recovery intent and outcome as the journal recorded them. An outcome
+/// without its intent can still be read when part of the journal is lost.
+#[derive(Serialize)]
+pub struct RecoveryView {
+    pub source: String,
+    pub kind: Option<RecoveryKind>,
+    pub outcome: Option<RecoveryResultView>,
+}
+
+#[derive(Serialize)]
+pub struct RecoveryResultView {
+    pub replacement: Option<String>,
+    pub entry: Option<Entry>,
+    pub selected: bool,
 }
 
 #[derive(Serialize)]
@@ -1798,6 +1815,8 @@ pub struct AttemptView {
     pub served_model: Option<String>,
     pub cost_usd: Option<f64>,
     pub digest: Option<crate::harness::DigestSummary>,
+    #[serde(flatten)]
+    pub(crate) refusal: crate::harness::RefusalEvidence,
     /// What this attempt alone spent, per model (claude and codex). A codex
     /// digest's tokens are the session's running total, so this is the only
     /// per-attempt figure for codex.
@@ -2084,6 +2103,7 @@ fn view(
     let mut session = None;
     let mut interrupted: Vec<InterruptView> = Vec::new();
     let mut attempts: Vec<AttemptView> = Vec::new();
+    let mut recovery: Vec<RecoveryView> = Vec::new();
     for event in events {
         match event {
             Event::Resolved {
@@ -2111,12 +2131,37 @@ fn view(
                     i.effective = Some(effective);
                 }
             }
-            // No invocation: a check that refused shows as `end.refusal`.
-            // A recovery's events are not shown in this view yet; its
-            // replacement shows as an attempt naming its predecessor.
-            Event::PreflightStarted { .. }
-            | Event::RecoveryIntent { .. }
-            | Event::RecoveryOutcome { .. } => {}
+            Event::PreflightStarted { .. } => {}
+            Event::RecoveryIntent { source, kind } => recovery.push(RecoveryView {
+                source,
+                kind: Some(kind),
+                outcome: None,
+            }),
+            Event::RecoveryOutcome {
+                source,
+                replacement,
+                entry,
+                selected,
+            } => {
+                let outcome = Some(RecoveryResultView {
+                    replacement,
+                    entry,
+                    selected,
+                });
+                if let Some(intent) = recovery
+                    .iter_mut()
+                    .rev()
+                    .find(|r| r.source == source && r.outcome.is_none())
+                {
+                    intent.outcome = outcome;
+                } else {
+                    recovery.push(RecoveryView {
+                        source,
+                        kind: None,
+                        outcome,
+                    });
+                }
+            }
             Event::Attempt {
                 run_id,
                 predecessor,
@@ -2136,6 +2181,7 @@ fn view(
                 served_model: None,
                 cost_usd: None,
                 digest: None,
+                refusal: Default::default(),
                 usage_ledger: None,
                 claudemd: None,
                 harness_version: None,
@@ -2171,6 +2217,11 @@ fn view(
                     a.served_model = row.served_model.clone();
                     a.cost_usd = row.cost_usd;
                     a.digest = row.digest.clone();
+                    a.refusal = crate::harness::RefusalEvidence {
+                        blocked: row.blocked.clone(),
+                        auth_inputs: row.auth_inputs.clone(),
+                        credential: row.credential.clone(),
+                    };
                     a.usage_ledger = row.usage_ledger.clone();
                     a.claudemd = row.claudemd.clone();
                     a.harness_version = row.harness_version.clone();
@@ -2279,6 +2330,7 @@ fn view(
         session,
         interrupted,
         attempts,
+        recovery,
         unreadable,
     }
 }

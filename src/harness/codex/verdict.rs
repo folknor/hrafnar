@@ -7,7 +7,7 @@
 //! failure, and the time in its text is in the codex process's local zone,
 //! sometimes without a date, so the text is shown verbatim instead.
 
-use crate::harness::{BlockKind, Blocked};
+use crate::harness::{AuthReason, BlockKind, Blocked};
 
 /// Codex's pre-session missing-login error, as `codex exec` prints it
 /// (`anyhow` debug form, so prefixed `Error: `). With a managed worktree it
@@ -58,6 +58,11 @@ pub(crate) fn login_refusal(stderr: &str) -> Option<Blocked> {
                 .is_some_and(|rest| rest.starts_with(LOGOUT_FAILURE))
     });
     (missing || mismatch).then(|| Blocked {
+        auth_reason: Some(if missing {
+            AuthReason::MissingLogin
+        } else {
+            AuthReason::ForcedMethod
+        }),
         kind: BlockKind::Auth,
         text: first.strip_prefix("Error: ").unwrap_or(first).to_owned(),
         reset: None,
@@ -161,6 +166,7 @@ fn refusal(error: Option<&serde_json::Value>) -> Option<Blocked> {
         return None;
     };
     Some(Blocked {
+        auth_reason: (kind == BlockKind::Auth).then_some(AuthReason::RefreshRejected),
         kind,
         text: text.to_owned(),
         reset: None,

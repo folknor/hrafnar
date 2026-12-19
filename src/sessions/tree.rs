@@ -47,6 +47,8 @@ pub struct Node {
     pub launch: Option<String>,
     pub served_model: Option<String>,
     pub digest: Option<DigestSummary>,
+    #[serde(flatten)]
+    pub(crate) refusal: crate::harness::RefusalEvidence,
     /// What the invocation spent, per model (claude and codex rows).
     pub usage_ledger: Option<crate::harness::UsageLedger>,
     /// `SessionRow::claudemd`; the audit log does not hold it.
@@ -198,6 +200,11 @@ impl Index {
                 launch: row.launch.clone(),
                 served_model: row.served_model.clone(),
                 digest: row.digest.clone(),
+                refusal: crate::harness::RefusalEvidence {
+                    blocked: row.blocked.clone(),
+                    auth_inputs: row.auth_inputs.clone(),
+                    credential: row.credential.clone(),
+                },
                 usage_ledger: row.usage_ledger.clone(),
                 claudemd: row.claudemd.clone(),
                 harness_version: row.harness_version.clone(),
@@ -226,6 +233,11 @@ impl Index {
                 launch: entry.launch,
                 served_model: entry.served_model,
                 digest: entry.digest,
+                refusal: crate::harness::RefusalEvidence {
+                    blocked: entry.blocked,
+                    auth_inputs: entry.auth_inputs,
+                    credential: entry.credential,
+                },
                 usage_ledger: None,
                 claudemd: None,
                 harness_version: None,
@@ -487,6 +499,7 @@ mod tests {
             launch: None,
             served_model: None,
             digest: None,
+            refusal: Default::default(),
             usage_ledger: None,
             claudemd: None,
             harness_version: None,

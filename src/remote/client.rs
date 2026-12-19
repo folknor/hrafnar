@@ -291,6 +291,7 @@ async fn connect_and_run(
                      be running there.\n  Look it up with `{lookup}`: that record is this \
                      submission's when it shows submission {submission}."
                 );
+                outln!("note: wait for confirmed teardown before acting on the remote output");
                 CommandExit::LeftRunning
             } else {
                 errln!("error: {why}; what it printed may be incomplete.");
@@ -317,6 +318,9 @@ fn ended(exit: &Exit, host: &str, launch: bool, lookup: &str) -> CommandExit {
             "warning: on {host}, what this command started could not be confirmed over; it \
              may still be running. Check `{lookup}`."
         );
+        if matches!(status, CommandExit::AuthRefused | CommandExit::QuotaRefused) {
+            outln!("note: wait for confirmed teardown before following the refusal advice above");
+        }
         return CommandExit::LeftRunning;
     }
     status
@@ -738,6 +742,14 @@ mod tests {
                 "{settled:?} {admitted:?}"
             );
         }
+        assert_eq!(
+            ended(&exit(8, None, Some(true), true), "h", true, lookup),
+            CommandExit::LeftRunning,
+        );
+        assert_eq!(
+            ended(&exit(9, Some(true), Some(true), true), "h", true, lookup),
+            CommandExit::QuotaRefused,
+        );
         // Another submission's record: this one started nothing there.
         assert_eq!(
             ended(&exit(1, Some(false), Some(false), true), "h", true, lookup),

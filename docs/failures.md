@@ -18,6 +18,18 @@ reason. What its lines say:
   numbers overlap (agy exits `3` on a model or API failure, where `hrafnar`'s
   `3` means something was left running), and a non-zero one beside a captured
   answer doesn't fail the run.
+- **`blocked: auth`** or **`blocked: quota`**: the harness refused sign-in
+  or usage. Its text follows, and any model text is labelled interim.
+  The same digest appears when no turn was established.
+- **`resets:`**: for quota, a UTC time marked exact or estimated, or
+  `unknown` when the harness supplied no reliable reset.
+- **`next:`**: what to check or do after the refusal. Sign-in advice
+  follows the harness's evidence. For quota, use another harness, or
+  wait for the reported reset. With an unknown reset, check the plan
+  or spend limits. If the attempt may have acted, inspect its effects
+  before replaying. Wait for teardown when it cannot be confirmed.
+  Over `-H`, the local caller may report unconfirmed settlement after
+  the remote output has already arrived.
 - **`turn failed: reason`**: the harness stated why it ended the turn. See
   "A stated failure".
 - **`stopped: kind (word)`**: the turn ended without an answer for a reason

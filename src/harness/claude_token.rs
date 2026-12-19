@@ -334,7 +334,16 @@ impl Redactor {
             .iter()
             .any(|(secret, _)| shown.contains(secret.as_str()))
         {
-            anyhow::anyhow!(self.redact(shown))
+            let mut parts = error
+                .chain()
+                .map(|cause| self.redact(cause.to_string()))
+                .collect::<Vec<_>>();
+            let mut redacted =
+                anyhow::Error::msg(parts.pop().expect("an error has a display message"));
+            while let Some(context) = parts.pop() {
+                redacted = redacted.context(context);
+            }
+            redacted
         } else {
             error
         }

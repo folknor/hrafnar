@@ -202,7 +202,11 @@ fn a_replacement_that_never_reached_claude_leaves_the_refusal_selected() {
     // before it ever execs claude would.
     let dying = STUB.replacen(
         "cat > /dev/null\n",
-        "cat > /dev/null\nif [ -n \"$CLAUDE_CODE_OAUTH_TOKEN\" ]; then echo 'wrapper broke' >&2; exit 3; fi\n",
+        "cat > /dev/null\nif [ -n \"$CLAUDE_CODE_OAUTH_TOKEN\" ]; then
+  if [ -e \"$HOME/stall-replacement\" ]; then exec sleep 15; fi
+  echo 'wrapper broke' >&2
+  exit 3
+fi\n",
         1,
     );
     let stub = root.join("bin/claude");
@@ -254,15 +258,100 @@ fn a_replacement_that_never_reached_claude_leaves_the_refusal_selected() {
         "the first refusal's status\n{stdout}\n{stderr}"
     );
     assert!(
-        stderr.contains("never reached claude"),
-        "the replacement's fate is said: {stderr}"
+        stdout.contains("never reached claude"),
+        "the replacement's fate is said: {stdout}"
     );
     let (_, stdout, _) = hrafnar(&["sessions", "--launch", "refused", "--json"]);
     let view: serde_json::Value = serde_json::from_str(&stdout).expect("json");
     let attempts = view["attempts"].as_array().expect("attempts");
     assert_eq!(attempts.len(), 2, "{view}");
+    assert_eq!(attempts[0]["blocked"]["kind"], "auth", "{view}");
+    assert_eq!(attempts[0]["auth_inputs"], serde_json::json!([]), "{view}");
+    assert_eq!(
+        view["recovery"][0]["outcome"]["entry"], "uncertain",
+        "{view}"
+    );
     assert_eq!(view["end"]["selected"], attempts[0]["run_id"], "{view}");
     assert_eq!(view["end"]["exit_code"], 8, "{view}");
+    let first = attempts[0]["run_id"].as_str().expect("run id");
+    let (_, run, _) = hrafnar(&["sessions", "--run", first, "--json"]);
+    let run: serde_json::Value = serde_json::from_str(&run).expect("audit-only run");
+    assert_eq!(run["blocked"]["kind"], "auth", "{run}");
+    assert_eq!(run["auth_inputs"], serde_json::json!([]), "{run}");
+    assert!(run.get("credential").is_none(), "{run}");
+    let replacement = attempts[1]["run_id"].as_str().expect("replacement id");
+    let (_, run, _) = hrafnar(&["sessions", "--run", replacement, "--json"]);
+    let run: serde_json::Value = serde_json::from_str(&run).expect("replacement run");
+    assert_eq!(run["credential"], "token_command", "{run}");
+    let (_, launch, _) = hrafnar(&["sessions", "--launch", "refused"]);
+    assert!(launch.contains(&format!("selected: {first}")), "{launch}");
+    assert!(launch.contains("settlement: confirmed"), "{launch}");
+    assert!(
+        launch.contains("entry: uncertain; possible execution"),
+        "{launch}"
+    );
+    // Every invocation projection keeps the three credential-input states
+    // even when the latest row carries a refusal.
+    let session_id = "aa3879b2-f8fa-4567-9fa0-94dd1b4dcf99";
+    let mut sidecar = String::new();
+    for (n, inputs) in [
+        None,
+        Some(serde_json::Value::Null),
+        Some(serde_json::json!([])),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut row = serde_json::json!({
+            "timestamp": format!("2026-12-19T18:00:0{n}Z"),
+            "project": root.join("project"),
+            "hostname": "fixture",
+            "audit_id": "fixture",
+            "provider": "claude",
+            "archetype": "",
+            "session_id": session_id,
+            "kind": if n == 0 { "run" } else { "resume" },
+            "run_id": format!("fixture-{n}"),
+            "operator_prompt": "",
+            "assembled_prompt": "",
+            "response": null,
+            "error": null,
+            "hrafnar_version": "fixture",
+        });
+        if let Some(inputs) = inputs {
+            row["auth_inputs"] = inputs;
+        }
+        if n == 2 {
+            row["blocked"] = serde_json::json!({"kind":"quota","text":"limit"});
+        }
+        sidecar.push_str(&row.to_string());
+        sidecar.push('\n');
+    }
+    std::fs::write(root.join("data/hrafnar/sessions.jsonl"), sidecar).expect("session rows");
+    let (_, stdout, _) = hrafnar(&["sessions", session_id, "--json"]);
+    let session: serde_json::Value = serde_json::from_str(&stdout).expect("session");
+    assert_eq!(session["blocked"]["kind"], "quota", "{session}");
+    assert_eq!(session["auth_inputs"], serde_json::json!([]), "{session}");
+    let invocations = session["invocations"].as_array().expect("invocations");
+    assert_eq!(invocations.len(), 3, "{session}");
+    assert!(invocations[0].get("auth_inputs").is_none(), "{session}");
+    assert_eq!(
+        invocations[1].get("auth_inputs"),
+        Some(&serde_json::Value::Null),
+        "{session}"
+    );
+    assert_eq!(
+        invocations[2]["auth_inputs"],
+        serde_json::json!([]),
+        "{session}"
+    );
+    let (_, stdout, _) = hrafnar(&["sessions", session_id]);
+    assert!(stdout.contains("blocked: quota"), "{stdout}");
+    assert!(
+        stdout.contains("no tracked credential variables supplied"),
+        "{stdout}"
+    );
+
     let journal = std::fs::read_to_string(root.join("data/hrafnar/launches/journal/refused.jsonl"))
         .expect("journal");
     let events: Vec<serde_json::Value> = journal
@@ -285,6 +374,20 @@ fn a_replacement_that_never_reached_claude_leaves_the_refusal_selected() {
     assert_eq!(outcome["entry"], "uncertain", "{journal}");
     assert_eq!(outcome["selected"], false, "{journal}");
     assert_eq!(outcome["replacement"], attempts[1]["run_id"], "{journal}");
+    std::fs::write(root.join("home/stall-replacement"), "").expect("stall replacement");
+    let (code, stdout, stderr) = hrafnar(&["--launch-id", "deadline", "--deadline-secs", "2"]);
+    assert_eq!(code, Some(7), "{stdout}\n{stderr}");
+    let (_, stdout, _) = hrafnar(&["sessions", "--launch", "deadline", "--json"]);
+    let deadline: serde_json::Value = serde_json::from_str(&stdout).expect("deadline launch");
+    assert_eq!(
+        deadline["end"]["selected"], deadline["attempts"][0]["run_id"],
+        "{deadline}"
+    );
+    assert_eq!(deadline["end"]["exit_code"], 7, "{deadline}");
+    assert_eq!(
+        deadline["recovery"][0]["outcome"]["entry"], "uncertain",
+        "{deadline}"
+    );
     let _ = std::fs::remove_dir_all(root);
 }
 

@@ -904,8 +904,11 @@ async fn dispatch(
 
     // A finished task has already recorded its runs; only a panicked one
     // (which never got the chance) is recorded here.
-    let (exit, result) = match joined {
-        Ok(outcome) => (outcome.exit(), outcome.into_result()),
+    let (exit, result, fallback) = match joined {
+        Ok(mut outcome) => {
+            let fallback = outcome.fallback.take();
+            (outcome.exit(), outcome.into_result(), fallback)
+        }
         Err(err) => {
             let why = format!("task panicked: {err}");
             // Each attempt it admitted keeps its real run id, and what it
@@ -913,7 +916,7 @@ async fn dispatch(
             ctx.reconcile_panic(&why);
             let mut result = panicked_result(prov_name, &why);
             result.run_id = launch.and_then(|l| l.run_ids().pop());
-            (CommandExit::Failed, result)
+            (CommandExit::Failed, result, None)
         }
     };
 
@@ -929,8 +932,27 @@ async fn dispatch(
     // Every receipt is published and the broker is down: decide the claims,
     // so the result says whether the session can be continued.
     let claims_kept = launch.and_then(crate::launches::Launch::release_claims);
-    harness::print_result(&result, claims_kept.as_deref());
-    let left_running = print_left_running(lifecycle, launch);
+    let warnings = left_running(lifecycle, launch);
+    let left_running = !warnings.is_empty();
+    let may_have_acted = matches!(
+        fallback,
+        Some(launch::Fallback::PossibleWork | launch::Fallback::ReplacementUncertain)
+    ) || result
+        .output
+        .as_ref()
+        .is_ok_and(|turn| turn.outcome.auth == Some(harness::AuthFailure::Unknown));
+    let recovery = fallback.as_ref().map(ToString::to_string);
+    harness::print_result(
+        &result,
+        claims_kept.as_deref(),
+        &harness::NextMove {
+            unsettled: left_running,
+            may_have_acted,
+            recovery: recovery.as_deref(),
+            ..Default::default()
+        },
+    );
+    print_teardown_warnings(&warnings);
 
     outln!("\nruntime: {}", format_runtime(started.elapsed()));
 
@@ -1002,21 +1024,13 @@ fn left_running(
     lines
 }
 
-/// Print `left_running`. Returns whether there was anything: exit 0 promises
-/// nothing the run started is alive.
-fn print_left_running(
-    lifecycle: &crate::supervisor::Lifecycle,
-    launch: Option<&crate::launches::Launch>,
-) -> bool {
-    let lines = left_running(lifecycle, launch);
-    if lines.is_empty() {
-        return false;
+fn print_teardown_warnings(lines: &[String]) {
+    if !lines.is_empty() {
+        outln!();
     }
-    outln!();
-    for line in &lines {
+    for line in lines {
         outln!("{line}");
     }
-    true
 }
 
 /// The project root `-C <sel>` names: a registered root as it stands, a path

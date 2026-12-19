@@ -492,6 +492,7 @@ impl Digest {
                 .and_then(|c| c.transcript.as_ref())
                 .map(|t| t.task_complete),
             blocked: None,
+            advice: None,
             no_turn: self.no_turn,
         }
     }
@@ -537,6 +538,7 @@ impl DigestSummary {
             task_complete: self.task_complete,
             // The verdict is on the row, not in its digest.
             blocked: None,
+            advice: None,
             no_turn: self.no_turn,
         }
     }

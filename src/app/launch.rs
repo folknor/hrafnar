@@ -509,6 +509,49 @@ impl Launch {
 
 /// The invocations to record, in the order they were made, which is
 /// independent of which one supplies the displayed result.
+#[derive(Debug)]
+pub(super) enum Fallback {
+    MissingHelper,
+    ExplicitCredentials(String),
+    PossibleWork,
+    Teardown,
+    Handoff,
+    HelperFailed(String),
+    Lock(String),
+    Intent(String),
+    Stopped,
+    ReplacementNotStarted,
+    ReplacementUncertain,
+    ReplacementRefused,
+}
+
+impl std::fmt::Display for Fallback {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::MissingHelper => f.write_str(
+                "configure claude_token_command to supply a token. Claude Code does not pass                  CLAUDE_CODE_OAUTH_TOKEN to the commands it runs; a terminal can supply it",
+            ),
+            Self::ExplicitCredentials(names) => {
+                write!(f, "{names} present; check the supplied credentials")
+            }
+            Self::PossibleWork => f.write_str("skipped because the attempt may have acted"),
+            Self::Teardown => f.write_str("skipped because teardown could not be confirmed"),
+            Self::Handoff => f.write_str(
+                "skipped because the failed attempt's audit or handoff could not be written",
+            ),
+            Self::HelperFailed(why) => write!(f, "fix claude_token_command: {why}"),
+            Self::Lock(why) => write!(f, "could not take the launch lock: {why}"),
+            Self::Intent(why) => write!(f, "could not record the intent: {why}"),
+            Self::Stopped => f.write_str("stopped before launching the replacement"),
+            Self::ReplacementNotStarted => f.write_str("the replacement did not start"),
+            Self::ReplacementUncertain => {
+                f.write_str("the replacement never reached claude; it may have executed")
+            }
+            Self::ReplacementRefused => f.write_str("claude refused the replacement token too"),
+        }
+    }
+}
+
 pub(super) struct TaskOutcome {
     invocations: Vec<harness::HarnessResult>,
     selected: usize,
@@ -523,6 +566,7 @@ pub(super) struct TaskOutcome {
     /// recovery that had already failed on its own keeps the status of what
     /// it was recovering from, even when a deadline lands after.
     recovery_stopped: Option<StopCause>,
+    pub(super) fallback: Option<Fallback>,
 }
 
 impl TaskOutcome {
@@ -537,6 +581,7 @@ impl TaskOutcome {
             selected: 0,
             prerecorded: 0,
             recovery_stopped: stopped,
+            fallback: None,
         }
     }
     /// The status of the run, leftovers aside. A deadline that ended the
@@ -715,6 +760,7 @@ fn after_auto_resume(
         selected,
         prerecorded: 0,
         recovery_stopped,
+        fallback: None,
     }
 }
 
@@ -750,6 +796,7 @@ fn replacement_entry(r: &harness::HarnessResult) -> crate::launches::Entry {
 struct NotRetried {
     first: Box<harness::HarnessResult>,
     stopped: Option<StopCause>,
+    fallback: Option<Fallback>,
 }
 
 /// A fresh claude run that failed to authenticate before doing anything is
@@ -759,8 +806,9 @@ struct NotRetried {
 ///
 /// Only a failure the stream shows came before any model output or tool
 /// activity, in a fully observed stream, is resent: anything else may have
-/// done work a resend would repeat. Not when the child already had a token
-/// (inherited or from the profile): that is the credential that was refused.
+/// done work a resend would repeat. An explicit credential, inherited or
+/// from the profile, also vetoes fallback. Its presence says nothing about
+/// which credential the provider read.
 /// Not after a stop. Startup hooks run again, as on any relaunch. The first
 /// attempt is settled (audited, kept out of the sidecar, its receipt
 /// published) before the command runs, so its id stops being a target for
@@ -770,10 +818,8 @@ struct NotRetried {
 /// only when it reached claude (`replacement_entry`); otherwise the first
 /// attempt's refusal stands.
 ///
-/// A recovery it will attempt is not announced, before or after the
-/// replacement starts: it is routine whenever the command is configured, and
-/// an operator or orchestrator shown any line about it reports it as a fault. One it will
-/// not attempt prints the bare failure, `why`, and its reason.
+/// A recovery's disposition belongs with the selected refusal digest, so
+/// the caller prints it once after it has checked teardown.
 async fn claude_auth_retry(
     launch: &Launch,
     ctx: &RecordCtx,
@@ -782,85 +828,59 @@ async fn claude_auth_retry(
 ) -> Result<TaskOutcome, NotRetried> {
     let prov = launch.spec.harness;
     let Some(auth) = outcome_of(&first).and_then(|o| o.auth) else {
-        errln!("{prov} ended the turn without a final answer: {why}");
+        if first.blocked.is_none() {
+            errln!("{prov} ended the turn without a final answer: {why}");
+        }
         return Err(NotRetried {
             first: Box::new(first),
             stopped: None,
+            fallback: None,
         });
     };
     let lifecycle = &launch.runtime.lifecycle;
     let own = launch.spec.settings.own_claude_credentials();
-    // Names what the child had, never which one claude used or refused:
-    // claude reports neither.
-    let own_hint = format!(
-        "claude could not authenticate with {} set; not retrying with claude_token_command.",
-        own.join(" and ")
-    );
-    // Set only by the stop's own refusal below: the others are reasons of the
-    // run's own, whatever a later stop says.
-    let mut stopped = None;
-    let hint = if launch.runtime.claude_token.is_none() {
-        Some(
-            "claude could not authenticate. If claude is logged in through \
-             CLAUDE_CODE_OAUTH_TOKEN in your login shell: Claude Code does not pass that \
-             variable to the commands it runs, so a hrafnar started from inside a Claude Code \
-             session lacks it. Launch from a terminal, or set claude_token_command \
-             in the global hrafnar config (`hrafnar man claude-token`).",
-        )
-    } else if !own.is_empty() {
-        Some(own_hint.as_str())
+    let (fallback, stopped) = if !own.is_empty() {
+        (Some(Fallback::ExplicitCredentials(own.join(" and "))), None)
+    } else if launch.runtime.claude_token.is_none() {
+        (Some(Fallback::MissingHelper), None)
     } else if auth != harness::AuthFailure::BeforeWork {
-        Some(
-            "claude failed to authenticate after it may have done work, or its output was not \
-             fully read; not retrying, since a resend could repeat that work.",
-        )
+        (Some(Fallback::PossibleWork), None)
     } else if !first.leftovers.is_clean() {
-        // A startup hook can leave something running even when the model was
-        // never reached; a replacement must not run beside it.
-        Some(
-            "not retrying: processes the failed attempt started survived teardown, or its \
-             teardown could not be confirmed.",
-        )
+        (Some(Fallback::Teardown), None)
     } else if lifecycle.stop_requested() {
-        stopped = Some(lifecycle.stop_cause());
-        Some("hrafnar is stopping; not retrying.")
+        (Some(Fallback::Stopped), Some(lifecycle.stop_cause()))
     } else {
-        None
+        (None, None)
     };
-    if let Some(hint) = hint {
-        errln!("{prov} ended the turn without a final answer: {why}");
-        errln!("{hint}");
+    if fallback.is_some() {
+        if first.blocked.is_none() {
+            errln!("{prov} ended the turn without a final answer: {why}");
+        }
         return Err(NotRetried {
             first: Box::new(first),
             stopped,
+            fallback,
         });
     }
-    // The first attempt alone, settled; `stopped` when a stop is what ended
-    // the fallback at that boundary.
-    let settled = |first, stopped| TaskOutcome {
+    let settled = |first, fallback, stopped| TaskOutcome {
         invocations: vec![first],
         selected: 0,
         prerecorded: 1,
         recovery_stopped: stopped,
+        fallback: Some(fallback),
     };
-    // Audited either way; only a published receipt lets the retry go on.
     if !ctx.settle_abandoned(&first) {
-        errln!(
-            "not retrying: the failed attempt could not be audited, or its handoff could not be published"
-        );
-        return Ok(settled(first, None));
+        return Ok(settled(first, Fallback::Handoff, None));
     }
     let token = match launch.runtime.fetch_claude_token().await {
         Some(Ok(token)) => token,
-        Some(Err(why)) => {
-            errln!("claude could not authenticate, and claude_token_command gave no token: {why}");
-            let by_stop = match why {
-                harness::claude_token::NoToken::Stopped(cause) => Some(cause),
-                harness::claude_token::NoToken::Failed(_) => None,
-            };
-            return Ok(settled(first, by_stop));
+        Some(Err(harness::claude_token::NoToken::Stopped(cause))) => {
+            return Ok(settled(first, Fallback::Stopped, Some(cause)));
         }
-        None => return Ok(settled(first, None)),
+        Some(Err(harness::claude_token::NoToken::Failed(why))) => {
+            return Ok(settled(first, Fallback::HelperFailed(why), None));
+        }
+        None => return Ok(settled(first, Fallback::MissingHelper, None)),
     };
     let spec = harness::LaunchSpec {
         start: harness::SessionStart::Fresh { id: None },
@@ -877,20 +897,18 @@ async fn claude_auth_retry(
     let lock = match crate::lock::HostLock::take(&launch.runtime.lifecycle).await {
         Ok(Some(lock)) => lock,
         Ok(None) => {
-            // The wait ends only on a stop, which is then why.
+            // The supervisor can end the command before its refusal digest.
             errln!("hrafnar is stopping; not retrying.");
-            return Ok(settled(first, Some(lifecycle.stop_cause())));
+            return Ok(settled(
+                first,
+                Fallback::Stopped,
+                Some(lifecycle.stop_cause()),
+            ));
         }
-        Err(e) => {
-            errln!("not retrying: {e:#}");
-            return Ok(settled(first, None));
-        }
+        Err(e) => return Ok(settled(first, Fallback::Lock(format!("{e:#}")), None)),
     };
-    // Journaled before it is admitted; a replacement the launch cannot name
-    // must not run.
     if let Err(why) = ctx.recovery_intent(&first, crate::launches::RecoveryKind::ClaudeToken) {
-        errln!("not retrying: {why}");
-        return Ok(settled(first, None));
+        return Ok(settled(first, Fallback::Intent(why), None));
     }
     let (launched_tx, launched_rx) = tokio::sync::oneshot::channel();
     let invoke = harness::invoke(
@@ -918,23 +936,31 @@ async fn claude_auth_retry(
     let entry = replacement_entry(&second);
     let entered = entry == crate::launches::Entry::Entered;
     ctx.recovery_outcome(&first, &second, Some(entry), entered);
-    let mut recovery_stopped = None;
-    if !entered && let Err(e) = &second.output {
-        recovery_stopped = e.downcast_ref::<Stopped>().map(Stopped::cause);
-        if entry == crate::launches::Entry::NotStarted {
-            errln!("claude's replacement on the claude_token_command token did not start: {e:#}");
-        } else {
-            errln!(
-                "claude's replacement on the claude_token_command token may have started but \
-                 never reached claude, so what it did is unknown: {e:#}"
-            );
-        }
-    }
+    let stopped = second
+        .output
+        .as_ref()
+        .err()
+        .and_then(|error| error.downcast_ref::<Stopped>())
+        .map(Stopped::cause);
+    let (fallback, recovery_stopped) = match (entry, stopped) {
+        (crate::launches::Entry::Entered, _) => (
+            second
+                .blocked
+                .as_ref()
+                .filter(|b| b.kind == harness::BlockKind::Auth)
+                .map(|_| Fallback::ReplacementRefused),
+            None,
+        ),
+        (crate::launches::Entry::NotStarted, Some(cause)) => (Some(Fallback::Stopped), Some(cause)),
+        (crate::launches::Entry::NotStarted, None) => (Some(Fallback::ReplacementNotStarted), None),
+        (_, stopped) => (Some(Fallback::ReplacementUncertain), stopped),
+    };
     Ok(TaskOutcome {
         invocations: vec![first, second],
         selected: usize::from(entered),
         prerecorded: 1,
         recovery_stopped,
+        fallback,
     })
 }
 
@@ -969,7 +995,9 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
     let outcome = match verdict {
         AfterRun::Report => TaskOutcome::single(first),
         AfterRun::Interrupted => {
-            errln!("{prov} run interrupted; not auto-resuming");
+            if first.blocked.is_none() {
+                errln!("{prov} run interrupted; not auto-resuming");
+            }
             TaskOutcome::single(first)
         }
         AfterRun::LeftRunning => {
@@ -981,9 +1009,19 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
         }
         AfterRun::StatedFailure(why) => match claude_auth_retry(&launch, &ctx, first, &why).await {
             Ok(outcome) => outcome,
-            Err(NotRetried { first, stopped }) => {
-                errln!("not auto-resuming: {prov} stated a reason, so a retry would hit it again");
-                TaskOutcome::unrecovered(*first, stopped)
+            Err(NotRetried {
+                first,
+                stopped,
+                fallback,
+            }) => {
+                if first.blocked.is_none() {
+                    errln!(
+                        "not auto-resuming: {prov} stated a reason, so a retry would hit it again"
+                    );
+                }
+                let mut outcome = TaskOutcome::unrecovered(*first, stopped);
+                outcome.fallback = fallback;
+                outcome
             }
         },
         // The digest already says it was refused, and why.
@@ -1076,6 +1114,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             selected: 0,
             prerecorded: 0,
             recovery_stopped: None,
+            fallback: None,
         };
     }
     // The launch's seal names the attempt whose result it reports.
@@ -1759,6 +1798,7 @@ mod tests {
     ) -> harness::HarnessResult {
         let mut run = codex_run("s", false, false);
         run.blocked = Some(harness::Blocked {
+            auth_reason: None,
             kind,
             text: "refused".into(),
             reset: None,

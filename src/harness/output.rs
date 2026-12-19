@@ -8,6 +8,38 @@
 use super::*;
 use std::fmt::Write as _;
 
+pub(super) fn credential_lines(
+    credential: Option<&str>,
+    inputs: &credentials::AuthInputs,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(credential) = credential {
+        lines.push(format!("credential: {credential}"));
+    }
+    match inputs {
+        credentials::AuthInputs::Untracked => {}
+        credentials::AuthInputs::NotSpawned => {
+            lines.push("auth inputs: no spawn requested".to_owned());
+        }
+        credentials::AuthInputs::Supplied(inputs) if inputs.is_empty() => {
+            lines.push("auth inputs: no tracked credential variables supplied".to_owned());
+        }
+        credentials::AuthInputs::Supplied(inputs) => {
+            for input in inputs {
+                let origin = match input.origin {
+                    credentials::Origin::Ambient => "ambient",
+                    credentials::Origin::Profile => "profile",
+                    credentials::Origin::TokenCommand => "token command",
+                    credentials::Origin::Unknown => "unknown",
+                };
+                let empty = if input.empty { ", blank" } else { "" };
+                lines.push(format!("auth input: {} ({origin}{empty})", input.var));
+            }
+        }
+    }
+    lines
+}
+
 /// A result as the two streams it prints to: the digest and answer for
 /// stdout, an error for stderr.
 struct Rendered {
@@ -15,28 +47,162 @@ struct Rendered {
     stderr: String,
 }
 
+#[derive(Default)]
+pub(crate) struct NextMove<'a> {
+    pub unsettled: bool,
+    pub may_have_acted: bool,
+    pub interrupted_other_turn: bool,
+    pub recorded_message: Option<&'a str>,
+    pub recovery: Option<&'a str>,
+}
+
+impl NextMove<'_> {
+    fn render(&self, out: &mut String, result: &HarnessResult, blocked: &Blocked) {
+        // With a started turn, the absence of a tool event is not proof
+        // that the provider did no work. Claude alone proves BeforeWork.
+        let may_have_acted = self.may_have_acted
+            || result
+                .output
+                .as_ref()
+                .is_ok_and(|turn| turn.outcome.auth != Some(AuthFailure::BeforeWork))
+            || result
+                .digest
+                .as_ref()
+                .is_some_and(|digest| digest.no_turn == Some(NoTurn::Unknown));
+        if may_have_acted {
+            let _ = writeln!(
+                out,
+                "note: this invocation may have acted; inspect its effects before replaying"
+            );
+        }
+        if self.interrupted_other_turn {
+            let _ = writeln!(out, "note: this message already interrupted another turn");
+        }
+        if let Some(session) = self.recorded_message {
+            let _ = writeln!(
+                out,
+                "note: the prompt may be in the transcript and was never resent; check hrafnar sessions {session}"
+            );
+        }
+        if let Some(recovery) = self.recovery {
+            let _ = writeln!(out, "credential fallback: {recovery}");
+        }
+        let advice = match blocked.kind {
+            BlockKind::Auth => match blocked.auth_reason {
+                Some(AuthReason::MissingLogin) => format!("log in to {}", result.harness),
+                Some(AuthReason::ForcedMethod) => "use the required sign-in method".into(),
+                Some(AuthReason::RefreshRejected) => {
+                    format!("log out of {} and sign in again", result.harness)
+                }
+                _ => format!("check the credentials supplied to {}", result.harness),
+            },
+            BlockKind::Quota => match blocked.reset {
+                Some(Reset {
+                    basis: Basis::Exact,
+                    ..
+                }) => "use another harness now, or try this one after the reset".into(),
+                Some(Reset {
+                    basis: Basis::Estimated,
+                    ..
+                }) => "use another harness now, or try this one after the estimated reset".into(),
+                None => "use another harness, or check the plan or spend limits".into(),
+            },
+        };
+        let condition = match (self.unsettled, may_have_acted) {
+            (true, true) => "once teardown is confirmed and possible effects are checked, ",
+            (true, false) => "once teardown is confirmed, ",
+            (false, true) => "after checking possible effects, ",
+            (false, false) => "",
+        };
+        let _ = writeln!(out, "next: {condition}{advice}");
+    }
+}
+
 /// `claims_kept` is why the session may not be continued, once the launch
 /// decided its claims (`crate::claims`): then no continuation command is
 /// printed. It is a different thing from the provider's verdict,
 /// `result.blocked`, which says the provider refused the invocation.
-fn render_result(result: &HarnessResult, claims_kept: Option<&str>) -> Rendered {
+fn render_result(
+    result: &HarnessResult,
+    claims_kept: Option<&str>,
+    next: &NextMove<'_>,
+) -> Rendered {
     let mut stdout = String::new();
     let mut stderr = String::new();
     let verdict = result.blocked.as_ref();
+    if let Some(blocked) = verdict {
+        let _ = writeln!(stdout, "--- {} ---", result.harness);
+        if let Some(sid) = &result.session_id {
+            let _ = writeln!(stdout, "session: {sid}");
+        }
+        if next.unsettled {
+            let _ = writeln!(stdout, "note: teardown could not be confirmed");
+        }
+        let outcome = result.output.as_ref().map(|turn| &turn.outcome);
+        let mut advice = String::new();
+        next.render(&mut advice, result, blocked);
+        let digest = result.digest.as_ref();
+        let default_digest = Digest::default();
+        let digest = digest.unwrap_or(&default_digest);
+        let show_stderr = result.harness != Harness::Codex || digest.no_turn.is_none();
+        render_invocation_digest(
+            &mut stdout,
+            outcome.unwrap_or(&Outcome::no_answer()),
+            digest,
+            &StatusFacts {
+                blocked: Some(blocked),
+                advice: Some(&advice),
+                ..digest.status_facts()
+            },
+            show_stderr,
+        );
+        for line in credential_lines(result.credential, &result.auth_inputs) {
+            let _ = writeln!(stdout, "{line}");
+        }
+        match &result.output {
+            Ok(turn) if !turn.text.is_empty() => {
+                let _ = writeln!(stdout, "interim model text:\n{}", turn.text);
+            }
+            // The outer error is the adapter's refusal sentence. A separate
+            // cause (for example a prompt-write failure) is still evidence.
+            Err(error) if error.chain().len() > 1 => {
+                for cause in error.chain().skip(1) {
+                    let _ = writeln!(stderr, "cause: {cause}");
+                }
+            }
+            _ => {}
+        }
+        if let Some(why) = claims_kept {
+            let output = if result.output.is_ok() {
+                &mut stdout
+            } else {
+                &mut stderr
+            };
+            let session = result
+                .session_id
+                .as_deref()
+                .map_or_else(|| "the session".to_owned(), |sid| format!("session {sid}"));
+            let _ = writeln!(
+                output,
+                "{session} cannot be continued until this is resolved: {why}"
+            );
+        }
+        return Rendered { stdout, stderr };
+    }
+    if let Some(recovery) = next.recovery {
+        let _ = writeln!(stderr, "credential fallback: {recovery}");
+    }
     match &result.output {
         Ok(turn) => {
             let _ = writeln!(stdout, "--- {} ---", result.harness);
             if let Some(ref sid) = result.session_id {
                 let _ = writeln!(stdout, "session: {sid}");
             }
-            // A clean answer prints no digest; any other outcome does, with or
-            // without forensics behind it. A refused invocation has no
-            // accepted answer, so it is never clean; the verdict is checked
-            // too, so no outcome built wrongly can drop it.
+            // A clean answer prints no digest unless it has forensics.
             match &result.digest {
-                Some(d) => render_digest(&mut stdout, &turn.outcome, d, verdict),
-                None if !turn.outcome.is_clean() || verdict.is_some() => {
-                    render_digest(&mut stdout, &turn.outcome, &Digest::default(), verdict);
+                Some(d) => render_digest(&mut stdout, &turn.outcome, d, None),
+                None if !turn.outcome.is_clean() => {
+                    render_digest(&mut stdout, &turn.outcome, &Digest::default(), None);
                 }
                 None => {}
             }
@@ -98,16 +264,8 @@ fn render_result(result: &HarnessResult, claims_kept: Option<&str>) -> Rendered 
             }
         }
         Err(err) => {
-            // A refusal that established no turn still owes its verdict to
-            // stdout, where a caller reads the digest.
-            if let Some(verdict) = verdict {
-                let _ = writeln!(stdout, "--- {} ---", result.harness);
-                for line in verdict.lines() {
-                    let _ = writeln!(stdout, "{line}");
-                }
-            }
             let _ = writeln!(stderr, "--- {} ---", result.harness);
-            let _ = writeln!(stderr, "error: {err}");
+            let _ = writeln!(stderr, "error: {err:#}");
             if let Some(why) = claims_kept {
                 let session = result
                     .session_id
@@ -124,8 +282,8 @@ fn render_result(result: &HarnessResult, claims_kept: Option<&str>) -> Rendered 
 }
 
 /// `claims_kept`: why the session's claims keep it from being continued.
-pub fn print_result(result: &HarnessResult, claims_kept: Option<&str>) {
-    let rendered = render_result(result, claims_kept);
+pub(crate) fn print_result(result: &HarnessResult, claims_kept: Option<&str>, next: &NextMove<'_>) {
+    let rendered = render_result(result, claims_kept, next);
     crate::out::stdout(&rendered.stdout);
     crate::out::stderr(&rendered.stderr);
 }
@@ -167,15 +325,31 @@ fn render_digest(
     d: &Digest,
     blocked: Option<&super::Blocked>,
 ) {
+    render_invocation_digest(
+        out,
+        outcome,
+        d,
+        &StatusFacts {
+            blocked,
+            ..d.status_facts()
+        },
+        true,
+    );
+}
+
+fn render_invocation_digest(
+    out: &mut String,
+    outcome: &Outcome,
+    d: &Digest,
+    status: &StatusFacts<'_>,
+    show_stderr: bool,
+) {
     render_status(
         out,
         d.exit.code(),
         d.exit.signal_name().as_deref(),
         outcome,
-        &super::outcome::StatusFacts {
-            blocked,
-            ..d.status_facts()
-        },
+        status,
     );
     render_denials(out, &d.denials);
     render_usage(out, d.turns, d.usage.as_ref());
@@ -187,25 +361,42 @@ fn render_digest(
     if let Some(ref path) = d.incident_path {
         let _ = writeln!(out, "incident: {}", path.display());
     }
-    render_stderr(out, d.stderr.as_deref());
+    if show_stderr {
+        render_stderr(out, d.stderr.as_deref());
+    }
 }
 
-/// Print a persisted `DigestSummary` (from the sidecar) in the same shape as the
-/// inline post-mortem, so `hrafnar sessions <id>` reads like a live run.
-pub(crate) fn print_digest_summary(d: &super::DigestSummary, harness: Option<super::Harness>) {
-    crate::out::stdout(&render_digest_summary(d, harness));
+/// Recorded invocation evidence uses the same outcome lines as live output.
+pub(crate) fn print_digest_summary(
+    digest: Option<&DigestSummary>,
+    harness: Option<Harness>,
+    blocked: Option<&Blocked>,
+    indent: &str,
+) {
+    let rendered = match digest {
+        Some(d) => render_digest_summary(d, harness, blocked),
+        None => blocked.map_or_else(String::new, |b| b.lines().join("\n")),
+    };
+    for line in rendered.lines() {
+        crate::outln!("{indent}{line}");
+    }
 }
 
-/// A persisted digest in the live digest's order: status, denials, usage,
-/// codex's `task_complete`, incident, stderr.
-fn render_digest_summary(d: &super::DigestSummary, harness: Option<super::Harness>) -> String {
+fn render_digest_summary(
+    d: &DigestSummary,
+    harness: Option<Harness>,
+    blocked: Option<&Blocked>,
+) -> String {
     let mut out = String::new();
     render_status(
         &mut out,
         d.exit_code,
         d.signal.as_deref(),
         &Outcome::interpret_summary(d),
-        &d.status_facts(),
+        &StatusFacts {
+            blocked,
+            ..d.status_facts()
+        },
     );
     render_denials(&mut out, &d.denials());
     render_usage(
@@ -395,6 +586,7 @@ mod tests {
 
     fn quota() -> super::super::Blocked {
         super::super::Blocked {
+            auth_reason: None,
             kind: super::super::BlockKind::Quota,
             text: "You've hit your limit".into(),
             reset: None,
@@ -409,7 +601,7 @@ mod tests {
         outcome.stated = Some("You've hit your limit".into());
         let mut result = result_of(Some("s1"), turn(outcome));
         result.blocked = Some(quota());
-        let r = render_result(&result, None);
+        let r = render_result(&result, None, &NextMove::default());
         assert!(
             r.stdout.starts_with("--- claude ---\nsession: s1\n"),
             "{}",
@@ -430,7 +622,7 @@ mod tests {
         // The verdict alone forces a digest, whatever the outcome claims.
         let mut result = result_of(Some("s1"), turn(Outcome::answered(Answer::Captured)));
         result.blocked = Some(quota());
-        let r = render_result(&result, None);
+        let r = render_result(&result, None, &NextMove::default());
         assert!(r.stdout.contains("blocked: quota\n"), "{}", r.stdout);
     }
 
@@ -440,16 +632,24 @@ mod tests {
     fn a_refusal_with_no_turn_prints_its_verdict_on_stdout() {
         let mut result = result_of(None, Err(anyhow::anyhow!("not logged in")));
         result.blocked = Some(super::super::Blocked {
+            auth_reason: None,
             kind: super::super::BlockKind::Auth,
             text: "Not logged in".into(),
             reset: None,
         });
-        let r = render_result(&result, None);
-        assert_eq!(r.stdout, "--- claude ---\nblocked: auth\n  Not logged in\n");
-        assert_eq!(r.stderr, "--- claude ---\nerror: not logged in\n");
+        result.digest = Some(Digest {
+            no_turn: Some(NoTurn::Confirmed),
+            ..Default::default()
+        });
+        result.output = Err(anyhow::anyhow!("broken pipe").context("not logged in"));
+        let r = render_result(&result, None, &NextMove::default());
+        assert!(r.stdout.contains("blocked: auth\n  Not logged in\nnext:"));
+        assert!(r.stdout.contains("no turn"));
+        assert_eq!(r.stderr, "cause: broken pipe\n");
+        result.output = Err(anyhow::anyhow!("not logged in"));
 
         result.blocked = None;
-        let r = render_result(&result, Some("teardown unconfirmed"));
+        let r = render_result(&result, Some("teardown unconfirmed"), &NextMove::default());
         assert!(r.stdout.is_empty(), "{}", r.stdout);
         assert_eq!(
             r.stderr,
@@ -457,7 +657,7 @@ mod tests {
              this is resolved: teardown unconfirmed\n"
         );
         result.session_id = Some("s1".into());
-        let r = render_result(&result, Some("teardown unconfirmed"));
+        let r = render_result(&result, Some("teardown unconfirmed"), &NextMove::default());
         assert!(
             r.stderr.ends_with(
                 "session s1 cannot be continued until this is resolved: teardown unconfirmed\n"
@@ -472,10 +672,18 @@ mod tests {
     #[test]
     fn kept_claims_replace_the_continuation_hint() {
         let interrupted = || turn(Outcome::no_answer().ended(true, false, None));
-        let r = render_result(&result_of(Some("s1"), interrupted()), None);
+        let r = render_result(
+            &result_of(Some("s1"), interrupted()),
+            None,
+            &NextMove::default(),
+        );
         assert!(r.stdout.contains("hrafnar message s1"), "{}", r.stdout);
 
-        let r = render_result(&result_of(Some("s1"), interrupted()), Some("why"));
+        let r = render_result(
+            &result_of(Some("s1"), interrupted()),
+            Some("why"),
+            &NextMove::default(),
+        );
         assert!(
             r.stdout
                 .ends_with(&format!("\n{}\n", kept_claims_hint("s1", "why"))),
@@ -485,7 +693,11 @@ mod tests {
         assert!(!r.stdout.contains("hrafnar message"), "{}", r.stdout);
 
         let answered = || turn(Outcome::answered(Answer::Captured));
-        let r = render_result(&result_of(Some("s1"), answered()), Some("why"));
+        let r = render_result(
+            &result_of(Some("s1"), answered()),
+            Some("why"),
+            &NextMove::default(),
+        );
         assert!(
             r.stdout
                 .ends_with("\nsession s1 cannot be continued until this is resolved: why\n"),
@@ -493,7 +705,11 @@ mod tests {
             r.stdout
         );
 
-        let r = render_result(&result_of(None, answered()), Some("why"));
+        let r = render_result(
+            &result_of(None, answered()),
+            Some("why"),
+            &NextMove::default(),
+        );
         assert!(
             r.stdout.ends_with(
                 "\nthe session this ran in cannot be continued until this is resolved: why\n"
@@ -531,7 +747,7 @@ mod tests {
             "incident_path": "/inc/1",
             "stderr": "panic: boom\nat main"
         }));
-        let out = render_digest_summary(&d, Some(Harness::Codex));
+        let out = render_digest_summary(&d, Some(Harness::Codex), None);
         let denials = d.denials().line().expect("denial line");
         assert_eq!(
             out,
@@ -543,7 +759,7 @@ mod tests {
                  incident: /inc/1\nstderr:\n  panic: boom\n  at main\n"
             )
         );
-        let quiet = render_digest_summary(&row(&serde_json::json!({})), None);
+        let quiet = render_digest_summary(&row(&serde_json::json!({})), None, None);
         assert!(!quiet.contains("stderr:"), "{quiet}");
         assert!(!quiet.contains("task_complete"), "{quiet}");
     }
@@ -553,7 +769,7 @@ mod tests {
     #[test]
     fn a_persisted_digest_reads_legacy_turns_as_unknown() {
         let legacy = row(&serde_json::json!({ "turns": 0, "usage_unreported": true }));
-        let out = render_digest_summary(&legacy, Some(Harness::Claude));
+        let out = render_digest_summary(&legacy, Some(Harness::Claude), None);
         assert!(
             out.contains("turns: unreported\nusage: unreported\n"),
             "{out}"
@@ -561,7 +777,7 @@ mod tests {
         let no_turn = row(&serde_json::json!({
             "turns": 0, "usage_unreported": true, "no_turn": "confirmed"
         }));
-        let out = render_digest_summary(&no_turn, Some(Harness::Claude));
+        let out = render_digest_summary(&no_turn, Some(Harness::Claude), None);
         assert!(out.contains("turns: 0\nusage: unreported\n"), "{out}");
     }
 
@@ -597,6 +813,7 @@ mod tests {
     #[test]
     fn a_blocked_digest_leads_with_the_verdict() {
         let blocked = super::super::Blocked {
+            auth_reason: None,
             kind: super::super::BlockKind::Quota,
             text: "You've hit your limit\nresets 3pm".into(),
             reset: Some(super::super::Reset {
@@ -623,6 +840,7 @@ mod tests {
         assert!(!out.contains("run died"), "{out}");
 
         let auth = super::super::Blocked {
+            auth_reason: None,
             kind: super::super::BlockKind::Auth,
             text: "Not logged in".into(),
             reset: None,

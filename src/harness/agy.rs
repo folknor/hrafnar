@@ -202,6 +202,7 @@ impl AgyStderr {
             _ => false,
         };
         (shape && !self.more && self.payloads.is_empty() && self.whole()).then(|| Blocked {
+            auth_reason: Some(crate::harness::AuthReason::MissingLogin),
             kind: BlockKind::Auth,
             text: AGY_AUTH_LINE.to_owned(),
             reset: None,
@@ -232,6 +233,7 @@ impl AgyStderr {
                 basis: Basis::Estimated,
             });
         Some(Blocked {
+            auth_reason: None,
             kind: BlockKind::Quota,
             text: short_error.to_owned(),
             reset,
@@ -1835,6 +1837,7 @@ mod tests {
             session: Some(SID.into()),
             leftovers: crate::contained::Leftovers::default(),
             blocked: (!answer).then(|| Blocked {
+                auth_reason: None,
                 kind: BlockKind::Quota,
                 text: "cut".into(),
                 reset: None,
@@ -2183,6 +2186,7 @@ mod tests {
             assert_eq!(death_stderr(outcome, None, trace), None, "{outcome:?}");
         }
         let refused = Blocked {
+            auth_reason: Some(crate::harness::AuthReason::MissingLogin),
             kind: BlockKind::Auth,
             text: "x".into(),
             reset: None,
@@ -2518,6 +2522,7 @@ mod tests {
             assert_eq!(
                 blocked,
                 Blocked {
+                    auth_reason: Some(crate::harness::AuthReason::MissingLogin),
                     kind: BlockKind::Auth,
                     text: AGY_AUTH_LINE.to_owned(),
                     reset: None

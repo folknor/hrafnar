@@ -107,6 +107,8 @@ pub(super) struct ClaudeMetrics {
     /// The last line that says it is a `result`: the one the outcome and the
     /// credential verdict are both read from (`conclude`).
     last_result: Option<LastResult>,
+    /// Last real main-agent text, separate from a terminal refusal's text.
+    interim: String,
     /// The last line that was not blank, kept only until a result arrives:
     /// it is what the error for a run without one quotes.
     last_line: Vec<u8>,
@@ -598,6 +600,7 @@ struct ActivityEvent {
 #[derive(Default, serde::Deserialize)]
 #[serde(default)]
 struct ActivityMessage {
+    model: Option<String>,
     content: Vec<serde_json::Value>,
 }
 
@@ -799,6 +802,24 @@ impl ClaudeMetrics {
         });
         if event.kind == "assistant" && main_agent && event.error.is_none() && typed_content {
             self.model_evidence.stamp();
+            if self.dialect == Dialect::Claude
+                && let Some(message) = &event.message
+                && message.model.as_deref() != Some("<synthetic>")
+            {
+                let text = message
+                    .content
+                    .iter()
+                    .filter_map(|block| {
+                        (block.get("type")?.as_str()? == "text")
+                            .then(|| block.get("text")?.as_str())
+                            .flatten()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    self.interim = text;
+                }
+            }
         }
     }
 
@@ -1276,12 +1297,14 @@ impl ClaudeMetrics {
                 };
                 let blocked = if quota {
                     Some(Blocked {
+                        auth_reason: None,
                         kind: BlockKind::Quota,
                         text: blocked_text(),
                         reset: interval.reset(self.results_read.eof),
                     })
                 } else if refused {
                     Some(Blocked {
+                        auth_reason: None,
                         kind: BlockKind::Auth,
                         text: blocked_text(),
                         reset: None,
@@ -1310,7 +1333,11 @@ impl ClaudeMetrics {
             stated: verdict.stated,
             unverified: verdict.unverified,
             stopped: verdict.stopped,
-            text,
+            text: if blocked.is_some() {
+                self.interim.clone()
+            } else {
+                text
+            },
             session_id,
             auth,
             blocked,

@@ -54,11 +54,31 @@ pub use launch::{
 use lifecycle::{Lease, LeaseUse, Run};
 pub use lifecycle::{ProcessSpec, Stdin};
 pub use model::{AGY_DEFAULT_MODEL, AGY_MODELS, ModelSpec};
+/// Invocation metadata projected from the same record as its digest.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub(crate) struct RefusalEvidence {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blocked: Option<Blocked>,
+    #[serde(skip_serializing_if = "credentials::AuthInputs::is_untracked")]
+    pub auth_inputs: credentials::AuthInputs,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub credential: Option<String>,
+}
+
+impl RefusalEvidence {
+    pub(crate) fn print(&self, indent: &str) {
+        for line in output::credential_lines(self.credential.as_deref(), &self.auth_inputs) {
+            crate::outln!("{indent}{line}");
+        }
+    }
+}
+
 pub use outcome::{
-    Answer, AuthFailure, Basis, BlockKind, Blocked, EndedBy, Outcome, Reset, StatusFacts, Stop,
-    StopKind, Termination, Turn, WatchdogTermination,
+    Answer, AuthFailure, AuthReason, Basis, BlockKind, Blocked, EndedBy, Outcome, Reset,
+    StatusFacts, Stop, StopKind, Termination, Turn, WatchdogTermination,
 };
-pub use output::{kept_claims_hint, print_result, resume_hint};
+pub(crate) use output::NextMove;
+pub(crate) use output::{kept_claims_hint, print_result, resume_hint};
 pub use permissions::Permissions;
 pub use result::{
     CodexForensics, Denials, Digest, DigestSummary, HarnessForensics, HarnessResult, ModelEvidence,

@@ -1375,6 +1375,7 @@ mod compatibility_tests {
         });
         let row: SessionRow = serde_json::from_value(with).expect("blocked row");
         let quota = Blocked {
+            auth_reason: None,
             kind: BlockKind::Quota,
             text: "limit".into(),
             reset: Some(Reset {

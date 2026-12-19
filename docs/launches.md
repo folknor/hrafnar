@@ -92,12 +92,13 @@ what the launch recorded as it went:
 `exit_code` of the `hrafnar` that ran the launch, which a command run from
 inside a session may report to its own caller differently, whether it
 `settled`, its `refusal`, if any, and `selected`, the `run_id` of the
-attempt whose result a run reported, absent for a message, for a run that
-reported none, and after a panic or a forced exit; null while it runs or
+attempt whose result the launch reported, absent when none was
+selected, and after a panic or a forced exit; null while it runs or
 if it died),
 `owner` (the `hrafnar` that runs it: `alive`, `gone` or `unknown`, sampled
-when you ask), `caller` (when known), `interrupted` and `attempts`. Each
-attempt has `run_id`, `predecessor`, `start` (`fresh` or `resume`),
+when you ask), `caller` (when known), `interrupted`, `recovery` and
+`attempts`. Each attempt has `run_id`, `predecessor`, `start` (`fresh` or
+`resume`),
 `started_epoch`, `session`, `harness`, `kind`, `model`, `effort`,
 `served_model`, `cost_usd`, `digest` (the run summary
 `hrafnar man session-log` describes, whose `exit_code` and `signal`
@@ -106,7 +107,18 @@ are the harness process's, not the launch's `end.exit_code`),
 instruction files set for it, see `hrafnar man tree`), `harness_version`
 and `reported_version` (`hrafnar man versions`), `error`, `panicked`,
 `recorded`, `audit`, `sidecar`, `handoff`, `transcript` and `children`, the
-launches it ran.
+launches it ran. A blocked attempt carries `blocked`; `credential`
+and `auth_inputs` are included when recorded, as described in
+`hrafnar man session-log`.
+
+Text shows the selected attempt, sealed status and whether settlement
+was confirmed. Each blocked attempt shows its refusal and any quota
+reset even when a different attempt was selected. Each recovery names
+its source attempt and kind. Its `outcome` gives the `replacement` run
+ID if one was assigned, the replacement's `entry` when known, and
+whether it was `selected`. An intent without an outcome is reported
+as unrecorded. An uncertain entry means the replacement may have
+executed.
 
 An attempt's `usage_ledger` is what that attempt alone spent, per model
 (`hrafnar man usage`), and null when none was recorded. A codex digest's
@@ -131,9 +143,10 @@ doesn't know.
 
 A launch that refused before its harness started, for one of the reasons
 below, says so in its end: `refusal` has a `reason` and, when the cause is
-classified, a `detail`. Its exit status is 1, as for any failure, or 3 when
-a check it ran could not be confirmed over;
-`refusal` is how to tell this one from the rest without reading stderr.
+classified, a `detail`. These preflight refusals exit 1, or 3 when
+a check it ran could not be confirmed over. Provider refusals instead
+appear on their attempt as `blocked`; see the exit status in
+`hrafnar man run`.
 
 - **`required_nested_broker_unavailable`**: the session's profile has
   `nested = "required"` and the socket that serves its nested `hrafnar`

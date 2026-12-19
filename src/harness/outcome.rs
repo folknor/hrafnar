@@ -431,6 +431,9 @@ impl Outcome {
         // when it resets.
         if let Some(blocked) = f.blocked {
             out.extend(blocked.lines());
+            if let Some(advice) = f.advice {
+                out.extend(advice.lines().map(str::to_owned));
+            }
         } else if let Some(msg) = &self.stated {
             out.push(format!("turn failed: {msg}"));
         }
@@ -537,6 +540,7 @@ pub struct StatusFacts<'a> {
     /// The invocation's verdict (`HarnessResult::blocked`), which the digest
     /// reads alongside the forensics. Set only where the caller has it.
     pub blocked: Option<&'a Blocked>,
+    pub advice: Option<&'a str>,
     /// The process established no turn (`Digest::no_turn`).
     pub no_turn: Option<super::NoTurn>,
 }
@@ -549,6 +553,7 @@ pub struct StatusFacts<'a> {
 #[serde(from = "WireBlocked", into = "WireBlocked")]
 pub struct Blocked {
     pub kind: BlockKind,
+    pub auth_reason: Option<AuthReason>,
     /// The harness's own words for the refusal.
     pub text: String,
     /// When the refusal lifts; `None` when unknown.
@@ -571,6 +576,17 @@ impl BlockKind {
             Self::Quota => "quota",
         }
     }
+}
+
+/// Auth evidence established by the adapter's refusal matcher.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthReason {
+    MissingLogin,
+    ForcedMethod,
+    RefreshRejected,
+    #[serde(other)]
+    Unknown,
 }
 
 /// A reset time and how it was learned. Only ever recorded together.
@@ -597,6 +613,8 @@ pub enum Basis {
 #[derive(Serialize, Deserialize)]
 struct WireBlocked {
     kind: BlockKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    auth_reason: Option<AuthReason>,
     text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     resets_at: Option<u64>,
@@ -612,6 +630,7 @@ impl From<WireBlocked> for Blocked {
             .map(|(at, basis)| Reset { at, basis });
         Self {
             kind: w.kind,
+            auth_reason: w.auth_reason.filter(|_| w.kind == BlockKind::Auth),
             text: w.text,
             reset,
         }
@@ -622,6 +641,7 @@ impl From<Blocked> for WireBlocked {
     fn from(b: Blocked) -> Self {
         Self {
             kind: b.kind,
+            auth_reason: b.auth_reason,
             text: b.text,
             resets_at: b.reset.map(|r| r.at),
             basis: b.reset.map(|r| r.basis),
@@ -766,6 +786,7 @@ mod tests {
             rollout_unobserved: true,
             task_complete: None,
             blocked: None,
+            advice: None,
             no_turn: None,
         };
         let stalled = Outcome::no_answer().ended(
