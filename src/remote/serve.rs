@@ -222,6 +222,14 @@ fn serve(
     let mut command = std::process::Command::new("/proc/self/exe");
     command
         .args(&hello.args)
+        // The command runs as if typed on this host, and these describe the
+        // connection it came over, not the host. A harness reads them as
+        // "this is an ssh login": agy 1.6.1 then keeps its login in a file
+        // store of its own instead of the keyring it was signed in to, and
+        // reports itself signed out.
+        .env_remove("SSH_CONNECTION")
+        .env_remove("SSH_CLIENT")
+        .env_remove("SSH_TTY")
         .env(
             SERVED_ENV,
             serde_json::to_string(&served).unwrap_or_default(),

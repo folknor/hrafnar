@@ -48,6 +48,12 @@ where a host refuses ssh to itself.
 To see which harnesses HOST has, and whether its `hrafnar` supports them,
 run `hrafnar -H HOST list --json`.
 
+The command runs without the variables that mark an ssh login
+(`SSH_CONNECTION`, `SSH_CLIENT`, `SSH_TTY`), so a harness finds the login
+it has on HOST's desktop session. A harness you signed in to only from an
+ssh session there, which some keep apart for ssh logins, is then signed
+out for `-H`: sign in to it on HOST's own session.
+
 ## Stdin, output and the exit status
 
 A run or a message reads all of stdin here first, then sends it. Its

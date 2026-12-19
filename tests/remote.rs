@@ -23,9 +23,11 @@ fn scratch() -> std::path::PathBuf {
     }
 }
 
-/// A claude that answers, or with `hang` in its home runs until SIGINT.
+/// A claude that answers, or with `hang` in its home runs until SIGINT. It
+/// notes whether it was told it runs in an ssh login.
 const STUB: &str = r#"#!/bin/sh
 cat > /dev/null
+[ -n "$SSH_CONNECTION" ] && echo > "$HOME/saw-ssh"
 SID=""
 prev=""
 for a in "$@"; do
@@ -53,6 +55,7 @@ done
 echo "$1" > "$HOME/ssh-host"
 echo $$ > "$HOME/ssh-pid"
 shift
+export SSH_CONNECTION="10.0.0.1 1 10.0.0.2 22"
 printf 'motd noise'
 exec /bin/sh -c "$1"
 "#;
@@ -230,6 +233,8 @@ fn a_run_on_another_host_answers_and_is_recorded_there() {
         !stderr.contains("launch: "),
         "a supplied id is not announced: {stderr}"
     );
+    // The harness runs as on that host's own session, not as an ssh login.
+    assert!(!env.root.join("home/saw-ssh").exists(), "{stderr}");
 }
 
 /// A minted id is announced once, by the client, before anything is sent.

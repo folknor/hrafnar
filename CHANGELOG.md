@@ -9,7 +9,8 @@ output. Each entry says what to do if you relied on the old behaviour.
   and owns it (`hrafnar man remote`). The same build must be installed
   there. A lost link exits 3 with a launch id and a submission nonce to
   look the run up by; `hrafnar sessions --launch` shows `submission:` and
-  `submitted from:` for such a launch.
+  `submitted from:` for such a launch. The command runs there without
+  `SSH_CONNECTION`, `SSH_CLIENT` and `SSH_TTY`, so agy finds its login.
 
 - `hrafnar --version` (`-V`) prints the version and the build's source
   identity, a hash of every file the binary was built from. Two builds of
