@@ -180,6 +180,114 @@ fn the_token_command_leaves_nothing_behind_a_retry_or_a_message() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A replacement that dies before claude prints anything never entered
+/// claude, so the first attempt's refusal is the result: exit 8, the seal
+/// naming the first attempt, and the recovery journaled with its intent and
+/// its outcome.
+#[test]
+fn a_replacement_that_never_reached_claude_leaves_the_refusal_selected() {
+    let root = scratch();
+    for dir in ["home", "config/hrafnar", "bin", "project", "tmp"] {
+        std::fs::create_dir_all(root.join(dir)).expect("scratch dir");
+    }
+    std::fs::write(
+        root.join("config/hrafnar/config.toml"),
+        "[_defaults]\nprofile = \"p\"\n\
+         claude_token_command = \"printf sk-ant-oat01-0123456789abcdefghijklmnop\"\n\
+         [profiles.p]\nclaude = { model = \"opus\" }\n",
+    )
+    .expect("global config");
+    std::fs::write(root.join("project/.hrafnar.toml"), "").expect("project config");
+    // On the token, it dies before its first event, as a wrapper failing
+    // before it ever execs claude would.
+    let dying = STUB.replacen(
+        "cat > /dev/null\n",
+        "cat > /dev/null\nif [ -n \"$CLAUDE_CODE_OAUTH_TOKEN\" ]; then echo 'wrapper broke' >&2; exit 3; fi\n",
+        1,
+    );
+    let stub = root.join("bin/claude");
+    std::fs::write(
+        &stub,
+        version::answering(hrafnar::harness::Harness::Claude, &dying),
+    )
+    .expect("stub");
+    let mut perms = std::fs::metadata(&stub).expect("stub").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o755);
+    std::fs::set_permissions(&stub, perms).expect("chmod");
+    let path = format!(
+        "{}:{}",
+        root.join("bin").display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let hrafnar = |args: &[&str]| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_hrafnar"))
+            .args(args)
+            .current_dir(root.join("project"))
+            .env("HOME", root.join("home"))
+            .env("XDG_CONFIG_HOME", root.join("config"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .env("XDG_STATE_HOME", root.join("state"))
+            .env("TMPDIR", root.join("tmp"))
+            .env(hrafnar::lock::TEST_PATH_ENV, root.join("launch.lock"))
+            .env("PATH", &path)
+            .env_remove("CLAUDE_CODE_OAUTH_TOKEN")
+            .env_remove("CLAUDE_CONFIG_DIR")
+            .env_remove("HRAFNAR_BROKER")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("hrafnar runs");
+        use std::io::Write;
+        let _ = child.stdin.take().expect("stdin").write_all(b"go on");
+        let out = child.wait_with_output().expect("hrafnar exits");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned(),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let (code, stdout, stderr) = hrafnar(&["--launch-id", "refused"]);
+    assert_eq!(
+        code,
+        Some(8),
+        "the first refusal's status\n{stdout}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("never reached claude"),
+        "the replacement's fate is said: {stderr}"
+    );
+    let (_, stdout, _) = hrafnar(&["sessions", "--launch", "refused", "--json"]);
+    let view: serde_json::Value = serde_json::from_str(&stdout).expect("json");
+    let attempts = view["attempts"].as_array().expect("attempts");
+    assert_eq!(attempts.len(), 2, "{view}");
+    assert_eq!(view["end"]["selected"], attempts[0]["run_id"], "{view}");
+    assert_eq!(view["end"]["exit_code"], 8, "{view}");
+    let journal = std::fs::read_to_string(root.join("data/hrafnar/launches/journal/refused.jsonl"))
+        .expect("journal");
+    let events: Vec<serde_json::Value> = journal
+        .lines()
+        .map(|line| serde_json::from_str(line).expect("line"))
+        .collect();
+    let intent = events
+        .iter()
+        .position(|e| e["event"] == "recovery_intent")
+        .expect("intent journaled");
+    let replacement = events
+        .iter()
+        .position(|e| e["event"] == "attempt" && e["predecessor"] == attempts[0]["run_id"])
+        .expect("replacement admitted");
+    assert!(intent < replacement, "intent before admission: {journal}");
+    let outcome = events
+        .iter()
+        .find(|e| e["event"] == "recovery_outcome")
+        .expect("outcome journaled");
+    assert_eq!(outcome["entry"], "uncertain", "{journal}");
+    assert_eq!(outcome["selected"], false, "{journal}");
+    assert_eq!(outcome["replacement"], attempts[1]["run_id"], "{journal}");
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[test]
 fn a_claude_auth_retry_does_not_wait_on_its_own_launch_lock() {
     let root = scratch();

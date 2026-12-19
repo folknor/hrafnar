@@ -5,6 +5,16 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A claude run whose `claude_token_command` replacement never reached
+  claude (a wrapper that failed, a claude that died before its first
+  event) now reports the first attempt's auth refusal, exit 8, and says
+  whether the replacement may have run, instead of the replacement's error
+  and exit 1. A codex auto-resume the provider refused is now the run
+  reported, exit 8 or 9, rather than the death before it.
+- `sessions --launch --json` gives the seal a `selected` run id, the
+  attempt whose result the command reported, and the launch journal
+  records each automatic recovery before its replacement starts and what
+  became of it.
 - `hrafnar message` to a grok turn in flight words its refusal one way,
   "the turn in flight runs on grok, which cannot be interrupted", whether
   it continues, hands over or previews. Match on that if you matched

@@ -682,6 +682,68 @@ fn a_refusal_is_recorded_on_the_seal() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn a_recovery_is_journaled_and_the_normal_seal_names_the_selected_attempt() {
+    let (root, data) = scratch();
+    let launch = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    // Nothing resolved: the intent cannot be written, so no replacement may
+    // be admitted.
+    let (first, second) = (RunId::default(), RunId::default());
+    assert!(
+        launch
+            .recovery_intent(&first, RecoveryKind::ClaudeToken)
+            .is_err()
+    );
+    launch
+        .resolve(LogFamily::Public, Path::new("/p"), None)
+        .expect("resolve");
+    launch
+        .recovery_intent(&first, RecoveryKind::ClaudeToken)
+        .expect("intent");
+    launch
+        .recovery_outcome(&first, Some(&second), Some(Entry::Uncertain), false)
+        .expect("outcome");
+    let path = journal_path(&data, LogFamily::Public, launch.id()).expect("path");
+    let lines: Vec<serde_json::Value> = std::fs::read_to_string(path)
+        .expect("journal")
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("line"))
+        .collect();
+    assert_eq!(lines[1]["event"], "recovery_intent");
+    assert_eq!(lines[1]["kind"], "claude_token");
+    assert_eq!(lines[2]["event"], "recovery_outcome");
+    assert_eq!(lines[2]["entry"], "uncertain");
+    assert_eq!(lines[2]["replacement"], second.as_str());
+    assert_eq!(lines[2]["selected"], false);
+    assert!(
+        tree(&data, launch.id())
+            .expect("tree")
+            .unreadable
+            .is_empty(),
+        "this build reads its own recovery events"
+    );
+    launch.select(&second);
+    launch.select(&first);
+    launch.seal_with(8, None);
+    let seal = read_seal(&data, launch.id())
+        .expect("read")
+        .expect("sealed");
+    assert_eq!(
+        seal.selected.as_deref(),
+        Some(first.as_str()),
+        "the last stands"
+    );
+    // A panic seal never knows what the command would have reported.
+    let panicked = Launch::admit(&data, None, Verb::Run, None).expect("admit");
+    panicked.select(&first);
+    panicked.seal(101);
+    let seal = read_seal(&data, panicked.id())
+        .expect("read")
+        .expect("sealed");
+    assert_eq!(seal.selected, None);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 fn check(harness: crate::harness::Harness, printed: &str) -> crate::harness::VersionCheck {
     let found = crate::harness::HarnessVersion::read(harness, printed).expect("a version");
     crate::harness::VersionCheck::of(harness, &found, 7)
@@ -878,6 +940,7 @@ fn a_child_launch_settles_its_parent_only_when_certified_or_empty() {
         settled: true,
         ended_epoch: 0,
         refusal: None,
+        selected: None,
     };
     publish_new(
         &ids_dir(&data)

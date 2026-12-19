@@ -40,7 +40,12 @@ under another account").
   `ANTHROPIC_API_KEY`, inherited or set in the profile's `env`. `hrafnar`
   then launches the run once more as a new session, with the token as
   `CLAUDE_CODE_OAUTH_TOKEN`. This is routine recovery, and `hrafnar` says
-  nothing about it; the run's output is the replacement's. The failed
+  nothing about it; the run's output is the replacement's once the
+  replacement has reached claude, which shows when claude prints its first
+  event or refuses the token. A replacement that never got that far (a
+  wrapper that failed, a claude that died first) leaves the first
+  attempt's refusal as the result, exit 8, and `hrafnar` says whether the
+  replacement may have run. The failed
   attempt has ended, so its hold on the host's launch lock is released, and
   the retry takes the lock again, so any wait it prints is on other
   `hrafnar` launches. The retry holds the lock only until its claude has

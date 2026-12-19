@@ -91,7 +91,10 @@ what the launch recorded as it went:
 `started_epoch`, `parent_run`, `project`, `session`, `end` (the
 `exit_code` of the `hrafnar` that ran the launch, which a command run from
 inside a session may report to its own caller differently, whether it
-`settled`, and its `refusal`, if any; null while it runs or if it died),
+`settled`, its `refusal`, if any, and `selected`, the `run_id` of the
+attempt whose result a run reported, absent for a message, for a run that
+reported none, and after a panic or a forced exit; null while it runs or
+if it died),
 `owner` (the `hrafnar` that runs it: `alive`, `gone` or `unknown`, sampled
 when you ask), `caller` (when known), `interrupted` and `attempts`. Each
 attempt has `run_id`, `predecessor`, `start` (`fresh` or `resume`),

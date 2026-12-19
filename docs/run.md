@@ -150,6 +150,8 @@ prompt is a short nudge to finish.
   `(auto-resumed after the initial run died without a final answer)`.
 - **The resume was interrupted**: the resume is reported, so its continue
   command is shown.
+- **The provider refused the resume**: the refusal is reported, with its
+  exit status (8 or 9). The original death keeps its own record.
 - **Otherwise**: the original death is reported.
 
 A run is never auto-resumed when it was interrupted, when its harness stated

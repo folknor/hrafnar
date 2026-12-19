@@ -25,7 +25,8 @@
 //! - `launches/journal/ID.jsonl` (`journal-private/` for a private project):
 //!   the project-bearing lines, in order: the resolved target, anything it
 //!   ran outside an attempt (`Preflight`) before that spawns, any turn this
-//!   launch interrupted, each attempt before it spawns, each attempt's
+//!   launch interrupted, each automatic recovery before its replacement is
+//!   admitted and what became of it, each attempt before it spawns, each attempt's
 //!   outcome before its session and audit rows are written, and what became
 //!   of each of those writes. No prompt or response text goes here.
 //!
@@ -216,6 +217,45 @@ pub struct Seal {
     /// publishes carries it; a forced or panic seal never does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<Refusal>,
+    /// The run id of the invocation whose result the command reported, when
+    /// it made one: after a recovery, the attempt selected over the other.
+    /// Only a seal the command's own normal exit publishes carries it; a
+    /// forced or panic seal, and a launch that admitted no attempt, never
+    /// does.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selected: Option<String>,
+}
+
+/// Which automatic recovery a launch ran for one of its attempts
+/// (`Event::RecoveryIntent`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoveryKind {
+    /// A claude refused its login before any work, relaunched as a new
+    /// session on a `claude_token_command` token.
+    ClaudeToken,
+    /// A codex death resumed once.
+    AutoResume,
+    /// Read only: a value written by a newer hrafnar. Never written.
+    #[serde(other)]
+    Unknown,
+}
+
+/// What the evidence says of whether a replacement reached its harness
+/// (`Event::RecoveryOutcome`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Entry {
+    /// The harness printed a recognized protocol event, or refused it in
+    /// its own recognized words.
+    Entered,
+    /// Neither, but a process may have run: whatever it did is unknown.
+    Uncertain,
+    /// Nothing of it ran.
+    NotStarted,
+    /// Read only: a value written by a newer hrafnar. Never written.
+    #[serde(other)]
+    Unknown,
 }
 
 /// Why a launch refused before its harness started: part of the contract
@@ -402,6 +442,26 @@ pub enum Event {
         obligation: Obligation,
         state: State,
     },
+    /// About to admit a replacement for the attempt `source`. Written
+    /// before the replacement is admitted, which does not happen when this
+    /// cannot be written. A `recovery_outcome` follows unless the launch
+    /// died or could not write it.
+    RecoveryIntent {
+        source: String,
+        kind: RecoveryKind,
+    },
+    /// What became of that replacement: its run id, null when it was refused
+    /// before it got one; whether it reached its harness, for a recovery
+    /// whose harness can say (`claude_token`); and whether its result was
+    /// selected over the source's.
+    RecoveryOutcome {
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        replacement: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        entry: Option<Entry>,
+        selected: bool,
+    },
 }
 
 fn ids_dir(data: &DataDir) -> Option<PathBuf> {
@@ -579,6 +639,8 @@ struct Inner {
     claims_kept: Mutex<Option<Option<String>>>,
     /// The launch's task panicked (`reconcile_panic`).
     panicked: std::sync::atomic::AtomicBool,
+    /// The attempt whose result the command reports (`select`).
+    selected: Mutex<Option<RunId>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -731,6 +793,7 @@ impl Launch {
             sealed: tokio::sync::watch::channel(false).0,
             claims_kept: Mutex::new(None),
             panicked: std::sync::atomic::AtomicBool::new(false),
+            selected: Mutex::new(None),
         })))
     }
 
@@ -1174,6 +1237,40 @@ impl Launch {
         self.with_attempt(&run_id, |a| a.outcome = state);
     }
 
+    /// Record that a replacement for `source` is about to be admitted. A
+    /// replacement this cannot record must not be admitted: the caller
+    /// refuses on an error.
+    pub fn recovery_intent(&self, source: &RunId, kind: RecoveryKind) -> std::io::Result<()> {
+        self.append(&Event::RecoveryIntent {
+            source: source.as_str().to_owned(),
+            kind,
+        })
+    }
+
+    /// Record what became of the replacement for `source`. Checked, but an
+    /// error stops nothing: the replacement has run and keeps its result,
+    /// and the caller reports the failure.
+    pub fn recovery_outcome(
+        &self,
+        source: &RunId,
+        replacement: Option<&RunId>,
+        entry: Option<Entry>,
+        selected: bool,
+    ) -> std::io::Result<()> {
+        self.append(&Event::RecoveryOutcome {
+            source: source.as_str().to_owned(),
+            replacement: replacement.map(|r| r.as_str().to_owned()),
+            entry,
+            selected,
+        })
+    }
+
+    /// The attempt whose result the command reports, for its seal. The last
+    /// call stands.
+    pub fn select(&self, run_id: &RunId) {
+        *lock(&self.0.selected) = Some(run_id.clone());
+    }
+
     /// Mark one write as under way, before it starts.
     pub fn begin(&self, run_id: Option<&RunId>, obligation: Obligation) {
         if let Some(run_id) = run_id {
@@ -1260,16 +1357,26 @@ impl Launch {
     /// never served a broker had nothing relayed to settle; one whose broker
     /// never shut down cannot say; and either way every keeper and nested run
     /// it started must be confirmed over.
+    /// Names no selected attempt: what a panic seals with, which never knows
+    /// what the command would have reported.
     pub fn seal(&self, exit_code: i32) {
-        self.seal_with(exit_code, None);
+        if !self.take_terminal(false) {
+            return;
+        }
+        self.publish_seal(exit_code, self.unsettled().is_none(), None, None);
+        self.end_terminal();
     }
 
-    /// `seal`, recording the refusal the command ended on, if any.
+    /// The command's own normal exit: `seal`, recording the refusal it
+    /// ended on, if any, and the attempt it reported (`select`).
     pub fn seal_with(&self, exit_code: i32, refusal: Option<Refusal>) {
         if !self.take_terminal(false) {
             return;
         }
-        self.publish_seal(exit_code, self.unsettled().is_none(), refusal);
+        let selected = lock(&self.0.selected)
+            .as_ref()
+            .map(|r| r.as_str().to_owned());
+        self.publish_seal(exit_code, self.unsettled().is_none(), refusal, selected);
         self.end_terminal();
     }
 
@@ -1316,7 +1423,7 @@ impl Launch {
 
     /// Write the unsettled seal a successful `reserve_forced` owes.
     pub fn write_forced_seal(&self, exit_code: i32) {
-        self.publish_seal(exit_code, false, None);
+        self.publish_seal(exit_code, false, None, None);
         self.end_terminal();
     }
 
@@ -1326,13 +1433,20 @@ impl Launch {
         let _ = sealed.wait_for(|s| *s).await;
     }
 
-    fn publish_seal(&self, exit_code: i32, settled: bool, refusal: Option<Refusal>) {
+    fn publish_seal(
+        &self,
+        exit_code: i32,
+        settled: bool,
+        refusal: Option<Refusal>,
+        selected: Option<String>,
+    ) {
         let seal = Seal {
             schema: SEAL_SCHEMA,
             exit_code,
             settled,
             ended_epoch: crate::harness::now_epoch_secs(),
             refusal,
+            selected,
         };
         let result = ids_dir(&self.0.data)
             .ok_or_else(|| std::io::Error::other("no data directory"))
@@ -1611,7 +1725,9 @@ fn journal_spawned_nothing(data: &DataDir, id: &LaunchId) -> bool {
                         | Event::Interrupting { .. }
                         | Event::Interrupted { .. }
                         | Event::Outcome { .. }
-                        | Event::Disposition { .. },
+                        | Event::Disposition { .. }
+                        | Event::RecoveryIntent { .. }
+                        | Event::RecoveryOutcome { .. },
                     ) => std::ops::ControlFlow::Continue(()),
                     Ok(Event::Attempt { .. } | Event::PreflightStarted { .. }) | Err(_) => {
                         std::ops::ControlFlow::Break(())
@@ -1932,7 +2048,9 @@ pub fn open(data: &DataDir) -> OpenScan {
                 Event::Interrupting { .. }
                 | Event::Interrupted { .. }
                 | Event::PreflightStarted { .. }
-                | Event::Disposition { .. } => {}
+                | Event::Disposition { .. }
+                | Event::RecoveryIntent { .. }
+                | Event::RecoveryOutcome { .. } => {}
             }
         }
         scan.launches.push(open);
@@ -2001,7 +2119,11 @@ fn view(
                 }
             }
             // No invocation: a check that refused shows as `end.refusal`.
-            Event::PreflightStarted { .. } => {}
+            // A recovery's events are not shown in this view yet; its
+            // replacement shows as an attempt naming its predecessor.
+            Event::PreflightStarted { .. }
+            | Event::RecoveryIntent { .. }
+            | Event::RecoveryOutcome { .. } => {}
             Event::Attempt {
                 run_id,
                 predecessor,

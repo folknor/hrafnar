@@ -162,14 +162,17 @@ each is spread over `app::launch`, the session log and the adapter:
 
 - **A fresh run** (`app::launch::claude_auth_retry`) retries on
   `BeforeWork` when the command is configured, the child's effective
-  environment has no token, teardown was clean and no stop was requested.
+  environment has neither tracked credential, teardown was clean and no
+  stop was requested.
   The first attempt is settled first: audited, kept out of the sidecar
   because it advanced no session, and given its own handoff naming itself,
   so waiters on its id don't hang behind an unrelated launch. A handoff that
   can't be published stops the retry. The prompt is then relaunched as a new
   session, not resent into the old one, because the failed attempt already
   wrote the prompt to its transcript. That new session is a token-command
-  session.
+  session. The relaunch is journaled before it is admitted and its result
+  reported only on evidence it reached claude (`replacement_entry`);
+  otherwise the first attempt's refusal stays the result.
 - **A message or resume** never replays. Being a token-command session is a
   property of the session, fixed when it is created: every marker of it
   declares it (`credential` on the in-flight marker, `login` for the

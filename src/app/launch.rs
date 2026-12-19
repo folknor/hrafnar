@@ -265,6 +265,42 @@ impl RecordCtx {
         audited && published
     }
 
+    /// Journal that a replacement for `source` is about to be admitted
+    /// (`launches::Event::RecoveryIntent`). An error means it must not be:
+    /// an inspector could not tell it ever ran.
+    fn recovery_intent(
+        &self,
+        source: &harness::HarnessResult,
+        kind: crate::launches::RecoveryKind,
+    ) -> Result<(), String> {
+        match (&self.launch, &source.run_id) {
+            (Some(launch), Some(run)) => launch
+                .recovery_intent(run, kind)
+                .map_err(|e| format!("could not record the recovery in its launch: {e}")),
+            _ => Ok(()),
+        }
+    }
+
+    /// Journal what became of the replacement for `source`. A failure is
+    /// reported and stops nothing: the replacement ran, and keeps its result.
+    fn recovery_outcome(
+        &self,
+        source: &harness::HarnessResult,
+        replacement: &harness::HarnessResult,
+        entry: Option<crate::launches::Entry>,
+        selected: bool,
+    ) {
+        if let (Some(launch), Some(run)) = (&self.launch, &source.run_id)
+            && let Err(e) =
+                launch.recovery_outcome(run, replacement.run_id.as_ref(), entry, selected)
+        {
+            errln!(
+                "warning: launch {}: could not record what became of its recovery: {e}",
+                launch.id()
+            );
+        }
+    }
+
     pub(super) fn publish(
         &self,
         requested: &harness::HarnessResult,
@@ -461,6 +497,10 @@ impl TaskOutcome {
             .find(|r| r.run_id.is_some())
             .unwrap_or(last)
     }
+    /// The run id of the invocation whose result is reported, if it got one.
+    fn selected_run(&self) -> Option<&crate::sessions::handoff::RunId> {
+        self.invocations[self.selected].run_id.as_ref()
+    }
     pub(super) fn into_result(mut self) -> harness::HarnessResult {
         self.invocations.swap_remove(self.selected)
     }
@@ -534,15 +574,22 @@ fn after_run(first: &harness::HarnessResult) -> AfterRun {
 /// produced an answer; when the operator interrupted it, since then it is the
 /// run the interrupt is about, and reporting the first run's death instead
 /// would hide the resume command; and when it stopped for a classified reason
-/// (`Stop`), which says more about what to do next than the first run's
-/// unexplained death.
+/// (`Stop`) or the provider refused it (`HarnessResult::blocked`), either of
+/// which says more about what to do next than the first run's unexplained
+/// death. The death keeps its own row and incident either way.
 fn after_auto_resume(
     first: harness::HarnessResult,
     mut second: harness::HarnessResult,
 ) -> TaskOutcome {
     let answered = outcome_of(&second).is_some_and(harness::Outcome::has_answer);
+    // A refused resume wins too, turn or not: the refusal is what to act
+    // on, and the death before it is no longer the reason there is no
+    // answer.
+    let blocked = second.blocked.is_some();
     let selected = usize::from(
-        answered || outcome_of(&second).is_some_and(|o| o.interrupted() || o.stopped.is_some()),
+        answered
+            || blocked
+            || outcome_of(&second).is_some_and(|o| o.interrupted() || o.stopped.is_some()),
     );
     if answered && let Ok(turn) = second.output.as_mut() {
         // Existing application annotation is also persisted in the response;
@@ -555,8 +602,10 @@ fn after_auto_resume(
     // Neither attempt answered. The caller reads only the reported one, so it
     // says the other happened and how it ended: two stall timeouts in a row
     // are two budgets of waiting, and the caller must be able to tell.
+    // A refused resume's text is left as the harness gave it: the refusal
+    // says what happened, and a note would pass for the harness's words.
     let mut first = first;
-    if !answered {
+    if !answered && !blocked {
         let (reported, other, note) = if selected == 1 {
             (
                 &mut second,
@@ -589,6 +638,33 @@ fn after_auto_resume(
     }
 }
 
+/// Whether a claude token fallback's replacement reached claude, the
+/// evidence a replacement is selected on. Claude's adapter returns a turn
+/// only once claude printed its `init` event or a result, so a turn, or a
+/// refusal in claude's own words, is entry. Anything else leaves the first
+/// attempt selected: a profile wrapper's banner, the keeper's `Spawned`
+/// alone (also sent for a child killed before `exec`), a death before
+/// `exec`, a lost acknowledgement. Of those, nothing ran when nothing was
+/// spawned and either the stop refused it or no keeper was told to start
+/// it; otherwise a process may have run, and what it did is unknown.
+/// Judged for claude only: another harness's turn need not prove entry (a
+/// codex a stop ended stays a turn).
+fn replacement_entry(r: &harness::HarnessResult) -> crate::launches::Entry {
+    use crate::launches::Entry;
+    let Err(e) = &r.output else {
+        return Entry::Entered;
+    };
+    if r.blocked.is_some() {
+        return Entry::Entered;
+    }
+    let told_to_start = matches!(r.auth_inputs, harness::credentials::AuthInputs::Supplied(_));
+    if r.digest.is_none() && (e.downcast_ref::<Stopped>().is_some() || !told_to_start) {
+        Entry::NotStarted
+    } else {
+        Entry::Uncertain
+    }
+}
+
 /// A first attempt the claude token fallback handed back unsettled, and the
 /// stop's cause when a stop is why the fallback did not run.
 struct NotRetried {
@@ -609,7 +685,10 @@ struct NotRetried {
 /// attempt is settled (audited, kept out of the sidecar, its receipt
 /// published) before the command runs, so its id stops being a target for
 /// `hrafnar interrupt` there; a receipt that cannot be published stops the
-/// retry, since waiters on that id would otherwise hang behind it.
+/// retry, since waiters on that id would otherwise hang behind it. The
+/// replacement is journaled before it is admitted, and its result reported
+/// only when it reached claude (`replacement_entry`); otherwise the first
+/// attempt's refusal stands.
 ///
 /// A recovery it will attempt is not announced, before or after the
 /// replacement starts: it is routine whenever the command is configured, and
@@ -727,6 +806,12 @@ async fn claude_auth_retry(
             return Ok(settled(first, None));
         }
     };
+    // Journaled before it is admitted; a replacement the launch cannot name
+    // must not run.
+    if let Err(why) = ctx.recovery_intent(&first, crate::launches::RecoveryKind::ClaudeToken) {
+        errln!("not retrying: {why}");
+        return Ok(settled(first, None));
+    }
     let (launched_tx, launched_rx) = tokio::sync::oneshot::channel();
     let invoke = harness::invoke(
         spec,
@@ -746,11 +831,30 @@ async fn claude_auth_retry(
             invoke.await
         }
     };
+    // Selected only on evidence it reached claude (`replacement_entry`).
+    // Otherwise the first attempt's refusal is the result, the replacement
+    // is still recorded and settled, and a stop that kept it from claude
+    // is why the recovery ended.
+    let entry = replacement_entry(&second);
+    let entered = entry == crate::launches::Entry::Entered;
+    ctx.recovery_outcome(&first, &second, Some(entry), entered);
+    let mut recovery_stopped = None;
+    if !entered && let Err(e) = &second.output {
+        recovery_stopped = e.downcast_ref::<Stopped>().map(Stopped::cause);
+        if entry == crate::launches::Entry::NotStarted {
+            errln!("claude's replacement on the claude_token_command token did not start: {e:#}");
+        } else {
+            errln!(
+                "claude's replacement on the claude_token_command token may have started but \
+                 never reached claude, so what it did is unknown: {e:#}"
+            );
+        }
+    }
     Ok(TaskOutcome {
         invocations: vec![first, second],
-        selected: 1,
+        selected: usize::from(entered),
         prerecorded: 1,
-        recovery_stopped: None,
+        recovery_stopped,
     })
 }
 
@@ -807,22 +911,38 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
         AfterRun::AutoResume {
             session: sid,
             nudge,
-        } => {
-            errln!("{prov} session {sid} died without a final answer; auto-resuming once");
-            ctx.note_outcome(&first);
-            let second = launch
-                .invoke(
-                    harness::SessionStart::Resume(
-                        harness::SessionId::parse(&sid)
-                            .expect("auto-resume identity validated before selection"),
-                    ),
-                    // The nudge serves the brief the dead run was given.
-                    harness::Prompt::derived(nudge, launch.spec.prompt.brief()),
-                    first.run_id.clone(),
-                )
-                .await;
-            after_auto_resume(first, second)
-        }
+        } => match ctx.recovery_intent(&first, crate::launches::RecoveryKind::AutoResume) {
+            Err(why) => {
+                errln!(
+                    "{prov} session {sid} died without a final answer; not auto-resuming: {why}"
+                );
+                TaskOutcome::single(first)
+            }
+            Ok(()) => {
+                errln!("{prov} session {sid} died without a final answer; auto-resuming once");
+                ctx.note_outcome(&first);
+                let second = launch
+                    .invoke(
+                        harness::SessionStart::Resume(
+                            harness::SessionId::parse(&sid)
+                                .expect("auto-resume identity validated before selection"),
+                        ),
+                        // The nudge serves the brief the dead run was given.
+                        harness::Prompt::derived(nudge, launch.spec.prompt.brief()),
+                        first.run_id.clone(),
+                    )
+                    .await;
+                let outcome = after_auto_resume(first, second);
+                // Codex reports no entry evidence a turn could stand on.
+                ctx.recovery_outcome(
+                    &outcome.invocations[0],
+                    &outcome.invocations[1],
+                    None,
+                    outcome.selected == 1,
+                );
+                outcome
+            }
+        },
     };
     // Both runs are recorded only now, after any auto-resume. Keep paired rows
     // in launch order so the resume remains latest when their epoch seconds tie.
@@ -869,6 +989,10 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             prerecorded: 0,
             recovery_stopped: None,
         };
+    }
+    // The launch's seal names the attempt whose result it reports.
+    if let (Some(launch), Some(run)) = (&ctx.launch, outcome.selected_run()) {
+        launch.select(run);
     }
     outcome
 }
@@ -1570,6 +1694,68 @@ mod tests {
         let mut early = refused(harness::BlockKind::Auth, None);
         early.output = Err(anyhow::anyhow!("codex did not start a turn"));
         assert_eq!(TaskOutcome::single(early).exit(), CommandExit::AuthRefused);
+    }
+
+    /// A resume the provider refused is the run reported, turn or not, with
+    /// its text as the harness gave it, and exits with its refusal.
+    #[test]
+    fn a_refused_auto_resume_wins_the_launch() {
+        let mut as_err = refused(harness::BlockKind::Auth, None);
+        as_err.output = Err(anyhow::anyhow!("codex did not start a turn"));
+        for second in [refused(harness::BlockKind::Quota, None), as_err] {
+            let kind = second.blocked.as_ref().map(|b| b.kind);
+            let outcome = after_auto_resume(codex_run("s", false, false), second);
+            assert_eq!(outcome.selected, 1);
+            if let Ok(turn) = &outcome.result().output {
+                assert_eq!(turn.text, "text of s", "no note added");
+            }
+            let expected = match kind {
+                Some(harness::BlockKind::Quota) => CommandExit::QuotaRefused,
+                _ => CommandExit::AuthRefused,
+            };
+            assert_eq!(outcome.exit(), expected);
+        }
+    }
+
+    /// A claude token fallback's replacement is selected only on evidence it
+    /// reached claude; a process that may have run is told from one that
+    /// never could.
+    #[test]
+    fn a_replacement_is_judged_on_evidence_it_reached_claude() {
+        use crate::launches::Entry;
+        let turn = codex_run("s", false, false);
+        assert_eq!(replacement_entry(&turn), Entry::Entered);
+        let mut refused_early = refused(harness::BlockKind::Auth, None);
+        refused_early.output = Err(anyhow::anyhow!("did not start"));
+        assert_eq!(replacement_entry(&refused_early), Entry::Entered);
+
+        let unspawned = || {
+            let mut run = codex_run("s", false, false);
+            run.digest = None;
+            run
+        };
+        let mut never = unspawned();
+        never.output = Err(anyhow::anyhow!("admission refused"));
+        assert_eq!(replacement_entry(&never), Entry::NotStarted);
+        let mut stopped = unspawned();
+        stopped.auth_inputs = harness::credentials::AuthInputs::Supplied(Vec::new());
+        stopped.output = Err(Stopped::new(StopCause::Signal, "not launched".into()).into());
+        assert_eq!(
+            replacement_entry(&stopped),
+            Entry::NotStarted,
+            "the stop refused the keeper's go"
+        );
+        let mut lost = unspawned();
+        lost.auth_inputs = harness::credentials::AuthInputs::Supplied(Vec::new());
+        lost.output = Err(anyhow::anyhow!("the keeper's acknowledgement was lost"));
+        assert_eq!(replacement_entry(&lost), Entry::Uncertain);
+        let mut spawned = codex_run("s", false, false);
+        spawned.output = Err(Stopped::new(StopCause::Signal, "not started".into()).into());
+        assert_eq!(
+            replacement_entry(&spawned),
+            Entry::Uncertain,
+            "a process ran before the stop"
+        );
     }
 
     /// A stop of `hrafnar`'s governs the status of a refused run: an
