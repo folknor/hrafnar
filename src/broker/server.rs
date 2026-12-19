@@ -92,12 +92,24 @@ pub struct Caller {
     pub predecessor: Option<crate::sessions::handoff::RunId>,
     /// Its requests run under this scope; closing it closes them all.
     scope: Lifecycle,
+    finish_data: Option<crate::data::DataDir>,
     permits: Arc<Permits>,
     /// The broker's own sticky flag (`Inner::unconfirmed`).
     broker_unconfirmed: Arc<AtomicBool>,
 }
 
 impl Caller {
+    pub(crate) fn finish(&self) -> anyhow::Result<()> {
+        let data = self.finish_data.as_ref().ok_or_else(|| {
+            anyhow::anyhow!("finish requires a Claude Code invocation with a finish hook")
+        })?;
+        let launch = crate::launches::current()
+            .ok_or_else(|| anyhow::anyhow!("this invocation has no launch"))?;
+        let decision = crate::finish::Decision::lock(data, &self.run_id)?;
+        anyhow::ensure!(!self.scope.stop_requested(), "this invocation is ending");
+        decision.reserve(data, launch)
+    }
+
     /// A request of this caller ended without its process confirmed exited:
     /// whatever it was may still admit nested launches, so neither this
     /// caller's settlement nor the broker's shutdown may claim it settled.
@@ -174,6 +186,10 @@ impl Drop for Admission {
             }
         }
         close(&self.caller.scope);
+        if let Some(data) = &self.caller.finish_data {
+            let _ = crate::finish::Decision::lock(data, &self.caller.run_id)
+                .and_then(|decision| decision.ended());
+        }
     }
 }
 
@@ -244,6 +260,7 @@ impl Handle {
         run_id: &crate::sessions::handoff::RunId,
         predecessor: Option<&crate::sessions::handoff::RunId>,
         lifecycle: &Lifecycle,
+        finish_data: Option<crate::data::DataDir>,
     ) -> (Admission, Settlement) {
         // A brokered run's requests nest under its own request scope, so
         // closing any ancestor closes them; a top-level run's sit under the
@@ -258,6 +275,7 @@ impl Handle {
             run_id: run_id.clone(),
             predecessor: predecessor.cloned(),
             scope,
+            finish_data,
             permits: Arc::new(Permits::default()),
             broker_unconfirmed: Arc::clone(&self.0.unconfirmed),
         });

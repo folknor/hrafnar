@@ -2164,7 +2164,7 @@ async fn steer(
                     // message like any turn in flight.
                     errln!("session {session_id} is being recorded; waiting for its handoff");
                     let outcome =
-                        interrupt_cmd::interrupt_observed(session_id, &marker, None).await?;
+                        interrupt_cmd::interrupt_observed(session_id, &marker, None, true).await?;
                     if let Some(why) = outcome.audit_only_refusal() {
                         return Ok(Steered::Refused {
                             interrupted: false,
@@ -2257,7 +2257,8 @@ async fn steer(
                 // `run_message` to settle.
                 launch.interrupting(session_id, &marker.run_id)?;
                 turn.requested = true;
-                let outcome = interrupt_cmd::interrupt_observed(session_id, &marker, None).await;
+                let outcome =
+                    interrupt_cmd::interrupt_observed(session_id, &marker, None, true).await;
                 // Before settling, so a failure to settle still says it.
                 if let Ok(outcome) = &outcome {
                     turn.outcome = Some(outcome.interrupted);
@@ -2279,6 +2280,14 @@ async fn steer(
                             return Err(unknown_take(session_id, &why));
                         }
                     }
+                }
+                if let Err(e) = &outcome
+                    && e.is::<interrupt_cmd::Finishing>()
+                {
+                    return Ok(Steered::Refused {
+                        interrupted: false,
+                        why: e.to_string(),
+                    });
                 }
                 let outcome = outcome?;
                 launch.interrupted(session_id, outcome.interrupted);

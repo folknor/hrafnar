@@ -1,4 +1,6 @@
-//! `hrafnar hook claude-pretooluse`: Claude Code's `PreToolUse` hook on Bash.
+//! Claude Code hooks for caller attribution and finish.
+//!
+//! `hrafnar hook claude-pretooluse` handles `PreToolUse` on Bash.
 //! It records, for each launch the command names by `--launch-id`, which
 //! agent made the call (`crate::callers`). It runs before every Bash call of
 //! the session, so it prints nothing, decides nothing, and exits 0 whatever
@@ -35,6 +37,14 @@ pub(super) fn run(event: HookEvent, run: Option<&str>, data: Option<&std::path::
         None => crate::data::DataDir::process().clone(),
     };
     match event {
+        HookEvent::ClaudePosttoolbatch => {
+            if let Some(run) =
+                run.and_then(|r| crate::sessions::handoff::RunId::try_from(r.to_owned()).ok())
+                && crate::finish::finished(&store, &run)
+            {
+                crate::out::stdout(r#"{"continue":false}"#);
+            }
+        }
         HookEvent::ClaudePretooluse => {
             // One byte past the cap, so an oversized payload is seen as such
             // rather than parsed from its truncated prefix.

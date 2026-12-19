@@ -176,6 +176,15 @@ async fn relay(
     scope: Lifecycle,
     signals: broker::Signals,
 ) -> Reply {
+    if request.hello.args == ["finish"] {
+        return match caller.finish() {
+            Ok(()) => Reply {
+                stderr: String::new(),
+                code: 0,
+            },
+            Err(e) => failed(e),
+        };
+    }
     let Request { hello, stdio } = request;
     let [stdin, stdout, stderr] = stdio;
     use std::os::unix::process::CommandExt;

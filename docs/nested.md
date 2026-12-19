@@ -73,6 +73,19 @@ ends it at once; either way it exits with the status of the first signal.
 Killed with SIGKILL, it cannot pass anything on, and its command is ended
 as when the session's turn ends.
 
+## Finishing your own launch
+
+Run `hrafnar finish` in a tool call of a Claude Code session started by
+hrafnar with nested calls available. A successful command closes the launch
+to messages and lets the current tool batch complete. The launch exits 0
+after Claude stops and hrafnar records the turn and confirms teardown.
+Unconfirmed teardown exits 3. An operator abort still takes precedence.
+
+If a message already committed its interrupt, finish fails and the launch
+can continue with that message. A finish applies only to the invocation
+that made the call. `message --launch` and `message --no-continue` report
+non-delivery when finish wins.
+
 ## Limits
 
 A session can't message or interrupt its own turn, or the turn of a session

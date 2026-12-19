@@ -530,6 +530,9 @@ async fn dispatch(
 
     match &cli.command {
         Some(cli::Command::Man { topic }) => return Ok(man::run(topic.as_deref())),
+        Some(cli::Command::Finish) => anyhow::bail!(
+            "run hrafnar finish with no options inside a brokered Claude Code tool call"
+        ),
         Some(cli::Command::Hook { .. }) => {
             unreachable!("run handles the hook before dispatch")
         }

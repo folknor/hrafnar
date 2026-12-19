@@ -197,6 +197,7 @@ fn start(exec: Executor, depth: u32) -> (Broker, Lifecycle, Admission, Settlemen
         &crate::sessions::handoff::RunId::default(),
         None,
         &root,
+        None,
     );
     (broker, root, admission, settlement)
 }

@@ -1214,6 +1214,13 @@ impl ClaudeMetrics {
     /// treated as a failure rather than a success: a harness that stopped
     /// reporting it should fail loudly, not pass every run off as answered.
     /// maki additionally needs `stop_reason: "end_turn"`, for the same reason.
+    pub(super) fn hook_stopped(&self) -> bool {
+        !self.results_read.work_after_result
+            && !self.results_read.read_failed
+            && matches!(&self.last_result, Some(LastResult::Read { result, .. })
+                if result.terminal_reason.as_deref() == Some("hook_stopped"))
+    }
+
     pub(super) fn conclude(&self, stderr: &str) -> Result<ClaudeOutcome> {
         let harness = self.dialect.harness();
         let Some(last) = &self.last_result else {

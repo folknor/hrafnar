@@ -262,7 +262,7 @@ pub(super) async fn steer(
             // Only a wait, which acts on nothing: the turn the launch starts
             // next, on whatever session, is routed to like any other.
             errln!("launch {target}: its run is being recorded; waiting for its handoff");
-            let outcome = interrupt_cmd::interrupt_observed(&session, &marker, None).await?;
+            let outcome = interrupt_cmd::interrupt_observed(&session, &marker, None, true).await?;
             if let Some(why) = outcome.audit_only_refusal() {
                 return Ok(Steered::Refused {
                     interrupted: false,
@@ -333,7 +333,7 @@ pub(super) async fn steer(
         errln!("launch {target}: interrupting its turn in flight on session {session}");
         launch.interrupting(&session, &marker.run_id)?;
         turn.requested = true;
-        let outcome = interrupt_cmd::interrupt_observed(&session, &marker, None).await;
+        let outcome = interrupt_cmd::interrupt_observed(&session, &marker, None, true).await;
         if let Ok(outcome) = &outcome {
             turn.outcome = Some(outcome.interrupted);
         }
@@ -350,6 +350,14 @@ pub(super) async fn steer(
                     return Err(super::unknown_take(&session, &why));
                 }
             }
+        }
+        if let Err(e) = &outcome
+            && e.is::<interrupt_cmd::Finishing>()
+        {
+            return Ok(Steered::Refused {
+                interrupted: false,
+                why: e.to_string(),
+            });
         }
         let outcome = outcome?;
         launch.interrupted(&session, outcome.interrupted);

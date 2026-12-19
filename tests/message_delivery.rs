@@ -56,6 +56,21 @@ elif [ -n "$RESUME" ] || [ "$MARK" = "seed" ]; then
   printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"$SID\",\"num_turns\":1,\"result\":\"GOT $PROMPT FROM $MARK\"}"
   exit 0
 fi
+if [ "$MARK" = "finish-holder" ]; then
+    request_finish() {
+        "$FINISH_BIN" finish
+        echo "$?" > "$HOME/finish-result"
+    }
+    trap 'request_finish; printf "%s\n" "{\"type\":\"result\",\"is_error\":true,\"session_id\":\"$SID\",\"terminal_reason\":\"aborted_tools\"}"; exit 0' INT
+    while [ ! -f "$HOME/finish-now" ]; do sleep 0.02; done
+    request_finish
+    while [ ! -f "$HOME/finish-end" ]; do sleep 0.02; done
+    if [ "$("$FINISH_BIN" hook claude-posttoolbatch --run "$HRAFNAR_WORKER_RUN" --data "$XDG_DATA_HOME")" = '{"continue":false}' ]; then
+        printf '%s\n' "{\"type\":\"result\",\"is_error\":true,\"session_id\":\"$SID\",\"terminal_reason\":\"hook_stopped\"}"
+        exit 0
+    fi
+    exit 1
+fi
 if [ "$MARK" != "auth-refusal" ]; then
 trap 'printf "%s\n" "{\"type\":\"result\",\"is_error\":true,\"session_id\":\"$SID\",\"num_turns\":1,\"subtype\":\"error_during_execution\",\"terminal_reason\":\"aborted_tools\"}"; exit 0' INT
 fi
@@ -788,4 +803,112 @@ fn a_closed_launch_refuses_messages_while_its_turn_is_in_flight() {
     );
     let _ = owner.wait_with_output();
     let _ = std::fs::remove_dir_all(&env.root);
+}
+
+#[test]
+fn a_published_sender_races_a_brokered_finish() {
+    for finish_first in [true, false] {
+        let env = Env::new();
+        let owner = env.spawn_with(
+            &["--harness", "claude", "--launch-id", "holder"],
+            "finish-holder",
+            b"the task",
+            &[("FINISH_BIN", env!("CARGO_BIN_EXE_hrafnar"))],
+        );
+        let sid = env.signalable();
+        let data = env.root.join("data");
+        let inflight = data.join("hrafnar/inflight");
+        let run = hrafnar::inflight::read_live(Some(&data))
+            .into_iter()
+            .find(|marker| marker.session_id == sid)
+            .expect("holder in flight")
+            .run_id
+            .clone();
+        let marker = inflight.join(format!("{sid}.{run}.json"));
+        let original = std::fs::read(&marker).expect("live marker");
+        let mut waiting: serde_json::Value =
+            serde_json::from_slice(&original).expect("marker JSON");
+        waiting["signal_ready"] = false.into();
+        let update = |bytes: &[u8]| {
+            let temp = env.root.join("test-marker");
+            std::fs::write(&temp, bytes).expect("write marker");
+            std::fs::rename(temp, &marker).expect("install marker");
+        };
+        update(&serde_json::to_vec(&waiting).expect("paused marker"));
+
+        // The sender can publish but cannot pin a signalable keeper yet.
+        let sender = env.spawn(
+            &["message", "--launch", "holder", "--launch-id", "sender"],
+            "sender",
+            b"handoff",
+        );
+        let slot = inflight.join(format!("{sid}.{run}.mailbox"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        let sender_journal = data.join("hrafnar/launches/journal/sender.jsonl");
+        while !slot.exists()
+            || !std::fs::read_to_string(&sender_journal)
+                .is_ok_and(|journal| journal.contains("\"interrupting\""))
+        {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "sender did not publish"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        if finish_first {
+            std::fs::write(env.root.join("home/finish-now"), "").expect("call finish");
+            let closed = data.join("hrafnar/launches/ids/holder.closed");
+            while !closed.exists() {
+                assert!(std::time::Instant::now() < deadline, "finish did not close");
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            update(&original);
+            for args in [
+                vec!["message", "--launch", "holder"],
+                vec!["message", sid.as_str()],
+            ] {
+                let later = env
+                    .spawn(&args, "sender", b"late")
+                    .wait_with_output()
+                    .expect("later sender exits");
+                assert_eq!(
+                    later.status.code(),
+                    Some(4),
+                    "{args:?}: {}",
+                    String::from_utf8_lossy(&later.stderr)
+                );
+            }
+            std::fs::write(env.root.join("home/finish-end"), "").expect("finish tool batch");
+        } else {
+            // Let the sender commit. The holder attempts finish from the
+            // fixture's interrupt handler, before it returns its result.
+            update(&original);
+        }
+        let sender = sender.wait_with_output().expect("sender exits");
+        let owner = owner.wait_with_output().expect("holder exits");
+        let stdout = String::from_utf8_lossy(&owner.stdout);
+        let stderr = String::from_utf8_lossy(&owner.stderr);
+        assert!(owner.status.success(), "{stdout}{stderr}");
+        let result =
+            std::fs::read_to_string(env.root.join("home/finish-result")).expect("finish attempted");
+        assert_eq!(result.trim(), if finish_first { "0" } else { "1" });
+        assert_eq!(
+            sender.status.code(),
+            Some(if finish_first { 4 } else { 0 }),
+            "{}{}",
+            String::from_utf8_lossy(&sender.stdout),
+            String::from_utf8_lossy(&sender.stderr)
+        );
+        if finish_first {
+            assert!(stdout.contains("self finished: true"), "{stdout}");
+            assert!(!stdout.contains("GOT handoff"), "{stdout}");
+        } else {
+            assert!(
+                stdout.contains("GOT handoff FROM finish-holder"),
+                "{stdout}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&env.root);
+    }
 }

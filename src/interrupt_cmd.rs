@@ -161,8 +161,19 @@ pub async fn interrupt(session_id: &str, data_root: Option<&Path>) -> Result<Out
             "no run of session {session_id} is in flight on this host\n  `hrafnar ps` lists the ones that are"
         ),
     };
-    interrupt_observed(session_id, marker, data_root).await
+    interrupt_observed(session_id, marker, data_root, false).await
 }
+
+#[derive(Debug)]
+pub(crate) struct Finishing;
+
+impl std::fmt::Display for Finishing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the launch is finishing and takes no more messages")
+    }
+}
+
+impl std::error::Error for Finishing {}
 
 /// Message has already selected and project-validated this exact observation.
 /// Reacquiring a different target here could interrupt an unvalidated project.
@@ -170,6 +181,7 @@ pub(crate) async fn interrupt_observed(
     session_id: &str,
     marker: &crate::inflight::Live,
     data_root: Option<&Path>,
+    for_message: bool,
 ) -> Result<Outcome> {
     let data = crate::data::DataDir::from_override(data_root);
     let pending = marker.phase == crate::inflight::Phase::HandoffPending;
@@ -219,9 +231,24 @@ pub(crate) async fn interrupt_observed(
         data_root,
         run_id: &run_id,
     };
-    let Some((pinned, keeper)) = target.next_signalable(None).await? else {
+    if for_message && crate::finish::finished(&data, &run_id) {
+        return Err(Finishing.into());
+    }
+    let ready = target.next_signalable(None).await;
+    if for_message && crate::finish::finished(&data, &run_id) {
+        return Err(Finishing.into());
+    }
+    let Some((pinned, keeper)) = ready? else {
         return wait_handoff(session_id, marker, harness, &data, &run_id).await;
     };
+    let decision = for_message
+        .then(|| crate::finish::Decision::lock(&data, &run_id))
+        .transpose()?;
+    if let Some(decision) = &decision
+        && !decision.commit_signal()?
+    {
+        return Err(Finishing.into());
+    }
     // Exact request paths make even a late request harmless to later runs.
     marker.request(&data)?;
     if let Err(e) = pinned.signal(libc::SIGINT) {
@@ -232,6 +259,7 @@ pub(crate) async fn interrupt_observed(
             keeper.pid()
         );
     }
+    drop(decision);
     // The request stands until the invocation consumes it, at its process's
     // settlement or before it starts another. If the signalled process ended
     // without it, a further process of the same invocation (agy's next

@@ -26,7 +26,7 @@ pub enum CommandExit {
     /// confirmed. Outranks `Failed`: processes that may still be changing the
     /// tree are checked before anything is retried.
     LeftRunning,
-    /// `hrafnar message --no-continue`: no run took the message and nothing
+    /// No run took the message and nothing
     /// was sent, and no turn it targeted was recorded as interrupted. Says
     /// nothing about whether the session may be advanced.
     NotDelivered,

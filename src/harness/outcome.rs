@@ -40,6 +40,8 @@ pub enum Answer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EndedBy {
     Natural,
+    /// Claude stopped after a tool batch at its invocation's request.
+    SelfFinished,
     /// An interrupt request (`hrafnar interrupt`, `hrafnar message`, or
     /// `hrafnar` being told to stop) ended a turn that had no answer. The
     /// cause says which.
@@ -326,10 +328,10 @@ impl Outcome {
         self.answer != Answer::None
     }
 
-    /// The exit-status verdict: no answer, or an answer `hrafnar` could not
-    /// vouch for. A non-zero exit after an answer does not fail a run.
+    /// The exit-status verdict. Success requires an answer or a verified
+    /// self-finish, and any unverified result fails the run.
     pub fn failed(&self) -> bool {
-        self.unverified.is_some() || !self.has_answer()
+        self.unverified.is_some() || !(self.has_answer() || self.ended_by == EndedBy::SelfFinished)
     }
 
     /// A stated reason for producing nothing: the one death no retry or wake
@@ -346,7 +348,7 @@ impl Outcome {
     /// Why `hrafnar` ended the process, if it did.
     pub fn termination(&self) -> Option<&Termination> {
         match &self.ended_by {
-            EndedBy::Natural => None,
+            EndedBy::Natural | EndedBy::SelfFinished => None,
             EndedBy::Interrupted(why) | EndedBy::Killed(why) => Some(why),
         }
     }
@@ -385,6 +387,7 @@ impl Outcome {
                     .map_or(Termination::OperatorInterrupt, Termination::parse),
             ),
             (false, Some(why)) => EndedBy::Killed(Termination::parse(&why)),
+            (false, None) if d.self_finished => EndedBy::SelfFinished,
             (false, None) => EndedBy::Natural,
         };
         // A token this build does not know reads as `Other`, its raw word kept.
@@ -405,7 +408,9 @@ impl Outcome {
     /// Text when a turn returned no reportable text. Evidence classification is
     /// already complete; process exit alone does not decide whether a turn died.
     pub fn placeholder(&self, harness: super::Harness) -> String {
-        if let Some(reason) = &self.stated {
+        if self.ended_by == EndedBy::SelfFinished {
+            "(finished by a tool call)".into()
+        } else if let Some(reason) = &self.stated {
             format!("({harness} ended the turn: {reason})")
         } else if self.interrupted() {
             "(interrupted before a final answer)".into()
@@ -428,6 +433,9 @@ impl Outcome {
     /// `hrafnar sessions` says what the run printed.
     pub fn lines(&self, f: &StatusFacts<'_>) -> Vec<String> {
         let mut out = vec![format!("captured: {}", self.answer == Answer::Captured)];
+        if self.ended_by == EndedBy::SelfFinished {
+            out.push("self finished: true".into());
+        }
         // Right after `captured`, ahead of every other outcome line: the
         // harness said why the turn ended, which reframes the exit code above,
         // and the next move follows from it.

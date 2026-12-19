@@ -135,12 +135,22 @@ fn worker_hook_settings(runtime: &HarnessRuntime) -> Option<String> {
             "--data", base.to_str()?,
         ],
     });
-    Some(
-        serde_json::json!({
-            "hooks": { "PreToolUse": [ { "matcher": "Bash", "hooks": [hook] } ] }
-        })
-        .to_string(),
-    )
+    let finish = serde_json::json!({
+        "type": "command",
+        "command": exe.to_str()?,
+        "args": [
+            "hook", "claude-posttoolbatch",
+            "--run", runtime.run_id.as_str(),
+            "--data", base.to_str()?,
+        ],
+    });
+    let mut settings = serde_json::json!({
+        "hooks": { "PreToolUse": [ { "matcher": "Bash", "hooks": [hook] } ] }
+    });
+    if runtime.broker.is_some() && crate::launches::current().is_some() {
+        settings["hooks"]["PostToolBatch"] = serde_json::json!([{ "hooks": [finish] }]);
+    }
+    Some(settings.to_string())
 }
 
 /// The argv for one launch, after the harness command's own leading args.
@@ -510,7 +520,7 @@ pub(super) async fn run_claude_compat(
     let concluded = metrics.conclude(&stderr);
     let turns = metrics.turn_count();
     let usage = metrics.whole_usage();
-    let denials = metrics.denials;
+    let denials = metrics.denials.clone();
     // Every established turn records its digest, a clean answer included:
     // exit, capture, turns and usage are what an orchestrator accounts a run
     // by, whatever became of it, as codex's always are.
@@ -549,7 +559,7 @@ pub(super) async fn run_claude_compat(
     let stderr_said = !stripped_stderr.trim().is_empty();
 
     let mut blocked = None;
-    let (text, outcome, session_id) = match concluded {
+    let (mut text, outcome, session_id) = match concluded {
         Ok(ClaudeOutcome::Answered { text, session_id }) => {
             (text, Outcome::answered(Answer::Captured), session_id)
         }
@@ -643,7 +653,20 @@ pub(super) async fn run_claude_compat(
             ));
         }
     };
-    let outcome = settle(outcome);
+    let mut outcome = settle(outcome);
+    if harness == Harness::Claude
+        && !interrupt_requested
+        && !runtime.lifecycle.stop_requested()
+        && status.code() == Some(0)
+        && metrics.hook_stopped()
+        && crate::finish::finished(&runtime.data, &runtime.run_id)
+    {
+        text.clear();
+        outcome = Outcome {
+            ended_by: super::outcome::EndedBy::SelfFinished,
+            ..Outcome::no_answer()
+        };
+    }
     // A death's stderr, escapes stripped first since one can split the
     // token, the only account of it (`death_stderr`).
     let digest = Digest {

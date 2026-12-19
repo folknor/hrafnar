@@ -536,20 +536,24 @@ pub enum Declines {
     Cap,
     /// Its `hrafnar` was told to stop.
     Stopping,
+    /// The running tool requested a finish.
+    Finished,
 }
 
 /// `launches/ids/ID.closed`: the launch's promise that no run of it takes a
 /// message submitted from now on, published by its owner the moment that is
 /// certain, so a sender can refuse before interrupting a turn for nothing.
-/// Both reasons are monotonic for the launch: one launch is one process, its
-/// one owner loop counts the messages it took, and a stop is never lifted.
+/// Closure is monotonic for the launch: the owner counts its takes, a stop
+/// is never lifted, and a finish reservation is irrevocable.
 ///
-/// It refuses new submissions only. A take already past its checks when the
-/// closure is published still accepts the message it found, which its sender
+/// Cap and stop refuse new submissions. A take already past its checks when
+/// that closure is published still accepts the message it found, which its sender
 /// learns by settling, as always. The owner's own checks
 /// (`app::launch::take_message`) stay the authority; the closure is written
 /// only once they would already decline, and a failed write leaves the
-/// sender to learn the decline after the turn, as from an older owner.
+/// sender to learn the decline after the turn, as from an older owner. A
+/// finish reservation also prevents the exact invocation from taking a
+/// message already in the slot, through the invocation decision lock.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Closure {
     pub declines: Declines,
@@ -563,6 +567,7 @@ impl Closure {
                 "launch {id} has taken as many messages as one launch takes, and takes no more"
             ),
             Declines::Stopping => format!("launch {id} is stopping, and takes no more messages"),
+            Declines::Finished => format!("launch {id} is finishing, and takes no more messages"),
         }
     }
 }
@@ -572,6 +577,23 @@ pub fn read_closure(data: &DataDir, id: &LaunchId) -> std::io::Result<Option<Clo
         return Err(std::io::Error::other("no data directory"));
     };
     read_json(&dir.join(format!("{}.closed", id.as_str())))
+}
+
+pub(crate) fn close_mailbox(
+    data: &DataDir,
+    id: &LaunchId,
+    declines: Declines,
+) -> std::io::Result<()> {
+    let dir = ids_dir(data).ok_or_else(|| std::io::Error::other("no data directory"))?;
+    let closure = Closure {
+        declines,
+        epoch: crate::harness::now_epoch_secs(),
+    };
+    let bytes = serde_json::to_vec(&closure).map_err(std::io::Error::other)?;
+    match publish_new(&dir.join(format!("{id}.closed")), &bytes) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(()),
+        result => result,
+    }
 }
 
 /// One attempt as this process saw it, kept above the panic boundary: its
@@ -862,25 +884,11 @@ impl Launch {
     /// Publish that this launch takes no new message (`Closure`). The first
     /// reason stands; a failure is only warned about.
     pub fn close_mailbox(&self, declines: Declines) {
-        let Some(dir) = ids_dir(&self.0.data) else {
-            return;
-        };
-        let closure = Closure {
-            declines,
-            epoch: crate::harness::now_epoch_secs(),
-        };
-        let written = serde_json::to_vec(&closure)
-            .map_err(std::io::Error::other)
-            .and_then(|bytes| {
-                publish_new(&dir.join(format!("{}.closed", self.0.id.as_str())), &bytes)
-            });
-        match written {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(e) => errln!(
+        if let Err(e) = close_mailbox(&self.0.data, &self.0.id, declines) {
+            errln!(
                 "warning: could not record that launch {} takes no more messages: {e}",
                 self.0.id
-            ),
+            );
         }
     }
 

@@ -205,6 +205,7 @@ Subcommand names and aliases are reserved as archetype names.
 |---|---|
 | `message` | a subcommand |
 | `interrupt` | a subcommand |
+| `finish` | a subcommand |
 | `list` | a subcommand |
 | `ls` | a subcommand (alias of `list`) |
 | `ps` | a subcommand |

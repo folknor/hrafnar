@@ -403,6 +403,8 @@ pub struct DigestSummary {
     /// Ended by `hrafnar interrupt`: `jq 'select(.digest.interrupted)'`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub interrupted: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub self_finished: bool,
     /// Tool calls the permission gate refused (claude, maki and agy):
     /// `jq 'select(.digest.permission_denials > 0)'`.
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -468,6 +470,7 @@ impl Digest {
             stopped: outcome.stopped.as_ref().map(|s| s.kind.token().to_owned()),
             stopped_raw: outcome.stopped.as_ref().map(|s| s.raw.clone()),
             hrafnar_error: outcome.unverified.clone(),
+            self_finished: outcome.ended_by == EndedBy::SelfFinished,
             interrupted: matches!(outcome.ended_by, EndedBy::Interrupted(_)),
             permission_denials: self.denials.count,
             denied: self.denials.shown.clone(),

@@ -190,9 +190,9 @@ A prompt may already be recorded when a continuation refuses sign-in.
 
 `hrafnar message` exits with one of these codes:
 
-- **0**: the turn produced an answer, the run in flight took the message, or
-  a `--dry-run` previewed the message (a `--launch` dry run answers 4 and 6
-  as below)
+- **0**: the turn produced an answer or confirmed a tool-requested finish,
+  the run in flight took the message, or a `--dry-run` previewed it (a
+  `--launch` dry run answers 4 and 6 as below)
 - **1**: the turn produced no answer, including an interrupted turn, or
   `hrafnar` failed to verify it, or its answer could not be written to
   stdout (`hrafnar man run`); also any refusal not listed below, and a
@@ -200,7 +200,8 @@ A prompt may already be recorded when a continuation refuses sign-in.
 - **3**: something the turn started was left running; this outranks 1
 - **4**: no run took the message and no turn was interrupted. Applies to
   `--no-continue`, `--launch`, and a waiting sender whose target handed
-  off a provider refusal recorded only in the audit log
+  off a provider refusal recorded only in the audit log. A sender that
+  encounters a reserved finish also exits 4 without interrupting the turn
 - **5**: the same delivery refusals as exit 4, when the targeted turn
   was interrupted
 - **6**: with `--launch`, the launch has no run to take the message now, or

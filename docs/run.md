@@ -167,8 +167,9 @@ for the digest and quota reset lines.
 The exit status is the run's contract with the script or agent that started
 it:
 
-- **0**: the run produced an answer, and nothing it started is still
-  running. A dry run also exits 0.
+- **0**: the run produced an answer or confirmed a tool-requested finish
+  (`hrafnar man nested`), and nothing it started is still running. A dry
+  run also exits 0.
 - **1**: the run produced no answer, or `hrafnar` could not verify the
   answer. This covers a run that died, stalled, stated a failure or was
   interrupted, and any error before launch. An interrupt keeps 1 even when

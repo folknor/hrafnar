@@ -157,11 +157,19 @@ them interleave.
   files nobody can read again (`inflight::reclaim_mailboxes`); a slot whose
   run is still marked is left for that run to take.
 
+A Claude tool can reserve finish for its own invocation through the broker.
+The invocation lock serializes that reservation, message-driven interrupt
+commitment, and the take. Finish publishes launch closure while holding the
+lock. Even a sender that passed the last closure check settles its submission
+without signalling if finish won. The PostToolBatch hook reads the reservation
+and asks Claude to stop after the batch. The exact invocation's reservation
+and Claude's successful hook stop together establish a self-finished outcome.
+
 Most reasons an owner declines show only when the turn ends: leftovers, an
-id it could not bind (bound after the turn returns), a cold cache. Two are
-certain earlier and monotonic for the launch, since one process is one
-launch with one owner loop: it has taken its last allowed message, or its
-lifecycle was told to stop. The owner then publishes
+id it could not bind (bound after the turn returns), a cold cache. The cap
+and an owner stop are certain earlier and monotonic for the launch. There
+is one process and one owner loop per launch: it has taken its last allowed
+message, or its lifecycle was told to stop. The owner then publishes
 `launches/ids/LAUNCH.closed` (`launches::Closure`): for the cap before the
 turn that carries the last message starts, for a stop from a task watching
 the exact lifecycle `take_message` reads. The sender reads the closure of
@@ -169,9 +177,11 @@ the run's launch when it observes the run, again under the session lock
 before publishing, and once more after publishing and before the interrupt;
 on that last look it settles its message instead of interrupting, and an
 acceptance still wins. A closed launch with `--no-continue` or `--launch`
-refuses with nothing interrupted; otherwise the sender interrupts without
-publishing and continues the session itself, as after a decline. A closure
-that cannot be read refuses. A stop whose closure lands after that last look
+refuses with nothing interrupted. For a cap or stop, a plain sender
+interrupts without publishing and continues the session itself. A finish
+reservation also prevents a plain sender from signalling that invocation.
+A closure that cannot be read refuses. A stop whose closure lands after
+that last look
 is learned after the turn, as an ordinary decline: the interrupt it sent is
 real, so the answer is the run's, as below. An owner older than the closure
 never writes one, and is only learned about after the turn.

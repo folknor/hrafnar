@@ -722,12 +722,19 @@ impl Run {
         // Also before `go`: nothing the harness starts can call the broker
         // before its run is known there.
         let admission = runtime.broker.as_ref().map(|broker| {
+            let finish_data = (harness == Harness::Claude
+                && crate::launches::current().is_some()
+                && crate::finish::Decision::lock(&runtime.data, &runtime.run_id)
+                    .and_then(|decision| decision.begin())
+                    .is_ok())
+            .then(|| runtime.data.clone());
             let (admission, settlement) = broker.register(
                 contained.pid(),
                 runtime.depth,
                 &runtime.run_id,
                 runtime.predecessor.as_ref(),
                 &runtime.lifecycle,
+                finish_data,
             );
             // The invocation settles it, whatever becomes of this run.
             runtime

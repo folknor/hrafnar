@@ -99,6 +99,7 @@ pub mod data;
 pub mod deadline;
 pub mod entries;
 pub mod exit;
+mod finish;
 mod fsutil;
 pub mod git_watch;
 pub mod harness;

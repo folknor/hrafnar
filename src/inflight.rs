@@ -704,6 +704,11 @@ pub(crate) fn take_message(
     if !slot.exists() {
         return None;
     }
+    let decision = crate::finish::Decision::lock(data, run).ok()?;
+    if decision.finished().ok()? {
+        return None;
+    }
+    decision.ended().ok()?;
     let _lock = lock_session(sid.as_str(), data).ok()?;
     let text = std::fs::read_to_string(&slot).ok()?;
     std::fs::rename(&slot, &accepted).ok()?;
@@ -1096,16 +1101,19 @@ fn open_session_lock(
     data: &crate::data::DataDir,
     nonblocking: bool,
 ) -> std::io::Result<Option<LaunchLock>> {
-    use std::os::unix::io::AsRawFd;
     if !is_safe_session_id(session_id) {
         return Err(std::io::Error::other("session id is not a safe filename"));
     }
     let dir = data
         .inflight()
         .ok_or_else(|| std::io::Error::other("no data directory"))?;
+    open_lock(dir.join(format!("{session_id}.launch")), nonblocking)
+}
+
+pub(crate) fn open_lock(path: PathBuf, nonblocking: bool) -> std::io::Result<Option<LaunchLock>> {
     use std::os::unix::fs::MetadataExt;
-    std::fs::create_dir_all(&dir)?;
-    let path = dir.join(format!("{session_id}.launch"));
+    use std::os::unix::io::AsRawFd;
+    std::fs::create_dir_all(path.parent().expect("lock has a directory"))?;
     let operation = if nonblocking {
         libc::LOCK_EX | libc::LOCK_NB
     } else {
@@ -1313,6 +1321,76 @@ mod tests {
             "withdrawn is never taken"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn finish_races_a_published_message_and_its_interrupt() {
+        for order in [Some(true), Some(false), None] {
+            let (root, data, sid, run, marker) = mailbox_fixture();
+            let launch = crate::launches::LaunchId::try_from("holder".to_owned())
+                .expect("finish race fixture");
+            crate::finish::Decision::lock(&data, &run)
+                .expect("finish race fixture")
+                .begin()
+                .expect("finish race fixture");
+            // The sender is paused here, with its link in the mailbox but
+            // without having committed the interrupt.
+            let sub = {
+                let _session = lock_session(sid.as_str(), &data).expect("finish race fixture");
+                marker
+                    .publish(&data, "handoff")
+                    .expect("finish race fixture")
+                    .expect("finish race fixture")
+            };
+            let finish = || {
+                crate::finish::Decision::lock(&data, &run)
+                    .expect("finish race fixture")
+                    .reserve(&data, &launch)
+            };
+            let signal = || {
+                crate::finish::Decision::lock(&data, &run)
+                    .expect("finish race fixture")
+                    .commit_signal()
+                    .expect("finish race fixture")
+            };
+            let start = std::sync::Barrier::new(2);
+            let (finished, committed) = match order {
+                Some(true) => (finish().is_ok(), signal()),
+                Some(false) => {
+                    let committed = signal();
+                    (finish().is_ok(), committed)
+                }
+                None => std::thread::scope(|scope| {
+                    let holder = scope.spawn(|| {
+                        start.wait();
+                        finish().is_ok()
+                    });
+                    start.wait();
+                    let committed = signal();
+                    (holder.join().expect("holder finished"), committed)
+                }),
+            };
+            assert_ne!(finished, committed);
+            if finished {
+                assert_eq!(take_message(&data, &sid, &run), None);
+                assert_eq!(sub.settle(&data), Settled::Withdrawn);
+                assert!(
+                    crate::launches::read_closure(&data, &launch)
+                        .expect("finish race fixture")
+                        .is_some()
+                );
+            } else {
+                assert_eq!(take_message(&data, &sid, &run).as_deref(), Some("handoff"));
+                assert!(finish().is_err());
+                assert_eq!(sub.settle(&data), Settled::Accepted);
+                assert!(
+                    crate::launches::read_closure(&data, &launch)
+                        .expect("finish race fixture")
+                        .is_none()
+                );
+            }
+            let _ = std::fs::remove_dir_all(&root);
+        }
     }
 
     #[test]

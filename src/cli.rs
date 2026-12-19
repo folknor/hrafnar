@@ -137,8 +137,7 @@ grok run omits it when it captured a clean answer and exited 0:
   terminated by hrafnar
                     why hrafnar ended the turn: an interrupt, a signal, its
                     deadline, an agy quota refusal that left the turn open,
-                    or the codex stall watchdog, which also covers retries
-                    of a model at capacity
+                    or a stall watchdog for codex or agy
   last retry notice on a run with no answer, the latest request codex said
                     it was retrying, and how long before the end; codex may
                     have recovered since. Never a turn failure
@@ -274,7 +273,9 @@ message, in that run's environment; its caller gets the answer, and this
 command exits 0 once the run has taken the message. The turn is cut off and
 whatever it had not finished is lost. A run that cannot take it, because it is
 stopping or something it started survived, leaves the message to this command,
-which then continues the session itself, as it does an idle session.
+which then continues the session itself, as it does an idle session. A
+message racing a self-finish that already won exits 4 without interrupting
+the finishing turn.
 
 --no-continue never continues the session from this command: where it would,
 it prints `not delivered:` and exits 4, or 5 when the turn it acted on was
@@ -840,6 +841,12 @@ pub enum Command {
         json: bool,
     },
 
+    /// Finish the current hrafnar launch after this Claude Code tool batch.
+    /// Run as `hrafnar finish` inside a brokered tool call. A successful
+    /// reservation closes the launch to messages. A message that already
+    /// committed its interrupt can win instead.
+    Finish,
+
     /// List recent forensic bundles written for suspicious codex runs
     Incidents {
         /// Maximum number of incidents to list (most recent first)
@@ -880,6 +887,8 @@ pub enum Command {
 pub enum HookEvent {
     /// Claude Code's `PreToolUse`, registered for the Bash tool.
     ClaudePretooluse,
+    /// Claude Code's `PostToolBatch` for a worker that requests finish.
+    ClaudePosttoolbatch,
 }
 
 /// Selection chooses launch policy; assertion checks a recorded session's
@@ -919,6 +928,7 @@ impl Command {
             Self::Incidents { .. } => ProjectScope::Unscoped("hrafnar incidents"),
             Self::Ps { .. } => ProjectScope::Unscoped("hrafnar ps"),
             Self::Man { .. } => ProjectScope::Unscoped("hrafnar man"),
+            Self::Finish => ProjectScope::Unscoped("hrafnar finish"),
             Self::Hook { .. } => ProjectScope::Unscoped("hrafnar hook"),
         }
     }
@@ -941,6 +951,7 @@ fn project_refusals() -> String {
         Command::Incidents { limit: 20 },
         Command::Ps { json: false },
         Command::Man { topic: None },
+        Command::Finish,
         Command::Hook {
             event: HookEvent::ClaudePretooluse,
             run: None,
