@@ -115,6 +115,7 @@ impl Termination {
             .map(|secs| Self::Stop(StopCause::Deadline { secs }));
         match text {
             StopCause::SIGNAL_TEXT => Self::Stop(StopCause::Signal),
+            StopCause::CALLER_LOST_TEXT => Self::Stop(StopCause::CallerLost),
             OPERATOR_TEXT => Self::OperatorInterrupt,
             STRANDED_TEXT => Self::Watchdog(WatchdogTermination::Stranded),
             _ => match stalled.or(deadline) {

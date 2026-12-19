@@ -316,7 +316,7 @@ async fn an_overdue_command_ends_with_the_status_fixed_first() {
         if settled {
             launch.seal(expected.code());
         }
-        let exit = run_out(&lifecycle, &launch, cause, overdue).await;
+        let exit = run_out(&lifecycle, Some(&launch), cause, overdue).await;
         assert_eq!(exit, expected);
         assert!(lifecycle.stop_requested());
         assert_eq!(lifecycle.stop_cause(), cause);

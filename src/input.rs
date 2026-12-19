@@ -65,7 +65,7 @@ async fn read_until_stopped(
     }
 }
 
-fn read_capped(source: impl Read) -> Result<Option<String>> {
+pub(crate) fn read_capped(source: impl Read) -> Result<Option<String>> {
     let mut buf = String::new();
     source
         .take(MAX_STDIN_BYTES as u64 + 1)

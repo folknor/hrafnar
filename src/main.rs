@@ -6,9 +6,15 @@ fn main() -> std::process::ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(hrafnar::keeper::ARG.as_ref()) {
         std::process::exit(hrafnar::keeper::main());
     }
-    // Both before any other thread exists: one changes the environment, the
-    // other the signal mask threads inherit.
+    // The far end of `-H`: threads only, and no runtime to share a process
+    // with the command it starts.
+    if std::env::args_os().nth(1).as_deref() == Some(hrafnar::remote::SERVE_ARG.as_ref()) {
+        std::process::exit(hrafnar::remote::serve::main());
+    }
+    // All before any other thread exists: two change the environment, the
+    // last the signal mask threads inherit.
     hrafnar::broker::capture_relay_context();
+    hrafnar::remote::capture_served();
     hrafnar::process::own_signals();
     hrafnar::out::init();
     let _flush = hrafnar::out::FlushOnPanic;

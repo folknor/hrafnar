@@ -83,7 +83,7 @@ impl CommandExit {
     pub fn of_error(e: &anyhow::Error) -> Self {
         match e.downcast_ref::<Stopped>().map(Stopped::cause) {
             Some(StopCause::Deadline { .. }) => Self::DeadlinePassed,
-            Some(StopCause::Signal) | None => Self::Failed,
+            Some(StopCause::Signal | StopCause::CallerLost) | None => Self::Failed,
         }
     }
 

@@ -380,6 +380,14 @@ fn print_launch(view: &crate::launches::LaunchView, depth: usize) {
     for (key, value) in &view.tags.labels {
         outln!("{pad}  label: {key}={value}");
     }
+    // A launch `-H` submitted from another host: the nonce is what that
+    // host's client named to tell this record from another under the id.
+    if let Some(origin) = &view.tags.origin_host {
+        outln!("{pad}  submitted from: {origin}");
+    }
+    if let Some(submission) = &view.tags.submission {
+        outln!("{pad}  submission: {submission}");
+    }
     if let Some(session) = &view.tags.claude_code_session {
         outln!("{pad}  claude code session: {session}");
     }

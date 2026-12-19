@@ -5,6 +5,12 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `-H HOST` runs a command on another host over ssh, which runs, records
+  and owns it (`hrafnar man remote`). The same build must be installed
+  there. A lost link exits 3 with a launch id and a submission nonce to
+  look the run up by; `hrafnar sessions --launch` shows `submission:` and
+  `submitted from:` for such a launch.
+
 - `hrafnar --version` (`-V`) prints the version and the build's source
   identity, a hash of every file the binary was built from. Two builds of
   the same source agree on it.

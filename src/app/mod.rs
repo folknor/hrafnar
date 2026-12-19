@@ -189,11 +189,17 @@ fn launch_verb(cli: &Cli) -> Option<crate::launches::Verb> {
 /// does, so a caller's id names it from its first effect, and a launch that
 /// fails on the spot still records how it ended.
 fn admit(cli: &Cli) -> Result<Option<SealOnDrop>> {
-    let requested = cli
-        .launch_id
-        .clone()
-        .map(crate::launches::LaunchId::try_from)
-        .transpose()?;
+    // A command `-H` submitted from another host takes the launch id that
+    // host chose or minted, and printed already if it minted it.
+    let served = crate::remote::served();
+    let requested = match served.and_then(|s| s.launch.as_ref()) {
+        Some(name) => Some(crate::launches::LaunchId::try_from(name.id.clone())?),
+        None => cli
+            .launch_id
+            .clone()
+            .map(crate::launches::LaunchId::try_from)
+            .transpose()?,
+    };
     let Some(verb) = launch_verb(cli) else {
         if requested.is_some() {
             bail!(
@@ -218,7 +224,15 @@ fn admit(cli: &Cli) -> Result<Option<SealOnDrop>> {
         }
         return Ok(None);
     };
-    let tags = crate::launches::Tags::observe(&cli.labels)?;
+    let mut tags = crate::launches::Tags::observe(&cli.labels)?;
+    if let Some(served) = served {
+        // As the submitting host knew them, never looked up here.
+        tags.claude_code_session
+            .clone_from(&served.claude_code_session);
+        tags.caller.clone_from(&served.caller);
+        tags.submission = Some(served.submission.clone());
+        tags.origin_host = Some(served.origin_host.clone());
+    }
     let minted = requested.is_none();
     let launch = crate::launches::Launch::admit_tagged(
         crate::data::DataDir::process(),
@@ -249,6 +263,10 @@ pub async fn run() -> CommandExit {
     // slots are for launches, and a hook has nothing to run there. It writes
     // its observation itself, into the store `--data` names, and is quiet.
     if let Some(cli::Command::Hook { event, run, data }) = &cli.command {
+        if cli.host.is_some() {
+            errln!("error: -H: a hook answers for the Claude Code session on this host");
+            return CommandExit::Usage;
+        }
         hook::run(*event, run.as_deref(), data.as_deref());
         return CommandExit::Success;
     }
@@ -265,6 +283,20 @@ pub async fn run() -> CommandExit {
         .map(|secs| Deadline::new(secs, started, crate::broker::relay_context().deadline));
     if let Some(exit) = nested(deadline).await {
         return exit;
+    }
+    // After the relay, so a session's `-H` goes to the hrafnar that launched
+    // it, which has ssh; then handed to the host as a whole.
+    if let Some(host) = cli.host.as_deref() {
+        // The Claude Code session this is typed in is on this host, so its
+        // caller hook is provisioned here, as for a launch that runs here.
+        if crate::remote::client::launches(&cli)
+            && crate::broker::relay_context().parent_run.is_none()
+            && !crate::broker::inside_worker()
+            && std::env::var_os(crate::launches::Tags::SESSION_VAR).is_some_and(|v| !v.is_empty())
+        {
+            provision::ensure_hook();
+        }
+        return crate::remote::client::run(&cli, host, deadline).await;
     }
     let lifecycle = crate::supervisor::Lifecycle::default();
     let exit = match supervised(&cli, started, deadline, &lifecycle).await {
@@ -307,6 +339,14 @@ async fn supervised(
         // Resolve once before any command work; no filesystem effects.
         let _ = crate::data::DataDir::process();
     }
+    // A command submitted from another host whose deadline ran out on the
+    // way is refused before it is admitted, so nothing of it starts here.
+    if crate::remote::served().is_some() && deadline.is_some_and(|d| d.remaining().is_zero()) {
+        errln!(
+            "error: the deadline passed before this host took the command. Nothing was started."
+        );
+        return Ok(CommandExit::DeadlinePassed);
+    }
     let seal = admit(cli)?;
     // A launch from a Claude Code session the operator started (not one
     // hrafnar started, whose hook is on its command line): make sure that
@@ -315,6 +355,7 @@ async fn supervised(
     if seal.is_some()
         && crate::broker::relay_context().parent_run.is_none()
         && !crate::broker::inside_worker()
+        && crate::remote::served().is_none()
         && std::env::var_os(crate::launches::Tags::SESSION_VAR).is_some_and(|v| !v.is_empty())
     {
         provision::ensure_hook();
@@ -328,8 +369,16 @@ async fn supervised(
         lifecycle.clone(),
         seal.as_ref().map(|s| s.0.clone()),
     );
+    crate::remote::say_ready();
     if let (Some(deadline), Some(seal)) = (deadline, &seal) {
         crate::supervisor::install_deadline(lifecycle.clone(), seal.0.clone(), deadline);
+    }
+    if let Some(lifeline) = crate::remote::take_lifeline() {
+        crate::supervisor::install_caller_watch(
+            lifecycle.clone(),
+            seal.as_ref().map(|s| s.0.clone()),
+            lifeline,
+        );
     }
     let result = dispatch(cli, started, seal.as_ref().map(|s| &s.0), lifecycle).await;
     // What reached stdout is part of the status the launch is sealed with: a

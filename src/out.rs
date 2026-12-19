@@ -114,6 +114,34 @@ pub fn stdout(text: &str) {
     }
 }
 
+/// Write bytes another hrafnar printed to its stdout (`remote`), as `stdout`
+/// writes text: a closed pipe ends delivery, and the bytes after it are
+/// dropped.
+#[allow(clippy::disallowed_methods)]
+pub fn stdout_bytes(bytes: &[u8]) {
+    if bytes.is_empty() {
+        return;
+    }
+    let mut sink = STDOUT.lock().unwrap_or_else(PoisonError::into_inner);
+    if !matches!(*sink, Sink::Open) {
+        return;
+    }
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = out.write_all(bytes).and_then(|()| out.flush()) {
+        *sink = if e.kind() == std::io::ErrorKind::BrokenPipe {
+            Sink::Closed
+        } else {
+            Sink::Failed(Some(e))
+        };
+    }
+}
+
+/// Queue bytes another hrafnar printed to its stderr (`remote`), as `post`
+/// queues text: never waiting for a reader.
+pub fn post_bytes(bytes: &[u8]) {
+    post(&String::from_utf8_lossy(bytes));
+}
+
 /// Descriptor 2 itself: std's stderr would hold its lock for as long as a
 /// write blocks, and anything in the process taking that lock would block too.
 struct Descriptor;

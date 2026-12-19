@@ -1,0 +1,94 @@
+# Running on another host
+
+`-H HOST` runs a `hrafnar` command on another host instead of this one,
+over ssh. Every command takes it except `hook`:
+
+```sh
+echo "review the parser" | hrafnar -H bygg -p review
+hrafnar -H bygg ps
+hrafnar -H bygg message ID < followup.txt
+```
+
+## What runs where
+
+The command is a submission to HOST, run there by HOST's own `hrafnar` as
+if you had typed it there. HOST runs the harness, checks its version,
+holds its claims and keeps its records: the session, the launch and its
+transcript live on HOST, and follow-ups go there too, with
+`hrafnar -H HOST message ID` and `hrafnar -H HOST sessions ID`.
+
+This host records nothing about it, and its own launches make no claim
+about it. A `-H` call made inside a session `hrafnar` launched goes, like
+any nested call, to the `hrafnar` that launched the session, which runs it
+on HOST. The session's launch settles without it, so work that could race
+it there is yours to check, with `hrafnar -H HOST sessions --launch ID`.
+
+`-C` names a project in HOST's own registry (`[_projects.HOST]` in its
+global config). Without `-C`, the command runs in the same directory path
+on HOST as here. When that path does not exist there, a command that
+takes its project from the directory is refused: a run, `init`, the
+session list and a relative `-C`. The rest run from HOST's home, saying
+so: `list`, a named `-C`, a command whose project comes from its session,
+and one that acts on the whole host.
+
+`-H` can't be used under `HRAFNAR_CONFIG_FILE`, whose file is on this
+host. `-H` naming this host goes through ssh like any other, so it fails
+where a host refuses ssh to itself.
+
+## What HOST needs
+
+- the same `hrafnar` build, on the PATH an ssh command gets there or in
+  `~/.cargo/bin`. `hrafnar --version` names a build's source identity; a
+  different build is refused before anything is sent.
+- an ssh login this host can make without a prompt. `ssh` runs in batch
+  mode with your own ssh config, without a terminal, forwarding or
+  connection sharing. `HRAFNAR_SSH` names another program to run in its
+  place, with the same arguments.
+
+To see which harnesses HOST has, and whether its `hrafnar` supports them,
+run `hrafnar -H HOST list --json`.
+
+## Stdin, output and the exit status
+
+A run or a message reads all of stdin here first, then sends it. Its
+launch id is chosen here before anything is sent: yours from
+`--launch-id`, or one minted and printed as `launch: ID`. HOST's stdout
+and stderr arrive as HOST prints them, and the command exits with HOST's
+status. A launch that HOST could not confirm over exits 3.
+
+Signals behave as on a direct call: the first Ctrl-C, SIGTERM or SIGHUP
+ends the turn on HOST and records it, a second forces HOST's exit, and a
+third stops waiting, as a lost link does. `--deadline-secs` holds on HOST
+from the time left when the command was sent, so the time it took to get
+there is added to it. A command whose deadline ran out on the way starts
+nothing there and exits 7.
+
+Output that HOST could not relay in full, because something its command
+left running kept printing after it ended, is reported, and a command
+that would have succeeded exits 1.
+
+## When the link is lost
+
+If the connection drops, or nothing comes from HOST for two minutes,
+after the command was sent, how it ended on HOST is unknown. A command
+that is no launch, such as `list`, exits 1 saying its output may be
+incomplete. A run or a message exits 3 and prints the launch id and a
+submission nonce:
+
+```text
+error: the link closed. How the command ended on bygg is unknown, and it
+may still be running there.
+  Look it up with `hrafnar -H bygg sessions --launch ID`: that record is
+  this submission's when it shows submission NONCE.
+```
+
+A record under that id shows `submission:`. When it is not the nonce
+printed here, or there is no record, this submission's outcome stays
+unknown.
+
+On HOST, a command that loses its link at once, or hears nothing from
+this host for two minutes, is stopped as its deadline would stop it: its
+turns are ended and recorded as `hrafnar lost the host it was run from`,
+and the session can be messaged. A grok turn can't be interrupted, so it
+is ended without an answer. Nothing reconnects: what HOST printed after
+the link was lost is in HOST's records, not here.

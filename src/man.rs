@@ -82,6 +82,12 @@ const TOPICS: &[Topic] = &[
         content: include_str!("../docs/sandbox.md"),
     },
     Topic {
+        name: "remote",
+        summary: "-H HOST: running a command on another host over ssh",
+        path: "docs/remote.md",
+        content: include_str!("../docs/remote.md"),
+    },
+    Topic {
         name: "writable-roots",
         summary: "the paths outside the project a write run may write: build, cargo and package manager stores",
         path: "docs/writable-roots.md",

@@ -496,6 +496,24 @@ objection to `list --json` as the probe, and corrected C5 into this:
 
 Converged with codex (session 01a28db3) after round 4.
 
+## Implementation status
+
+Steps 1, 2 and 4 landed as their own commits; step 3 (the stop arbiter and
+`StopCause::CallerLost`) landed with step 5, which is the first to produce
+the cause. A codex review of step 5 (session 01a28dcb) found 13 defects;
+all but one were fixed before the commit:
+
+- Left open: the signal supervisor and `run_out` still run separate
+  teardowns when a signal arrives while a deadline or a lost caller is
+  running the command out. The deadline already had that interplay; it is
+  not new with `-H`.
+- Mitigated, not closed: two signals sent close together can reach the far
+  command as one. `__serve` spaces forwarded signals 250ms apart and holds
+  them until the command says its handlers are in place.
+
+Not yet done: a run across two real tailnet hosts. It needs the same build
+installed on both.
+
 ## Implementation order
 
 1. SIGHUP handled as SIGTERM by the signal supervisor and the broker

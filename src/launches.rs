@@ -131,6 +131,15 @@ pub struct Tags {
     /// at admission; absent when that is not known.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub caller: Option<crate::callers::Caller>,
+    /// For a launch submitted from another host (`hrafnar -H`): the nonce its
+    /// client made before sending it, which tells this submission's record
+    /// from another under the same launch id. The caller and session above
+    /// are then as that host knew them, taken as given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub submission: Option<String>,
+    /// The host such a launch was submitted from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin_host: Option<String>,
 }
 
 impl Tags {
@@ -155,6 +164,8 @@ impl Tags {
                 .ok()
                 .filter(|id| crate::harness::SessionId::is_safe(id)),
             caller: None,
+            submission: None,
+            origin_host: None,
         })
     }
 }
@@ -654,8 +665,12 @@ impl Launch {
             (None, Some(session)) => Some(crate::callers::Scope::Root { session }),
             (None, None) => None,
         };
+        // A submission from another host carries its caller as that host
+        // resolved it; this host's hook store knows nothing about it.
         let held = match (&requested, scope) {
-            (Some(id), Some(_)) => crate::callers::hold(data, id.as_str()),
+            (Some(id), Some(_)) if tags.submission.is_none() => {
+                crate::callers::hold(data, id.as_str())
+            }
             _ => None,
         };
         if let (Some(held), Some(scope)) = (&held, scope) {

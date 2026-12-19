@@ -33,6 +33,12 @@ impl Deadline {
         self.at_ns
     }
 
+    /// What is left of it now. A monotonic reading means nothing on another
+    /// host, so that is what crosses to one (`remote::Hello`).
+    pub fn remaining(self) -> Duration {
+        Duration::from_nanos(self.at_ns.saturating_sub(monotonic_ns()))
+    }
+
     /// The moment, for this process's timers. Now, once it has passed.
     pub fn at(self) -> tokio::time::Instant {
         let left = Duration::from_nanos(self.at_ns.saturating_sub(monotonic_ns()));
@@ -44,7 +50,8 @@ impl Deadline {
     }
 }
 
-fn monotonic_ns() -> u64 {
+/// Now on `CLOCK_MONOTONIC`, in nanoseconds: the clock a deadline is held on.
+pub fn monotonic_ns() -> u64 {
     let mut now = libc::timespec {
         tv_sec: 0,
         tv_nsec: 0,

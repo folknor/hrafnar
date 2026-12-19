@@ -423,6 +423,13 @@ pub struct Cli {
     #[arg(short = 'C', long = "project", global = true, value_name = "PROJECT")]
     pub project: Option<String>,
 
+    /// Run this command on HOST instead, over ssh: an independent submission
+    /// that HOST runs, records and owns, with -C and the directory resolved
+    /// there. The same hrafnar build must be installed there
+    /// (`hrafnar man remote`)
+    #[arg(short = 'H', long = "host", global = true, value_name = "HOST")]
+    pub host: Option<String>,
+
     /// Name this launch (a run or a message) for `hrafnar sessions --launch`:
     /// letters, digits, `-` and `_`, never used before on this host. Without it
     /// hrafnar mints one and prints `launch: <ID>` first on stderr

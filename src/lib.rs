@@ -113,6 +113,7 @@ pub mod man;
 pub mod project;
 pub mod prompt;
 pub mod recorded_path;
+pub mod remote;
 pub mod sessions;
 pub mod timings;
 pub mod transcript;

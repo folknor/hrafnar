@@ -128,6 +128,8 @@ fn a_launchs_tags_are_on_its_receipt() {
         labels: parse_labels(&["item=x".into()]).expect("labels"),
         claude_code_session: Some("orch".into()),
         caller: None,
+        submission: Some("nonce".into()),
+        origin_host: Some("elsewhere".into()),
     };
     let launch = Launch::admit_tagged(&data, None, Verb::Run, None, tags.clone()).expect("admit");
     assert_eq!(launch.tags(), &tags);

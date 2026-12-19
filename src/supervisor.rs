@@ -80,10 +80,12 @@ struct State {
     ancestors: Vec<u64>,
 }
 
-/// Between the command and the tasks that can end it: the signal supervisor
-/// and the deadline.
+/// Between the command and the tasks that can end it: the signal supervisor,
+/// the deadline and the lifeline.
 #[derive(Default)]
 struct Signal {
+    /// A deadline or a lost caller is running the command out (`run_out`).
+    running_out: std::sync::atomic::AtomicBool,
     /// What decides the status the process exits with, set once: whoever
     /// comes first has it, and the others go by that.
     end: std::sync::OnceLock<End>,
@@ -115,10 +117,14 @@ pub enum StopCause {
     Deadline {
         secs: u32,
     },
+    /// The command was submitted from another host (`hrafnar -H`) and its
+    /// link to that host was lost (`remote`).
+    CallerLost,
 }
 
 impl StopCause {
     pub const SIGNAL_TEXT: &'static str = "hrafnar was signalled to stop";
+    pub const CALLER_LOST_TEXT: &'static str = "hrafnar lost the host it was run from";
 }
 
 impl std::fmt::Display for StopCause {
@@ -126,6 +132,7 @@ impl std::fmt::Display for StopCause {
         match self {
             Self::Signal => f.write_str(Self::SIGNAL_TEXT),
             Self::Deadline { secs } => write!(f, "hrafnar's deadline of {secs}s passed"),
+            Self::CallerLost => f.write_str(Self::CALLER_LOST_TEXT),
         }
     }
 }
@@ -724,21 +731,64 @@ pub fn install_deadline(
 ) {
     tokio::spawn(async move {
         tokio::time::sleep_until(deadline.at()).await;
-        let overdue = crate::timings::DEADLINE_SETTLE;
-        let exit = run_out(&lifecycle, &launch, deadline.cause(), overdue).await;
-        let _ = tokio::time::timeout(crate::timings::STDERR_WAIT, crate::out::drained()).await;
-        std::process::exit(exit.code());
+        run_out_and_exit(&lifecycle, Some(&launch), deadline.cause()).await;
     });
+}
+
+/// Hold the command to its lifeline: a command `hrafnar -H` submitted from
+/// another host is stopped once that host is gone (`remote`), as its deadline
+/// would stop it. `lifeline` is the read end its server handed it; the server
+/// closes the other end when it loses its client, or by dying.
+pub fn install_caller_watch(
+    lifecycle: Lifecycle,
+    launch: Option<crate::launches::Launch>,
+    lifeline: std::os::fd::OwnedFd,
+) {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    // A blocking read on a thread of its own, which the process's exit
+    // leaves behind.
+    let _ = std::thread::Builder::new()
+        .name("lifeline".into())
+        .spawn(move || {
+            let mut file = std::fs::File::from(lifeline);
+            let mut byte = [0u8; 1];
+            let _ = std::io::Read::read(&mut file, &mut byte);
+            let _ = tx.send(());
+        });
+    tokio::spawn(async move {
+        if rx.await.is_ok() {
+            run_out_and_exit(&lifecycle, launch.as_ref(), StopCause::CallerLost).await;
+        }
+    });
+}
+
+/// `run_out` for `cause`, then end the process with its status.
+async fn run_out_and_exit(
+    lifecycle: &Lifecycle,
+    launch: Option<&crate::launches::Launch>,
+    cause: StopCause,
+) {
+    let exit = run_out(lifecycle, launch, cause, crate::timings::DEADLINE_SETTLE).await;
+    let _ = tokio::time::timeout(crate::timings::STDERR_WAIT, crate::out::drained()).await;
+    std::process::exit(exit.code());
 }
 
 /// End the command for `cause`, and return the status to end the process with
 /// if it has not ended itself within `overdue`.
+///
+/// One stop runs this at a time: a deadline and a lost caller can both come,
+/// and a second would post its own lines and race the first to the exit. The
+/// later one waits for ever, since the first ends the process; the signal
+/// supervisor coordinates with it through `End`.
 async fn run_out(
     lifecycle: &Lifecycle,
-    launch: &crate::launches::Launch,
+    launch: Option<&crate::launches::Launch>,
     cause: StopCause,
     overdue: std::time::Duration,
 ) -> crate::exit::CommandExit {
+    if lifecycle.0.signal.running_out.swap(true, Ordering::SeqCst) {
+        return std::future::pending().await;
+    }
     let overdue = tokio::time::Instant::now() + overdue;
     lifecycle.stop_for(cause);
     let turns = lifecycle.unrecorded();
@@ -766,11 +816,16 @@ async fn run_out(
     match *lifecycle.0.signal.end.get_or_init(left) {
         // It settled and is stuck writing its seal, or on its way out.
         End::Command(own) => {
-            let _ = tokio::time::timeout(crate::timings::SEAL_WRITE, launch.wait_sealed()).await;
+            if let Some(launch) = launch {
+                let _ =
+                    tokio::time::timeout(crate::timings::SEAL_WRITE, launch.wait_sealed()).await;
+            }
             own
         }
         End::Signal(exit) | End::Overdue(exit) => {
-            forced_seal(launch, exit.code()).await;
+            if let Some(launch) = launch {
+                forced_seal(launch, exit.code()).await;
+            }
             crate::out::post(&format!(
                 "{cause}, and what this command started could not be confirmed over in time; \
                  it may still be running\n"
