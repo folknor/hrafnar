@@ -845,10 +845,6 @@ the ones before it. Each ends in a commit the orchestrator gates with
 user-visible behaviour carries its own docs, `--help` and `CHANGELOG.md`
 entry.
 
-6. Exit status and recovery policy: 8 and 9 in `src/exit.rs` and their
-   precedence; the deadline promoting them through a typed
-   `recovery_stopped`; `after_run` vetoing resume on `blocked`; decoding
-   over `-H` and nested commands; the watchdog-reap case exiting 9.
 7. Multi-attempt launches: replacement selection on evidence of entry;
    recovery journaled per source attempt, intent and outcome, with a
    checked append; `settle_abandoned` writing the first refusal; a blocked
@@ -881,16 +877,12 @@ These are [verified] against bygg's records, except where marked.
   that read goes `Elided` like the others. Flipping `Snapshot`'s default to
   `Elided` was refused: the remaining full-text readers show the text, and
   `SessionRow`'s default stays `String`, the type rows are written as.
-- `hrafnar message ID --dry-run`, with or without `--no-continue`,
-  previews none of the refusals the session-addressed `steer` makes on the
-  run in flight before publishing (a relay cycle, an uninterruptible
-  harness, an owner without the mailbox, a launch closed to messages); the
-  `--launch` dry run now does, through `message_launch::run_refusal` and
-  `refuse_cycle`, which the session `steer` could share.
-- The `--dry-run` broker probe (run and message alike) creates
-  `<data>/broker` and sweeps dead sockets there, as a real start does;
-  harmless housekeeping, but a dry run is not quite write-free. Not
-  documented in `docs/run.md` beyond "starts one and stops it".
+- [read] A continuing `hrafnar message ID` refuses an uninterruptible
+  harness as "has a grok turn in flight, which cannot be interrupted", a
+  `--no-continue` or `--launch` one as "the turn in flight runs on grok,
+  which cannot be interrupted"; one wording would do.
+- [read] `docs/deliver.md` says a `--launch --dry-run` answers 4 or 6 but
+  not that a relay cycle ends it with exit 1, as the real send does.
 - `hrafnar sessions ID` and `--run` still read every project's audit file
   whole (about 96 MB on plantasjen, under 0.5 s); only lines the session log
   does not already hold are parsed whole. A lazy index that parses only the
@@ -908,14 +900,6 @@ These are [verified] against bygg's records, except where marked.
 - One caller (same `parent_run`) resumed agy session `5526c978` into a
   quota wall at 09:53:07Z and again at 09:55:16Z, after being told it reset
   in nearly three hours.
-- claude_compat puts a started turn's stderr `detail` into `Turn::text`,
-  the answer slot, where agy now keeps a death's stderr on
-  `Digest::stderr`. One place for a turn's stderr evidence across
-  adapters (claude, maki, codex, grok deaths) would make the digest and
-  `jq 'select(.digest.stderr)'` cover every harness.
-- `Spawned::excerpt` keeps the first 2000 characters of stderr: a long
-  run's warnings ahead of a crash trace push the trace out of the excerpt.
-  A head-and-tail excerpt would keep both.
 - [read] `contained::Contained::launch` runs `self.finish(&status)` on a
   failed `go()` (a lost `Spawned` acknowledgement, a post-fork failure)
   and drops the `Finished` it returns, status and leftovers both. An
@@ -935,46 +919,14 @@ These are [verified] against bygg's records, except where marked.
   a forced-login-method mismatch and a rejected refresh (`unauthorized`)
   differ only by `Blocked.text`, so chunk 10's next-move advice must either
   match those fixed texts or `Blocked` gains a subtype then.
-- [read] A codex stopped by hrafnar (stall watchdog, interrupt, signal)
-  before `thread.started` keeps the `Ok` path, since its termination and
-  `quiet_secs` live only on the `Outcome`; only a codex that ended on its
-  own is an `Err` with `no_turn`. A no-turn `Err` writes no incident bundle,
-  because `Spawned` has no `incident_path` to record it; the stderr head is
-  the only evidence kept.
-- [read] Until chunk 6 vetoes auto-resume on `blocked`, a codex refusal
-  seen only on the rollout (stdout carried no `turn.failed`) auto-resumes
-  once; real usage-limit runs also print `error` plus `turn.failed`, which
-  already vetoes. The fixture for a refusal followed by a watchdog reap
-  (exit 9) is chunk 6's.
-- [read] agy's `interpret` (`src/harness/agy.rs`) promotes stdout's
-  nominal `SUCCESS` to an answer without checking that stderr was read
-  whole (`AgyStderr::whole`): only `first_payload` vetoes it, and a stderr
-  read that ends on an error, its torn tail now reported skipped rather
-  than offered, sets no payload. Gate the promotion on `stderr.whole()`,
-  and reword the `AgyStderr::eof` doc, which still says the unterminated
-  tail is offered as a line after a read error. The `refusal`
-  attributability check on `AgyStream` has the same missing `eof` key.
-- [unverified, from a spar partner's read] claude's
-  `ClaudeMetrics::conclude` (`src/harness/claude_stream.rs`) returns an answer or a blocked verdict without requiring
-  `results_read.eof`; only `work_after_result`, set by `skipped`, vetoes a
-  stale result when unread bytes follow it. A stream that ends on a read
-  error with nothing pending after the last result still concludes
-  answered. Whether that should be unverified is open.
-- [read] agy's `interpret` (`src/harness/agy.rs`) builds the pre-`init`
-  detail with `truncate(head.trim(), AGY_DETAIL_MAX)` from raw stderr, and
-  `invoke` redacts that no-turn error only afterwards, whole; a credential
-  straddling the cut keeps its head beside the `...` mark. Hand `interpret`
-  the redactor `run_agy_process` already builds, or the head redacted.
 - [read] Outside claude, only the copies hrafnar adds are redacted (the
   refusal text, a no-turn error and stderr excerpt, agy's quoted payload).
-  Answers and stated reasons (codex `turn.failed` and the stderr codex's
-  fallback text appends, grok's stated failure, agy's `result.error`), the
+  Answers and stated reasons (codex `turn.failed`, grok's stated failure
+  and the raw stderr its unrecognised-object reason embeds, uncut, agy's
+  `result.error`), the
   live lines of a failed agy or grok continuation, and maki's denials pass
   as the harness gave them, so a credential a profile hands one of those
   children is recorded if it echoes it.
-- [read] `Harness::withheld_env` (`src/harness/kind.rs`) withholds only
-  `CLAUDE_CODE_OAUTH_TOKEN`; an ambient `ANTHROPIC_API_KEY` reaches every
-  harness's child.
 - [unverified] Which of `ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN`
   claude uses when both are set is not probed. The token fallback no longer
   runs beside either, on policy: the child's own explicit credential was
@@ -988,3 +940,29 @@ These are [verified] against bygg's records, except where marked.
   either harness turns the verdict off silently (it falls back to today's
   stated failure). A `scripts/` probe re-recording the logged-out output of
   both after an upgrade would keep them testable.
+- [read] No integration test drives the turn-in-flight refusals of
+  `hrafnar message` (a relay cycle, a grok turn, an owner older than the
+  mailbox, a closed launch), real or previewed; only `run_refusal`'s unit
+  test and the idle `--no-continue` case cover them. A fixture would need a
+  grok stub or a planted marker.
+- [read] `hrafnar message`'s token fetch (`app::message`, the session that
+  needs a `claude_token_command` token) still decides a stop by
+  `Err(_) if lifecycle.stop_requested()` after the fact: a command that
+  failed on its own just before a stop is reported as the stop (exit 7).
+  `TokenSource::fetch` now returns a typed `NoToken::Stopped(cause)` for
+  exactly the case the stop caused; match on it instead.
+- [read] A codex the stall watchdog reaped that a deadline then catches in
+  its teardown ends as `EndedBy::Interrupted(Watchdog(..))`, which
+  `Outcome::stopped_by` does not rewrite to the deadline (it rewrites only
+  `Interrupted(Stop(Signal))`), so `deadline_passed()` is false and the run
+  exits 1 rather than 7, refused or not.
+- [read] `collect_reader` aborts a reader whose pipe a leftover process
+  still holds; `stream::read_stream` is then cancelled mid-`read`, so
+  `Lines::finish` never runs and an unterminated last line the harness
+  wrote is dropped with no `skipped()`. Harmless for claude, codex and agy,
+  which end every line, but nothing records the loss.
+- [read] A codex, claude or grok turn that ended on a stated reason or an
+  operator stop keeps its stderr nowhere but a codex incident bundle; the
+  digest keeps it only for a death. A stated failure whose
+  stderr explains more than its reason (a backtrace beside `turn.failed`)
+  is visible only in the bundle, and only for a suspicious codex run.

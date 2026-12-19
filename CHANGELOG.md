@@ -5,6 +5,31 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A codex, claude, maki or grok turn that dies with nothing else saying
+  why, a codex stall included, keeps its stderr in the digest's `stderr:`
+  block, as agy's does, and no longer in the answer text: codex's text is
+  just its placeholder, claude's and grok's say only that they ended
+  without a result. Read `digest.stderr` if you parsed it out of the
+  text. A long `stderr:` excerpt keeps its beginning and its end around
+  `...` rather than only its head. An agy or claude answer read past a
+  lost line or a failed read of its output is now unverified.
+- `hrafnar message ID --dry-run` also previews what the send would refuse
+  on the turn in flight. A relay cycle, a run being cleaned up or a claim
+  that can't be read now exit 1; a harness that can't be interrupted, or a
+  first claude turn of undeclared credential, warns. With `--no-continue`
+  the dry run answers as the send would: exit 4 with `not delivered:` when
+  no run in flight would take the message (none in flight, a harness that
+  can't be interrupted, an older owner, a closed launch), where it exited 0.
+  The dry-run broker check no longer clears dead brokers' sockets.
+- A run or a `hrafnar message` turn the provider refused, as its harness
+  classified it, exits 8 (sign-in) or 9 (usage or plan limits) instead of 1.
+  An interrupt keeps 1 and a deadline 7 beside a refusal; a codex refusal
+  the stall watchdog reaped afterwards keeps 9. Such a run is never
+  auto-resumed, including a codex refusal recorded only on its rollout. `-H`
+  and nested commands pass 8 and 9 through. A deadline that ends the claude
+  token fallback exits 7; a fallback that failed on its own first keeps 8.
+  If you treated any non-zero status other than 3 and 7 as a plain failure,
+  add 8 and 9.
 - Each claude attempt's session row, audit line and journal entry carry
   `auth_inputs`: which of `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY`
   it was given and from where (`ambient`, `profile`, `token_command`), by
