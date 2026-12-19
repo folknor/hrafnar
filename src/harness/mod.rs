@@ -424,7 +424,12 @@ pub async fn invoke(
             leftovers: crate::contained::Leftovers::default(),
         };
     }
-    let mut plan = permissions::PermissionPlan::new(permissions, project_root, profile_roots);
+    let mut plan = permissions::PermissionPlan::new(
+        permissions,
+        project_root,
+        profile_roots,
+        &launch.settings.standing_roots,
+    );
     let setup = match launch.start.prepare(harness) {
         Err(e) => Err(e),
         Ok(()) => match harness {

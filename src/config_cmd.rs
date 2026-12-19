@@ -560,6 +560,32 @@ fn write_text(
         )?,
         None => writeln!(out, "claude_token_command: unset")?,
     }
+    if cfg.sandbox_roots.is_empty() {
+        writeln!(out, "standing writable_roots: unset")?;
+    } else {
+        writeln!(
+            out,
+            "standing writable_roots (every codex, grok or agy workspace-write session started here; a codex config override of sandbox_workspace_write.writable_roots replaces them):"
+        )?;
+        for list in &cfg.sandbox_roots {
+            // Quoted, since a comma or space is valid in a path and would
+            // otherwise make two lists read the same.
+            let roots = if list.value.is_empty() {
+                "(none)".to_owned()
+            } else {
+                list.value
+                    .iter()
+                    .map(|r| format!("{r:?}"))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            writeln!(
+                out,
+                "  {roots}  ({})",
+                source(list.layer.as_str(), &list.table)
+            )?;
+        }
+    }
 
     // Printed on every call because everyone runs `hrafnar list` before using
     // the tool, and an orchestrating agent told to "interrupt the agent" will

@@ -106,6 +106,10 @@ pub struct RunSettings {
     pub(super) permissions: Permissions,
     /// Requested roots; effective grants live in PermissionPlan and the result.
     pub(super) writable_roots: Vec<String>,
+    /// The `[_sandbox]` roots, set on a fresh launch only
+    /// (`config::SandboxConfig`). Empty on a resume, which inherits the
+    /// session's recorded roots instead.
+    pub(super) standing_roots: Vec<crate::writable_roots::ConfiguredRoot>,
     pub(super) env: Option<BTreeMap<String, String>>,
     pub(super) config: Vec<String>,
     origin: Option<ProfileOrigin>,
@@ -142,6 +146,7 @@ impl RunSettings {
             ),
             permissions: Permissions::profile(harness, profile.sandbox.as_ref()),
             writable_roots: profile.writable_roots.clone(),
+            standing_roots: Vec::new(),
             env: profile.env.clone(),
             config: profile.config.clone(),
             origin: definition.map(|d| ProfileOrigin {
@@ -186,6 +191,7 @@ impl RunSettings {
                 .sandbox
                 .unwrap_or_else(|| Permissions::restore(harness, None, None, &[])),
             writable_roots: inherited.writable_roots,
+            standing_roots: Vec::new(),
             env: (!env.is_empty()).then_some(env),
             config: Vec::new(),
             origin: None,
@@ -199,6 +205,28 @@ impl RunSettings {
 
     pub fn origin(&self) -> Option<&ProfileOrigin> {
         self.origin.as_ref()
+    }
+
+    /// The standing `[_sandbox]` roots of the config a fresh session starts
+    /// under, this host's first, each credited to its table.
+    pub fn with_standing_roots(mut self, cfg: &crate::config::HrafnarConfig) -> Self {
+        self.standing_roots = cfg
+            .sandbox_roots
+            .iter()
+            .flat_map(|list| {
+                let why = match list.layer {
+                    crate::config::Layer::Global => "global [_sandbox.<host>] writable_roots",
+                    crate::config::Layer::Local => "project [_sandbox] writable_roots",
+                };
+                list.value
+                    .iter()
+                    .map(move |raw| crate::writable_roots::ConfiguredRoot {
+                        raw: raw.clone(),
+                        why,
+                    })
+            })
+            .collect();
+        self
     }
 
     /// Launch claude with this token from `claude_token_command` in place of

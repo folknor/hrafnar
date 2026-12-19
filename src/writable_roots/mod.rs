@@ -74,7 +74,7 @@ mod test_host;
 
 pub use derivation::derive;
 pub use host::{Host, RealHost};
-pub use profile::derive_with;
+pub use profile::{ConfiguredRoot, derive_configured, derive_with};
 
 /// One derived grant: the path, and why a build needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]

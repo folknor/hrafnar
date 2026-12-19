@@ -426,7 +426,15 @@ fn project_git_grant(harness: Harness, root: &Path) -> Option<GrantedRoot> {
 }
 
 impl PermissionPlan {
-    pub fn new(permissions: Permissions, root: &Path, profile_roots: &[String]) -> Self {
+    /// `standing_roots` are the `[_sandbox]` ones, given only on a fresh
+    /// launch. They apply when this plan derives and are otherwise skipped
+    /// without a word, since no run asked for them.
+    pub fn new(
+        permissions: Permissions,
+        root: &Path,
+        profile_roots: &[String],
+        standing_roots: &[crate::writable_roots::ConfiguredRoot],
+    ) -> Self {
         let policy = permissions.roots();
         // A resume passes its recorded roots back as profile roots, and a
         // recorded project `.git` would reach the generic filter, which
@@ -443,23 +451,28 @@ impl PermissionPlan {
             permissions.0,
             NativePermissions::Codex(_) | NativePermissions::Agy(_)
         );
-        let profile_roots: Vec<String> = profile_roots
+        let not_project_git =
+            |r: &str| !grants_git || !project_git.iter().flatten().any(|g| Path::new(r) == g);
+        // Standing roots first, so a path both name is credited to the
+        // setting that holds for every run.
+        let configured: Vec<crate::writable_roots::ConfiguredRoot> = standing_roots
             .iter()
-            .filter(|r| {
-                !grants_git
-                    || !project_git
-                        .iter()
-                        .flatten()
-                        .any(|g| Path::new(r.as_str()) == g)
-            })
             .cloned()
+            .chain(
+                profile_roots
+                    .iter()
+                    .map(|raw| crate::writable_roots::ConfiguredRoot {
+                        raw: raw.clone(),
+                        why: "profile writable_roots",
+                    }),
+            )
+            .filter(|r| not_project_git(&r.raw))
             .collect();
-        let profile_roots = profile_roots.as_slice();
         let mut granted = match policy {
-            RootPolicy::Derive => crate::writable_roots::derive_with(
+            RootPolicy::Derive => crate::writable_roots::derive_configured(
                 root,
                 &crate::writable_roots::RealHost,
-                profile_roots,
+                &configured,
             ),
             RootPolicy::Recorded | RootPolicy::Ignore => Vec::new(),
         };
@@ -569,6 +582,32 @@ impl PermissionPlan {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Standing roots reach a write run with their own reason, and a run
+    /// that takes no roots skips them without the warning a profile's get.
+    #[test]
+    fn standing_roots_apply_to_a_write_run_and_are_skipped_otherwise() {
+        let standing = [crate::writable_roots::ConfiguredRoot {
+            raw: "/srv/hrafnar-standing-root-probe".into(),
+            why: "project [_sandbox] writable_roots",
+        }];
+        let root = Path::new("/srv/hrafnar-probe-project");
+        let write = Permissions::profile(Harness::Codex, Some(&SandboxLevel::WorkspaceWrite));
+        let plan = PermissionPlan::new(write, root, &[], &standing);
+        let grant = plan
+            .granted
+            .iter()
+            .find(|g| g.path == "/srv/hrafnar-standing-root-probe")
+            .expect("granted");
+        assert_eq!(grant.why, "project [_sandbox] writable_roots");
+        for permissions in [
+            Permissions::profile(Harness::Codex, Some(&SandboxLevel::ReadOnly)),
+            Permissions::profile(Harness::Claude, None),
+        ] {
+            let plan = PermissionPlan::new(permissions, root, &[], &standing);
+            assert!(plan.granted.is_empty(), "{:?}", plan.granted);
+        }
+    }
 
     #[test]
     fn omitted_resume_selector_preserves_groks_saved_permissions_without_claiming_read_only() {

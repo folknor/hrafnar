@@ -14,6 +14,8 @@
 //!   table that never mentioned it.
 //! - `[_audit]` is always the project's, because the audit id identifies the
 //!   project. A `.hrafnar.toml` holding only `[_audit]` is a complete config.
+//! - Standing writable roots are a union of this host's `[_sandbox.<host>]`
+//!   and the project's `[_sandbox]`.
 
 use super::{ConfigFile, ConfigFiles, HrafnarConfig, Layer, ProfileDef, Sourced};
 use anyhow::{Result, bail};
@@ -72,8 +74,30 @@ fn resolve_inner(
     let mut prefer: Option<Sourced<Vec<super::Harness>>> = None;
     let mut profiles: BTreeMap<String, ProfileDef> = BTreeMap::new();
     let mut projects = BTreeMap::new();
+    let mut host_roots = None;
+    let mut project_roots = None;
 
     for (layer, mut file) in layers {
+        // `parse_file` only lets each layer carry its own form.
+        match std::mem::take(&mut file.sandbox) {
+            super::SandboxSection::Project(s) => {
+                project_roots = Some(Sourced {
+                    value: s.writable_roots,
+                    layer,
+                    table: "[_sandbox]".into(),
+                });
+            }
+            super::SandboxSection::Hosts(mut hosts) => {
+                if let Some(s) = hosts.remove(hostname) {
+                    host_roots = Some(Sourced {
+                        value: s.writable_roots,
+                        layer,
+                        table: format!("[_sandbox.{}]", super::toml_key(hostname)),
+                    });
+                }
+            }
+            super::SandboxSection::None => {}
+        }
         // Only the global layer can carry one (`parse_file` refuses it locally).
         // A named `-C` selection checks this same registry in `global_projects`
         // before the full project config is loaded; both passes use this helper.
@@ -152,6 +176,9 @@ fn resolve_inner(
         files,
         project_root,
         projects,
+        // A union, host then project: a project cannot subtract a grant the
+        // operator made for every project on this host.
+        sandbox_roots: host_roots.into_iter().chain(project_roots).collect(),
     })
 }
 

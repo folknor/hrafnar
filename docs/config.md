@@ -63,7 +63,7 @@ read, and a dangling `.git` entry still stops the walk.
 
 ## Sections
 
-This example uses every section. Each file accepts only these five tables:
+This example uses every section. Each file accepts only these six tables:
 
 ```toml
 [archetypes]
@@ -86,6 +86,12 @@ private = false
 
 [_projects.myhostname]
 bz = "~/Programs/bz"
+
+[_sandbox]                    # project file
+writable_roots = ["/srv/fixtures"]
+
+[_sandbox.myhostname]         # global file
+writable_roots = ["/mnt/data/.pnpm-store"]
 ```
 
 The sections hold:
@@ -102,6 +108,27 @@ The sections hold:
   log.
 - **`[_projects.HOST]`**: global file only. The `-C` registry for the host of
   that name (see `hrafnar man projects`).
+- **`[_sandbox]`** in a project file, **`[_sandbox.HOST]`** in the global
+  file: `writable_roots`, extra paths for every write session, under
+  "Standing writable roots".
+
+### Standing writable roots
+
+`writable_roots` in `[_sandbox]` adds paths to every codex, grok or agy
+`workspace-write` session started from that project, whatever its profile.
+In the global file it goes under `[_sandbox.HOST]`, for the host of that
+name, as `[_projects]` does, and applies to every project on that host:
+one global file can serve several machines, and a path can mean different
+things on each.
+
+Each entry is expanded and filtered like a profile's `writable_roots`, and
+is added to the derived roots and the profile's (see
+`hrafnar man writable-roots`). A run that takes no roots skips them
+silently: a read-only one, claude, maki, and agy on its own settings.
+
+They're read when a session starts, so an edit here applies to the next
+session. A resumed session gets the roots it was recorded with, passed
+through the filters again, not this setting.
 
 ### Defaults
 
@@ -140,6 +167,8 @@ Each section combines by its own rule:
 - **`[_audit]`** belongs to the project file alone.
 - **`[_projects]` and `claude_token_command`** belong to the global file
   alone. A command named in a project file would run code from any checkout.
+- **Standing writable roots** are a union: this host's `[_sandbox.HOST]`,
+  then the project's `[_sandbox]`. A project can't remove a host's root.
 
 ## Claude credentials
 
@@ -175,10 +204,12 @@ These errors stop every command that loads the config:
 
 | You see | Why | Fix |
 |---|---|---|
-| `unknown section 'NAME'` | Only the five sections above exist | Use the section that matches the setting |
+| `unknown section 'NAME'` | Only the six sections above exist | Use the section that matches the setting |
 | `profile 'NAME' is defined in both` | Profiles are add only across files | Rename the project's profile |
 | `[_audit] in` the global file | The audit block identifies one project | Move it to that project's `.hrafnar.toml` |
 | `[_projects]` or `claude_token_command` in a project | Both are global only | Move them to the global config |
+| `[_sandbox.HOST]` in a project | Per-host settings are global only | Use `[_sandbox]` there, or move it to the global config |
+| `[_sandbox]` in the global file without a host | One global file may serve several machines | Put it under `[_sandbox.HOST]` |
 | `'NAME' is a reserved name` | The name is a subcommand or alias | Rename the archetype |
 | `archetype 'bare' ... has a prompt` | `bare` never sends a prompt | Use `bare = ""` or rename it |
 | `.hrafnar.toml already exists` from `hrafnar init` | A config is already in force there | Edit the existing file |

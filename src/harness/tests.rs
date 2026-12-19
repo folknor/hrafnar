@@ -237,7 +237,7 @@ fn codex_preparation_replaces_effective_paths_without_changing_root_provenance()
     for paths in [vec!["/raw-override".to_string()], Vec::new()] {
         launch.settings.config = vec![format!("sandbox_workspace_write.writable_roots={paths:?}")];
         let mut plan =
-            permissions::PermissionPlan::new(launch.settings.permissions.clone(), &root, &[]);
+            permissions::PermissionPlan::new(launch.settings.permissions.clone(), &root, &[], &[]);
         let derived: Vec<_> = plan
             .granted
             .iter()

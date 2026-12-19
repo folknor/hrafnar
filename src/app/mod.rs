@@ -631,7 +631,8 @@ async fn dispatch(
         .expect("choose_harness returns a harness the profile defines");
 
     let assembled = prompt::assemble(&prime, &stdin_instructions);
-    let settings = harness::RunSettings::from_profile(prov_name, Some(&definition));
+    let settings =
+        harness::RunSettings::from_profile(prov_name, Some(&definition)).with_standing_roots(&cfg);
     let installed = harness::is_available_to(prov_name, &project_root, settings.env());
     let target = admission::Target {
         harness: prov_name,

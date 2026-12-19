@@ -16,8 +16,32 @@ use super::{GrantedRoot, Host, derive};
 /// Returns an empty vec when nothing is needed: a workspace whose build stays
 /// entirely inside itself derives no grants and is left with codex's defaults.
 pub fn derive_with(cwd: &Path, host: &impl Host, profile_roots: &[String]) -> Vec<GrantedRoot> {
+    let roots: Vec<ConfiguredRoot> = profile_roots
+        .iter()
+        .map(|raw| ConfiguredRoot {
+            raw: raw.clone(),
+            why: "profile writable_roots",
+        })
+        .collect();
+    derive_configured(cwd, host, &roots)
+}
+
+/// One root as configured, before expansion, and the table it came from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConfiguredRoot {
+    pub raw: String,
+    pub why: &'static str,
+}
+
+/// `derive_with` over roots from any configured source: a profile's, and
+/// the standing `[_sandbox]` ones, each keeping its own reason.
+pub fn derive_configured(
+    cwd: &Path,
+    host: &impl Host,
+    roots: &[ConfiguredRoot],
+) -> Vec<GrantedRoot> {
     let mut out = derive(cwd, host);
-    for root in profile_roots {
+    for ConfiguredRoot { raw: root, why } in roots {
         let Some(expanded) = expand(root, host) else {
             // `expand` has already explained why the configured path failed.
             continue;
@@ -27,7 +51,7 @@ pub fn derive_with(cwd: &Path, host: &impl Host, profile_roots: &[String]) -> Ve
             errln!("warning: ignoring relative writable_roots entry: {root}");
             continue;
         }
-        push_root(&mut out, cwd, host, &path, "profile writable_roots");
+        push_root(&mut out, cwd, host, &path, why);
     }
     out
 }

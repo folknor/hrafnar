@@ -14,10 +14,13 @@ project:
   when that store exists
 - the stores and caches of each package manager the project uses, below
 
-A profile's `writable_roots` adds to these and never replaces them. Each
-entry may use bare `~`, `~/`, `$VAR` and `${VAR}`, and must be absolute
-after expansion; `~user` isn't supported. An entry with an unset variable,
-an unsupported form or a relative path is dropped with a warning.
+Two settings add more, and never replace these: a profile's
+`writable_roots`, and the standing `writable_roots` under `[_sandbox]`,
+which every session started from the project gets, whatever its profile
+(`hrafnar man config`). Each entry may use bare `~`, `~/`, `$VAR` and
+`${VAR}`, and must be absolute after expansion; `~user` isn't supported.
+An entry with an unset variable, an unsupported form or a relative path is
+dropped with a warning.
 
 Every root is printed at launch with its reason, and recorded with the run;
 the harness's own grants and the nested-call socket's directory aren't.
@@ -48,12 +51,12 @@ root with a warning, and the default isn't granted in its place.
 Only the environment is read, never a tool's own config files. A store
 moved in `.npmrc`, `pnpm-workspace.yaml` or `go env -w`, and a pnpm store
 that pnpm places on another filesystem than your home, aren't found: add
-them to the profile's `writable_roots`. `requirements.txt` is a guess at
+them to the standing `writable_roots`. `requirements.txt` is a guess at
 pip, since other tools read it too.
 
 ## Filters
 
-Every root, derived or from the profile, passes the same filters. A root
+Every root, derived or configured, passes the same filters. A root
 spelled with `..` is refused. A root is resolved through its symlinks
 first, and the rest of the filters apply to where it leads; one that exists
 but can't be resolved, such as a dangling symlink, is refused. A root is
@@ -62,8 +65,9 @@ directory or one of its parents. A root inside the project is skipped,
 since the project is writable already. A sibling of the project is allowed.
 
 A codex profile whose `config` sets `sandbox_workspace_write.writable_roots`
-**replaces** the whole set, project `.git` included, with exactly what it
-lists. Those paths pass none of the filters. The run records what it got.
+**replaces** the whole set, project `.git` and standing roots included,
+with exactly what it lists. Those paths pass none of the filters. The run
+records what it got.
 
 ## Roots that don't exist yet
 

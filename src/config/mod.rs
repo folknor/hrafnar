@@ -235,6 +235,46 @@ pub struct ConfigFile {
     /// `[_projects.<host>]`: host -> project name -> path as written. Global
     /// file only, for `-C <name>` (see `project.rs`).
     pub projects: BTreeMap<String, BTreeMap<String, String>>,
+    /// `[_sandbox]` in a project file, or `[_sandbox.<host>]` per host in the
+    /// global one. See `SandboxConfig`.
+    pub sandbox: SandboxSection,
+}
+
+/// One file's `[_sandbox]`: a project file's own table, or the global file's
+/// tables keyed by host.
+///
+/// Keyed by host in the global file because that one file may be shared
+/// across machines, and an absolute path can exist on two hosts and mean
+/// different things on each: a build cache on one, unrelated data on the
+/// other. Expansion translates spelling, not intent.
+#[derive(Debug, Default)]
+pub enum SandboxSection {
+    #[default]
+    None,
+    Project(SandboxConfig),
+    Hosts(BTreeMap<String, SandboxConfig>),
+}
+
+/// The settings of one `[_sandbox]` table.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SandboxConfig {
+    /// Roots every codex, grok or agy `workspace-write` session started from
+    /// this project (or on this host) is granted, whatever its profile. They
+    /// are added to the derived roots and the profile's, never replace them,
+    /// and pass the same expansion and filters as a profile's
+    /// `writable_roots`.
+    ///
+    /// Read for fresh sessions only. A resume inherits the roots its session
+    /// was recorded with, so a root removed here would otherwise survive in
+    /// the record beside its replacement, and an edit cannot be applied to a
+    /// session cleanly; it applies to the next session instead.
+    ///
+    /// Unlike a profile's roots, a run that cannot take them (read-only,
+    /// claude, maki, agy on its own settings) skips them silently: they are a
+    /// standing setting, not a request that run made.
+    #[serde(default)]
+    pub writable_roots: Vec<String>,
 }
 
 /// A resolved value plus the layer and table it came from.
@@ -367,6 +407,9 @@ pub struct HrafnarConfig {
     project_root: Option<crate::project::ProjectRoot>,
     /// This host's `[_projects.<host>]` registry, name -> path as written.
     pub projects: BTreeMap<String, String>,
+    /// The standing writable roots, this host's `[_sandbox.<host>]` first,
+    /// then the project's `[_sandbox]`; each list as written.
+    pub sandbox_roots: Vec<Sourced<Vec<String>>>,
 }
 
 impl HrafnarConfig {

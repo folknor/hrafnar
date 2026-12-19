@@ -63,6 +63,11 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
             .map_err(|e| anyhow::anyhow!("[_projects] in {origin}: expected [_projects.<host>] tables of name = \"path\": {e}"))?,
         None => BTreeMap::new(),
     };
+    let sandbox = match table.remove("_sandbox") {
+        None => super::SandboxSection::None,
+        Some(toml::Value::Table(t)) => parse_sandbox(t, origin, layer)?,
+        Some(_) => bail!("[_sandbox] in {origin}: expected a table"),
+    };
     let archetypes: BTreeMap<String, String> = match table.remove("archetypes") {
         Some(v) => v
             .try_into()
@@ -78,8 +83,8 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
     if let Some(key) = table.keys().next() {
         bail!(
             "unknown section '{key}' in {origin}\n  \
-             Sections are [archetypes], [profiles.<name>], [_defaults], [_audit] and \
-             [_projects]."
+             Sections are [archetypes], [profiles.<name>], [_defaults], [_audit], \
+             [_projects] and [_sandbox]."
         );
     }
 
@@ -102,7 +107,46 @@ fn parse_file_inner(raw: &str, origin: &str, layer: Layer) -> Result<ConfigFile>
         defaults,
         profiles,
         projects,
+        sandbox,
     })
+}
+
+/// `[_sandbox]`: the project's own settings in a project file, and only
+/// `[_sandbox.<host>]` tables in the global file (see `SandboxSection`).
+fn parse_sandbox(t: toml::Table, origin: &str, layer: Layer) -> Result<super::SandboxSection> {
+    use super::{SandboxConfig, SandboxSection};
+    match layer {
+        Layer::Local => {
+            if let Some((key, _)) = t.iter().find(|(_, v)| v.is_table()) {
+                bail!(
+                    "[_sandbox.{}] in {origin}: per-host sandbox settings belong in the global \
+                     config; a project's {CONFIG_FILENAME} takes [_sandbox] itself",
+                    toml_key(key)
+                );
+            }
+            let config: SandboxConfig = toml::Value::Table(t)
+                .try_into()
+                .map_err(|e| anyhow::anyhow!("[_sandbox] in {origin}: {e}"))?;
+            Ok(SandboxSection::Project(config))
+        }
+        Layer::Global => {
+            let mut hosts = BTreeMap::new();
+            for (host, value) in t {
+                let toml::Value::Table(_) = value else {
+                    bail!(
+                        "[_sandbox] in {origin}: the global config takes [_sandbox.<host>] \
+                         tables, since one file may serve several machines; found `{host}` \
+                         directly under [_sandbox]"
+                    );
+                };
+                let at = format!("[_sandbox.{}] in {origin}", toml_key(&host));
+                let config: SandboxConfig =
+                    value.try_into().map_err(|e| anyhow::anyhow!("{at}: {e}"))?;
+                hosts.insert(host, config);
+            }
+            Ok(SandboxSection::Hosts(hosts))
+        }
+    }
 }
 
 /// Keys of a harness entry, so a profile that writes one at the top level
@@ -241,6 +285,62 @@ mod tests {
         )
         .unwrap();
         assert_eq!(cfg.claude_token_command.as_deref(), Some("echo t"));
+    }
+
+    fn resolved(local: &str, global: &str, host: &str) -> Result<HrafnarConfig> {
+        Ok(resolve(
+            parse_file(local, "local", Layer::Local)?,
+            Some(parse_file(global, "global", Layer::Global)?),
+            host,
+            crate::config::ConfigFiles::default(),
+        )?)
+    }
+
+    /// This host's table, then the project's, each kept as written with its
+    /// source; another host's table is not read.
+    #[test]
+    fn standing_roots_union_this_hosts_table_and_the_projects() {
+        let cfg = resolved(
+            "[_sandbox]\nwritable_roots = ['/srv/project']\n",
+            "[_sandbox.h]\nwritable_roots = ['/mnt/store']\n[_sandbox.other]\nwritable_roots = ['/nope']\n",
+            "h",
+        )
+        .unwrap();
+        let got: Vec<_> = cfg
+            .sandbox_roots
+            .iter()
+            .map(|s| (s.layer, s.table.as_str(), s.value.clone()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (
+                    Layer::Global,
+                    "[_sandbox.h]",
+                    vec!["/mnt/store".to_string()]
+                ),
+                (Layer::Local, "[_sandbox]", vec!["/srv/project".to_string()]),
+            ]
+        );
+        assert!(resolved("", "", "h").unwrap().sandbox_roots.is_empty());
+    }
+
+    /// One global file may serve several machines, so it takes only
+    /// per-host tables; a project file takes only its own.
+    #[test]
+    fn each_file_takes_only_its_own_form_of_sandbox() {
+        let err = resolved("", "[_sandbox]\nwritable_roots = ['/x']\n", "h")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("[_sandbox.<host>]"), "{err}");
+        let err = local_only("[_sandbox.h]\nwritable_roots = ['/x']\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("belong in the global config"), "{err}");
+        let err = local_only("[_sandbox]\nwritable_root = ['/x']\n")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("writable_root"), "{err}");
     }
 
     #[test]

@@ -5,6 +5,11 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- New `[_sandbox]` table: `writable_roots` there is granted to every
+  codex, grok or agy `workspace-write` session started from the project,
+  whatever its profile. The global config takes it per host, as
+  `[_sandbox.HOST]` (`hrafnar man config`).
+
 - A codex, grok or agy `workspace-write` run in a project that uses pnpm,
   npm, bun, uv, pip or Go, detected by a lockfile or manifest anywhere in
   the project, is also granted that tool's default store and caches

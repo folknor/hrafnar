@@ -535,6 +535,7 @@ async fn grok_preparation_retains_request_and_rechecks_distrust_before_spawn() {
         launch.settings.permissions.clone(),
         &project,
         &[],
+        &[],
     );
     let original_paths = plan.paths.clone();
     let mut prepared = prepare(&launch, &mut plan).await.expect("setup");
@@ -587,6 +588,7 @@ async fn grok_preparation_retains_request_and_rechecks_distrust_before_spawn() {
         launch.settings.permissions.clone(),
         &project,
         &[],
+        &[],
     );
     assert!(prepare(&launch, &mut failed).await.is_err());
     assert_eq!(failed.permissions, launch.settings.permissions);
@@ -628,6 +630,7 @@ async fn grok_trust_key_drift_is_not_a_verified_grant() {
     let mut plan = super::super::permissions::PermissionPlan::new(
         launch.settings.permissions.clone(),
         &project,
+        &[],
         &[],
     );
     let mut prepared = prepare(&launch, &mut plan).await.expect("setup A");
@@ -730,6 +733,7 @@ async fn generated_profile_resume_recreates_recorded_roots_and_refuses_a_mismatc
                 launch.settings.permissions.clone(),
                 &project,
                 &launch.settings.writable_roots,
+                &[],
             );
             prepare(&launch, &mut plan).await.expect("resume prepared");
             assert_eq!(plan.permissions.native_to_record(), Some(name));
@@ -760,6 +764,7 @@ async fn generated_profile_resume_recreates_recorded_roots_and_refuses_a_mismatc
         launch.settings.permissions.clone(),
         &project,
         &launch.settings.writable_roots,
+        &[],
     );
     let err = match prepare(&launch, &mut plan).await {
         Err(e) => e,
