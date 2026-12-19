@@ -124,7 +124,7 @@ impl HarnessRuntime {
     /// The configured command's token. `None` when no command is configured.
     pub async fn fetch_claude_token(
         &self,
-    ) -> Option<Result<super::claude_token::ClaudeToken, String>> {
+    ) -> Option<Result<super::claude_token::ClaudeToken, super::claude_token::NoToken>> {
         let source = self.claude_token.as_ref()?;
         Some(
             source

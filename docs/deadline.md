@@ -58,7 +58,8 @@ the turns be recorded, and the command then exits with the signal's status.
   was finishing up.
 
 Any other status means what it means without a deadline: a run that had
-already failed for a reason of its own exits 1, and a message whose fate can't
+already failed for a reason of its own exits 1, or 8 or 9 when the provider
+refused it, and a message whose fate can't
 be told does too. `end.exit_code` of the launch is the same number
 (`hrafnar man launches`).
 

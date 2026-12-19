@@ -172,6 +172,10 @@ the `runtime:` line as `left running:` with its pids and command lines, or
 `teardown outcome unknown:`, and the exit status is 3 whatever the answers were:
 those processes may still be changing the tree, so check them before starting
 more work there. Exit 7, the deadline's, says everything is confirmed over.
+Exit 8 says the provider refused the run's sign-in, and 9 that it refused the
+run on usage or plan limits, each as the harness itself reported it; such a
+run is never auto-resumed. An interrupt or a deadline that ended the run
+keeps its own status (1, 7) even beside a refusal.
 
 Examples:
   echo \"what does foo() do?\" | hrafnar -p deep          Plain prompt, 'deep' profile
@@ -321,7 +325,8 @@ The exit status is 1 if the turn produced no answer (or `hrafnar failed` to
 verify it), and 3 if anything it
 started was left running (which outranks 1); 4 and 5 are --no-continue's and
 --launch's, 6 is --launch's, and 7 is --deadline-secs's, which bounds this
-command and not the run that takes the message. A
+command and not the run that takes the message. A turn this command runs
+that the provider refused exits 8 (sign-in) or 9 (limits), as a run does. A
 message whose fate cannot be told (the run may have taken it) exits 1. A session whose earlier `hrafnar` is gone while that run's
 processes are still being torn down is refused until they are.";
 

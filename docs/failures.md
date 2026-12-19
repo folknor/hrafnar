@@ -4,8 +4,9 @@ How to tell why a run produced no usable answer, and what to do next.
 
 ## Exit status and the digest
 
-A failed run exits `1`, or `3` when something it started was left running
-(see "Processes left running"). `hrafnar man run` lists every status.
+A failed run exits `1`; `8` or `9` when the provider refused it, on sign-in
+or on limits; or `3` when something it started was left running (see
+"Processes left running"). `hrafnar man run` lists every status.
 
 Most failures still print a session ID and a digest, because the session
 exists and you can inspect it or message it. The digest opens with the
@@ -38,10 +39,12 @@ reason. What its lines say:
   `captured` reads `false`.
 - **`captured: false` with none of the above**: the run died mid-turn
   without saying why. See "A death".
-- **`stderr:`**, last, its lines indented: the head of the harness's
-  stderr, for a process that exited before starting a turn and for an agy
-  turn that died with nothing else saying why. It is the harness's only
-  account of how it ended.
+- **`stderr:`**, last, its lines indented: the harness's stderr,
+  for a process that exited before starting a turn and for a turn that
+  died with nothing else saying why, a stall included. It is the harness's
+  only account of how it ended. A long one keeps its beginning and its end
+  with `...` between, so a crash trace after many warnings survives. The
+  answer text never repeats it.
 - **`captured: true`**: there is an answer. A non-zero process exit after it
   is reported but doesn't fail the run. When the exit status is unknown and
   no signal was seen, a note says the answer was captured but the exit status

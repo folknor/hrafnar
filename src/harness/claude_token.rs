@@ -74,7 +74,30 @@ impl std::fmt::Debug for ClaudeToken {
 #[derive(Debug)]
 pub struct TokenSource {
     command: String,
-    fetched: tokio::sync::OnceCell<Result<ClaudeToken, String>>,
+    fetched: tokio::sync::OnceCell<Result<ClaudeToken, NoToken>>,
+}
+
+/// Why the command gave no token. The stop is kept typed, apart from the
+/// command's own failures: a caller whose recovery the stop ended reports
+/// the stop's status (a deadline's 7), while one that failed on its own
+/// first keeps the status of what it was recovering from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NoToken {
+    /// `hrafnar` was told to stop, and that is why there is no token: the
+    /// stop ended or prevented the command, or came after a token it had
+    /// given, which is then not used.
+    Stopped(crate::supervisor::StopCause),
+    /// The command failed on its own, as worded.
+    Failed(String),
+}
+
+impl std::fmt::Display for NoToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stopped(cause) => cause.fmt(f),
+            Self::Failed(why) => f.write_str(why),
+        }
+    }
 }
 
 impl TokenSource {
@@ -93,7 +116,7 @@ impl TokenSource {
         lifecycle: &crate::supervisor::Lifecycle,
         teardown: &crate::contained::Settings,
         launch: Option<&crate::launches::Launch>,
-    ) -> Result<ClaudeToken, String> {
+    ) -> Result<ClaudeToken, NoToken> {
         self.fetched
             .get_or_init(|| run_helper(&self.command, lifecycle, teardown, launch))
             .await
@@ -112,7 +135,7 @@ async fn run_helper(
     lifecycle: &crate::supervisor::Lifecycle,
     teardown: &crate::contained::Settings,
     launch: Option<&crate::launches::Launch>,
-) -> Result<ClaudeToken, String> {
+) -> Result<ClaudeToken, NoToken> {
     let home = std::env::var_os("HOME").unwrap_or_else(|| "/".into());
     let process = crate::keeper::Launch::new(
         std::ffi::OsStr::new("/bin/sh"),
@@ -120,7 +143,7 @@ async fn run_helper(
         std::path::Path::new(&home),
         crate::keeper::Environment::Inherit(Vec::new()),
     )
-    .map_err(|e| format!("could not run claude_token_command: {e}"))?;
+    .map_err(|e| NoToken::Failed(format!("could not run claude_token_command: {e}")))?;
     let preflight = Preflight {
         what: crate::launches::Preflight::ClaudeTokenCommand,
         process,
@@ -131,28 +154,38 @@ async fn run_helper(
         lifecycle,
         teardown,
     };
-    let (status, stdout) = match super::preflight::run(preflight, launch).await {
-        Err(Void::Stopped) => return Err(lifecycle.stop_cause().to_string()),
-        Err(Void::Unrecorded(why)) => {
-            return Err(format!(
-                "claude_token_command was not run: could not record it in its launch: {why}"
-            ));
-        }
-        Err(Void::TeardownUnknown) => {
-            return Err(
-                "what claude_token_command started could not be confirmed over, and may still \
-                 be running"
-                    .into(),
-            );
-        }
-        Ok(Ran::NotStarted) => return Err("could not run claude_token_command".into()),
-        Ok(Ran::Timeout) => {
+    let stopped = || NoToken::Stopped(lifecycle.stop_cause());
+    match super::preflight::run(preflight, launch).await {
+        Ok(ran) => judge(ran, teardown).map_err(NoToken::Failed),
+        // It ended on its own before the stop was seen: a failure of its own
+        // stays its own, and a token it gave is not used after a stop.
+        Err(Void::Stopped(Some(ran))) => match judge(ran, teardown) {
+            Ok(_) => Err(stopped()),
+            Err(why) => Err(NoToken::Failed(why)),
+        },
+        Err(Void::Stopped(None)) => Err(stopped()),
+        Err(Void::Unrecorded(why)) => Err(NoToken::Failed(format!(
+            "claude_token_command was not run: could not record it in its launch: {why}"
+        ))),
+        Err(Void::TeardownUnknown) => Err(NoToken::Failed(
+            "what claude_token_command started could not be confirmed over, and may still be \
+             running"
+                .into(),
+        )),
+    }
+}
+
+/// The token a command that ran gave, or why it gave none.
+fn judge(ran: Ran, teardown: &crate::contained::Settings) -> Result<ClaudeToken, String> {
+    let (status, stdout) = match ran {
+        Ran::NotStarted => return Err("could not run claude_token_command".into()),
+        Ran::Timeout => {
             return Err(format!(
                 "claude_token_command did not finish in {}s",
                 teardown.token_timeout.as_secs()
             ));
         }
-        Ok(Ran::Exited { status, stdout, .. }) => (status, stdout),
+        Ran::Exited { status, stdout, .. } => (status, stdout),
     };
     if !status.success() {
         let how = match (status.code(), status.signal_name()) {

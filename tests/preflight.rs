@@ -91,6 +91,7 @@ impl Rig {
             .fetch(&self.lifecycle, &self.teardown, Some(&self.launch))
             .await
             .map(|_| ())
+            .map_err(|why| why.to_string())
     }
 
     /// Whether the launch, ended now, certifies that all it started is over.
@@ -187,6 +188,34 @@ async fn a_token_command_nobody_saw_end_keeps_its_launch_unsettled() {
     let why = rig.fetch(&source).await.expect_err("unconfirmed");
     assert!(why.contains("could not be confirmed over"), "{why}");
     assert!(!rig.certifies());
+}
+
+/// A deadline that ends the token command is why there is no token, kept as
+/// the stop and its cause rather than worded as the command's own failure:
+/// the recovery it was fetching for reports the deadline's status.
+#[tokio::test]
+async fn a_token_command_the_deadline_ends_gives_the_stop_not_a_failure() {
+    use hrafnar::harness::claude_token::NoToken;
+    use hrafnar::supervisor::StopCause;
+    let rig = Rig::new();
+    let ready = rig.root.join("ready");
+    let source = TokenSource::new(format!(
+        ": > '{}'\nwhile :; do sleep 0.02; done\n",
+        ready.display()
+    ));
+    let cause = StopCause::Deadline { secs: 5 };
+    let stopper = async {
+        while !ready.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        rig.lifecycle.stop_for(cause);
+    };
+    let (got, ()) = tokio::join!(
+        source.fetch(&rig.lifecycle, &rig.teardown, Some(&rig.launch)),
+        stopper
+    );
+    assert_eq!(got.map(|_| ()), Err(NoToken::Stopped(cause)));
+    assert!(rig.certifies());
 }
 
 /// A stop wins over the probe whatever it prints: the harness is not

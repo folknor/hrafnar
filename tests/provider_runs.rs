@@ -948,6 +948,45 @@ printf '%s\n' '{{"type":"error","message":"Reconnecting... 1/5 (stream disconnec
     assert!(!run.outcome.has_answer());
 }
 
+/// A codex that recorded its quota refusal and then hung until the stall
+/// watchdog reaped it: the refusal stands, since the watchdog is not a stop
+/// of `hrafnar`'s, so the run is blocked on quota (exit 9) with the reap
+/// recorded beside it, and no incident is filed.
+#[tokio::test]
+async fn a_codex_refusal_the_watchdog_reaped_stays_blocked() {
+    const QUOTA: &str = "You\u{2019}ve hit your usage limit. Try again later.";
+    let scratch = Scratch::new();
+    let rollout = [
+        fixtures::turn_started("T1", "T1"),
+        fixtures::turn_complete("T1", "T1", Some((QUOTA, "usage_limit_exceeded"))),
+    ]
+    .iter()
+    .map(|line| format!("printf '%s\\n' '{line}' >> \"$ROLL\"\n"))
+    .collect::<String>();
+    let stub = scratch.write_stub(&format!(
+        "{preamble}\n{rollout}sleep 3600\n",
+        preamble = stub_preamble(),
+    ));
+    let result = codex_stub_result(&scratch, &stub, &fast_runtime(&scratch), None, None)
+        .await
+        .expect("ran");
+    let blocked = result.blocked.clone().expect("blocked");
+    assert_eq!(blocked.kind, hrafnar::harness::BlockKind::Quota);
+    assert_eq!(blocked.text, QUOTA);
+    assert!(scratch.incident_dirs().is_empty(), "no incident");
+    let run = fixture_run(result).expect("a turn ran");
+    assert!(!run.outcome.has_answer());
+    assert!(!run.outcome.interrupted());
+    assert!(
+        matches!(
+            run.outcome.termination(),
+            Some(hrafnar::harness::Termination::Watchdog(_))
+        ),
+        "the watchdog must be what ended it, got {:?}",
+        run.outcome.termination()
+    );
+}
+
 /// An answer codex kept beside a post-turn quota error is the run's answer,
 /// and the run is not blocked.
 #[tokio::test]
@@ -2236,6 +2275,18 @@ async fn a_claude_compatible_run_that_dies_after_starting_keeps_its_session() {
             "got {:?}",
             run.text
         );
+        assert!(digest.stderr.is_none(), "{harness}: it printed none");
+
+        // What it printed on stderr is the death's account: on the digest,
+        // never in the text.
+        let scratch = Scratch::new();
+        let body = format!("{CLAUDE_STUB_INIT}\necho 'panic: boom' >&2\nexit 3");
+        let run = run_compat_stub(harness, &scratch, &body, &fast_runtime(&scratch), None)
+            .await
+            .expect("a death after starting is not a launch failure");
+        let digest = run.digest.expect("digest");
+        assert_eq!(digest.stderr.as_deref(), Some("panic: boom"), "{harness}");
+        assert_eq!(run.text, format!("({harness} ended without a result)"));
     }
 }
 

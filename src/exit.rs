@@ -42,6 +42,13 @@ pub enum CommandExit {
     /// and everything it started is confirmed over: a command that cannot
     /// confirm that exits `LeftRunning`.
     DeadlinePassed,
+    /// The provider refused the run's sign-in, as the harness itself
+    /// classified it: it needs a different or renewed one.
+    AuthRefused,
+    /// The provider refused the run on usage or plan limits, as the harness
+    /// itself classified it. Not a promise that waiting helps: some limits
+    /// never reset.
+    QuotaRefused,
     /// `hrafnar` was stopped by this signal: 128 plus its number.
     Signalled(i32),
 }
@@ -57,6 +64,8 @@ impl CommandExit {
             Self::InterruptedNotDelivered => 5,
             Self::NotYet => 6,
             Self::DeadlinePassed => 7,
+            Self::AuthRefused => 8,
+            Self::QuotaRefused => 9,
             Self::Signalled(sig) => 128 + sig,
         }
     }
@@ -73,6 +82,8 @@ impl CommandExit {
             5 => Self::InterruptedNotDelivered,
             6 => Self::NotYet,
             7 => Self::DeadlinePassed,
+            8 => Self::AuthRefused,
+            9 => Self::QuotaRefused,
             129..=255 => Self::Signalled(code - 128),
             _ => Self::Failed,
         }
@@ -123,6 +134,8 @@ mod tests {
             CommandExit::Success,
             CommandExit::Failed,
             CommandExit::DeadlinePassed,
+            CommandExit::AuthRefused,
+            CommandExit::QuotaRefused,
         ] {
             assert_eq!(exit.unless_left_running(false), exit);
             assert_eq!(exit.unless_left_running(true).code(), 3);
@@ -150,10 +163,14 @@ mod tests {
             CommandExit::InterruptedNotDelivered,
             CommandExit::NotYet,
             CommandExit::DeadlinePassed,
+            CommandExit::AuthRefused,
+            CommandExit::QuotaRefused,
             CommandExit::Signalled(libc::SIGTERM),
         ] {
             assert_eq!(CommandExit::from_code(exit.code()), exit);
         }
+        assert_eq!(CommandExit::AuthRefused.code(), 8);
+        assert_eq!(CommandExit::QuotaRefused.code(), 9);
         assert_eq!(CommandExit::from_code(77), CommandExit::Failed);
         assert_eq!(CommandExit::from_code(-1), CommandExit::Failed);
     }

@@ -411,25 +411,39 @@ pub(super) struct TaskOutcome {
     /// The recovery that was to replace the displayed result was given up
     /// because `hrafnar` was told to stop, and why that was: then the stop,
     /// not the failure it was recovering from, is why there is no answer.
+    /// Set only where the stop is what ended the recovery, typed from that
+    /// boundary, never from a later look at whether a stop was asked for: a
+    /// recovery that had already failed on its own keeps the status of what
+    /// it was recovering from, even when a deadline lands after.
     recovery_stopped: Option<StopCause>,
 }
 
 impl TaskOutcome {
     fn single(result: harness::HarnessResult) -> Self {
+        Self::unrecovered(result, None)
+    }
+    /// `result` alone, its recovery not run, `stopped` saying when a stop
+    /// is why.
+    fn unrecovered(result: harness::HarnessResult, stopped: Option<StopCause>) -> Self {
         Self {
             invocations: vec![result],
             selected: 0,
             prerecorded: 0,
-            recovery_stopped: None,
+            recovery_stopped: stopped,
         }
     }
-    /// The status of the run, leftovers aside.
+    /// The status of the run, leftovers aside. A deadline that ended the
+    /// recovery is why there is no accepted result, so it outranks the
+    /// failure or refusal being recovered from.
     pub(super) fn exit(&self) -> CommandExit {
         match (
             super::run_exit(&self.invocations[self.selected]),
             self.recovery_stopped,
         ) {
-            (CommandExit::Failed, Some(StopCause::Deadline { .. })) => CommandExit::DeadlinePassed,
+            (
+                CommandExit::Failed | CommandExit::AuthRefused | CommandExit::QuotaRefused,
+                Some(StopCause::Deadline { .. }),
+            ) => CommandExit::DeadlinePassed,
             (exit, _) => exit,
         }
     }
@@ -462,6 +476,10 @@ enum AfterRun {
     Interrupted,
     /// It stated why it produced nothing; a retry would buy the same refusal.
     StatedFailure(String),
+    /// The provider refused it (`HarnessResult::blocked`), on sign-in or
+    /// limits: a resume buys the same refusal. Judged apart from a stated
+    /// reason, since codex can record its refusal only on its rollout.
+    Blocked,
     /// Its teardown left processes running, or could not say: a resume would
     /// run beside processes that may still hold the session or edit the tree.
     LeftRunning,
@@ -477,8 +495,8 @@ enum AfterRun {
 /// profile. Whether an outcome is a recoverable death at all is the harness
 /// adapter's reading (`harness::recovery`; today only codex's mid-turn wedge
 /// qualifies). The vetoes here hold for every harness and are applied first:
-/// an interrupted run, a stated reason for producing nothing, and a teardown
-/// that left processes running are left alone.
+/// an interrupted run, a stated reason for producing nothing, a refusal by
+/// the provider, and a teardown that left processes running are left alone.
 fn after_run(first: &harness::HarnessResult) -> AfterRun {
     let outcome = outcome_of(first);
     if outcome.is_some_and(harness::Outcome::interrupted) {
@@ -489,6 +507,12 @@ fn after_run(first: &harness::HarnessResult) -> AfterRun {
     // a second incident bundle that looks like a second death.
     if let Some(why) = outcome.and_then(harness::Outcome::stated_failure) {
         return AfterRun::StatedFailure(why.to_string());
+    }
+    // After the stated reason, whose branch runs claude's token fallback
+    // first; a refusal with no stated reason (codex's on its rollout alone)
+    // must still not be resumed.
+    if first.blocked.is_some() {
+        return AfterRun::Blocked;
     }
     let Some(nudge) = harness::recovery(first) else {
         return AfterRun::Report;
@@ -565,6 +589,13 @@ fn after_auto_resume(
     }
 }
 
+/// A first attempt the claude token fallback handed back unsettled, and the
+/// stop's cause when a stop is why the fallback did not run.
+struct NotRetried {
+    first: Box<harness::HarnessResult>,
+    stopped: Option<StopCause>,
+}
+
 /// A fresh claude run that failed to authenticate before doing anything is
 /// launched once more as a new session, with a token from the global
 /// `claude_token_command`. `Err` hands the first result back untouched when
@@ -589,12 +620,16 @@ async fn claude_auth_retry(
     ctx: &RecordCtx,
     first: harness::HarnessResult,
     why: &str,
-) -> Result<TaskOutcome, Box<harness::HarnessResult>> {
+) -> Result<TaskOutcome, NotRetried> {
     let prov = launch.spec.harness;
     let Some(auth) = outcome_of(&first).and_then(|o| o.auth) else {
         errln!("{prov} ended the turn without a final answer: {why}");
-        return Err(Box::new(first));
+        return Err(NotRetried {
+            first: Box::new(first),
+            stopped: None,
+        });
     };
+    let lifecycle = &launch.runtime.lifecycle;
     let own = launch.spec.settings.own_claude_credentials();
     // Names what the child had, never which one claude used or refused:
     // claude reports neither.
@@ -602,6 +637,9 @@ async fn claude_auth_retry(
         "claude could not authenticate with {} set; not retrying with claude_token_command.",
         own.join(" and ")
     );
+    // Set only by the stop's own refusal below: the others are reasons of the
+    // run's own, whatever a later stop says.
+    let mut stopped = None;
     let hint = if launch.runtime.claude_token.is_none() {
         Some(
             "claude could not authenticate. If claude is logged in through \
@@ -624,7 +662,8 @@ async fn claude_auth_retry(
             "not retrying: processes the failed attempt started survived teardown, or its \
              teardown could not be confirmed.",
         )
-    } else if launch.runtime.lifecycle.stop_requested() {
+    } else if lifecycle.stop_requested() {
+        stopped = Some(lifecycle.stop_cause());
         Some("hrafnar is stopping; not retrying.")
     } else {
         None
@@ -632,29 +671,37 @@ async fn claude_auth_retry(
     if let Some(hint) = hint {
         errln!("{prov} ended the turn without a final answer: {why}");
         errln!("{hint}");
-        return Err(Box::new(first));
+        return Err(NotRetried {
+            first: Box::new(first),
+            stopped,
+        });
     }
-    let lifecycle = &launch.runtime.lifecycle;
-    let settled = |first| TaskOutcome {
+    // The first attempt alone, settled; `stopped` when a stop is what ended
+    // the fallback at that boundary.
+    let settled = |first, stopped| TaskOutcome {
         invocations: vec![first],
         selected: 0,
         prerecorded: 1,
-        recovery_stopped: lifecycle.stop_requested().then(|| lifecycle.stop_cause()),
+        recovery_stopped: stopped,
     };
     // Audited either way; only a published receipt lets the retry go on.
     if !ctx.settle_abandoned(&first) {
         errln!(
             "not retrying: the failed attempt could not be audited, or its handoff could not be published"
         );
-        return Ok(settled(first));
+        return Ok(settled(first, None));
     }
     let token = match launch.runtime.fetch_claude_token().await {
         Some(Ok(token)) => token,
         Some(Err(why)) => {
             errln!("claude could not authenticate, and claude_token_command gave no token: {why}");
-            return Ok(settled(first));
+            let by_stop = match why {
+                harness::claude_token::NoToken::Stopped(cause) => Some(cause),
+                harness::claude_token::NoToken::Failed(_) => None,
+            };
+            return Ok(settled(first, by_stop));
         }
-        None => return Ok(settled(first)),
+        None => return Ok(settled(first, None)),
     };
     let spec = harness::LaunchSpec {
         start: harness::SessionStart::Fresh { id: None },
@@ -671,12 +718,13 @@ async fn claude_auth_retry(
     let lock = match crate::lock::HostLock::take(&launch.runtime.lifecycle).await {
         Ok(Some(lock)) => lock,
         Ok(None) => {
+            // The wait ends only on a stop, which is then why.
             errln!("hrafnar is stopping; not retrying.");
-            return Ok(settled(first));
+            return Ok(settled(first, Some(lifecycle.stop_cause())));
         }
         Err(e) => {
             errln!("not retrying: {e:#}");
-            return Ok(settled(first));
+            return Ok(settled(first, None));
         }
     };
     let (launched_tx, launched_rx) = tokio::sync::oneshot::channel();
@@ -749,11 +797,13 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
         }
         AfterRun::StatedFailure(why) => match claude_auth_retry(&launch, &ctx, first, &why).await {
             Ok(outcome) => outcome,
-            Err(first) => {
+            Err(NotRetried { first, stopped }) => {
                 errln!("not auto-resuming: {prov} stated a reason, so a retry would hit it again");
-                TaskOutcome::single(*first)
+                TaskOutcome::unrecovered(*first, stopped)
             }
         },
+        // The digest already says it was refused, and why.
+        AfterRun::Blocked => TaskOutcome::single(first),
         AfterRun::AutoResume {
             session: sid,
             nudge,
@@ -1481,6 +1531,96 @@ mod tests {
         }
         let died = after_auto_resume(codex_run("s", false, false), codex_run("s", false, false));
         assert_eq!(died.exit(), CommandExit::Failed);
+    }
+
+    fn refused(
+        kind: harness::BlockKind,
+        killed: Option<harness::Termination>,
+    ) -> harness::HarnessResult {
+        let mut run = codex_run("s", false, false);
+        run.blocked = Some(harness::Blocked {
+            kind,
+            text: "refused".into(),
+            reset: None,
+        });
+        if let Ok(turn) = run.output.as_mut() {
+            turn.outcome = harness::Outcome::no_answer().ended(false, false, killed);
+        }
+        run
+    }
+
+    fn stalled() -> harness::Termination {
+        harness::Termination::Watchdog(harness::WatchdogTermination::Stalled { quiet_secs: 9 })
+    }
+
+    /// A codex refusal recorded only on its rollout states no reason, so
+    /// only the verdict itself keeps it from being resumed into the same
+    /// refusal; and the stall watchdog reaping it afterwards leaves it the
+    /// refusal's status.
+    #[test]
+    fn a_refused_run_is_not_resumed_and_exits_with_its_refusal() {
+        for killed in [None, Some(stalled())] {
+            let quota = refused(harness::BlockKind::Quota, killed.clone());
+            assert_eq!(after_run(&quota), AfterRun::Blocked);
+            assert_eq!(TaskOutcome::single(quota).exit(), CommandExit::QuotaRefused);
+            let auth = refused(harness::BlockKind::Auth, killed);
+            assert_eq!(TaskOutcome::single(auth).exit(), CommandExit::AuthRefused);
+        }
+        // Refused before any turn: an `Err` with the verdict beside it.
+        let mut early = refused(harness::BlockKind::Auth, None);
+        early.output = Err(anyhow::anyhow!("codex did not start a turn"));
+        assert_eq!(TaskOutcome::single(early).exit(), CommandExit::AuthRefused);
+    }
+
+    /// A stop of `hrafnar`'s governs the status of a refused run: an
+    /// interrupt keeps 1, the deadline 7, whatever the provider said.
+    #[test]
+    fn a_stop_beside_a_refusal_keeps_the_stops_status() {
+        let mut interrupted = refused(harness::BlockKind::Quota, None);
+        if let Ok(turn) = interrupted.output.as_mut() {
+            turn.outcome = harness::Outcome::no_answer().ended(true, false, Some(stalled()));
+        }
+        assert_eq!(after_run(&interrupted), AfterRun::Interrupted);
+        assert_eq!(TaskOutcome::single(interrupted).exit(), CommandExit::Failed);
+
+        let deadline = StopCause::Deadline { secs: 5 };
+        let ended = refused(
+            harness::BlockKind::Quota,
+            Some(harness::Termination::Stop(deadline)),
+        );
+        assert_eq!(
+            TaskOutcome::single(ended).exit(),
+            CommandExit::DeadlinePassed
+        );
+        let signalled = refused(
+            harness::BlockKind::Quota,
+            Some(harness::Termination::Stop(StopCause::Signal)),
+        );
+        assert_eq!(TaskOutcome::single(signalled).exit(), CommandExit::Failed);
+
+        let mut stopped = refused(harness::BlockKind::Auth, None);
+        stopped.output = Err(Stopped::new(deadline, "not launched".into()).into());
+        assert_eq!(
+            TaskOutcome::single(stopped).exit(),
+            CommandExit::DeadlinePassed
+        );
+    }
+
+    /// The deadline ending the recovery of a refusal is why there is no
+    /// accepted result; a recovery given up for a reason of its own leaves
+    /// the refusal's status.
+    #[test]
+    fn a_recovery_the_deadline_ended_outranks_the_refusal() {
+        let deadline = StopCause::Deadline { secs: 5 };
+        for (stopped, expected) in [
+            (Some(deadline), CommandExit::DeadlinePassed),
+            (Some(StopCause::Signal), CommandExit::AuthRefused),
+            (None, CommandExit::AuthRefused),
+        ] {
+            let outcome =
+                TaskOutcome::unrecovered(refused(harness::BlockKind::Auth, None), stopped);
+            assert_eq!(outcome.exit(), expected);
+        }
     }
 
     #[test]

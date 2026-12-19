@@ -187,7 +187,8 @@ async fn examine(
     )
     .await;
     let (status, stdout, stderr) = match ran {
-        Err(Void::Stopped) => return Err(NotAdmitted::Stopped),
+        // A stop wins over the probe whatever it printed.
+        Err(Void::Stopped(_)) => return Err(NotAdmitted::Stopped),
         Err(Void::Unrecorded(why)) => return Err(NotAdmitted::Unrecorded(why)),
         // Outranks whatever it printed: nothing may run beside it.
         Err(Void::TeardownUnknown) => return Ok(failed(Cause::TeardownUnknown, None, b"")),
