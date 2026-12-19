@@ -904,19 +904,9 @@ These are [verified] against bygg's records, except where marked.
   live lines of a failed agy or grok continuation, and maki's denials pass
   as the harness gave them, so a credential a profile hands one of those
   children is recorded if it echoes it.
-- [unverified] Which of `ANTHROPIC_API_KEY` and `CLAUDE_CODE_OAUTH_TOKEN`
-  claude uses when both are set is not probed. The token fallback no longer
-  runs beside either, on policy: the child's own explicit credential was
-  what failed.
 - `auth_inputs` is on the session row, audit line and journal row; no
   view prints it yet, nor the audit line's `credential`. The JSON forms
   carrying it are chunk 10's.
-- [read] The agy matchers rest on one host's agy 1.6.1 (two logged-out
-  runs, four quota rows); the grok one on grok-build's 1.0.45 source and a
-  1.0.116 probe whose full text was not recorded. A wording change in
-  either harness turns the verdict off silently (it falls back to today's
-  stated failure). A `scripts/` probe re-recording the logged-out output of
-  both after an upgrade would keep them testable.
 - [read] No integration test drives a launch closed to messages (stopping,
   or at its message limit) against `hrafnar message --no-continue` or
   `--launch` while its run is in flight; the relay cycle, uninterruptible

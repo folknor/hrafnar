@@ -6,6 +6,14 @@ for itself, plus the two flows that span several modules. The rules and
 their reasons are on the code. The cross-harness permission machinery is
 in [sandbox.md](sandbox.md).
 
+## Logged-out headless refusal
+
+Run `python3 -I scripts/auth-refusal-probe.py grok` on the host with grok
+after an upgrade. It records the version, exit and streams under
+`target/` using an empty home and `GROK_HOME`. On 1.0.116, exit 1
+accompanied one stdout object containing only `type: "error"` and a
+`message` byte-equal to the non-terminal entry in `GROK_MISSING_LOGIN`.
+
 ## Turns classify themselves
 
 Grok's `--output-format json` prints one result object per run, and its

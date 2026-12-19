@@ -16,6 +16,11 @@ probes after an agy upgrade:
 - `scripts/agy-probe-steer.py`: a line sent while a turn streams.
 - `scripts/agy-probe-cache.py`: cache reads after idle gaps.
 - `scripts/agy-probe-transcript.py`: how the transcript file is written.
+- `python3 -I scripts/auth-refusal-probe.py agy` records the isolated
+  logged-out headless run's version, exit and streams under `target/`.
+  On 1.6.1 the stderr contained the exact authentication line and its
+  timeout trailer, and the process exited 1. Compare stderr with
+  `AGY_AUTH_LINE` and `AGY_AUTH_TRAILER` after an upgrade.
 - `scripts/agy-probe-processes.py`: what a run leaves outside its own
   process tree, the shared server and the self-updater.
 

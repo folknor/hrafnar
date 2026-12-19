@@ -136,6 +136,15 @@ Blanking the Claude Code session variables (`CLAUDECODE`,
 `CLAUDE_CODE_CHILD_SESSION`, the messaging socket and token) changed
 nothing; the missing token was the whole cause.
 
+With both `CLAUDE_CODE_OAUTH_TOKEN` and `ANTHROPIC_API_KEY` set, Claude
+Code 2.1.353 sent only `ANTHROPIC_API_KEY` to the Messages endpoint
+configured by `ANTHROPIC_BASE_URL`. Each variable sent alone was used in
+its own control. Recheck with
+`python3 -I scripts/claude_dual_credential_probe.py`, which uses a local
+stub and synthetic credentials in fresh homes. The observation covers
+that endpoint configuration. Hrafnar's `auth_inputs` records the supplied
+variables, and either usable variable still disables token fallback.
+
 On claude 2.1.330 the failed run printed, in order:
 
 1. `system` hook and `init` events
