@@ -152,7 +152,8 @@ sessions spent, `hrafnar sessions --usage`, and selecting sessions by
 `hrafnar incidents` lists the forensic bundles filed for suspicious codex
 runs, such as deaths, stalls and stated failures, newest first (`--limit`,
 default 20). Interrupted runs never get a bundle. Each entry shows the time,
-harness, session, exit status and signal, a verdict, the codex version, and
+harness, session, the harness's exit status and signal (`harness-exit=`,
+`harness-signal=`), a verdict, the codex version, and
 the bundle directory. The verdicts are:
 
 - **`turn failed: REASON`**: codex stated why the turn failed, so it is not a

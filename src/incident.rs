@@ -93,7 +93,11 @@ pub struct Meta {
     pub command: String,
     pub cwd: String,
     pub prompt_bytes: usize,
+    /// The harness child process's exit code, not hrafnar's own; `None` when
+    /// it was killed by a signal. The key keeps the name the session digest
+    /// persists the same status under.
     pub exit_code: Option<i32>,
+    /// The signal that killed the harness child process, if one did.
     pub signal: Option<String>,
     pub stdin_write_error: Option<String>,
     pub duration_ms: u128,

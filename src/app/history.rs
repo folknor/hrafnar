@@ -30,31 +30,37 @@ pub(super) fn run_incidents(limit: usize) -> Result<()> {
         return Ok(());
     }
     for inc in &listing.incidents {
-        let m = &inc.meta;
-        let exit = match m.exit_code {
-            Some(c) => c.to_string(),
-            None => "-".to_string(),
-        };
-        let verdict = m.verdict();
-        let sig = m
-            .signal
-            .as_deref()
-            .map(|s| format!(" signal={s}"))
-            .unwrap_or_default();
-        let ver = m
-            .codex_version
-            .as_deref()
-            .map(|v| format!("  [{v}]"))
-            .unwrap_or_default();
-        let sid = m.session_id.as_deref().unwrap_or("no-session");
-        outln!(
-            "{}  {} {sid}  exit={exit}{sig}  {verdict}{ver}",
-            m.timestamp,
-            m.harness
-        );
+        outln!("{}", incident_line(&inc.meta));
         outln!("       {}", inc.dir.display());
     }
     Ok(())
+}
+
+/// One incident's summary line. The status is the harness child's, so it is
+/// labelled `harness-exit` / `harness-signal`: a bare `exit` in hrafnar's text
+/// output means hrafnar's own exit status, as in the digest's `harness exit:`.
+/// The hyphen keeps each label one whitespace-delimited token on this line.
+fn incident_line(m: &incident::Meta) -> String {
+    let exit = match m.exit_code {
+        Some(c) => c.to_string(),
+        None => "-".to_string(),
+    };
+    let verdict = m.verdict();
+    let sig = m
+        .signal
+        .as_deref()
+        .map(|s| format!(" harness-signal={s}"))
+        .unwrap_or_default();
+    let ver = m
+        .codex_version
+        .as_deref()
+        .map(|v| format!("  [{v}]"))
+        .unwrap_or_default();
+    let sid = m.session_id.as_deref().unwrap_or("no-session");
+    format!(
+        "{}  {} {sid}  harness-exit={exit}{sig}  {verdict}{ver}",
+        m.timestamp, m.harness
+    )
 }
 
 /// `hrafnar sessions <id>`: surface one session's artifacts, which are its
@@ -69,7 +75,12 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
     let snapshot = sessions::query::Snapshot::read();
     // From the same rows the header shows, so a turn recorded meanwhile
     // cannot appear in one and not the other.
-    let index = tree::Index::build(&snapshot.rows, crate::data::DataDir::process());
+    let index = tree::Index::build(
+        &snapshot.rows,
+        &snapshot.unread.problems,
+        crate::data::DataDir::process(),
+    );
+    index.report_problems();
     // Session ids and run ids share one syntax, so a bare ID may name either.
     // Both at once is refused rather than guessed: `--run` is unambiguous.
     match (
@@ -79,8 +90,20 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
         (true, Some(_)) => anyhow::bail!(
             "{session_id} names both a session and a run; use `hrafnar sessions --run {session_id}` for the run"
         ),
-        (false, Some(_)) => return run_run_show(session_id, json, selector),
-        _ => {}
+        (false, Some(_)) => return show_run(&index, session_id, json, selector),
+        (false, None) => {
+            // Neither was found: say what of either log may hold it, an
+            // audit line naming the run before anything less specific.
+            if let Some(e) = index.hidden_line(session_id) {
+                return Err(e);
+            }
+            if snapshot.hidden(session_id).is_none()
+                && let Some(e) = index.hidden(session_id)
+            {
+                return Err(e);
+            }
+        }
+        (true, None) => {}
     }
     let session = snapshot.require(session_id)?;
     let records = &session.rows;
@@ -256,10 +279,13 @@ pub(super) fn run_session_show(session_id: &str, json: bool, selector: Option<&s
 /// run that relayed it, and the nested runs it relayed. The way down a job's
 /// tree through an attempt that never got a session of its own.
 pub(super) fn run_run_show(run_id: &str, json: bool, selector: Option<&str>) -> Result<()> {
-    let index = tree::Index::read();
-    let Some(node) = index.node(run_id) else {
-        anyhow::bail!("no recorded run {run_id}");
-    };
+    show_run(&tree::Index::read(), run_id, json, selector)
+}
+
+/// `run_run_show` over an index already read, so a bare ID that named a run
+/// does not read both logs a second time.
+fn show_run(index: &tree::Index, run_id: &str, json: bool, selector: Option<&str>) -> Result<()> {
+    let node = index.require(run_id)?;
     if let Some(sel) = selector {
         let selected = selected_root(sel)?;
         sessions::query::assert_project(run_id, &node.project, selected.as_path(), sel)?;
@@ -267,7 +293,7 @@ pub(super) fn run_run_show(run_id: &str, json: bool, selector: Option<&str>) -> 
     let parent = node
         .parent_run
         .as_deref()
-        .map(|run| ParentView::of(run, &index));
+        .map(|run| ParentView::of(run, index));
     let children: Vec<_> = index
         .children(run_id)
         .into_iter()
@@ -1009,6 +1035,24 @@ fn first_line_truncated(s: &str, max_chars: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incident_line_labels_the_status_as_the_harness() {
+        let meta: incident::Meta = serde_json::from_str(
+            r#"{"schema":1,"timestamp":"2026-01-01T00:00:00Z","provider":"codex",
+                "session_id":"s1","exit_code":null,"signal":"SIGKILL"}"#,
+        )
+        .expect("meta");
+        let line = incident_line(&meta);
+        assert!(
+            line.contains("harness-exit=- harness-signal=SIGKILL"),
+            "{line}"
+        );
+        assert!(
+            !line.contains(" exit=") && !line.contains(" signal="),
+            "{line}"
+        );
+    }
 
     fn spent(session: &str, run_id: Option<&str>, input: u64) -> sessions::SessionRow {
         let mut row = sessions::SessionRow::blank();
