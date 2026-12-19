@@ -725,9 +725,7 @@ async fn run_codex_json(
     ));
     run.track(&stdout_task);
     run.track(&stderr_task);
-    run.launch(launched)
-        .await
-        .map_err(NotEstablished::before_spawn)?;
+    run.launch(launched).await?;
 
     // Records that *we* ended the run, and why. See `Outcome::ended`.
     let mut terminated_by_hrafnar: Option<crate::harness::Termination> = None;

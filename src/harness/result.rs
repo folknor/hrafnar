@@ -133,9 +133,8 @@ pub enum NoTurn {
 /// past the spawn cannot drop its process's evidence by accident.
 pub(super) struct NotEstablished {
     pub error: anyhow::Error,
-    /// `None` when nothing was spawned: a refused selection, a spawn or
-    /// launch failure. Boxed: the evidence is large beside the error, and
-    /// it rides every adapter's `Result`.
+    /// `None` when there is no process evidence. Boxed because the evidence
+    /// is large beside the error, and it rides every adapter's `Result`.
     pub process: Option<Box<Spawned>>,
     /// The adapter asked its keeper to start the harness: the environment
     /// it built was handed over, so the record lists its credential inputs
@@ -158,25 +157,12 @@ pub(super) struct Spawned {
 }
 
 impl NotEstablished {
-    /// Nothing was spawned, or the spawn or its launch failed. A failed
-    /// launch's own teardown verdict reaches the record through the ledger
-    /// (`HarnessRuntime::evidence`), not through here.
+    /// Nothing was handed to a keeper to start a harness.
     pub fn before_spawn(error: anyhow::Error) -> Self {
         Self {
             error,
             process: None,
             spawn_requested: false,
-        }
-    }
-
-    /// The keeper was told to start the harness (`Run::launch`) and that
-    /// failed: nothing came back to keep, but the environment was supplied.
-    /// A failure before (`Run::spawn`: a refused claim, a stop, a bad
-    /// argument) is `before_spawn`, since a keeper forks nothing until told.
-    pub fn launch_failed(error: anyhow::Error) -> Self {
-        Self {
-            spawn_requested: true,
-            ..Self::before_spawn(error)
         }
     }
 

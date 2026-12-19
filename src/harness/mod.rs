@@ -667,12 +667,11 @@ pub async fn invoke(
             effort: selection.effort().map(str::to_string),
             served: Served::default(),
             grok_trust: None,
-            // What a spawned process left behind. A runner that failed
-            // before it could return that (a failed spawn or launch) left
-            // its verdict in the ledger (`contained::Contained`'s drop),
-            // which the exit status reads and the teardown check below
-            // copies here.
-            leftovers: process.map(|p| p.leftovers).unwrap_or_default(),
+            // The process evidence is for the record. The keeper ledger
+            // separately decides whether teardown was confirmed.
+            leftovers: process
+                .map(|p| claude_compat::redacted_leftovers(p.leftovers, &redactor))
+                .unwrap_or_default(),
         },
     };
     if let Some(prepared) = prepared {

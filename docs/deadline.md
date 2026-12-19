@@ -57,10 +57,11 @@ the turns be recorded, and the command then exits with the signal's status.
 - **0**: the answer came first, even if the deadline passed while `hrafnar`
   was finishing up.
 
-Any other status means what it means without a deadline: a run that had
-already failed for a reason of its own exits 1, or 8 or 9 when the provider
-refused it, and a message whose fate can't
-be told does too. `end.exit_code` of the launch is the same number
+A run that already ended when the deadline passed keeps its status,
+including a provider refusal after a watchdog reap, if there is no
+recovery to stop. A deadline that prevents an automatic recovery gives 7
+once everything is confirmed over. A message whose fate can't be told
+exits 1. `end.exit_code` of the launch gives the command's status
 (`hrafnar man launches`).
 
 7 doesn't say how far the command got. A run that ended during its turn prints

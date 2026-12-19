@@ -5,6 +5,13 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- Failed launches retain the keeper's process status and teardown details
+  in audit when there is process evidence. Audit errors include causes
+  such as a failed prompt write.
+- A deadline during teardown preserves a codex refusal already reported
+  before the watchdog reaped the process. If the deadline prevents an
+  automatic recovery, the command exits 7 once teardown is confirmed.
+
 - A launch declines queued messages when its selected or last run was
   refused by the provider. Waiting senders see the reason even when
   the refusal went only to audit. That case exits 4, or 5 if a message

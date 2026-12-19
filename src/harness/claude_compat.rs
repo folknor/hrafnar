@@ -265,7 +265,7 @@ fn forced_env(dialect: Dialect) -> Vec<(&'static str, String)> {
 
 /// The leftovers with the run's token removed from their command lines: a
 /// hook or wrapper can pass the token to a process as an argument.
-fn redacted_leftovers(
+pub(super) fn redacted_leftovers(
     mut leftovers: crate::contained::Leftovers,
     redactor: &super::claude_token::Redactor,
 ) -> crate::contained::Leftovers {
@@ -459,9 +459,7 @@ pub(super) async fn run_claude_compat(
     ));
     run.track(&stdout_task);
     run.track(&stderr_task);
-    run.launch(launched)
-        .await
-        .map_err(NotEstablished::launch_failed)?;
+    run.launch(launched).await?;
 
     // Wait for the harness, but end the turn if `hrafnar` is signalled to
     // stop. Probed on Claude Code 2.1.284 mid-command: a SIGINT to claude ends

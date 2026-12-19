@@ -118,7 +118,11 @@ impl RecordCtx {
             operator_prompt: result.sent.prompt.brief().to_owned(),
             assembled_prompt: result.sent.prompt.as_str().to_owned(),
             response: result.output.as_ref().ok().map(|t| t.text.clone()),
-            error: result.output.as_ref().err().map(ToString::to_string),
+            error: result
+                .output
+                .as_ref()
+                .err()
+                .map(|error| format!("{error:#}")),
             hrafnar_version: env!("CARGO_PKG_VERSION").to_owned(),
             digest: summary_of(result),
             leftovers: (!result.leftovers.is_empty()).then(|| result.leftovers.clone()),
@@ -984,6 +988,12 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
         },
         // The digest already says it was refused, and why.
         AfterRun::Blocked => TaskOutcome::single(first),
+        // A stop during teardown leaves the first attempt's outcome intact,
+        // but can prevent its recovery. Settle before creating a replacement
+        // whose audit-only row would shadow the first turn's handoff.
+        AfterRun::AutoResume { .. } if launch.runtime.lifecycle.stop_requested() => {
+            TaskOutcome::unrecovered(first, Some(launch.runtime.lifecycle.stop_cause()))
+        }
         AfterRun::AutoResume {
             session: sid,
             nudge,
@@ -1360,7 +1370,7 @@ mod tests {
         first.completed_epoch = 42;
         let mut second = codex_run("session", false, false);
         second.run_id = Some(crate::sessions::handoff::RunId::default());
-        second.output = Err(anyhow::anyhow!("failed launch"));
+        second.output = Err(anyhow::anyhow!("failed to write prompt").context("no turn started"));
         second.completed_epoch = 43;
         second.sent = sent(sessions::SessionKind::Resume, "nudge".into());
         let outcome = after_auto_resume(first, second);
@@ -1386,6 +1396,10 @@ mod tests {
         assert_eq!(audit_rows.len(), 2);
         assert_eq!(audit_rows[0]["timestamp"], rows[0].timestamp);
         assert_eq!(audit_rows[1]["session"], "session");
+        assert_eq!(
+            audit_rows[1]["error"],
+            "no turn started: failed to write prompt"
+        );
         let handoff = sessions::handoff::read(&data, requested)
             .expect("read")
             .expect("published");

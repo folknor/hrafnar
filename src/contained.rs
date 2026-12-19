@@ -545,6 +545,12 @@ pub struct Finished {
     pub interrupt_delivered: Option<bool>,
 }
 
+pub struct LaunchFailure {
+    pub error: anyhow::Error,
+    pub go_sent: bool,
+    pub finished: Finished,
+}
+
 impl Contained {
     /// The keeper's pid: what the in-flight marker records and `hrafnar
     /// interrupt` signals.
@@ -590,7 +596,7 @@ impl Contained {
     /// `go`, keeping the teardown's verdict when the launch fails: the keeper
     /// still reports, and the ledger gets what it found rather than an
     /// "unknown" from an abandoned handle.
-    pub async fn launch(mut self) -> Result<Self> {
+    pub async fn launch(mut self) -> Result<Self, LaunchFailure> {
         match self.go().await {
             Ok(_) => Ok(self),
             Err(e) => {
@@ -599,8 +605,13 @@ impl Contained {
                 // empty teardown and exits.
                 self.terminate();
                 let status = self.wait().await;
-                self.finish(&status).await;
-                Err(e)
+                let go_sent = self.launched.load(std::sync::atomic::Ordering::SeqCst);
+                let finished = self.finish(&status).await;
+                Err(LaunchFailure {
+                    error: e,
+                    go_sent,
+                    finished,
+                })
             }
         }
     }

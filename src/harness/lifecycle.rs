@@ -15,8 +15,7 @@
 //!    (the marker for a known session is already up, which `hrafnar message`'s
 //!    launch lock relies on); the prompt writer starts.
 //! 4. `Run::wait`: harness exit, an optional adapter kill arm (codex's
-//!    watchdog) and the graceful-stop arm, then the keeper's teardown with the
-//!    stop arm still live.
+//!    watchdog) and the graceful-stop arm, then the keeper's teardown.
 //! 5. `Run::finish`: the exact interrupt request is taken before markers become
 //!    handoff pending and transfer to the invocation reservation; the keeper's
 //!    report is collected and the prompt writer is joined.
@@ -26,6 +25,7 @@
 //! update: a fact arriving after the marker closed still counts for
 //! classification, but never puts a marker back up.
 
+use super::result::{NoTurn, NotEstablished, Spawned};
 use super::{Admission, Harness, HarnessRuntime, LaunchSignal, SessionStart};
 use anyhow::{Context, Result};
 use std::collections::BTreeMap;
@@ -783,15 +783,45 @@ impl Run {
     /// Let the keeper start the harness, then tell the caller it may release
     /// the global lock, then start writing the prompt. Dropping `launched`
     /// unsent (a failed launch) tells it the same thing.
-    pub async fn launch(&mut self, launched: Option<LaunchSignal>) -> Result<()> {
+    pub(super) async fn launch(
+        &mut self,
+        launched: Option<LaunchSignal>,
+    ) -> Result<(), NotEstablished> {
         let contained = self
             .contained
             .take()
-            .context("the run was already launched")?;
+            .context("the run was already launched")
+            .map_err(NotEstablished::before_spawn)?;
         // Cancelled here, the future drops `contained` (whose `Drop` tears
         // down and records an unknown verdict) and then this `Run` (closing an
         // owned lease).
-        self.contained = Some(contained.launch().await?);
+        self.contained = Some(contained.launch().await.map_err(|failure| {
+            let crate::contained::LaunchFailure {
+                error,
+                go_sent,
+                finished,
+            } = failure;
+            // A pre-fork exec failure can report a clean, empty teardown with
+            // no status. A lost acknowledgement with a damaged report still
+            // has evidence to keep, but cannot establish whether a turn ran.
+            let process = (go_sent
+                && (finished.status != crate::process::Exit::Unknown
+                    || !finished.leftovers.is_empty()))
+            .then(|| {
+                Box::new(Spawned {
+                    exit: finished.status,
+                    no_turn: NoTurn::Unknown,
+                    stderr: None,
+                    leftovers: finished.leftovers,
+                    blocked: None,
+                })
+            });
+            NotEstablished {
+                error,
+                process,
+                spawn_requested: go_sent,
+            }
+        })?);
         if let Some(signal) = launched {
             let _ = signal.send(());
         }
@@ -843,13 +873,15 @@ impl Run {
         loop {
             tokio::select! {
                 () = contained.wait_harness() => break,
-                value = &mut kill, if killed.is_none() => {
+                // The first termination request owns the outcome. The
+                // supervisor bounds a graceful stop that fails to end it.
+                value = &mut kill, if killed.is_none() && !*stopped_by_signal => {
                     killed = Some(value);
                     contained.terminate();
                 }
                 // An `Err` (no sender left, so no stop can ever come) does
                 // not match, and select disables the arm.
-                Ok(_) = stop.wait_for(|s| *s), if stop_arm && !*stopped_by_signal => {
+                Ok(_) = stop.wait_for(|s| *s), if stop_arm && !*stopped_by_signal && killed.is_none() => {
                     *stopped_by_signal = true;
                     Self::stop_now(contained, lease);
                 }
@@ -858,19 +890,10 @@ impl Run {
         // The harness is gone: its run admits no nested launch from here on,
         // and the entry goes before phase 2 reaps the keeper.
         *admission = None;
-        // Phase 2: the keeper's teardown. The session still reads as in
-        // flight until nothing of the run is left, and a stop arriving now
-        // still counts.
-        let status = loop {
-            tokio::select! {
-                status = contained.wait() => break status,
-                Ok(_) = stop.wait_for(|s| *s), if stop_arm && !*stopped_by_signal => {
-                    *stopped_by_signal = true;
-                    Self::stop_now(contained, lease);
-                }
-            }
-        };
-        *keeper = Some(status);
+        // Phase 2: the keeper's teardown. A stop can still prevent recovery
+        // or exhaust the supervisor's settlement grace, but it cannot have
+        // interrupted the harness once the keeper reports it reaped.
+        *keeper = Some(contained.wait().await);
         killed
     }
 

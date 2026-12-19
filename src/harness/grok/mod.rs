@@ -554,9 +554,7 @@ async fn run_grok_turn(
     ));
     run.track(&stdout_task);
     run.track(&stderr_task);
-    run.launch(launched)
-        .await
-        .map_err(NotEstablished::before_spawn)?;
+    run.launch(launched).await?;
     run.wait(std::future::pending::<()>()).await;
     let ended = run.finish().await;
     let leftovers = ended.leftovers;

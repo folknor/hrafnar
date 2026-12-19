@@ -951,7 +951,8 @@ printf '%s\n' '{{"type":"error","message":"Reconnecting... 1/5 (stream disconnec
 /// A codex that recorded its quota refusal and then hung until the stall
 /// watchdog reaped it: the refusal stands, since the watchdog is not a stop
 /// of `hrafnar`'s, so the run is blocked on quota (exit 9) with the reap
-/// recorded beside it, and no incident is filed.
+/// recorded beside it, and no incident is filed. A deadline during the
+/// keeper's teardown leaves that refusal intact.
 #[tokio::test]
 async fn a_codex_refusal_the_watchdog_reaped_stays_blocked() {
     const QUOTA: &str = "You\u{2019}ve hit your usage limit. Try again later.";
@@ -963,13 +964,42 @@ async fn a_codex_refusal_the_watchdog_reaped_stays_blocked() {
     .iter()
     .map(|line| format!("printf '%s\\n' '{line}' >> \"$ROLL\"\n"))
     .collect::<String>();
+    let leader = scratch.root.join("leader");
     let stub = scratch.write_stub(&format!(
-        "{preamble}\n{rollout}sleep 3600\n",
+        r#"{preamble}
+setsid sh -c 'trap "" TERM; echo $$ > "$LINGER_PID"; while :; do sleep 1; done' &
+while [ ! -s "$LINGER_PID" ]; do sleep 0.01; done
+{rollout}echo $$ > '{leader}'
+sleep 3600
+"#,
         preamble = stub_preamble(),
+        leader = leader.display(),
     ));
-    let result = codex_stub_result(&scratch, &stub, &fast_runtime(&scratch), None, None)
+    let runtime = fast_runtime(&scratch);
+    let stopper = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Ok(pid) = std::fs::read_to_string(&leader)
+                    && let Ok(pid) = pid.trim().parse::<i32>()
+                    && !Path::new(&format!("/proc/{pid}")).exists()
+                {
+                    assert!(scratch.linger_pid().is_some_and(pid_alive));
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
         .await
-        .expect("ran");
+        .expect("the watchdog reaped the leader before teardown finished");
+        runtime
+            .lifecycle
+            .stop_for(hrafnar::supervisor::StopCause::Deadline { secs: 5 });
+    };
+    let (result, ()) = tokio::join!(
+        codex_stub_result(&scratch, &stub, &runtime, None, None),
+        stopper
+    );
+    let result = result.expect("ran");
     let blocked = result.blocked.clone().expect("blocked");
     assert_eq!(blocked.kind, hrafnar::harness::BlockKind::Quota);
     assert_eq!(blocked.text, QUOTA);
@@ -2754,6 +2784,12 @@ async fn a_harness_that_cannot_exec_fails_the_launch() {
     let result = hrafnar::harness::invoke(launch(), None, &runtime, &admission, None).await;
     let err = result.output.expect_err("a missing binary").to_string();
     assert!(err.contains("failed to launch"), "{err}");
+    // The keeper passes an absolute path through to exec, so ENOENT comes
+    // from the forked child and its wait status is available for audit.
+    let digest = result.digest.expect("forked process evidence");
+    assert_eq!(digest.exit.code(), Some(127));
+    assert_eq!(digest.no_turn, Some(NoTurn::Unknown));
+    assert_eq!(digest.turns, None);
 }
 
 /// The check a refused admission carries.

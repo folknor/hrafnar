@@ -890,21 +890,12 @@ These are [verified] against bygg's records, except where marked.
 - One caller (same `parent_run`) resumed agy session `5526c978` into a
   quota wall at 09:53:07Z and again at 09:55:16Z, after being told it reset
   in nearly three hours.
-- [read] `contained::Contained::launch` runs `self.finish(&status)` on a
-  failed `go()` (a lost `Spawned` acknowledgement, a post-fork failure)
-  and drops the `Finished` it returns, status and leftovers both. An
-  adapter can then only report `NotEstablished::before_spawn`, so a
-  process that was forked before its launch failed records no digest and
-  no leftovers; only the ledger's teardown verdict reaches the record.
-  Return the `Finished` with the error so the adapter can build a
-  `Spawned` from it.
-- [read] `RecordCtx::row` (`src/app/launch.rs`) records `error` with
-  `to_string()`, the outermost context only. claude_compat and agy build a
-  no-turn error as `write_err.context(e.to_string())` when the prompt
-  write failed, so the row keeps the no-turn detail and drops the write
-  failure under it; `{:#}` would keep both.
+- [read] On a no-turn codex error, `stdin_write_error` goes only to the
+  incident bundle, which the no-turn path never writes. Keep the prompt
+  write failure under the no-turn sentence, as claude_compat and agy do.
 - [read] The live view of an `Err` (`render_result`) does not print the
-  digest a no-turn process now carries; that is chunk 10's one renderer.
+  no-turn digest or include the causes now recorded by the audit error.
+  Both belong to chunk 10's renderer.
 - [read] Codex's blocked auth carries no typed subtype: a missing login,
   a forced-login-method mismatch and a rejected refresh (`unauthorized`)
   differ only by `Blocked.text`, so chunk 10's next-move advice must either
@@ -935,11 +926,6 @@ These are [verified] against bygg's records, except where marked.
   `--launch` while its run is in flight; the relay cycle, uninterruptible
   harness and pre-mailbox owner refusals are covered in
   `tests/message_delivery.rs`.
-- [read] A codex the stall watchdog reaped that a deadline then catches in
-  its teardown ends as `EndedBy::Interrupted(Watchdog(..))`, which
-  `Outcome::stopped_by` does not rewrite to the deadline (it rewrites only
-  `Interrupted(Stop(Signal))`), so `deadline_passed()` is false and the run
-  exits 1 rather than 7, refused or not.
 - [read] `collect_reader` aborts a reader whose pipe a leftover process
   still holds; `stream::read_stream` is then cancelled mid-`read`, so
   `Lines::finish` never runs and an unterminated last line the harness
