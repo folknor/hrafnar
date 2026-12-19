@@ -74,15 +74,212 @@
 //!   writable among them; a sandboxed shell write outside its writable
 //!   mounts is no denial, just a filesystem error the model sees.
 
-use super::stream::{Capture, Observer, ReadToEnd, read_stream};
+use super::stream::{Capture, Observer, read_stream};
 use super::*;
 
 /// How much of an `AGY_ERROR` payload or stderr is quoted in a reason.
 const AGY_DETAIL_MAX: usize = 2000;
 
 /// The marker agy prints before a structured model or API failure. Its
-/// payload's field names are not documented, so it is quoted, never parsed.
+/// payload's field names are not documented: the first payload is quoted as
+/// the stated reason whatever it holds, and every payload is parsed only to
+/// recognise the one refusal shape agy is known to print (`AgyStderr::quota`).
 const AGY_ERROR_MARKER: &str = "AGY_ERROR:";
+
+/// How long a stderr line may be before it is skipped unread. A skipped
+/// line could have been a payload, so it leaves the run unclassified.
+const AGY_STDERR_LINE_CAP: usize = 1024 * 1024;
+
+/// agy's missing-login refusal, printed on stderr before `init` (agy 1.6.1,
+/// seen twice on a host never logged in), and the line it may follow with.
+const AGY_AUTH_LINE: &str = "Error: authentication required. Run 'agy' to log in, then retry.";
+const AGY_AUTH_TRAILER: &str = "error: authentication failed or timed out";
+
+/// What every quota payload agy printed carries, as recorded from agy 1.6.1:
+/// the status, the HTTP code, and `short_error` opening with the status and
+/// code and then this literal.
+const AGY_QUOTA_STATUS: &str = "RESOURCE_EXHAUSTED";
+const AGY_QUOTA_PREFIX: &str = "RESOURCE_EXHAUSTED (code 429): ";
+const AGY_QUOTA_LITERAL: &str = "Individual quota reached.";
+
+/// One `AGY_ERROR:` line, as the reader saw it.
+#[derive(Debug, Clone)]
+struct AgyPayload {
+    /// The text after the marker, trimmed and bounded, quoted as a reason.
+    /// Lossily decoded: the quote never fails.
+    quoted: String,
+    /// The payload as JSON; `None` when it is not valid UTF-8 JSON.
+    parsed: Option<serde_json::Value>,
+    /// When hrafnar read the line, the anchor of a relative reset in it.
+    read_at: std::time::SystemTime,
+}
+
+/// Everything agy's stderr said that classification reads, framed into
+/// complete lines by the reader as they arrive, so it covers the whole
+/// stream rather than the bounded head kept for excerpts.
+#[derive(Debug, Clone, Default)]
+pub(super) struct AgyStderr {
+    /// Every `AGY_ERROR:` line, in order.
+    payloads: Vec<AgyPayload>,
+    /// The first two non-blank lines, trimmed and lossily decoded, and
+    /// whether any other non-blank line followed: the missing-login shape.
+    opening: Vec<String>,
+    more: bool,
+    /// Lines over the cap, discarded unread.
+    skipped: u32,
+    /// stderr reached its end. A read that failed or was cut off before it
+    /// never sets this, though its unterminated tail is still offered as a
+    /// line, so nothing is classified from it.
+    eof: bool,
+}
+
+impl AgyStderr {
+    fn record(&mut self, line: &[u8], read_at: std::time::SystemTime) {
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
+            return;
+        }
+        if self.opening.len() < 2 {
+            self.opening
+                .push(String::from_utf8_lossy(trimmed).into_owned());
+        } else {
+            self.more = true;
+        }
+        if let Some(payload) = trimmed.strip_prefix(AGY_ERROR_MARKER.as_bytes()) {
+            let payload = payload.trim_ascii();
+            self.payloads.push(AgyPayload {
+                quoted: truncate(&String::from_utf8_lossy(payload), AGY_DETAIL_MAX),
+                parsed: serde_json::from_slice(payload).ok(),
+                read_at,
+            });
+        }
+    }
+
+    /// The whole stream was read and no line of it was dropped.
+    fn whole(&self) -> bool {
+        self.eof && self.skipped == 0
+    }
+
+    /// The first payload, quoted: the stated reason it has always been.
+    fn first_payload(&self) -> Option<&str> {
+        self.payloads.first().map(|p| p.quoted.as_str())
+    }
+
+    /// agy's missing-login refusal: the exact line, alone or followed only
+    /// by its trailer, on a stream read whole with no payload.
+    fn auth(&self) -> Option<Blocked> {
+        let shape = match self.opening.as_slice() {
+            [first] => first == AGY_AUTH_LINE,
+            [first, second] => first == AGY_AUTH_LINE && second == AGY_AUTH_TRAILER,
+            _ => false,
+        };
+        (shape && !self.more && self.payloads.is_empty() && self.whole()).then(|| Blocked {
+            kind: BlockKind::Auth,
+            text: AGY_AUTH_LINE.to_owned(),
+            reset: None,
+        })
+    }
+
+    /// agy's quota refusal: at least one payload, every one of them the
+    /// quota shape, on a stream read whole. A malformed payload or any other
+    /// payload beside them leaves the run unclassified. The text and reset
+    /// are the last payload's.
+    fn quota(&self) -> Option<Blocked> {
+        if !self.whole() {
+            return None;
+        }
+        let mut last = None;
+        for payload in &self.payloads {
+            let short_error = quota_short_error(payload.parsed.as_ref()?)?;
+            last = Some((payload, short_error));
+        }
+        let (payload, short_error) = last?;
+        let reset = resets_in(short_error)
+            .and_then(|secs| {
+                let read = payload.read_at.duration_since(std::time::UNIX_EPOCH).ok()?;
+                read.as_secs().checked_add(secs)
+            })
+            .map(|at| Reset {
+                at,
+                basis: Basis::Estimated,
+            });
+        Some(Blocked {
+            kind: BlockKind::Quota,
+            text: short_error.to_owned(),
+            reset,
+        })
+    }
+}
+
+/// A payload's `short_error` when the payload is the quota shape.
+fn quota_short_error(payload: &serde_json::Value) -> Option<&str> {
+    let status = payload.get("status").and_then(serde_json::Value::as_str);
+    let code = payload
+        .get("error_code")
+        .and_then(serde_json::Value::as_u64);
+    let short_error = payload
+        .get("short_error")
+        .and_then(serde_json::Value::as_str)?;
+    let quota = status == Some(AGY_QUOTA_STATUS)
+        && code == Some(429)
+        && short_error
+            .strip_prefix(AGY_QUOTA_PREFIX)
+            .is_some_and(|rest| rest.starts_with(AGY_QUOTA_LITERAL));
+    quota.then_some(short_error)
+}
+
+/// The seconds in `Resets in <N>h<N>m<N>s.`: at least one component, in
+/// that order, then a full stop, with checked arithmetic. Anything else is
+/// no duration: the reset is then unknown, never guessed.
+fn resets_in(text: &str) -> Option<u64> {
+    const MARK: &str = "Resets in ";
+    let (_, rest) = text.rsplit_once(MARK)?;
+    let mut rest = rest;
+    let mut total: u64 = 0;
+    let mut any = false;
+    for (unit, scale) in [('h', 3600u64), ('m', 60), ('s', 1)] {
+        let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 || !rest[digits..].starts_with(unit) {
+            continue;
+        }
+        let n: u64 = rest[..digits].parse().ok()?;
+        total = total.checked_add(n.checked_mul(scale)?)?;
+        any = true;
+        rest = &rest[digits + 1..];
+    }
+    (any && rest.starts_with('.')).then_some(total)
+}
+
+/// The reader's side of `AgyStderr`: each complete line is recorded with
+/// the instant it was read.
+struct AgyStderrObserver {
+    stderr: std::sync::Arc<std::sync::Mutex<AgyStderr>>,
+}
+
+impl Observer for AgyStderrObserver {
+    fn line_cap(&self) -> Option<usize> {
+        Some(AGY_STDERR_LINE_CAP)
+    }
+
+    fn line(&mut self, line: &[u8]) {
+        let read_at = std::time::SystemTime::now();
+        if let Ok(mut stderr) = self.stderr.lock() {
+            stderr.record(line, read_at);
+        }
+    }
+
+    fn skipped(&mut self) {
+        if let Ok(mut stderr) = self.stderr.lock() {
+            stderr.skipped += 1;
+        }
+    }
+
+    fn eof(&mut self) {
+        if let Ok(mut stderr) = self.stderr.lock() {
+            stderr.eof = true;
+        }
+    }
+}
 
 /// One `result` event, as decoded. Every field is optional on the wire: a
 /// missing `status` or `response` is a fact the classification reports,
@@ -176,6 +373,12 @@ pub(super) struct AgyStream {
     /// stdout carried a non-blank line, of any kind: one that is not an
     /// accepted `init` could still have belonged to a turn.
     printed: bool,
+    /// A step, or a result naming a conversation, arrived while no
+    /// conversation was established: before `init`, or after one that was
+    /// refused. Not a protocol fault (a refused `init` already is one, and
+    /// agy prints a result with an empty `conversation_id` when it fails
+    /// before `init`), but it vetoes attributing a refusal to this run.
+    unattributed: bool,
 }
 
 /// What a line told the reader to do beyond recording it.
@@ -295,7 +498,12 @@ impl AgyStream {
                 ));
                 false
             }
-            (None, _) => false,
+            (None, id) => {
+                if what == "step_update" || id.is_some_and(|id| !id.is_empty()) {
+                    self.unattributed = true;
+                }
+                false
+            }
         }
     }
 
@@ -518,26 +726,38 @@ fn continuation_prompt(cut: &Cut, earlier: &[String]) -> String {
     prompt
 }
 
-/// The `AGY_ERROR` payload agy printed on stderr, quoted and bounded.
-fn agy_error(stderr: &str) -> Option<String> {
-    stderr.lines().find_map(|line| {
-        line.trim()
-            .strip_prefix(AGY_ERROR_MARKER)
-            .map(|payload| truncate(payload.trim(), AGY_DETAIL_MAX))
-    })
+/// The refusal one agy process showed, if its own output says it was
+/// refused: the missing-login shape on a process that confirmed no turn,
+/// else the quota shape, vetoed when stdout breaks its contract or shows
+/// output of a conversation other than this run's, whatever the result's
+/// nominal status says (stderr's payload is trusted over it, as for the
+/// answer). Read whatever the process's outcome became later: an interrupt
+/// that clears the stated reason does not clear the refusal.
+fn refusal(stream: &AgyStream, stderr: &AgyStderr) -> Option<Blocked> {
+    if !stream.started()
+        && stream.no_turn() == NoTurn::Confirmed
+        && let Some(auth) = stderr.auth()
+    {
+        return Some(auth);
+    }
+    let attributable =
+        stream.protocol.is_empty() && !stream.unattributed && stream.results.len() <= 1;
+    stderr.quota().filter(|_| attributable)
 }
 
-/// Classify a finished process from its decoded stream and stderr. `clean_exit`
-/// is the exit status's only role: telling a process that died before its
-/// result from one that exited cleanly without printing it.
-fn interpret(stream: &AgyStream, stderr: &str, clean_exit: bool) -> AgyTurn {
-    let error_line = agy_error(stderr);
+/// Classify a finished process from its decoded stream and stderr: `stderr`
+/// as framed by the reader, `head` the bounded raw head kept for quoting a
+/// process that never started. `clean_exit` is the exit status's only role:
+/// telling a process that died before its result from one that exited
+/// cleanly without printing it.
+fn interpret(stream: &AgyStream, stderr: &AgyStderr, head: &str, clean_exit: bool) -> AgyTurn {
+    let error_line = stderr.first_payload().map(str::to_owned);
     if !stream.started() {
         let mut detail: Vec<String> = stream.protocol.clone();
         if let Some(payload) = &error_line {
             detail.push(format!("{AGY_ERROR_MARKER} {payload}"));
-        } else if !stderr.trim().is_empty() {
-            detail.push(truncate(stderr.trim(), AGY_DETAIL_MAX));
+        } else if !head.trim().is_empty() {
+            detail.push(truncate(head.trim(), AGY_DETAIL_MAX));
         }
         if detail.is_empty() {
             detail.push("agy printed no init event".to_owned());
@@ -1014,6 +1234,10 @@ pub(super) async fn run_agy(
                             run.results = None;
                         }
                         run.leftovers.merge(spawned.leftovers);
+                        // The continuation is the run's last process, so its
+                        // refusal (a login that lapsed between processes) is
+                        // the run's verdict, on the run that keeps the session.
+                        run.blocked = spawned.blocked;
                     }
                     None => run.results = None,
                 }
@@ -1061,6 +1285,10 @@ struct AgyProcess {
     model_evidence: Option<u64>,
     session: Option<String>,
     leftovers: crate::contained::Leftovers,
+    /// The last process's refusal (`refusal`), the run's verdict: a later
+    /// process replaces it, including a continuation refused before its
+    /// turn, whose verdict the run keeps beside the session it preserves.
+    blocked: Option<Blocked>,
 }
 
 impl AgyProcess {
@@ -1138,6 +1366,7 @@ impl AgyProcess {
             // echoed, not evidence of what served it.
             served: Served::default(),
             leftovers: self.leftovers,
+            blocked: self.blocked,
         }
     }
 }
@@ -1186,11 +1415,13 @@ async fn run_agy_process(
     ));
     let stdout_shared = new_shared_buf();
     let stderr_shared = new_shared_buf();
-    let stderr_whole = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let framed = std::sync::Arc::new(std::sync::Mutex::new(AgyStderr::default()));
     let stderr_task = tokio::spawn(read_stream(
         pipes.stderr,
         Capture::head(std::sync::Arc::clone(&stderr_shared), STDERR_CAPTURE_CAP),
-        ReadToEnd(std::sync::Arc::clone(&stderr_whole)),
+        AgyStderrObserver {
+            stderr: std::sync::Arc::clone(&framed),
+        },
     ));
     run.track(&stdout_task);
     run.track(&stderr_task);
@@ -1222,8 +1453,16 @@ async fn run_agy_process(
         .lock()
         .map(|stream| stream.clone())
         .unwrap_or_default();
+    let framed = framed
+        .lock()
+        .map(|framed| framed.clone())
+        .unwrap_or_default();
+    // Read before the outcome is settled, so nothing that later clears the
+    // stated reason (an interrupt) can clear the refusal with it.
+    let blocked = refusal(&stream, &framed);
     let stdin_ok = ended.stdin.is_ok();
-    let (text, outcome, denials, cut) = match interpret(&stream, &stderr, status.success()) {
+    let (text, outcome, denials, cut) = match interpret(&stream, &framed, &stderr, status.success())
+    {
         AgyTurn::Turn {
             text,
             outcome,
@@ -1249,6 +1488,7 @@ async fn run_agy_process(
                     no_turn: stream.no_turn(),
                     stderr: Spawned::excerpt(&stderr),
                     leftovers,
+                    blocked,
                 },
             ));
         }
@@ -1267,14 +1507,10 @@ async fn run_agy_process(
     };
     // The process facts the stream cannot give: it exited 0 as a cut turn
     // does, took its whole prompt, was not ended by hrafnar, and its stderr
-    // was read whole, so no `AGY_ERROR` line can have gone unseen.
+    // was read whole with no line dropped, so no `AGY_ERROR` line can have
+    // gone unseen.
     let cut = cut.filter(|_| {
-        status.success()
-            && stdin_ok
-            && !interrupt_requested
-            && !stopped_by_signal
-            && stderr_buf.len() < STDERR_CAPTURE_CAP
-            && stderr_whole.load(std::sync::atomic::Ordering::SeqCst)
+        status.success() && stdin_ok && !interrupt_requested && !stopped_by_signal && framed.whole()
     });
     Ok(AgyProcess {
         text,
@@ -1287,6 +1523,7 @@ async fn run_agy_process(
         model_evidence: stream.evidence.at(),
         session: start.result_id(stream.session.clone()),
         leftovers,
+        blocked,
     })
 }
 
@@ -1323,8 +1560,26 @@ mod tests {
         format!(r#"{{"event":"result","result":{{"conversation_id":"{SID}",{body}}}}}"#)
     }
 
+    /// `text` as the reader frames it, read whole at `at`.
+    fn framed_at(text: &str, at: std::time::SystemTime) -> AgyStderr {
+        let mut stderr = AgyStderr::default();
+        for line in text.split('\n') {
+            stderr.record(line.as_bytes(), at);
+        }
+        stderr.eof = true;
+        stderr
+    }
+
+    fn framed(text: &str) -> AgyStderr {
+        framed_at(text, std::time::SystemTime::now())
+    }
+
+    fn interpret_text(stream: &AgyStream, stderr: &str, clean: bool) -> AgyTurn {
+        interpret(stream, &framed(stderr), stderr, clean)
+    }
+
     fn turn(stream: &AgyStream, stderr: &str, clean: bool) -> (String, Outcome, Denials) {
-        match interpret(stream, stderr, clean) {
+        match interpret_text(stream, stderr, clean) {
             AgyTurn::Turn {
                 text,
                 outcome,
@@ -1336,7 +1591,7 @@ mod tests {
     }
 
     fn cut_of(stream: &AgyStream, stderr: &str) -> Option<Cut> {
-        match interpret(stream, stderr, true) {
+        match interpret_text(stream, stderr, true) {
             AgyTurn::Turn { cut, .. } => cut,
             AgyTurn::NotStarted(why) => panic!("not started: {why}"),
         }
@@ -1499,12 +1754,19 @@ mod tests {
             model_evidence: Some(u64::from(denied)),
             session: Some(SID.into()),
             leftovers: crate::contained::Leftovers::default(),
+            blocked: (!answer).then(|| Blocked {
+                kind: BlockKind::Quota,
+                text: "cut".into(),
+                reset: None,
+            }),
         };
         let mut run = process(1, Usage::from_parts(10, 0, 0, 5, 0), false);
         run.absorb(process(0, Usage::from_parts(20, 0, 7, 5, 0), true));
         run.denials.continued = 1;
         let out = run.finish(Harness::Agy);
         assert!(out.outcome.has_answer() && !out.outcome.failed());
+        // The verdict is the last process's: an earlier refusal is not kept.
+        assert_eq!(out.blocked, None);
         assert!(
             out.text.starts_with("(agy refused 1 tool call;"),
             "{}",
@@ -1808,7 +2070,7 @@ mod tests {
         let stream = decode(Some(SID), &[init(other), step(1, 10, 0, 5, 0)]);
         assert!(stream.session.is_none());
         assert!(stream.own_usage(false).is_none());
-        match interpret(&stream, "", true) {
+        match interpret_text(&stream, "", true) {
             AgyTurn::NotStarted(why) => assert!(why.contains("not the requested"), "{why}"),
             AgyTurn::Turn { .. } => panic!("a foreign conversation is not this session"),
         }
@@ -1830,7 +2092,7 @@ mod tests {
         assert!(why.contains("second init"), "{why}");
         assert!(why.contains(other), "{why}");
         // No init at all: nothing started, stderr is the reason.
-        match interpret(&decode(None, &[]), "error: unknown flag\n", false) {
+        match interpret_text(&decode(None, &[]), "error: unknown flag\n", false) {
             AgyTurn::NotStarted(why) => assert!(why.contains("unknown flag"), "{why}"),
             AgyTurn::Turn { .. } => panic!("no init"),
         }
@@ -1882,5 +2144,233 @@ mod tests {
         let value: serde_json::Value = serde_json::from_slice(&line).expect("json");
         assert_eq!(value["event"], "user");
         assert_eq!(value["message"]["content"], "a \"quoted\"\nprompt");
+    }
+
+    /// agy 1.6.1's quota payload as recorded, with its duration swapped.
+    fn quota_payload(resets: &str) -> String {
+        format!(
+            r#"AGY_ERROR: {{"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in {resets}.","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true,"error_id":"c91a9221"}}"#
+        )
+    }
+
+    fn quota_turn() -> AgyStream {
+        decode(
+            None,
+            &[
+                init(SID),
+                result(
+                    r#""status":"ERROR","error":"Individual quota reached.","finished_reason":"error""#,
+                ),
+            ],
+        )
+    }
+
+    const AT: u64 = 1_797_501_143;
+
+    fn at() -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::from_secs(AT)
+    }
+
+    #[test]
+    fn a_quota_payload_is_quota_with_a_reset_anchored_where_it_was_read() {
+        let stream = quota_turn();
+        // One payload, the recorded shape.
+        let one = framed_at(&quota_payload("2h50m40s"), at());
+        let blocked = refusal(&stream, &one).expect("quota");
+        assert_eq!(blocked.kind, BlockKind::Quota);
+        assert!(
+            blocked
+                .text
+                .starts_with("RESOURCE_EXHAUSTED (code 429): Individual quota reached.")
+        );
+        assert_eq!(
+            blocked.reset,
+            Some(Reset {
+                at: AT + 2 * 3600 + 50 * 60 + 40,
+                basis: Basis::Estimated
+            })
+        );
+        // Two agreeing: the last one's text and reset.
+        let two = framed_at(
+            &format!("{}\n{}\n", quota_payload("3h"), quota_payload("47m47s")),
+            at(),
+        );
+        let blocked = refusal(&stream, &two).expect("quota");
+        assert!(
+            blocked.text.ends_with("Resets in 47m47s."),
+            "{}",
+            blocked.text
+        );
+        assert_eq!(blocked.reset.map(|r| r.at), Some(AT + 47 * 60 + 47));
+        // Other stderr lines around them change nothing.
+        let noisy = framed_at(&format!("warming up\n{}\nbye\n", quota_payload("5s")), at());
+        assert_eq!(
+            refusal(&stream, &noisy).and_then(|b| b.reset).map(|r| r.at),
+            Some(AT + 5)
+        );
+    }
+
+    #[test]
+    fn a_quota_reset_needs_the_exact_duration_shape_and_never_costs_the_verdict() {
+        for resets in [
+            "",
+            "soon",
+            "40s3m",
+            "2h 3m",
+            "1.5s",
+            "3d",
+            "18446744073709551615h",
+        ] {
+            let stderr = framed_at(&quota_payload(resets), at());
+            let blocked = refusal(&quota_turn(), &stderr).expect("still quota");
+            assert_eq!(blocked.reset, None, "{resets:?}");
+        }
+        // A reset past the end of time is unknown, not wrapped.
+        let stderr = framed_at(&quota_payload("18446744073709551615s"), at());
+        assert_eq!(refusal(&quota_turn(), &stderr).expect("quota").reset, None);
+        assert_eq!(resets_in("Resets in 1h2m3s."), Some(3723));
+        assert_eq!(resets_in("Resets in 7m."), Some(420));
+    }
+
+    #[test]
+    fn any_payload_off_the_quota_shape_or_any_doubt_about_the_read_leaves_it_unclassified() {
+        let stream = quota_turn();
+        let quota = quota_payload("1h");
+        let other = r#"AGY_ERROR: {"short_error":"UNAVAILABLE (code 503): overloaded","status":"UNAVAILABLE","error_code":503}"#;
+        let not_quota = [
+            // Two disagreeing.
+            format!("{quota}\n{other}"),
+            format!("{other}\n{quota}"),
+            // A truncated payload line, or one that is not JSON.
+            quota[..quota.len() - 20].to_owned(),
+            "AGY_ERROR: not json".to_owned(),
+            // The right status with the wrong code, or a different literal.
+            quota.replace("\"error_code\":429", "\"error_code\":503"),
+            quota.replace(
+                "429): Individual quota reached.",
+                "429): Project quota reached.",
+            ),
+            // No payload at all.
+            "Individual quota reached.".to_owned(),
+        ];
+        for text in &not_quota {
+            assert_eq!(refusal(&stream, &framed(text)), None, "{text}");
+        }
+        // A read that did not reach EOF, or a line dropped over the cap.
+        let mut cut_off = framed(&quota);
+        cut_off.eof = false;
+        assert_eq!(refusal(&stream, &cut_off), None);
+        let mut dropped = framed(&quota);
+        dropped.skipped = 1;
+        assert_eq!(refusal(&stream, &dropped), None);
+        // Invalid UTF-8 after the marker is a malformed payload, not a
+        // line to pass over.
+        let mut bytes = framed(&quota);
+        bytes.record(b"AGY_ERROR: {\"status\":\"\xff\"}", at());
+        assert_eq!(refusal(&stream, &bytes), None);
+    }
+
+    #[test]
+    fn stdout_vetoes_a_quota_only_on_a_broken_contract_or_another_conversation() {
+        let stderr = framed(&quota_payload("1h"));
+        // A nominal success beside a valid payload is still quota.
+        let success = decode(
+            None,
+            &[init(SID), result(r#""status":"SUCCESS","response":"done""#)],
+        );
+        assert!(refusal(&success, &stderr).is_some());
+        let other = "11111111-2222-4333-8444-555555555555";
+        let vetoed = [
+            // A result of another conversation.
+            decode(
+                None,
+                &[init(SID), result(r#""status":"ERROR""#).replace(SID, other)],
+            ),
+            // A second init.
+            decode(
+                None,
+                &[init(SID), init(other), result(r#""status":"ERROR""#)],
+            ),
+            // Two results for one prompt.
+            decode(
+                None,
+                &[
+                    init(SID),
+                    result(r#""status":"ERROR""#),
+                    result(r#""status":"ERROR""#),
+                ],
+            ),
+            // Output of a conversation before any was established.
+            decode(None, &[result(r#""status":"ERROR""#), init(SID)]),
+        ];
+        for stream in &vetoed {
+            assert_eq!(refusal(stream, &stderr), None);
+        }
+        // agy's own pre-init result with an empty id is not another
+        // conversation.
+        let empty = decode(
+            None,
+            &[r#"{"event":"result","result":{"conversation_id":"","status":"ERROR"}}"#.to_owned()],
+        );
+        assert!(refusal(&empty, &stderr).is_some());
+    }
+
+    #[test]
+    fn the_missing_login_is_auth_only_in_agys_exact_shape_before_any_turn() {
+        let nothing = decode(None, &[]);
+        let two_lines = format!("{AGY_AUTH_LINE}\n{AGY_AUTH_TRAILER}\n");
+        for text in [format!("{AGY_AUTH_LINE}\n"), two_lines.clone()] {
+            let blocked = refusal(&nothing, &framed(&text)).expect("auth");
+            assert_eq!(
+                blocked,
+                Blocked {
+                    kind: BlockKind::Auth,
+                    text: AGY_AUTH_LINE.to_owned(),
+                    reset: None
+                }
+            );
+        }
+        let not_auth = [
+            "Error: authentication required. Run agy to sign in.\n".to_owned(),
+            format!("{AGY_AUTH_TRAILER}\n{AGY_AUTH_LINE}\n"),
+            format!("{two_lines}something else\n"),
+            format!("{AGY_AUTH_LINE}\n{}\n", quota_payload("1h")),
+            format!("note: {AGY_AUTH_LINE}\n"),
+        ];
+        for text in &not_auth {
+            // The quota shape is classified on its own terms: a payload
+            // beside the login line is a quota refusal, never an auth one.
+            let verdict = refusal(&nothing, &framed(text));
+            assert!(
+                verdict.as_ref().is_none_or(|b| b.kind == BlockKind::Quota),
+                "{text}"
+            );
+        }
+        let beside_quota = format!("{AGY_AUTH_LINE}\n{}\n", quota_payload("1h"));
+        assert_eq!(
+            refusal(&nothing, &framed(&beside_quota)).map(|b| b.kind),
+            Some(BlockKind::Quota)
+        );
+        // Anything on stdout, or stdout not read whole, could have been a
+        // turn: no confirmed no-turn, no verdict.
+        let printed = decode(None, &["banner".to_owned()]);
+        assert_eq!(refusal(&printed, &framed(&two_lines)), None);
+        let mut unread = decode(None, &[]);
+        unread.eof = false;
+        assert_eq!(refusal(&unread, &framed(&two_lines)), None);
+        let mut short = framed(&two_lines);
+        short.eof = false;
+        assert_eq!(refusal(&nothing, &short), None);
+        // After init it is not the startup refusal.
+        let started = decode(None, &[init(SID)]);
+        assert_eq!(refusal(&started, &framed(&two_lines)), None);
+    }
+
+    #[test]
+    fn a_quota_turns_stated_reason_still_quotes_the_first_payload() {
+        let stderr = format!("{}\n", quota_payload("1h"));
+        let (_, outcome, _) = turn(&quota_turn(), &stderr, false);
+        let stated = outcome.stated.expect("stated");
+        assert!(stated.contains("AGY_ERROR: {\"short_error\""), "{stated}");
     }
 }

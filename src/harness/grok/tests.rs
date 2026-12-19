@@ -323,7 +323,34 @@ fn grok_run(outcome: super::Outcome, digest: Option<super::Digest>) -> super::Ru
         digest,
         served: super::Served::default(),
         leftovers: crate::contained::Leftovers::default(),
+        blocked: None,
     }
+}
+
+/// Only grok's fixed missing-login texts, alone in a typed error, are auth;
+/// a bare "Not signed in." prefix or any other message is not.
+#[test]
+fn only_groks_fixed_missing_login_refusal_is_auth() {
+    for message in super::GROK_MISSING_LOGIN {
+        let line = serde_json::json!({ "type": "error", "message": message }).to_string();
+        let blocked = super::missing_login(&format!("{line}\n")).expect("auth");
+        assert_eq!(blocked.kind, super::BlockKind::Auth);
+        assert_eq!(blocked.text, message);
+        assert_eq!(blocked.reset, None);
+    }
+    let nonint = super::GROK_MISSING_LOGIN[1];
+    assert!(nonint.starts_with("Not signed in. To authenticate without a browser, run:\n  grok"));
+    let others = [
+        serde_json::json!({ "type": "error", "message": "Not signed in." }),
+        serde_json::json!({ "type": "error", "message": format!("{nonint} (retry)") }),
+        serde_json::json!({ "type": "error", "message": "Rate limited" }),
+        serde_json::json!({ "type": "error", "message": nonint, "usage": { "input_tokens": 1 } }),
+        serde_json::json!({ "type": "result", "message": nonint }),
+    ];
+    for other in others {
+        assert_eq!(super::missing_login(&other.to_string()), None, "{other}");
+    }
+    assert_eq!(super::missing_login("Not signed in."), None);
 }
 
 #[test]

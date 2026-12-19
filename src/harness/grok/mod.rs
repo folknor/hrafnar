@@ -675,6 +675,12 @@ async fn run_grok_turn(
             } else {
                 NoTurn::Unknown
             };
+            // The missing login is classified only where nothing could have
+            // been a turn: a confirmed no-turn whose stdout is grok's fixed
+            // startup refusal and nothing else.
+            let blocked = (no_turn == NoTurn::Confirmed)
+                .then(|| missing_login(&stdout))
+                .flatten();
             let error = match no_result {
                 NoResult::Silent(_) if runtime.lifecycle.stop_requested() => runtime
                     .lifecycle
@@ -688,6 +694,7 @@ async fn run_grok_turn(
                     no_turn,
                     stderr: Spawned::excerpt(&stderr),
                     leftovers,
+                    blocked,
                 },
             ));
         }
@@ -711,6 +718,12 @@ async fn run_grok_turn(
         digest: digest.map(with_usage),
         served,
         leftovers,
+        // A turn ran, and grok's in-turn refusals reach its typed error with
+        // their code dropped, so none is classified. That is also why a wake
+        // that fails can never block a run whose earlier answer stands: a
+        // wake that ran carries no verdict, and one that did not is an `Err`
+        // whose process `run_grok` drops.
+        blocked: None,
     };
     // Turn and token counts go back separately: a clean answer carries no
     // digest, and `run_grok` needs every turn's counts to describe the run.
@@ -889,6 +902,37 @@ impl NoResult {
             Self::Silent(detail) => anyhow::anyhow!("grok produced no result object: {detail}"),
         }
     }
+}
+
+/// What grok's headless mode prints for a missing login, the two fixed texts
+/// of `auth_required_message` (grok-build `xai-grok-pager` `headless.rs`):
+/// the first when stdin is a local terminal, the second otherwise, which is
+/// hrafnar's case. Its third refusal from the same place, the provider's
+/// answer to an authenticate request, is free text and stays unclassified,
+/// as does anything that merely starts "Not signed in.".
+const GROK_MISSING_LOGIN: [&str; 2] = [
+    "Not signed in. Run `grok login` to authenticate \
+     (or `grok login --device-code` if no browser is available).",
+    "Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n\n\
+     Alternatively, set the XAI_API_KEY environment variable \
+     or run `grok login` on a machine with a browser.",
+];
+
+/// grok's missing-login refusal: stdout is exactly one typed error, with no
+/// field but `type` and `message`, whose message is one of the fixed texts.
+fn missing_login(stdout: &str) -> Option<Blocked> {
+    let Ok(serde_json::Value::Object(raw)) = serde_json::from_str(stdout.trim()) else {
+        return None;
+    };
+    let message = raw.get("message").and_then(serde_json::Value::as_str)?;
+    let shape = raw.len() == 2
+        && raw.get("type").and_then(serde_json::Value::as_str) == Some("error")
+        && GROK_MISSING_LOGIN.contains(&message);
+    shape.then(|| Blocked {
+        kind: BlockKind::Auth,
+        text: message.to_owned(),
+        reset: None,
+    })
 }
 
 /// Classify what grok printed under `--output-format json`: one object, a

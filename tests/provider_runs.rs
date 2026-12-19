@@ -419,6 +419,18 @@ async fn run_codex_stub(
     resume: Option<&str>,
     launched: Option<hrafnar::harness::LaunchSignal>,
 ) -> Result<FixtureRun> {
+    fixture_run(codex_stub_result(scratch, script, runtime, resume, launched).await?)
+}
+
+/// As `run_codex_stub`, keeping the whole result: a run that established no
+/// turn is an `Err` whose digest and verdict ride beside it.
+async fn codex_stub_result(
+    scratch: &Scratch,
+    script: &str,
+    runtime: &Rig,
+    resume: Option<&str>,
+    launched: Option<hrafnar::harness::LaunchSignal>,
+) -> Result<HarnessResult> {
     let shim = scratch.root.join("codex-argv.sh");
     let answer = version::answer(Harness::Codex);
     std::fs::write(
@@ -457,32 +469,30 @@ async fn run_codex_stub(
         Some(id) => hrafnar::harness::SessionStart::Resume(hrafnar::harness::SessionId::parse(id)?),
         None => hrafnar::harness::SessionStart::Fresh { id: None },
     };
-    fixture_run(
-        invoke(
-            hrafnar::harness::LaunchSpec {
-                harness: Harness::Codex,
-                start,
-                settings: fixture_settings(
-                    Harness::Codex,
-                    hrafnar::config::Profile {
-                        env: Some(env),
-                        ..Default::default()
-                    },
-                ),
-                prompt: if resume.is_some() {
-                    "continue hrafnar"
-                } else {
-                    "review this"
-                }
-                .into(),
-                root: scratch.project(),
-            },
-            launched,
-            &runtime,
-            None,
-        )
-        .await,
+    Ok(invoke(
+        hrafnar::harness::LaunchSpec {
+            harness: Harness::Codex,
+            start,
+            settings: fixture_settings(
+                Harness::Codex,
+                hrafnar::config::Profile {
+                    env: Some(env),
+                    ..Default::default()
+                },
+            ),
+            prompt: if resume.is_some() {
+                "continue hrafnar"
+            } else {
+                "review this"
+            }
+            .into(),
+            root: scratch.project(),
+        },
+        launched,
+        &runtime,
+        None,
     )
+    .await)
 }
 
 /// Resume with the real pre-launch rollout baseline and production argv.
@@ -820,6 +830,146 @@ sleep 3600
         summary.terminated_by_hrafnar
     );
     assert_eq!(summary.turn_error, None);
+}
+
+/// Codex without a login, as codex-cli prints it: nothing on stdout, the
+/// error then a backtrace on stderr, exit 1.
+const CODEX_LOGGED_OUT: &str = r#"
+cat > /dev/null
+printf '%s\n' 'Error: Not logged in. Run `codex login` or set CODEX_API_KEY.' '' 'Stack backtrace:' '   0: anyhow::error::object_drop' >&2
+exit 1
+"#;
+
+/// A codex without a login establishes no turn, fresh or resumed: an `Err`
+/// with a confirmed no-turn digest, blocked on auth in codex's words, and no
+/// incident. The prompt went as an explicit `-`.
+#[tokio::test]
+async fn a_codex_without_a_login_is_blocked_on_auth_before_any_turn() {
+    for resume in [None, Some(STUB_SESSION)] {
+        let scratch = Scratch::new();
+        let result = codex_stub_result(
+            &scratch,
+            &scratch.write_stub(CODEX_LOGGED_OUT),
+            &fast_runtime(&scratch),
+            resume,
+            None,
+        )
+        .await
+        .expect("ran");
+        assert!(result.output.is_err(), "resume={resume:?}");
+        // A resume's audit attempt keeps the session it asked for.
+        assert_eq!(result.session_id.as_deref(), resume);
+        let blocked = result.blocked.as_ref().expect("blocked");
+        assert_eq!(blocked.kind, hrafnar::harness::BlockKind::Auth);
+        assert_eq!(
+            blocked.text,
+            "Not logged in. Run `codex login` or set CODEX_API_KEY."
+        );
+        assert_eq!(blocked.reset, None);
+        let summary = result.summary().expect("digest");
+        assert_eq!(summary.no_turn, Some(NoTurn::Confirmed));
+        assert_eq!(summary.turns, Some(0));
+        assert_eq!(summary.exit_code, Some(1));
+        assert!(summary.turn_error.is_none());
+        assert!(scratch.incident_dirs().is_empty(), "no incident");
+        let args = std::fs::read_to_string(scratch.codex_home().join("args")).expect("args");
+        assert_eq!(args.lines().last(), Some("-"), "{args}");
+    }
+}
+
+/// A codex that died before its thread without a recognised refusal is still
+/// an `Err` with a confirmed no turn, and not blocked; printing anything on
+/// stdout leaves a turn possible and the turn path in charge.
+#[tokio::test]
+async fn a_codex_dead_before_its_thread_is_not_established_and_not_blocked() {
+    let scratch = Scratch::new();
+    let stub =
+        scratch.write_stub("cat > /dev/null\nprintf 'Error: something else\\n' >&2\nexit 1\n");
+    let result = codex_stub_result(&scratch, &stub, &fast_runtime(&scratch), None, None)
+        .await
+        .expect("ran");
+    assert!(result.output.is_err());
+    assert_eq!(result.blocked, None);
+    let summary = result.summary().expect("digest");
+    assert_eq!(summary.no_turn, Some(NoTurn::Confirmed));
+    assert_eq!(summary.stderr.as_deref(), Some("Error: something else"));
+
+    let scratch = Scratch::new();
+    let stub = scratch.write_stub(&format!(
+        "cat > /dev/null\nprintf 'not json\\n'\nprintf '%s\\n' '{}' >&2\nexit 1\n",
+        "Error: Not logged in. Run `codex login` or set CODEX_API_KEY."
+    ));
+    let result = codex_stub_result(&scratch, &stub, &fast_runtime(&scratch), None, None)
+        .await
+        .expect("ran");
+    assert!(result.output.is_err());
+    assert_eq!(result.blocked, None, "only a confirmed no turn is matched");
+    assert_eq!(
+        result.summary().expect("digest").no_turn,
+        Some(NoTurn::Unknown)
+    );
+}
+
+/// The quota refusal codex records only on its rollout's terminal record,
+/// with a stale retry notice on stdout and no `turn.failed`: blocked on
+/// quota with codex's text, no reset borrowed from an earlier snapshot, and
+/// no incident. The Dec 8 order: a window with a reset, then the `premium`
+/// snapshot with none, then the record.
+#[tokio::test]
+async fn a_codex_quota_refusal_on_the_rollout_alone_is_blocked() {
+    const QUOTA: &str = "You\u{2019}ve hit your usage limit. Try again later.";
+    let scratch = Scratch::new();
+    let rollout = [
+        fixtures::turn_started("T1", "T1"),
+        fixtures::rate_limits("codex", Some(1_796_888_996)),
+        fixtures::rate_limits("premium", None),
+        fixtures::turn_complete("T1", "T1", Some((QUOTA, "usage_limit_exceeded"))),
+    ]
+    .iter()
+    .map(|line| format!("printf '%s\\n' '{line}' >> \"$ROLL\"\n"))
+    .collect::<String>();
+    let stub = scratch.write_stub(&format!(
+        r#"{preamble}
+printf '%s\n' '{{"type":"error","message":"Reconnecting... 1/5 (stream disconnected)"}}'
+{rollout}exit 1
+"#,
+        preamble = stub_preamble(),
+    ));
+    let result = codex_stub_result(&scratch, &stub, &fast_runtime(&scratch), None, None)
+        .await
+        .expect("ran");
+    let blocked = result.blocked.clone().expect("blocked");
+    assert_eq!(blocked.kind, hrafnar::harness::BlockKind::Quota);
+    assert_eq!(blocked.text, QUOTA);
+    assert_eq!(blocked.reset, None);
+    assert!(scratch.incident_dirs().is_empty(), "no incident");
+    let run = fixture_run(result).expect("a turn ran");
+    assert_eq!(run.session_id.as_deref(), Some(STUB_SESSION));
+    assert!(!run.outcome.has_answer());
+}
+
+/// An answer codex kept beside a post-turn quota error is the run's answer,
+/// and the run is not blocked.
+#[tokio::test]
+async fn a_codex_answer_beside_a_quota_error_is_not_blocked() {
+    let scratch = Scratch::new();
+    let rollout = [
+        fixtures::turn_started("T1", "T1"),
+        fixtures::turn_complete("T1", "T1", Some(("limit", "usage_limit_exceeded"))),
+    ]
+    .iter()
+    .map(|line| format!("printf '%s\\n' '{line}' >> \"$ROLL\"\n"))
+    .collect::<String>();
+    let stub = scratch.write_stub(&format!(
+        "{preamble}\n{rollout}printf 'the answer' > \"$LAST_MSG\"\nexit 0\n",
+        preamble = stub_preamble(),
+    ));
+    let result = codex_stub_result(&scratch, &stub, &fast_runtime(&scratch), None, None)
+        .await
+        .expect("ran");
+    assert_eq!(result.blocked, None);
+    let run = fixture_run(result).expect("a turn ran");
+    assert_eq!(run.text, "the answer");
 }
 
 /// A resumed run's incident excerpt and metadata must use the same byte scope
@@ -3736,7 +3886,10 @@ async fn a_failed_grok_wake_is_the_runs_outcome_exactly_when_it_ran() {
     let digest = result.digest.expect("digest");
     assert_eq!((digest.turns, digest.usage), (None, None));
 
-    let result = run(r#"{"type":"error","message":"Not signed in."}"#, "").await;
+    // A wake refused for a missing login, in grok's own words: the earlier
+    // answer stands, so the run is not blocked.
+    let result = run(&grok_missing_login(), "").await;
+    assert_eq!(result.blocked, None);
     let turn = result.output.expect("the first turn stands");
     assert!(turn.outcome.has_answer() && turn.outcome.failed());
     assert!(
@@ -3745,6 +3898,45 @@ async fn a_failed_grok_wake_is_the_runs_outcome_exactly_when_it_ran() {
             .is_some_and(|why| why.contains("Not signed in"))
     );
     assert_eq!(turn.text, "the report so far", "no wake ran to speak of");
+}
+
+/// What grok's headless mode prints on stdout for a missing login when stdin
+/// is not a terminal (grok-build `headless.rs`, `auth_required_message`).
+fn grok_missing_login() -> String {
+    serde_json::json!({
+        "type": "error",
+        "message": "Not signed in. To authenticate without a browser, run:\n  grok login --device-code\n\nAlternatively, set the XAI_API_KEY environment variable or run `grok login` on a machine with a browser.",
+    })
+    .to_string()
+}
+
+/// grok without a login refuses before any turn: no session, and the run is
+/// blocked on auth in grok's words. A rate limit printed in the same typed
+/// error is not.
+#[tokio::test]
+async fn a_grok_without_a_login_is_blocked_on_auth_before_any_turn() {
+    use hrafnar::harness::{BlockKind, SessionId, SessionStart};
+    let fresh = || SessionStart::Fresh {
+        id: Some(SessionId::parse("grok-logged-out").expect("id")),
+    };
+    let refusal = grok_missing_login();
+    let result = grok_run_logging(&Scratch::new(), fresh(), &[("STUB_OUT", &refusal)]).await;
+    assert!(result.output.is_err() && result.session_id.is_none());
+    let blocked = result.blocked.as_ref().expect("blocked");
+    assert_eq!(blocked.kind, BlockKind::Auth);
+    assert!(
+        blocked.text.starts_with("Not signed in. To authenticate"),
+        "{}",
+        blocked.text
+    );
+    assert_eq!(blocked.reset, None);
+    let summary = result.summary().expect("digest");
+    assert_eq!(summary.no_turn, Some(NoTurn::Confirmed));
+
+    let limited = r#"{"type":"error","message":"Rate limited"}"#;
+    let result = grok_run_logging(&Scratch::new(), fresh(), &[("STUB_OUT", limited)]).await;
+    assert!(result.output.is_err());
+    assert_eq!(result.blocked, None);
 }
 
 #[tokio::test]
@@ -3855,18 +4047,27 @@ interrupted() {
     exit 1
 }
 case "$STUB_MODE" in await-interrupt|denied-then-await) trap interrupted INT ;; esac
-# agy without a login: refused on stderr before `init`, nothing on stdout.
-if [ "$STUB_MODE" = logged-out ]; then
-    printf 'Error: authentication required. Run agy to sign in.\n' >&2
+# agy without a login, in agy 1.6.1's words: refused on stderr before
+# `init`, nothing on stdout. `denied-then-logged-out` is refused so on the
+# continuation after a denial.
+if [ "$STUB_MODE" = logged-out ] || { [ "$STUB_MODE" = denied-then-logged-out ] && [ -f "$STUB_DIR/denied-once" ]; }; then
+    printf '%s\n' "Error: authentication required. Run 'agy' to log in, then retry." 'error: authentication failed or timed out' >&2
     exit 1
 fi
 printf '{"event":"init","conversation_id":"%s","init":{}}\n' "$sid"
+# Out of quota mid-turn, as agy 1.6.1 recorded it: the result's error, the
+# payload on stderr, exit 3.
+if [ "$STUB_MODE" = quota ]; then
+    printf '{"event":"result","result":{"conversation_id":"%s","status":"ERROR","error":"Individual quota reached.","finished_reason":"error"}}\n' "$sid"
+    printf '%s\n' 'AGY_ERROR: {"short_error":"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 2h50m40s.","status":"RESOURCE_EXHAUSTED","error_code":429,"code_kind":"http","retryable":true,"error_id":"c91a9221"}' >&2
+    exit 3
+fi
 [ "$STUB_MODE" != death ] || exit 7
 logs="$HOME/.gemini/antigravity-cli/brain/$sid/.system_generated/logs"
 mkdir -p "$logs"
 printf '{"type":"USER_INPUT","source":"USER_EXPLICIT","status":"DONE","content":"turn"}\n' >> "$logs/transcript_full.jsonl"
 cat "$STUB_DIR/prompt" >> "$STUB_DIR/prompts"
-if { [ "$STUB_MODE" = denied ] || [ "$STUB_MODE" = denied-then-await ]; } && [ ! -f "$STUB_DIR/denied-once" ]; then
+if { [ "$STUB_MODE" = denied ] || [ "$STUB_MODE" = denied-then-await ] || [ "$STUB_MODE" = denied-then-logged-out ]; } && [ ! -f "$STUB_DIR/denied-once" ]; then
     : > "$STUB_DIR/denied-once"
     printf '{"event":"step_update","step_update":{"conversation_id":"%s","step_index":1,"state":"DONE","step_type":"tool","tool_name":"edit_file","tool_info":{"name":"edit_file","parameters":{"Path":"/outside/file.txt"}}}}\n' "$sid"
     printf '{"event":"result","result":{"conversation_id":"%s","status":"SUCCESS","response":"","num_turns":1,"denied_actions":[{"action":"write_file","display_name":"Edit"}]}}\n' "$sid"
@@ -4170,7 +4371,13 @@ async fn codex_launch_argv_table_covers_permissions_overrides_and_resume_output(
                     STUB_SESSION.into(),
                 ]);
             }
-            expected.extend(["--json", "-o", "<file>"].into_iter().map(str::to_owned));
+            // `-` last: the prompt is read from stdin as codex is told to,
+            // with no "Reading prompt from stdin..." notice before an error.
+            expected.extend(
+                ["--json", "-o", "<file>", "-"]
+                    .into_iter()
+                    .map(str::to_owned),
+            );
             assert_eq!(
                 normalized_args(&scratch, &result),
                 expected,
@@ -4389,10 +4596,73 @@ async fn an_agy_refused_before_init_records_a_confirmed_no_turn_digest() {
     assert!(summary.turn_error.is_none());
     assert_eq!(
         summary.stderr.as_deref(),
-        Some("Error: authentication required. Run agy to sign in.")
+        Some(
+            "Error: authentication required. Run 'agy' to log in, then retry.\n\
+             error: authentication failed or timed out"
+        )
     );
     let row = serde_json::to_value(&summary).expect("serializes");
     assert_eq!(row["no_turn"], "confirmed");
+    let blocked = result.blocked.as_ref().expect("blocked");
+    assert_eq!(blocked.kind, hrafnar::harness::BlockKind::Auth);
+    assert_eq!(
+        blocked.text,
+        "Error: authentication required. Run 'agy' to log in, then retry."
+    );
+}
+
+/// agy out of quota mid-turn: the turn's stated failure as before, and the
+/// run blocked on quota with agy's text and a reset estimated from its
+/// duration, anchored when hrafnar read the line.
+#[tokio::test]
+async fn an_agy_quota_refusal_is_blocked_with_an_estimated_reset() {
+    use hrafnar::harness::{Basis, BlockKind};
+    let scratch = Scratch::new();
+    let (launch, runtime) = protocol_fixture(&scratch, Harness::Agy, false, None, "quota");
+    let before = hrafnar::harness::now_epoch_secs();
+    let result = invoke(launch, None, &runtime, None).await;
+    let after = hrafnar::harness::now_epoch_secs();
+    let turn = result.output.as_ref().expect("a turn ran");
+    assert!(!turn.outcome.has_answer());
+    assert!(result.session_id.is_some());
+    let blocked = result.blocked.as_ref().expect("blocked");
+    assert_eq!(blocked.kind, BlockKind::Quota);
+    assert!(
+        blocked.text.contains("Individual quota reached."),
+        "{}",
+        blocked.text
+    );
+    let reset = blocked.reset.expect("a duration was printed");
+    assert_eq!(reset.basis, Basis::Estimated);
+    let secs = 2 * 3600 + 50 * 60 + 40;
+    assert!(
+        (before + secs..=after + secs).contains(&reset.at),
+        "{} not in {before}..{after} + {secs}",
+        reset.at
+    );
+}
+
+/// A denial continuation refused for a missing login: the run keeps the
+/// session the first process established, and the refusal is its verdict.
+#[tokio::test]
+async fn a_refused_agy_continuation_keeps_the_session_and_its_own_verdict() {
+    let scratch = Scratch::new();
+    let (launch, runtime) = protocol_fixture(
+        &scratch,
+        Harness::Agy,
+        false,
+        None,
+        "denied-then-logged-out",
+    );
+    let result = invoke(launch, None, &runtime, None).await;
+    let turn = result
+        .output
+        .as_ref()
+        .expect("the first process ran a turn");
+    assert!(!turn.outcome.has_answer());
+    assert!(result.session_id.is_some(), "the session survives");
+    let blocked = result.blocked.as_ref().expect("blocked");
+    assert_eq!(blocked.kind, hrafnar::harness::BlockKind::Auth);
 }
 
 /// Run the agy stub in `mode` as the owner and `hrafnar interrupt` against
