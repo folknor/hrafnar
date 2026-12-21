@@ -41,7 +41,7 @@ pulldown-cmark = { version = "0.13", default-features = false }
 zstd = { version = "0.14", default-features = false }
 
 prost = "0.14.4"
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.44.0", features = ["bundled"] }
 
 [build-dependencies]
 sha2 = "0.11"
