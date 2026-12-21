@@ -836,9 +836,15 @@ pub enum Command {
     /// profile, launch and labels
     #[command(after_help = PS_AFTER_HELP)]
     Ps {
-        /// Print one JSON object instead of text (`hrafnar man sessions`)
+        /// Print the listing as JSON (`hrafnar man ps`)
         #[arg(long)]
         json: bool,
+
+        /// With --json, print the current snapshot and each observed change
+        /// as one complete object per line. Keep watching even when empty.
+        /// Brief states between samples can be missed.
+        #[arg(long, requires = "json")]
+        watch: bool,
     },
 
     /// Finish the current hrafnar launch after this Claude Code tool batch.
@@ -949,7 +955,10 @@ fn project_refusals() -> String {
     [
         Command::Interrupt { id: String::new() },
         Command::Incidents { limit: 20 },
-        Command::Ps { json: false },
+        Command::Ps {
+            json: false,
+            watch: false,
+        },
         Command::Man { topic: None },
         Command::Finish,
         Command::Hook {

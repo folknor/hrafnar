@@ -51,8 +51,20 @@ that can't be read are listed first as `[unreadable]`.
 
 `--label KEY=VALUE`, repeatable, keeps the launches that were given every
 such label themselves. A nested launch is not matched by its parent's
-labels here, and runs listed on their own are left out. `--json` prints one
-object:
+labels here, and runs listed on their own are left out.
+
+## JSON snapshots
+
+`hrafnar ps --json` prints one snapshot and exits. To follow changes, run
+`hrafnar ps --json --watch`. You get the current snapshot immediately,
+then one complete snapshot per line whenever the selected listing changes.
+Replace the previous snapshot with each new one.
+
+When the last matching launch ends, you get a snapshot with an empty
+`launches` array. The watch continues until you interrupt it or close the
+pipe. Brief states between samples can be missed.
+
+Each snapshot is a JSON object with these fields.
 
 - **`launches`**: each with `launch`, `verb`, `started_epoch`,
   `parent_run`, `labels`, `claude_code_session`, `caller`, `owner` (`alive`,

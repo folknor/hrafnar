@@ -658,8 +658,13 @@ async fn dispatch(
             run_incidents(*limit)?;
             return Ok(CommandExit::Success);
         }
-        Some(cli::Command::Ps { json }) => {
-            ps::run(*json, &crate::launches::parse_labels(&cli.labels)?)?;
+        Some(cli::Command::Ps { json, watch }) => {
+            let selected = crate::launches::parse_labels(&cli.labels)?;
+            if *watch {
+                ps::watch(&selected, lifecycle)?;
+            } else {
+                ps::run(*json, &selected)?;
+            }
             return Ok(CommandExit::Success);
         }
         None => {}

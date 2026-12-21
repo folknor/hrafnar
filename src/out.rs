@@ -342,6 +342,39 @@ pub fn stdout_open() -> bool {
     )
 }
 
+/// Wait between snapshots, returning false if the reader left. An idle
+/// stream may never write again to discover a broken pipe.
+pub(crate) fn reader_still_connected(interval: Duration) -> std::io::Result<bool> {
+    // The remote client's writer may hold the lock on a full pipe. Its
+    // heartbeat and signal loop must never wait for that write.
+    if STDOUT
+        .try_lock()
+        .is_ok_and(|sink| !matches!(*sink, Sink::Open))
+    {
+        return Ok(false);
+    }
+    let mut fd = libc::pollfd {
+        fd: libc::STDOUT_FILENO,
+        // Only errors and hangups, never ordinary write readiness.
+        events: 0,
+        revents: 0,
+    };
+    let ms = i32::try_from(interval.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: one writable pollfd, valid for the duration of the call.
+    match unsafe { libc::poll(&mut fd, 1, ms) } {
+        0 => Ok(true),
+        -1 => {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::Interrupted {
+                Ok(true)
+            } else {
+                Err(error)
+            }
+        }
+        _ => Ok(false),
+    }
+}
+
 /// The command's status once its stdout delivery is known, and the write
 /// error to report, if any. A closed pipe changes nothing. A failed delivery
 /// turns a success into a failure, since the caller did not get what it ran

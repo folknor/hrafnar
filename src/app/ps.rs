@@ -270,8 +270,7 @@ fn build<T>(
     }
 }
 
-/// `hrafnar ps`.
-pub(super) fn run(json: bool, selected: &BTreeMap<String, String>) -> Result<()> {
+fn observe(selected: &BTreeMap<String, String>) -> Listing {
     let data = crate::data::DataDir::process();
     let scan = launches::open(data);
     // Read-only: a listing removes no stale marker.
@@ -291,6 +290,35 @@ pub(super) fn run(json: bool, selected: &BTreeMap<String, String>) -> Result<()>
             .unreadable
             .extend(snapshot.unread.problems.iter().map(ToString::to_string));
     }
+    listing
+}
+
+/// A process can die without writing a record. Sample the whole view again
+/// even when nothing on disk has changed.
+pub(super) fn watch(
+    selected: &BTreeMap<String, String>,
+    lifecycle: &crate::supervisor::Lifecycle,
+) -> Result<()> {
+    let mut previous = String::new();
+    while !lifecycle.stop_requested() {
+        let mut listing = observe(selected);
+        // Receipt errors can arrive in a different hash order on each scan.
+        listing.unreadable.sort_unstable();
+        let current = serde_json::to_string(&listing)?;
+        if current != previous {
+            outln!("{current}");
+            previous = current;
+        }
+        if !crate::out::reader_still_connected(crate::timings::PS_WATCH_INTERVAL)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// `hrafnar ps`.
+pub(super) fn run(json: bool, selected: &BTreeMap<String, String>) -> Result<()> {
+    let listing = observe(selected);
     if json {
         outln!("{}", serde_json::to_string_pretty(&listing)?);
         return Ok(());

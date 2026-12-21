@@ -417,3 +417,18 @@ fn a_hook_is_refused_for_another_host() {
     assert_eq!(out.status.code(), Some(2), "{}", stderr_of(&out));
     assert!(stderr_of(&out).contains("-H"), "{}", stderr_of(&out));
 }
+
+#[test]
+fn remote_ps_watch_ends_when_the_local_reader_leaves() {
+    use std::io::{BufRead, BufReader};
+
+    let env = Env::new();
+    let mut watch = env.start(&["-H", "far", "ps", "--json", "--watch"]);
+    let mut reader = BufReader::new(watch.stdout.take().expect("stdout"));
+    let mut line = String::new();
+    reader.read_line(&mut line).expect("snapshot");
+    let listing: serde_json::Value = serde_json::from_str(&line).expect("json");
+    assert_eq!(listing["launches"], serde_json::json!([]));
+    drop(reader);
+    assert!(watch.wait().expect("watch ends").success());
+}

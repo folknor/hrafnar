@@ -244,3 +244,72 @@ fn a_run_in_flight_is_listed_with_its_launch_and_gone_once_it_ends() {
     assert_eq!(after["launches"], serde_json::json!([]), "{after:#}");
     assert_eq!(after["runs_without_launch"], serde_json::json!([]));
 }
+
+#[test]
+fn watch_requires_json() {
+    let out = Env::new().command(&["ps", "--watch"]).output().expect("ps");
+    assert!(!out.status.success());
+    assert!(String::from_utf8_lossy(&out.stderr).contains("--json"));
+}
+
+#[test]
+fn watch_streams_changed_snapshots_and_stops_when_the_idle_reader_leaves() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let env = Env::new();
+    let args = ["--json", "--label", "item=86"];
+    let (idle, _) = env.ps(&args);
+    let mut watch = env
+        .command(&["ps", "--watch", "--json", "--label", "item=86"])
+        .spawn()
+        .expect("watch");
+    let mut lines = BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let mut previous = None;
+    let mut next = || {
+        let line = lines.next().expect("snapshot").expect("read");
+        let current: serde_json::Value = serde_json::from_str(&line).expect("one object per line");
+        assert_ne!(previous.as_ref(), Some(&current), "duplicate snapshot");
+        previous = Some(current.clone());
+        current
+    };
+    assert_eq!(next(), idle);
+    // Leave the view unchanged across a refresh before admitting the run.
+    std::thread::sleep(2 * hrafnar::timings::PS_WATCH_INTERVAL);
+    // Hold the same launch in two observable states.
+    let lock = std::fs::File::create(env.root.join("launch.lock")).expect("lock file");
+    lock.lock().expect("hold launch lock");
+    let mut run = env
+        .command(&[
+            "--harness",
+            "claude",
+            "--launch-id",
+            "busy",
+            "--label",
+            "item=86",
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("run");
+    run.stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"hold on")
+        .expect("prompt");
+    let queued = next();
+    assert_eq!(queued["launches"][0]["launch"], "busy");
+    assert_eq!(queued["launches"][0]["state"], "no_turn");
+    drop(lock);
+    loop {
+        let listing = next();
+        if listing["launches"][0]["state"] == "in_flight" {
+            assert_eq!(listing, env.ps(&args).0);
+            break;
+        }
+    }
+    std::fs::write(env.root.join("release"), "").expect("release");
+    assert!(run.wait().expect("run ends").success());
+    while next() != idle {}
+    assert!(watch.try_wait().expect("watch status").is_none());
+    drop(lines);
+    assert!(watch.wait().expect("watch ends").success());
+}

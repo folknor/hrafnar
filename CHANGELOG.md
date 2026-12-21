@@ -5,6 +5,9 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- Run `hrafnar ps --json --watch` to follow live launches. Each line
+  contains the full listing, starting with the current snapshot.
+
 - Claude session rows with an empty usage ledger record `cost_usd` as
   positive zero.
 

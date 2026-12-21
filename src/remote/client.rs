@@ -271,10 +271,13 @@ async fn connect_and_run(
         origin_host: crate::config::hostname().to_string(),
     };
     // From here the command may have started there.
-    let (observed, writer) = observe(to_far, from_far, rest, &hello, signals, deadline).await;
+    let watching = matches!(cli.command, Some(Command::Ps { watch: true, .. }));
+    let (observed, writer) =
+        observe(to_far, from_far, rest, &hello, signals, deadline, watching).await;
     end_ssh(&mut child).await;
     let lookup = lookup(cli, host, launch.as_ref());
     Ok(match observed {
+        Observed::ReaderGone => CommandExit::Success,
         Observed::Ended(exit) => {
             // Everything that arrived reaches stdout before the status,
             // unless a signal says to stop waiting for a stalled reader.
@@ -435,6 +438,8 @@ async fn greeting(from: &mut tokio::process::ChildStdout) -> std::io::Result<Gre
 }
 
 enum Observed {
+    /// A watch has no more local reader. Closing ssh stops the far view.
+    ReaderGone,
     Ended(Exit),
     /// The link ended, or was given up, before the `Exit`.
     Lost(String),
@@ -456,6 +461,7 @@ async fn observe(
     hello: &Hello,
     signals: &mut tokio::sync::mpsc::UnboundedReceiver<i32>,
     deadline: Option<Deadline>,
+    watching: bool,
 ) -> (Observed, std::thread::JoinHandle<()>) {
     let (events, mut inbox) = tokio::sync::mpsc::unbounded_channel::<FromFar>();
     // One writer to ssh, so a write blocked on a stalled link holds up
@@ -539,6 +545,7 @@ async fn observe(
 
     let mut heard = tokio::time::Instant::now();
     let mut beat = tokio::time::interval(HEARTBEAT);
+    let mut check_reader = tokio::time::interval(crate::timings::PS_WATCH_INTERVAL);
     let mut seq = 0u32;
     let mut first: Option<i32> = None;
     let mut forced: Option<tokio::time::Instant> = None;
@@ -573,6 +580,14 @@ async fn observe(
                 let _ = outgoing.send(Frame::json(Kind::Signal, &super::Signal { seq, signal }));
                 if seq == 2 {
                     forced = Some(tokio::time::Instant::now() + force_wait);
+                }
+            }
+            _ = check_reader.tick(), if watching => {
+                // Only this end can see a dashboard close its pipe.
+                match crate::out::reader_still_connected(Duration::ZERO) {
+                    Ok(true) => {}
+                    Ok(false) => break Observed::ReaderGone,
+                    Err(e) => break Observed::Lost(format!("checking stdout: {e}")),
                 }
             }
             _ = beat.tick() => {
