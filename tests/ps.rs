@@ -140,6 +140,7 @@ fn a_run_in_flight_is_listed_with_its_launch_and_gone_once_it_ends() {
             "--label",
             "item=86",
         ])
+        .env("CLAUDE_CODE_SESSION_ID", "orch")
         .stdin(Stdio::piped())
         .spawn()
         .expect("run starts");
@@ -190,11 +191,30 @@ fn a_run_in_flight_is_listed_with_its_launch_and_gone_once_it_ends() {
     assert_eq!(selected["launches"], serde_json::json!([]));
     assert_eq!(selected["selected"]["item"], "7");
 
-    let refused = env
+    assert!(text.contains("claude code session: orch"), "{text}");
+
+    let elsewhere = env.root.join("elsewhere");
+    std::fs::create_dir(&elsewhere).expect("other project");
+    std::fs::write(elsewhere.join(".hrafnar.toml"), "").expect("project config");
+    for (args, listed) in [
+        (["-C", "."], 1),
+        (["-C", "../elsewhere"], 0),
+        (["--claude-session", "orch"], 1),
+        (["--claude-session", "other"], 0),
+    ] {
+        let (selected, _) = env.ps(&["--json", args[0], args[1]]);
+        let launches = selected["launches"].as_array().expect("launches");
+        assert_eq!(launches.len(), listed, "{args:?}: {selected:#}");
+    }
+    let (_, stderr) = env.ps(&["--claude-session", "other"]);
+    assert!(stderr.contains("matches the selection"), "{stderr}");
+
+    // An unregistered name is an error, never an empty listing.
+    let unknown = env
         .command(&["ps", "-C", "elsewhere"])
         .output()
         .expect("ps");
-    assert!(!refused.status.success());
+    assert!(!unknown.status.success());
 
     // A second run waits behind the host launch lock the first holds: no
     // attempt and no session yet, but its project and selection are known.

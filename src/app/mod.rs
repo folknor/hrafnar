@@ -658,8 +658,16 @@ async fn dispatch(
             run_incidents(*limit)?;
             return Ok(CommandExit::Success);
         }
-        Some(cli::Command::Ps { json, watch }) => {
-            let selected = crate::launches::parse_labels(&cli.labels)?;
+        Some(cli::Command::Ps {
+            json,
+            watch,
+            claude_session,
+        }) => {
+            let selected = ps::Selection {
+                labels: crate::launches::parse_labels(&cli.labels)?,
+                claude_session: claude_session.clone(),
+                project: selector.map(selected_root).transpose()?,
+            };
             if *watch {
                 ps::watch(&selected, lifecycle)?;
             } else {

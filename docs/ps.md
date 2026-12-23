@@ -11,8 +11,7 @@ launch (a `hrafnar` run or message, `hrafnar man launches`) whose command has
 not ended, oldest first. It shows every run
 `hrafnar sessions` shows live, and also what its listing cannot:
 a run waiting for the host launch lock, a fresh run whose harness has not
-reported its session yet, and a launch between runs. `-C` is refused. Each
-launch shows:
+reported its session yet, and a launch between runs. Each launch shows:
 
 - its state in brackets, then its id, `run` or `message`, its harness, and
   the profile entry it runs under, as `[profiles.NAME.HARNESS] (LAYER)`.
@@ -24,8 +23,8 @@ launch shows:
   journal can't be read, it says so and names the latest attempt it could
   read
 - `target:`, for a message, the session it was first sent to
-- its project, or `not resolved yet`, its labels, and the run it is nested
-  under, if any
+- its project, or `not resolved yet`, its labels, the Claude Code session it
+  was made from, and the run it is nested under, if any
 
 A run's state is the one `hrafnar message` and `hrafnar interrupt` classify
 its session by (`hrafnar man message`):
@@ -49,9 +48,25 @@ reading. One whose `hrafnar` is gone while its processes are torn down is
 listed this way. Records
 that can't be read are listed first as `[unreadable]`.
 
-`--label KEY=VALUE`, repeatable, keeps the launches that were given every
-such label themselves. A nested launch is not matched by its parent's
-labels here, and runs listed on their own are left out.
+## Narrowing the list
+
+Selectors combine: a launch must match every one given. They work the same
+with `--json` and `--watch`.
+
+- **`-C PROJECT`** keeps what runs in one project, named or given as a path
+  (`hrafnar man projects`). A launch whose project is not resolved yet stays
+  listed, since it may turn out to be there. Runs listed on their own are
+  kept when they are in the project
+- **`--claude-session ID`** keeps the launches made from inside that Claude
+  Code session, nested ones included. From a command that session runs, its
+  id is `$CLAUDE_CODE_SESSION_ID`
+- **`--label KEY=VALUE`**, repeatable, keeps the launches that were given
+  every such label themselves. A nested launch is not matched by its
+  parent's labels here
+
+`--claude-session` and `--label` leave out runs listed on their own, which
+record neither. To check for those too, run `hrafnar ps` without them.
+`[unreadable]` records are listed whatever is selected.
 
 ## JSON snapshots
 
@@ -82,6 +97,8 @@ Each snapshot is a JSON object with these fields.
   could not be read. Empty, with no launch's own `unreadable`, means
   everything was
 - **`selected`**: the labels selected, when any are
+- **`selected_claude_session`**, **`selected_project`**: the session and the
+  project's root, when selected
 
 Each run has `session`, `run_id`, `predecessor`, `launch`, `harness`,
 `project`, `state` (`in_flight`, `recording`, `cleanup_pending` or

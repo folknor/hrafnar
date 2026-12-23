@@ -5,6 +5,14 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- `hrafnar ps -C PROJECT` lists what is running in one project, and
+  `hrafnar ps --claude-session ID` the launches made from one Claude Code
+  session. The text listing shows each launch's Claude Code session.
+
+- With `-H`, a relative `-C` is refused for every command when the current
+  directory does not exist on the host. Some commands read it from the
+  host's home directory instead.
+
 - Run `hrafnar ps --json --watch` to follow live launches. Each line
   contains the full listing, starting with the current snapshot.
 

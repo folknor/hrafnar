@@ -69,6 +69,7 @@ is spelled as one (`-C ../bz`, `-C ~/src/bz`) and is searched upward like the
 current directory. There is no fallback between the two. The current directory
 never changes; -C picks the project. `hrafnar message` and `hrafnar sessions <ID>`
 take the project from the session itself, and -C there must agree with it.
+`hrafnar ps` covers the whole host unless -C narrows it to one project.
 {PROJECT_REFUSALS} refuse -C.
 
 Profiles (-p): a profile is a tier of work, a [profiles.<name>] table holding
@@ -194,7 +195,7 @@ Examples:
 
 Commands are message, interrupt, list (ls), ps, sessions, transcript,
 incidents, init, man, hook and help. `hrafnar ps` lists what is running on
-this host now, across projects.
+this host now, across projects; -C or --claude-session narrows it.
 
 More depth on any of this: `hrafnar man` lists the bundled topics.";
 
@@ -402,9 +403,18 @@ and `hrafnar interrupt` classify it by:
                      yet (it may be queued behind the host launch lock), or
                      is between runs, or is finishing up
   [unknown]          a marker that could show its run cannot be read
-A run that cannot be joined to an open launch is listed on its own. --label
-KEY=VALUE (repeatable) keeps the launches given that label themselves; a
-nested launch does not inherit its parent's labels here. -C is refused.";
+A run that cannot be joined to an open launch is listed on its own.
+
+Selectors combine, and work with --json and --watch:
+  -C PROJECT           what runs in that project, plus any launch whose
+                       project is not resolved yet, since it may be there
+  --claude-session ID  launches made from inside that Claude Code session,
+                       nested ones included; in its own shell commands,
+                       --claude-session \"$CLAUDE_CODE_SESSION_ID\"
+  --label KEY=VALUE    (repeatable) launches given that label themselves; a
+                       nested launch does not inherit its parent's labels here
+--claude-session and --label leave out runs listed on their own, which record
+neither.";
 
 const LIST_AFTER_HELP: &str = "\
 This is the authoritative view of what a run in this directory can use. It
@@ -845,6 +855,11 @@ pub enum Command {
         /// Brief states between samples can be missed.
         #[arg(long, requires = "json")]
         watch: bool,
+
+        /// List only launches made from inside this Claude Code session
+        /// (CLAUDE_CODE_SESSION_ID), nested ones included
+        #[arg(long, value_name = "ID")]
+        claude_session: Option<String>,
     },
 
     /// Finish the current hrafnar launch after this Claude Code tool batch.
@@ -898,11 +913,13 @@ pub enum HookEvent {
 }
 
 /// Selection chooses launch policy; assertion checks a recorded session's
-/// project. Neither is meaningful for a host-wide command.
+/// project. Neither is meaningful for a host-wide command. A narrowed one is
+/// host-wide until `-C` is given, so it never needs the current directory.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProjectScope {
     Selected,
     Asserted,
+    Narrowed,
     Unscoped(&'static str),
 }
 
@@ -932,7 +949,7 @@ impl Command {
             Self::Transcript { .. } => ProjectScope::Asserted,
             Self::Interrupt { .. } => ProjectScope::Unscoped("hrafnar interrupt"),
             Self::Incidents { .. } => ProjectScope::Unscoped("hrafnar incidents"),
-            Self::Ps { .. } => ProjectScope::Unscoped("hrafnar ps"),
+            Self::Ps { .. } => ProjectScope::Narrowed,
             Self::Man { .. } => ProjectScope::Unscoped("hrafnar man"),
             Self::Finish => ProjectScope::Unscoped("hrafnar finish"),
             Self::Hook { .. } => ProjectScope::Unscoped("hrafnar hook"),
@@ -955,10 +972,6 @@ fn project_refusals() -> String {
     [
         Command::Interrupt { id: String::new() },
         Command::Incidents { limit: 20 },
-        Command::Ps {
-            json: false,
-            watch: false,
-        },
         Command::Man { topic: None },
         Command::Finish,
         Command::Hook {
@@ -994,7 +1007,7 @@ fn project_refusals() -> String {
     .iter()
     .filter_map(|command| match command.project_scope() {
         ProjectScope::Unscoped(name) => Some(format!("`{name}`")),
-        ProjectScope::Selected | ProjectScope::Asserted => None,
+        ProjectScope::Selected | ProjectScope::Asserted | ProjectScope::Narrowed => None,
     })
     .collect::<Vec<_>>()
     .join(", ")
@@ -1261,7 +1274,7 @@ mod tests {
                 ProjectScope::Unscoped("hrafnar interrupt"),
             ),
             (&["incidents"], ProjectScope::Unscoped("hrafnar incidents")),
-            (&["ps"], ProjectScope::Unscoped("hrafnar ps")),
+            (&["ps"], ProjectScope::Narrowed),
             (&["man"], ProjectScope::Unscoped("hrafnar man")),
         ];
         for (args, expected) in cases {

@@ -96,7 +96,7 @@ See `hrafnar man message` for the full sequence.
 
 ## Which commands take -C
 
-Each command treats `-C` in one of three ways:
+Each command treats `-C` in one of these ways:
 
 - **Selects the project**: a run, `hrafnar list`, `hrafnar init` and
   `hrafnar sessions` without an ID. `hrafnar init -C PROJECT` creates
@@ -104,11 +104,12 @@ Each command treats `-C` in one of three ways:
 - **Asserts the project**: `hrafnar message ID` and `hrafnar sessions ID` take
   the project from the session's own record. With `-C`, the selected project
   must be that one, or the command fails.
+- **Narrows to the project**: `hrafnar ps` covers the whole host, and with
+  `-C` lists one project.
 - **Refuses -C**: `hrafnar interrupt`, `hrafnar incidents`,
   `hrafnar sessions --all` and `hrafnar man`, which act on the whole host.
 
-With `HRAFNAR_CONFIG_FILE` set, every command that would select or assert
-a project refuses `-C`.
+With `HRAFNAR_CONFIG_FILE` set, every command refuses `-C`.
 
 ## Pinning one config file
 

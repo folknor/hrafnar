@@ -431,9 +431,9 @@ fn evidence(hello: &Hello) -> (Option<bool>, Option<bool>) {
 
 /// Where the command runs: the caller's directory as the same path here.
 /// When that is missing, only a command that selects its project from the
-/// directory needs it, and is refused, unless `-C` names the project
-/// without it (a registered name or an absolute path) or it is `list`, which
-/// shows the global layer alone outside a project. One whose project comes
+/// directory or is given a relative `-C` needs it, and is refused, unless `-C`
+/// names the project without it (a registered name or an absolute path) or it
+/// is `list`, which shows the global layer alone outside a project. One whose project comes
 /// from a record, and one that acts on the whole host, run from the home
 /// here instead, saying so.
 fn workdir(hello: &Hello, host: &str) -> Result<(std::path::PathBuf, Option<String>), String> {
@@ -445,6 +445,7 @@ fn workdir(hello: &Hello, host: &str) -> Result<(std::path::PathBuf, Option<Stri
     let parsed = <crate::cli::Cli as clap::Parser>::try_parse_from(argv).ok();
     let listing = parsed
         .as_ref()
+        .filter(|cli| cli.project.is_none())
         .is_some_and(|cli| matches!(cli.command, Some(crate::cli::Command::List { .. })));
     let named = parsed
         .as_ref()
@@ -452,9 +453,11 @@ fn workdir(hello: &Hello, host: &str) -> Result<(std::path::PathBuf, Option<Stri
         .is_some_and(|sel| {
             !(sel == "." || sel == ".." || sel.starts_with("./") || sel.starts_with("../"))
         });
-    let needs_dir = parsed
-        .as_ref()
-        .is_none_or(|cli| cli.project_scope() == crate::cli::ProjectScope::Selected);
+    // A relative `-C` read from the home would name another project.
+    let needs_dir = parsed.as_ref().is_none_or(|cli| {
+        cli.project_scope() == crate::cli::ProjectScope::Selected
+            || (cli.project.is_some() && !named)
+    });
     let home = std::env::var_os("HOME").map(std::path::PathBuf::from);
     match home {
         Some(home) if listing || named || !needs_dir => Ok((
@@ -548,7 +551,14 @@ mod tests {
     #[test]
     fn a_missing_directory_refuses_only_what_needs_it() {
         let gone = "/nonexistent/hrafnar/project";
-        for needs in [&[][..], &["init"], &["sessions"], &["-C", "./rel"]] {
+        for needs in [
+            &[][..],
+            &["init"],
+            &["sessions"],
+            &["-C", "./rel"],
+            &["ps", "-C", "."],
+            &["list", "-C", "./rel"],
+        ] {
             assert!(workdir(&hello(gone, needs), "h").is_err(), "{needs:?}");
         }
         if std::env::var_os("HOME").is_some() {
@@ -557,6 +567,7 @@ mod tests {
                 &["-C", "registered"],
                 &["sessions", "--launch", "x"],
                 &["ps"],
+                &["ps", "-C", "registered"],
                 &["message", "s"],
             ] {
                 let (_, note) = workdir(&hello(gone, fine), "h").expect("runs from home");

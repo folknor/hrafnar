@@ -10,7 +10,7 @@
 //! - the steering observation (`sessions::query::Observation`), the same one
 //!   `hrafnar message` and `hrafnar interrupt` decide on, so what this calls
 //!   in flight is exactly what they would act on. Each session's state is
-//!   classified over every marker before any label filter applies, so a
+//!   classified over every marker before any selection applies, so a
 //!   launch left out can still make a listed session ambiguous.
 //!
 //! A run attaches to the launch its marker names. One whose launch is not
@@ -24,7 +24,53 @@
 use anyhow::Result;
 use std::collections::BTreeMap;
 
-use crate::{harness, launches, sessions};
+use crate::{harness, launches, project, sessions};
+
+/// Which launches to list: every predicate holds on the same launch.
+#[derive(Default)]
+pub(super) struct Selection {
+    /// Each must be among the labels the launch was given itself.
+    pub labels: BTreeMap<String, String>,
+    /// The Claude Code session at the entry to its hrafnar tree
+    /// (`launches::Tags::claude_code_session`).
+    pub claude_session: Option<String>,
+    /// The project it runs in.
+    pub project: Option<project::ProjectRoot>,
+}
+
+impl Selection {
+    fn is_empty(&self) -> bool {
+        !self.names_launches() && self.project.is_none()
+    }
+
+    /// Whether it asks for something only a launch records, which a run
+    /// listed on its own cannot be shown to match.
+    fn names_launches(&self) -> bool {
+        !self.labels.is_empty() || self.claude_session.is_some()
+    }
+
+    fn tags(&self, tags: &launches::Tags) -> bool {
+        self.claude_session
+            .as_ref()
+            .is_none_or(|id| tags.claude_code_session.as_ref() == Some(id))
+            && self
+                .labels
+                .iter()
+                .all(|(k, v)| tags.labels.get(k) == Some(v))
+    }
+
+    /// An unknown project is kept: the listing answers what may already be
+    /// running there, and a launch left out would read as not running.
+    ///
+    /// `same_project`, not a memoised `project::ProjectMatch`: a watch
+    /// outlives what one of those may assume of the filesystem.
+    fn project(&self, recorded: Option<&str>) -> bool {
+        match (&self.project, recorded) {
+            (Some(root), Some(recorded)) => project::same_project(recorded, root.as_path()),
+            _ => true,
+        }
+    }
+}
 
 /// What a session's run is doing, as steering classifies it.
 #[derive(serde::Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,8 +165,14 @@ struct Listing {
     /// Records that could not be read: markers, receipts, journals, their
     /// directories. Any entry means what is running may be more than shown.
     unreadable: Vec<String>,
+    /// The labels selected. The other selectors have fields of their own,
+    /// since a label may have any of their names as its key.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     selected: BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_claude_session: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    selected_project: Option<String>,
 }
 
 /// Every run the observation shows, one per selected marker (both markers
@@ -184,7 +236,7 @@ fn build<T>(
     scan: launches::OpenScan,
     observation: &sessions::query::Observation,
     snapshot: Option<&sessions::query::Snapshot<T>>,
-    selected: &BTreeMap<String, String>,
+    selected: &Selection,
 ) -> Listing {
     let mut runs = runs(observation);
     let mut unreadable = scan.unreadable;
@@ -198,10 +250,7 @@ fn build<T>(
             .into_iter()
             .partition(|r| r.launch.as_deref() == Some(launch.launch.as_str()));
         runs = rest;
-        let selected_here = selected
-            .iter()
-            .all(|(k, v)| launch.tags.labels.get(k) == Some(v));
-        if !selected_here {
+        if !selected.tags(&launch.tags) {
             continue;
         }
         let hidden = observation.unreadable.iter().any(|u| match &u.session {
@@ -232,6 +281,9 @@ fn build<T>(
         if launch.project.is_none() {
             launch.project = mine.first().map(|r| r.project.clone());
         }
+        if !selected.project(launch.project.as_deref()) {
+            continue;
+        }
         let mut opener = None;
         if launch.verb == launches::Verb::Message
             && let Some(target) = launch.target.clone()
@@ -258,19 +310,24 @@ fn build<T>(
             opener_profile: opener,
         });
     }
-    // Runs carry no labels: a selection names launches, so they go.
-    if !selected.is_empty() {
+    if selected.names_launches() {
         runs.clear();
     }
+    runs.retain(|r| selected.project(Some(&r.project)));
     Listing {
         launches: entries,
         runs_without_launch: runs,
         unreadable,
-        selected: selected.clone(),
+        selected: selected.labels.clone(),
+        selected_claude_session: selected.claude_session.clone(),
+        selected_project: selected
+            .project
+            .as_ref()
+            .map(|p| p.as_path().display().to_string()),
     }
 }
 
-fn observe(selected: &BTreeMap<String, String>) -> Listing {
+fn observe(selected: &Selection) -> Listing {
     let data = crate::data::DataDir::process();
     let scan = launches::open(data);
     // Read-only: a listing removes no stale marker.
@@ -295,10 +352,7 @@ fn observe(selected: &BTreeMap<String, String>) -> Listing {
 
 /// A process can die without writing a record. Sample the whole view again
 /// even when nothing on disk has changed.
-pub(super) fn watch(
-    selected: &BTreeMap<String, String>,
-    lifecycle: &crate::supervisor::Lifecycle,
-) -> Result<()> {
+pub(super) fn watch(selected: &Selection, lifecycle: &crate::supervisor::Lifecycle) -> Result<()> {
     let mut previous = String::new();
     while !lifecycle.stop_requested() {
         let mut listing = observe(selected);
@@ -317,17 +371,17 @@ pub(super) fn watch(
 }
 
 /// `hrafnar ps`.
-pub(super) fn run(json: bool, selected: &BTreeMap<String, String>) -> Result<()> {
+pub(super) fn run(json: bool, selected: &Selection) -> Result<()> {
     let listing = observe(selected);
     if json {
         outln!("{}", serde_json::to_string_pretty(&listing)?);
         return Ok(());
     }
-    print(&listing);
+    print(&listing, selected);
     Ok(())
 }
 
-fn print(listing: &Listing) {
+fn print(listing: &Listing, selected: &Selection) {
     let now = harness::now_epoch_secs();
     let age = |epoch: u64| sessions::Age::at_epoch(Some(epoch), now);
     let run_line = |r: &Run| {
@@ -425,6 +479,9 @@ fn print(listing: &Listing) {
                 .collect();
             outln!("       labels:  {}", labels.join(", "));
         }
+        if let Some(session) = &l.tags.claude_code_session {
+            outln!("       claude code session: {session}");
+        }
         if let Some(parent) = &l.parent_run {
             outln!("       nested under run {parent}");
         }
@@ -455,10 +512,10 @@ fn print(listing: &Listing) {
         && listing.runs_without_launch.is_empty()
         && listing.unreadable.is_empty()
     {
-        if listing.selected.is_empty() {
+        if selected.is_empty() {
             errln!("nothing is running on this host");
         } else {
-            errln!("no launch running on this host has the selected labels");
+            errln!("nothing running on this host matches the selection");
         }
     }
 }
@@ -529,7 +586,7 @@ mod tests {
             marker("s2", "r2", Some("sealed")),
             marker("s3", "r3", None),
         ]);
-        let listing = build(scan, &obs, NO_LOG, &BTreeMap::new());
+        let listing = build(scan, &obs, NO_LOG, &Selection::default());
         assert_eq!(listing.launches[0].state, LaunchState::InFlight);
         assert_eq!(listing.launches[0].runs[0].session, "s1");
         assert_eq!(listing.launches[1].state, LaunchState::NoTurn);
@@ -554,7 +611,7 @@ mod tests {
             marker("b", "r", Some("l")),
             marker("b", "x", Some("other")),
         ]);
-        let listing = build(scan, &obs, NO_LOG, &BTreeMap::new());
+        let listing = build(scan, &obs, NO_LOG, &Selection::default());
         assert_eq!(listing.launches[0].state, LaunchState::Mixed);
 
         let mut quiet = open("q", launches::Verb::Run, &[]);
@@ -577,7 +634,7 @@ mod tests {
             path: "sick.run9.json".into(),
             error: "denied".into(),
         });
-        let listing = build(scan, &obs, NO_LOG, &BTreeMap::new());
+        let listing = build(scan, &obs, NO_LOG, &Selection::default());
         assert_eq!(listing.launches[0].state, LaunchState::Unknown);
         assert_eq!(listing.unreadable.len(), 1);
     }
@@ -596,7 +653,10 @@ mod tests {
             unreadable: Vec::new(),
         };
         let obs = observation(vec![marker("s", "r", None)]);
-        let selected = BTreeMap::from([("item".to_owned(), "86".to_owned())]);
+        let selected = Selection {
+            labels: BTreeMap::from([("item".to_owned(), "86".to_owned())]),
+            ..Selection::default()
+        };
         let listing = build(scan, &obs, NO_LOG, &selected);
         let ids: Vec<_> = listing
             .launches
@@ -611,6 +671,91 @@ mod tests {
         assert_eq!(json["launches"][0]["state"], "no_turn");
     }
 
+    fn ids(listing: &Listing) -> Vec<&str> {
+        listing
+            .launches
+            .iter()
+            .map(|e| e.launch.launch.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn a_claude_session_selection_keeps_its_launches_and_no_bare_runs() {
+        let from = |id: &str, session: Option<&str>| {
+            let mut launch = open(id, launches::Verb::Run, &[("item", "86")]);
+            launch.tags.claude_code_session = session.map(str::to_owned);
+            launch
+        };
+        let mut nested = from("nested", Some("orch"));
+        nested.parent_run = Some("r".into());
+        let mut unlabelled = from("unlabelled", Some("orch"));
+        unlabelled.tags.labels.clear();
+        let scan = launches::OpenScan {
+            launches: vec![
+                from("mine", Some("orch")),
+                nested,
+                unlabelled,
+                from("theirs", Some("other")),
+                from("typed", None),
+            ],
+            unreadable: Vec::new(),
+        };
+        let obs = observation(vec![marker("s", "r", None)]);
+        // Beside a label, both must hold.
+        let selected = Selection {
+            labels: BTreeMap::from([("item".to_owned(), "86".to_owned())]),
+            claude_session: Some("orch".into()),
+            ..Selection::default()
+        };
+        let listing = build(scan, &obs, NO_LOG, &selected);
+        assert_eq!(ids(&listing), ["mine", "nested"]);
+        assert!(listing.runs_without_launch.is_empty());
+        let json = serde_json::to_value(&listing).expect("json");
+        assert_eq!(json["selected_claude_session"], "orch");
+    }
+
+    #[test]
+    fn a_project_selection_keeps_what_runs_there_and_what_may() {
+        let within = |id: &str, project: Option<&str>| {
+            let mut launch = open(id, launches::Verb::Run, &[]);
+            launch.project = project.map(str::to_owned);
+            launch
+        };
+        let scan = launches::OpenScan {
+            launches: vec![
+                within("here", Some("/no/such/here")),
+                within("elsewhere", Some("/no/such/elsewhere")),
+                within("unresolved", None),
+                // Its journal names none, its run does.
+                within("observed-elsewhere", None),
+            ],
+            unreadable: Vec::new(),
+        };
+        let mut bare = marker("s1", "r1", None);
+        bare.marker.project = "/no/such/here".into();
+        let obs = observation(vec![
+            bare,
+            marker("s2", "r2", None),
+            marker("s3", "r3", Some("observed-elsewhere")),
+        ]);
+        let selected = Selection {
+            project: Some(project::ProjectRoot::observe(std::path::Path::new(
+                "/no/such/here",
+            ))),
+            ..Selection::default()
+        };
+        let listing = build(scan, &obs, NO_LOG, &selected);
+        assert_eq!(ids(&listing), ["here", "unresolved"]);
+        let alone: Vec<_> = listing
+            .runs_without_launch
+            .iter()
+            .map(|r| r.session.as_str())
+            .collect();
+        assert_eq!(alone, ["s1"]);
+        let json = serde_json::to_value(&listing).expect("json");
+        assert_eq!(json["selected_project"], "/no/such/here");
+    }
+
     #[test]
     fn a_journal_without_selection_takes_harness_and_project_from_its_run() {
         let mut older = open("old", launches::Verb::Run, &[]);
@@ -621,7 +766,7 @@ mod tests {
             unreadable: Vec::new(),
         };
         let obs = observation(vec![marker("s", "r", Some("old"))]);
-        let listing = build(scan, &obs, NO_LOG, &BTreeMap::new());
+        let listing = build(scan, &obs, NO_LOG, &Selection::default());
         let launch = &listing.launches[0].launch;
         assert_eq!(launch.harness.as_deref(), Some("codex"));
         assert_eq!(launch.project.as_deref(), Some("/p"));
@@ -648,7 +793,7 @@ mod tests {
             scan,
             &observation(Vec::new()),
             Some(&snapshot),
-            &BTreeMap::new(),
+            &Selection::default(),
         );
         let entry = &listing.launches[0];
         assert_eq!(entry.launch.harness.as_deref(), Some("claude"));
