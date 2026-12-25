@@ -46,6 +46,15 @@ rusqlite = { version = "0.44.0", features = ["bundled"] }
 [build-dependencies]
 sha2 = "0.11"
 
+# Tuned for install time: hrafnar is reinstalled often and mostly waits on a
+# harness. Incremental more than halves a rebuild after an edit, and opt-level
+# 1 shortens a cold build. Not the dev profile: reading the session records
+# (`hrafnar sessions`) is several times slower unoptimized, and it grows with
+# the records.
+[profile.release]
+opt-level = 1
+incremental = true
+
 [lints.clippy]
 # Style: modern idiomatic Rust
 uninlined_format_args = "deny"
