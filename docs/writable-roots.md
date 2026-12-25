@@ -22,8 +22,11 @@ which every session started from the project gets, whatever its profile
 An entry with an unset variable, an unsupported form or a relative path is
 dropped with a warning.
 
-Every root is printed at launch with its reason, and recorded with the run;
-the harness's own grants and the nested-call socket's directory aren't.
+The launch lists each root with its reason and records the root with the
+run. A codex `config` override of `sandbox_workspace_write.writable_roots`
+replaces the whole list. The launch credits the override even for paths
+that match standing roots. The list excludes the harness's own grants and
+the nested-call socket's directory.
 
 ## Package manager stores
 

@@ -6,7 +6,7 @@ use anyhow::{Result, bail};
 use crate::cli::{self, Cli};
 use crate::deadline::Deadline;
 use crate::exit::CommandExit;
-use crate::supervisor::StopCause;
+use crate::supervisor::{Lifecycle, StopCause};
 use crate::timings::STDERR_WAIT;
 use crate::{
     config, config_cmd, config_write, contained, harness, input, interrupt_cmd, man, project,
@@ -217,7 +217,7 @@ fn launch_verb(cli: &Cli) -> Option<crate::launches::Verb> {
 /// Admit this command as a launch when it is one. Before anything else it
 /// does, so a caller's id names it from its first effect, and a launch that
 /// fails on the spot still records how it ended.
-fn admit(cli: &Cli) -> Result<Option<SealOnDrop>> {
+fn admit<'a>(cli: &Cli, lifecycle: &'a Lifecycle) -> Result<Option<SealOnDrop<'a>>> {
     // A command `-H` submitted from another host takes the launch id that
     // host chose or minted, and printed already if it minted it.
     let served = crate::remote::served();
@@ -272,7 +272,7 @@ fn admit(cli: &Cli) -> Result<Option<SealOnDrop>> {
     )?;
     // Guarded from the receipt on, so a panic anywhere after it leaves the
     // launch sealed.
-    let seal = SealOnDrop(launch, false);
+    let seal = SealOnDrop(launch, Some(lifecycle));
     if minted {
         errln!("launch: {}", seal.0.id());
     }
@@ -327,8 +327,9 @@ pub async fn run() -> CommandExit {
         }
         return crate::remote::client::run(&cli, host, deadline).await;
     }
-    let lifecycle = crate::supervisor::Lifecycle::default();
-    let exit = match supervised(&cli, started, deadline, &lifecycle).await {
+    let lifecycle = Lifecycle::default();
+    let command = supervised(&cli, started, deadline, &lifecycle);
+    let exit = match await_command(command, &lifecycle).await {
         Ok(exit) => exit,
         Err(e) => {
             crate::out::post(&format!("{}\n", crate::exit::error_text(&e)));
@@ -355,6 +356,28 @@ pub async fn run() -> CommandExit {
     exit
 }
 
+/// If the supervisor owns the exit, unwinding through main would tear down
+/// its runtime and race its exit with 101. Let the command unwind first so
+/// its guard seals the launch, then keep the runtime alive for the supervisor.
+async fn await_command<T>(command: impl Future<Output = T>, lifecycle: &Lifecycle) -> T {
+    let mut command = std::pin::pin!(command);
+    let result = std::future::poll_fn(|cx| {
+        std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| command.as_mut().poll(cx)))?
+            .map(Ok)
+    })
+    .await;
+    match result {
+        Ok(value) => value,
+        Err(panic) if lifecycle.settle(CommandExit::Panicked).is_none() => {
+            std::panic::resume_unwind(panic)
+        }
+        Err(_) => {
+            lifecycle.reported();
+            std::future::pending().await
+        }
+    }
+}
+
 /// The command as a direct call runs it, sealed if it is a launch. Never
 /// returns once something else is ending the process (`Lifecycle::settle`):
 /// the signal supervisor, or the task of an overdue deadline.
@@ -376,7 +399,7 @@ async fn supervised(
         );
         return Ok(CommandExit::DeadlinePassed);
     }
-    let seal = admit(cli)?;
+    let seal = admit(cli, lifecycle)?;
     // A launch from a Claude Code session the operator started (not one
     // hrafnar started, whose hook is on its command line): make sure that
     // session runs the caller hook from now on. After admission, so a
@@ -474,22 +497,20 @@ fn report_undelivered(error: Option<std::io::Error>) {
 
 /// Seals its launch when dropped by a panic, with the status the process
 /// then exits with. The normal path seals through `finish` instead.
-struct SealOnDrop(crate::launches::Launch, bool);
+struct SealOnDrop<'a>(crate::launches::Launch, Option<&'a Lifecycle>);
 
-/// What an unwinding panic out of `main` exits with.
-const PANIC_EXIT: i32 = 101;
-
-impl SealOnDrop {
+impl SealOnDrop<'_> {
     fn finish(mut self, code: i32, refusal: Option<crate::launches::Refusal>) {
-        self.1 = true;
+        self.1 = None;
         self.0.seal_with(code, refusal);
     }
 }
 
-impl Drop for SealOnDrop {
+impl Drop for SealOnDrop<'_> {
     fn drop(&mut self) {
-        if !self.1 {
-            self.0.seal(PANIC_EXIT);
+        if let Some(lifecycle) = self.1 {
+            let own = CommandExit::Panicked;
+            self.0.seal(lifecycle.settle(own).unwrap_or(own).code());
         }
     }
 }
@@ -1069,6 +1090,46 @@ fn selected_root(sel: &str) -> Result<project::ProjectRoot> {
 mod tests {
     use super::*;
     use std::os::unix::ffi::OsStringExt;
+
+    #[test]
+    fn a_panic_seals_with_the_status_fixed_first() {
+        use std::task::{Context, Waker};
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("target/test-scratch")
+            .join(crate::ids::generate_uuid());
+        let data = crate::data::DataDir::at(root.clone());
+        for (owner, expected) in [
+            (None, 101),
+            (Some(CommandExit::Signalled(libc::SIGTERM)), 143),
+            (Some(CommandExit::LeftRunning), 3),
+        ] {
+            let lifecycle = Lifecycle::default();
+            if let Some(exit) = owner {
+                lifecycle.fix_supervisor_exit(exit);
+            }
+            let launch =
+                crate::launches::Launch::admit(&data, None, crate::launches::Verb::Run, None)
+                    .expect("admit");
+            let command = async {
+                let _seal = SealOnDrop(launch.clone(), Some(&lifecycle));
+                panic!("command failed");
+            };
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                std::pin::pin!(await_command(command, &lifecycle))
+                    .poll(&mut Context::from_waker(Waker::noop()))
+            }));
+            if owner.is_some() {
+                assert!(result.expect("supervisor owns exit").is_pending());
+            } else {
+                assert!(result.is_err());
+            }
+            let seal = crate::launches::read_seal(&data, launch.id())
+                .expect("read")
+                .expect("sealed");
+            assert_eq!(seal.exit_code, expected);
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
 
     /// A relayed command is the command typed, or none: an argument that is
     /// not UTF-8 refuses the relay instead of being replaced by a lossy copy.

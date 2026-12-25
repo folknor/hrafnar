@@ -662,6 +662,19 @@ impl Run {
         lease: LeaseUse,
         runtime: &HarnessRuntime,
     ) -> Result<(Run, Pipes)> {
+        Self::spawn_with_hooks(harness, spec, session, lease, runtime, false)
+    }
+
+    /// A reservation closes the launch to messages. Only offer it when
+    /// the worker settings include the PostToolBatch hook that ends the run.
+    pub(super) fn spawn_with_hooks(
+        harness: Harness,
+        spec: &ProcessSpec,
+        session: &SessionStart,
+        lease: LeaseUse,
+        runtime: &HarnessRuntime,
+        has_finish_hook: bool,
+    ) -> Result<(Run, Pipes)> {
         let (lease, owner) = match lease {
             LeaseUse::Owned(owner) => (owner.0.clone(), Some(owner)),
             LeaseUse::Shared(lease) => (lease, None),
@@ -722,8 +735,7 @@ impl Run {
         // Also before `go`: nothing the harness starts can call the broker
         // before its run is known there.
         let admission = runtime.broker.as_ref().map(|broker| {
-            let finish_data = (harness == Harness::Claude
-                && crate::launches::current().is_some()
+            let finish_data = (has_finish_hook
                 && crate::finish::Decision::lock(&runtime.data, &runtime.run_id)
                     .and_then(|decision| decision.begin())
                     .is_ok())

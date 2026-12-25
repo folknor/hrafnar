@@ -5,6 +5,19 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- If a command panics after a signal or an overdue deadline has decided
+  its exit status, the launch records that status.
+
+- Before interrupting a maki turn, `hrafnar message` checks for the session
+  if the sessions directory has changed. If the check fails, send again
+  with the original `XDG_STATE_HOME` and `HOME`.
+
+- Codex launch notes credit a profile's `sandbox_workspace_write.writable_roots`
+  override for every root it grants, even when a standing root matches.
+
+- Relayed commands that exit above the platform's signal range keep their
+  exit code, including 255, without being classified as signalled.
+
 - `hrafnar ps -C PROJECT` lists what is running in one project, and
   `hrafnar ps --claude-session ID` the launches made from one Claude Code
   session. The text listing shows each launch's Claude Code session.
@@ -20,7 +33,9 @@ output. Each entry says what to do if you relied on the old behaviour.
   positive zero.
 
 - Run `hrafnar finish` inside a brokered Claude Code tool call to close the
-  launch to messages and end successfully after the tool batch.
+  launch to messages and end successfully after the tool batch. If hrafnar
+  could not install the finish hook, the command fails and leaves the
+  launch open to messages.
 
 - End an agy run after eight minutes without conversation progress while
   no tool is reported active. The digest reports a stall, and an established

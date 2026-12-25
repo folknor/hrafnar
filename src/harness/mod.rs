@@ -385,7 +385,7 @@ pub async fn invoke(
     let harness = launch.harness;
     let sent = launch.sent();
     let selection = &launch.settings.selection;
-    let permissions = launch.settings.permissions.clone();
+    let permissions = &launch.settings.permissions;
     let project_root = launch.root.as_path();
     let profile_roots = &launch.settings.writable_roots;
     let selection_check = selection.validate(harness);
@@ -498,12 +498,16 @@ pub async fn invoke(
             leftovers: crate::contained::Leftovers::default(),
         };
     }
-    let mut plan = permissions::PermissionPlan::new(
-        permissions,
-        project_root,
-        profile_roots,
-        &launch.settings.standing_roots,
-    );
+    let mut plan = if harness == Harness::Codex {
+        codex::prepare(&launch)
+    } else {
+        permissions::PermissionPlan::new(
+            permissions.clone(),
+            project_root,
+            profile_roots,
+            &launch.settings.standing_roots,
+        )
+    };
     let setup = match launch
         .start
         .prepare(harness)
@@ -519,10 +523,7 @@ pub async fn invoke(
                 claude_compat::prepare(&launch);
                 Ok(prepare::Prepared::ClaudeCompat(Dialect::Maki, claudemd))
             }
-            Harness::Codex => {
-                codex::prepare(&launch, &mut plan);
-                Ok(prepare::Prepared::Codex)
-            }
+            Harness::Codex => Ok(prepare::Prepared::Codex),
             Harness::Grok => grok::prepare(&launch, &mut plan)
                 .await
                 .map(prepare::Prepared::Grok),

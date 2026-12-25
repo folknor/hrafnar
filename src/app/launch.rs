@@ -146,6 +146,11 @@ impl RecordCtx {
                 .clone()
                 .filter(|_| result.harness == harness::Harness::Agy)
                 .map(Into::into),
+            maki_sessions_dir: result
+                .harness_home
+                .clone()
+                .filter(|_| result.harness == harness::Harness::Maki)
+                .map(Into::into),
             grok_home: result
                 .harness_home
                 .clone()

@@ -76,7 +76,9 @@ as when the session's turn ends.
 ## Finishing your own launch
 
 Run `hrafnar finish` in a tool call of a Claude Code session started by
-hrafnar with nested calls available. A successful command closes the launch
+hrafnar with nested calls available. If hrafnar could not install the finish
+hook, the command exits 1 and leaves the launch open to messages.
+A successful command closes the launch
 to messages and lets the current tool batch complete. The launch exits 0
 after Claude stops and hrafnar records the turn and confirms teardown.
 Unconfirmed teardown exits 3. An operator abort still takes precedence.

@@ -583,10 +583,9 @@ pub struct HarnessResult {
     /// classification, whether or not it established a turn: the one place
     /// launch policy, recording and rendering read the verdict from.
     pub blocked: Option<super::Blocked>,
-    /// The harness's own storage the run used, resolved at launch: the codex
-    /// home (rollout lookup and resumes) or the claude config directory
-    /// (transcript lookup). Persisted under the harness's own row field, so
-    /// session forensics find the session even when a profile moved it.
+    /// The harness's own storage the run used, resolved at launch. Persisted
+    /// under the harness's own row field for transcript lookup and the
+    /// checks before a message interrupts a turn.
     /// Native, so the row records it exactly (`recorded_path`).
     pub harness_home: Option<std::path::PathBuf>,
     /// The bytes of the session transcript this attempt appended, sealed when

@@ -304,9 +304,10 @@ hrafnar supports its version (`hrafnar man versions`), a claude
 session's claude_token_command token and a HOME claude can represent (UTF-8),
 a recorded claude session's claudemd files being readable (not under
 --no-continue or --launch, where the run that takes the message reads
-them), and a codex
-session's saved home being selectable, are checked before anything is
-interrupted; a failure there interrupts nothing.
+them), and a codex or grok session's saved home being selectable, are checked
+before anything is interrupted. If maki's sessions directory changed
+(XDG_STATE_HOME or HOME), it must contain the session. A failure there
+interrupts nothing.
 
 The session must come from a run on this host: its harness is read from the
 record that run left (`hrafnar sessions` lists them), and an ID with no record
@@ -863,7 +864,8 @@ pub enum Command {
     },
 
     /// Finish the current hrafnar launch after this Claude Code tool batch.
-    /// Run as `hrafnar finish` inside a brokered tool call. A successful
+    /// Run as `hrafnar finish` inside a brokered tool call. Without the
+    /// finish hook it fails and leaves the launch open to messages. A successful
     /// reservation closes the launch to messages. A message that already
     /// committed its interrupt can win instead.
     Finish,

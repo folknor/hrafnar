@@ -123,6 +123,7 @@ damaged line that names neither a session nor a run refuses nothing.
   recorded before it was (`hrafnar man usage`).
   For claude, the digest's token usage is the main agent's; the ledger also
   counts subagents
+- **`maki_sessions_dir`**: maki's sessions directory, when known
 - **`agy_dir`**: agy only, the directory agy kept the session under, absent
   when it could not be resolved
 - **`transcript_span`**: claude, codex and agy. The part of the session's

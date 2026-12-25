@@ -310,6 +310,16 @@ impl Lifecycle {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn fix_supervisor_exit(&self, exit: crate::exit::CommandExit) {
+        let end = match exit {
+            crate::exit::CommandExit::Signalled(_) => End::Signal(exit),
+            crate::exit::CommandExit::LeftRunning => End::Overdue(exit),
+            _ => panic!("unexpected supervisor exit"),
+        };
+        assert!(self.0.signal.end.set(end).is_ok());
+    }
+
     /// The command has said all it will: the supervisor may exit.
     pub fn reported(&self) {
         self.0.signal.reported.send_replace(true);

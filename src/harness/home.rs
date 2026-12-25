@@ -110,23 +110,89 @@ fn select(harness: Harness, var: &str, saved: &Path, default: Option<&Path>) -> 
     )
 }
 
+/// maki-storage's XDG state directory. Neither variable can come from
+/// profile env (`refuse_moved`), so launch and message use the same lookup.
+pub(super) fn maki_sessions(project: &Path) -> Option<PathBuf> {
+    maki_sessions_in(
+        project,
+        std::env::var_os("XDG_STATE_HOME").map(PathBuf::from),
+        std::env::home_dir(),
+    )
+}
+
+fn maki_sessions_in(
+    project: &Path,
+    state: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> Option<PathBuf> {
+    let base = state.filter(|p| p.is_absolute()).or_else(|| {
+        let home = home.filter(|p| !p.as_os_str().is_empty())?;
+        Some(project.join(home).join(".local/state"))
+    })?;
+    Some(base.join("maki/sessions"))
+}
+
+/// maki-storage/src/id.rs prints the 16 UUID bytes in base58. Each leading
+/// zero byte contributes a '1' of its own, lost by integer conversion.
+fn maki_uuid_stem(id: &str) -> Option<String> {
+    const DIGITS: &[u8] = b"123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz";
+    if !matches!(id.len(), 32 | 36) {
+        return None;
+    }
+    let hex = id.replace('-', "");
+    if hex.len() != 32 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut n = u128::from_str_radix(&hex, 16).ok()?;
+    let zeros = n.leading_zeros() / 8;
+    let mut digits = String::new();
+    while n != 0 {
+        digits.push(char::from(DIGITS[usize::try_from(n % 58).ok()?]));
+        n /= 58;
+    }
+    digits.extend((0..zeros).map(|_| '1'));
+    Some(digits.chars().rev().collect())
+}
+
+/// Like maki-storage's `locate_session_file`, also accept a legacy UUID
+/// filename. A resumed id may itself be base58. Probe the canonical file
+/// directly since opening it need not require permission to list the directory.
+fn maki_session_exists(dir: &Path, id: &str) -> bool {
+    let canonical = maki_uuid_stem(id);
+    let wanted = canonical.as_deref().unwrap_or(id);
+    if super::SessionId::is_safe(wanted) && dir.join(format!("{wanted}.jsonl")).is_file() {
+        return true;
+    }
+    let Ok(mut entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    entries.any(|entry| {
+        let Ok(entry) = entry else { return false };
+        let name = entry.file_name();
+        let Some(stem) = name.to_str().and_then(|s| s.strip_suffix(".jsonl")) else {
+            return false;
+        };
+        maki_uuid_stem(stem).as_deref() == Some(wanted) && entry.path().is_file()
+    })
+}
+
 /// Refuse to continue `session_id` in `project` from this process's
 /// environment when its harness would not find it: `saved` is the directory
 /// its run recorded. For claude, the vetoes of any launch from this
 /// environment come first.
 ///
-/// For claude and agy, when this environment names another directory, or
+/// For claude, maki and agy, when this environment names another directory, or
 /// none, and the session is not seen there. Another directory alone is no
 /// reason: a home directory that was renamed, or sessions copied to another
 /// one, still work. For codex, when the session was archived, which codex
-/// refuses to resume. Maki records no directory, and grok's is restored.
+/// refuses to resume. Grok's home is restored.
 pub(crate) fn refuse_lost(
     harness: Harness,
     saved: Option<&Path>,
     session_id: &str,
     project: &Path,
 ) -> Result<()> {
-    let (current, seen) = match harness {
+    let (current, exists): (_, fn(&Path, &str) -> bool) = match harness {
         Harness::Codex => {
             let home = saved
                 .map(Path::to_path_buf)
@@ -145,38 +211,46 @@ pub(crate) fn refuse_lost(
         }
         Harness::Claude => {
             super::claude_compat::refuse_config_dir_in(|name| std::env::var_os(name))?;
-            let dir = transcript::claude_config_dir(project);
-            let seen = matches!(
-                transcript::find_claude_transcript(dir.as_deref(), session_id),
-                Located::Found(_)
-                    | Located::Ambiguous(_)
-                    | Located::Incomplete { seen: Some(_), .. }
-            );
-            (dir, seen)
+            (transcript::claude_config_dir(project), |dir, id| {
+                matches!(
+                    transcript::find_claude_transcript(Some(dir), id),
+                    Located::Found(_)
+                        | Located::Ambiguous(_)
+                        | Located::Incomplete { seen: Some(_), .. }
+                )
+            })
         }
-        Harness::Agy => {
-            let dir = transcript::agy_dir(None, project);
-            let seen = dir
-                .as_deref()
-                .is_some_and(|dir| transcript::agy_conversation_exists(dir, session_id));
-            (dir, seen)
-        }
-        Harness::Grok | Harness::Maki => return Ok(()),
+        Harness::Agy => (
+            transcript::agy_dir(None, project),
+            transcript::agy_conversation_exists,
+        ),
+        Harness::Maki => (maki_sessions(project), maki_session_exists),
+        Harness::Grok => return Ok(()),
     };
     let Some(saved) = saved else {
         return Ok(());
     };
-    if seen || current.as_deref().map(settled) == Some(settled(saved)) {
+    // Only search a different directory. The session need not exist yet
+    // in its original one: maki may not have saved its first message.
+    if current
+        .as_deref()
+        .is_some_and(|dir| settled(dir) == settled(saved) || exists(dir, session_id))
+    {
         return Ok(());
     }
     let looks = match current {
         Some(dir) => format!("looks under {}, where it is not", dir.display()),
         None => "has no directory to look in".to_owned(),
     };
+    let vars = if harness == Harness::Maki {
+        "XDG_STATE_HOME and HOME"
+    } else {
+        "HOME"
+    };
     anyhow::bail!(
-        "session {session_id} is kept under {}, but with this environment's HOME {harness} \
+        "session {session_id} is kept under {}, but with this environment's {vars} {harness} \
          {looks}\n  \
-         Send the message with the HOME the session was started with.",
+         Send the message with the {vars} the session was started with.",
         saved.display()
     )
 }
@@ -266,7 +340,7 @@ mod tests {
     #[test]
     fn a_session_kept_elsewhere_is_refused_naming_both_directories() {
         let project = Path::new(env!("CARGO_MANIFEST_DIR"));
-        for harness in [Harness::Claude, Harness::Agy] {
+        for harness in [Harness::Claude, Harness::Maki, Harness::Agy] {
             // A session of a home this process does not have, and which its
             // own directory does not hold.
             let err = refuse_lost(harness, Some(Path::new("/other/kept")), SID, project)
@@ -278,9 +352,48 @@ mod tests {
         }
         let own = transcript::claude_config_dir(project).expect("a HOME");
         refuse_lost(Harness::Claude, Some(&own), SID, project).expect("the same directory");
-        for harness in [Harness::Grok, Harness::Maki] {
-            refuse_lost(harness, Some(Path::new("/other/kept")), SID, project)
-                .expect("not checked");
+        refuse_lost(Harness::Grok, Some(Path::new("/other/kept")), SID, project)
+            .expect("not checked");
+    }
+
+    #[test]
+    fn maki_uses_only_an_absolute_state_home() {
+        let project = Path::new("/project");
+        for state in [None, Some(""), Some("relative")] {
+            let dir = maki_sessions_in(project, state.map(PathBuf::from), Some("/home/a".into()));
+            assert_eq!(dir, Some("/home/a/.local/state/maki/sessions".into()));
+        }
+        assert_eq!(
+            maki_sessions_in(project, Some("/state".into()), None),
+            Some("/state/maki/sessions".into())
+        );
+        assert_eq!(maki_sessions_in(project, None, None), None);
+        let own = maki_sessions(project).expect("a state directory");
+        refuse_lost(Harness::Maki, Some(&own), SID, project)
+            .expect("same directory before first save");
+    }
+
+    #[test]
+    fn maki_finds_a_copied_session_by_uuid_or_base58() {
+        let scratch = Scratch::new();
+        let dir = &scratch.0;
+        let stem = "2RCrq4DZyDeWk2epFTeHNp";
+        assert_eq!(
+            maki_uuid_stem("00004c2e-1111-4222-8333-944455556699").as_deref(),
+            Some("11V1NKkdC7ZPiZVwQfRhA")
+        );
+        std::fs::write(dir.join(format!("{stem}.lock")), "").expect("lock");
+        assert!(!maki_session_exists(dir, SID));
+        for name in [
+            stem.to_owned(),
+            SID.to_owned(),
+            SID.replace('-', "").to_uppercase(),
+        ] {
+            let path = dir.join(format!("{name}.jsonl"));
+            std::fs::write(&path, "").expect("session");
+            assert!(maki_session_exists(dir, SID));
+            assert!(maki_session_exists(dir, stem));
+            std::fs::remove_file(path).expect("remove session");
         }
     }
 

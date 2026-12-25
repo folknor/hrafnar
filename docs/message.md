@@ -115,6 +115,10 @@ interrupts anything, `hrafnar` checks that:
 - a codex or grok home that is not UTF-8 can still be selected
 - a codex session isn't archived: `codex unarchive` it first
 - a claude or agy session is one of the `HOME` you send with
+- if maki's sessions directory differs from the one recorded, the session
+  exists there. Maki looks under `$XDG_STATE_HOME/maki/sessions` when
+  `XDG_STATE_HOME` is absolute, otherwise under
+  `$HOME/.local/state/maki/sessions`
 - for a claude session created with a `claude_token_command` token, the
   command gives a token (`hrafnar man claude-token`)
 - a claude session's `claudemd` files can still be read

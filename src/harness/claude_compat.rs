@@ -116,6 +116,11 @@ const MAKI_IGNORED_FLAGS: [&str; 15] = [
     "--thinking-display",
 ];
 
+struct WorkerHooks {
+    settings: String,
+    finish: bool,
+}
+
 /// The `--settings` a claude worker runs with: hrafnar's `PreToolUse` hook
 /// on Bash (`app::hook`), so a launch one of the worker's agents relays
 /// records which agent sent it (`crate::callers`). Exec form, this very
@@ -123,7 +128,7 @@ const MAKI_IGNORED_FLAGS: [&str; 15] = [
 /// into, so the hook writes where the relayed launch will look and never
 /// touches the broker. Claude merges it with the operator's own hooks.
 /// `None` when either is unknown: the worker then runs without it.
-fn worker_hook_settings(runtime: &HarnessRuntime) -> Option<String> {
+fn worker_hook_settings(runtime: &HarnessRuntime) -> Option<WorkerHooks> {
     let exe = std::env::current_exe().ok()?;
     let base = runtime.data.absolute_base()?;
     let hook = serde_json::json!({
@@ -147,10 +152,14 @@ fn worker_hook_settings(runtime: &HarnessRuntime) -> Option<String> {
     let mut settings = serde_json::json!({
         "hooks": { "PreToolUse": [ { "matcher": "Bash", "hooks": [hook] } ] }
     });
-    if runtime.broker.is_some() && crate::launches::current().is_some() {
+    let has_finish = runtime.broker.is_some() && crate::launches::current().is_some();
+    if has_finish {
         settings["hooks"]["PostToolBatch"] = serde_json::json!([{ "hooks": [finish] }]);
     }
-    Some(settings.to_string())
+    Some(WorkerHooks {
+        settings: settings.to_string(),
+        finish: has_finish,
+    })
 }
 
 /// The argv for one launch, after the harness command's own leading args.
@@ -370,7 +379,12 @@ pub(super) async fn run_claude_compat(
     let hook_settings = (dialect == Dialect::Claude)
         .then(|| worker_hook_settings(runtime))
         .flatten();
-    let mut args = launch_args(dialect, session, selection, hook_settings.as_deref());
+    let mut args = launch_args(
+        dialect,
+        session,
+        selection,
+        hook_settings.as_ref().map(|hooks| hooks.settings.as_str()),
+    );
     // Passed on every launch, a resume included: claude reuses the system
     // prompt it recorded until the session is compacted, and renders it
     // afresh, from these arguments, after.
@@ -382,13 +396,13 @@ pub(super) async fn run_claude_compat(
     // claude's transcript is located. A fresh session's file must not exist
     // yet; a resume's must be found exactly once. Anything else leaves the
     // attempt's bytes unattributed rather than guessed.
-    let transcript_dir = (dialect == Dialect::Claude)
-        .then(|| crate::transcript::claude_config_dir(&launch.root))
-        .flatten();
+    let harness_home = match dialect {
+        Dialect::Claude => crate::transcript::claude_config_dir(&launch.root),
+        Dialect::Maki => super::home::maki_sessions(&launch.root),
+    };
     let opening = match (dialect, session.id()) {
         (Dialect::Claude, Some(id)) => {
-            match crate::transcript::find_claude_transcript(transcript_dir.as_deref(), id.as_str())
-            {
+            match crate::transcript::find_claude_transcript(harness_home.as_deref(), id.as_str()) {
                 crate::transcript::Located::Absent if session.is_fresh() => {
                     Some(super::span::Opening::fresh())
                 }
@@ -444,11 +458,18 @@ pub(super) async fn run_claude_compat(
         runtime.reservation.clone(),
         runtime.predecessor.as_ref(),
         launch.settings.credential_policy(harness),
-        transcript_dir.as_deref(),
+        harness_home.as_deref(),
     );
     let lease = Lease::clone(&owner);
-    let (mut run, pipes) = Run::spawn(harness, &spec, session, LeaseUse::Owned(owner), runtime)
-        .map_err(NotEstablished::before_spawn)?;
+    let (mut run, pipes) = Run::spawn_with_hooks(
+        harness,
+        &spec,
+        session,
+        LeaseUse::Owned(owner),
+        runtime,
+        hook_settings.is_some_and(|hooks| hooks.finish),
+    )
+    .map_err(NotEstablished::before_spawn)?;
 
     let claude_metrics = std::sync::Arc::new(std::sync::Mutex::new(
         ClaudeMetrics::new(dialect).redacting(redactor.clone()),
@@ -708,8 +729,7 @@ pub(super) async fn run_claude_compat(
     // Sealed after teardown: nothing of this attempt writes to it any more.
     let transcript_span = match (&opening, session.id()) {
         (Some(opening), Some(id)) => {
-            match crate::transcript::find_claude_transcript(transcript_dir.as_deref(), id.as_str())
-            {
+            match crate::transcript::find_claude_transcript(harness_home.as_deref(), id.as_str()) {
                 crate::transcript::Located::Found(path) => super::span::seal(opening, &path)
                     .ok()
                     .map(|sealed| sealed.span),
@@ -725,10 +745,7 @@ pub(super) async fn run_claude_compat(
         outcome,
         model_evidence: metrics.model_evidence.at(),
         session_id: keep_id(session_id),
-        // The directory the span was opened and sealed under, so the row
-        // names the same one. maki keeps its sessions elsewhere; only
-        // claude's directory is resolved for transcript lookup.
-        harness_home: transcript_dir,
+        harness_home,
         served,
         leftovers,
         blocked: redacted_blocked(blocked, &redactor),

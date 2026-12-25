@@ -354,8 +354,7 @@ impl Permissions {
 }
 
 /// Effective grant facts shared by adapter setup, arguments, announcements and records.
-/// Reasons retain derivation provenance even when raw Codex config replaces
-/// the effective set; only effective paths are ever announced or rendered.
+/// Only grants that contributed to the effective set can supply reasons.
 pub(super) struct PermissionPlan {
     pub permissions: Permissions,
     pub granted: Vec<GrantedRoot>,
@@ -426,6 +425,19 @@ fn project_git_grant(harness: Harness, root: &Path) -> Option<GrantedRoot> {
 }
 
 impl PermissionPlan {
+    /// Keep workspace-write diagnostics, but skip all derivation. Even an
+    /// identical path owes its grant solely to the replacing override.
+    pub fn codex_override(permissions: Permissions, root: &Path, paths: Vec<String>) -> Self {
+        Self {
+            policy: permissions.roots(),
+            permissions,
+            paths,
+            granted: Vec::new(),
+            git_grant: None,
+            root: root.to_path_buf(),
+        }
+    }
+
     /// `standing_roots` are the `[_sandbox]` ones, given only on a fresh
     /// launch. They apply when this plan derives and are otherwise skipped
     /// without a word, since no run asked for them.

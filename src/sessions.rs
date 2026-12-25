@@ -206,6 +206,9 @@ pub struct SessionRow<T = String> {
     /// its transcript is found where it was written. Exact, as `codex_home`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub agy_dir: Option<crate::recorded_path::RecordedPath>,
+    /// maki's sessions directory, for the check before a message interrupts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maki_sessions_dir: Option<crate::recorded_path::RecordedPath>,
     /// The grok home the run used, resolved at launch (grok rows), which a
     /// message selects again (`harness::home`). Exact, as `codex_home`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -426,7 +429,7 @@ impl<T> SessionRow<T> {
             Harness::Claude => self.claude_config_dir.as_deref(),
             Harness::Agy => self.agy_dir.as_deref(),
             Harness::Grok => self.grok_home.as_deref(),
-            Harness::Maki => None,
+            Harness::Maki => self.maki_sessions_dir.as_deref(),
         }
     }
 }
@@ -465,6 +468,7 @@ impl SessionRow {
             codex_home: None,
             claude_config_dir: None,
             agy_dir: None,
+            maki_sessions_dir: None,
             grok_home: None,
             transcript_span: None,
             run_id: None,

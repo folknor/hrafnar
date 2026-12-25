@@ -1194,11 +1194,26 @@ fn seal_rollout(
 #[path = "codex_tests.rs"]
 mod tests;
 
-/// Resolve Codex's raw-config root precedence before arguments or records use it.
-pub(super) fn prepare(launch: &super::LaunchSpec, plan: &mut super::permissions::PermissionPlan) {
-    if let Some(paths) = config_writable_roots_override(&launch.settings.config) {
-        plan.paths = paths;
+/// A raw override replaces the entire set, including standing roots and .git.
+pub(super) fn prepare(launch: &super::LaunchSpec) -> super::permissions::PermissionPlan {
+    use super::permissions::PermissionPlan;
+    let settings = &launch.settings;
+    let permissions = settings.permissions.clone();
+    if let Some(paths) = config_writable_roots_override(&settings.config) {
+        let plan = PermissionPlan::codex_override(permissions, &launch.root, paths);
+        if plan.derives() && !settings.standing_roots.is_empty() {
+            errln!(
+                "note: codex: profile config override of sandbox_workspace_write.writable_roots replaces standing writable_roots"
+            );
+        }
+        return plan;
     }
+    PermissionPlan::new(
+        permissions,
+        &launch.root,
+        &settings.writable_roots,
+        &settings.standing_roots,
+    )
 }
 
 /// The writable roots a profile `config` entry sets, when one does.

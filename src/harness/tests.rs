@@ -149,31 +149,6 @@ fn announcement_covers_roots_added_to_an_empty_derivation() {
     );
 }
 
-/// A reason belongs to a path, not to a position: an override that keeps one
-/// derived root and adds another must label each correctly rather than pairing
-/// them off in order.
-#[test]
-fn announcement_matches_reasons_by_path_not_by_position() {
-    let granted = vec![
-        grant("/media/disk/cargo", "cargo target ($CARGO_TARGET_DIR)"),
-        grant("/run/user/1000", "build lock ($XDG_RUNTIME_DIR)"),
-    ];
-    let effective = vec!["/run/user/1000".to_string(), "/srv/extra".to_string()];
-    let lines = super::announcement_lines(
-        super::Harness::Codex,
-        "profile config override",
-        &granted,
-        &effective,
-    );
-    assert_eq!(
-        lines,
-        vec![
-            "codex: writable root /run/user/1000 (build lock ($XDG_RUNTIME_DIR))",
-            "codex: writable root /srv/extra (profile config override)",
-        ]
-    );
-}
-
 /// An explicit `[]` override widens nothing, so there is nothing to announce,
 /// distinct from having derived nothing, which the separate zero-root warning
 /// covers.
@@ -220,7 +195,7 @@ fn persisted_sandbox_levels_normalize_known_grok_names() {
 }
 
 #[test]
-fn codex_preparation_replaces_effective_paths_without_changing_root_provenance() {
+fn codex_preparation_credits_overlapping_roots_only_to_the_override() {
     use super::*;
     let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let mut launch = LaunchSpec {
@@ -234,24 +209,41 @@ fn codex_preparation_replaces_effective_paths_without_changing_root_provenance()
         Harness::Codex,
         Some(&crate::config::SandboxLevel::WorkspaceWrite),
     );
-    for paths in [vec!["/raw-override".to_string()], Vec::new()] {
-        launch.settings.config = vec![format!("sandbox_workspace_write.writable_roots={paths:?}")];
-        let mut plan =
-            permissions::PermissionPlan::new(launch.settings.permissions.clone(), &root, &[], &[]);
-        let derived: Vec<_> = plan
+    let standing = "/srv/hrafnar-standing-root-probe";
+    launch
+        .settings
+        .standing_roots
+        .push(crate::writable_roots::ConfiguredRoot {
+            raw: standing.into(),
+            why: "project [_sandbox] writable_roots",
+        });
+    let baseline = codex::prepare(&launch);
+    assert!(
+        baseline
             .granted
             .iter()
-            .map(|grant| grant.path.clone())
-            .collect();
-        codex::prepare(&launch, &mut plan);
+            .any(|g| g.path == standing && g.why == "project [_sandbox] writable_roots")
+    );
+    for paths in [
+        vec![standing.to_string(), "/raw-override".into()],
+        Vec::new(),
+    ] {
+        launch.settings.config = vec![format!("sandbox_workspace_write.writable_roots={paths:?}")];
+        let plan = codex::prepare(&launch);
         assert_eq!(plan.paths, paths);
         assert!(plan.derives());
+        assert!(plan.granted.is_empty());
         assert_eq!(
-            plan.granted
+            announcement_lines(
+                Harness::Codex,
+                "profile config override",
+                &plan.granted,
+                &plan.paths
+            ),
+            paths
                 .iter()
-                .map(|grant| grant.path.clone())
-                .collect::<Vec<_>>(),
-            derived
+                .map(|path| format!("codex: writable root {path} (profile config override)"))
+                .collect::<Vec<_>>()
         );
         assert!(
             launch.settings.writable_roots.is_empty(),

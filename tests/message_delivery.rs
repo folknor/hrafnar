@@ -18,7 +18,9 @@ fn scratch() -> std::path::PathBuf {
     let base = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"));
     loop {
         let id = SCRATCH_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("message-delivery-{}-{id}", std::process::id()));
+        // Leave room for the broker socket even with long PIDs and a
+        // two-digit fixture index in the full suite.
+        let dir = base.join(format!("msg-{}-{id}", std::process::id()));
         match std::fs::create_dir(&dir) {
             Ok(()) => return dir,
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
@@ -56,6 +58,15 @@ elif [ -n "$RESUME" ] || [ "$MARK" = "seed" ]; then
   printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"$SID\",\"num_turns\":1,\"result\":\"GOT $PROMPT FROM $MARK\"}"
   exit 0
 fi
+if [ "$MARK" = "missing-hook" ]; then
+    for arg in "$@"; do
+        if [ "$arg" = "--settings" ]; then exit 2; fi
+    done
+    "$FINISH_BIN" finish 2>"$HOME/finish-error"
+    echo "$?" > "$HOME/finish-result"
+    printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"$SID\",\"result\":\"done\"}"
+    exit 0
+fi
 if [ "$MARK" = "finish-holder" ]; then
     request_finish() {
         "$FINISH_BIN" finish
@@ -78,6 +89,7 @@ while :; do sleep 0.05; done
 "#;
 
 struct Env {
+    binary: std::path::PathBuf,
     root: std::path::PathBuf,
     project: std::path::PathBuf,
     path: String,
@@ -113,6 +125,7 @@ impl Env {
             std::env::var("PATH").unwrap_or_default()
         );
         Self {
+            binary: env!("CARGO_BIN_EXE_hrafnar").into(),
             root,
             project,
             path,
@@ -130,14 +143,14 @@ impl Env {
         stdin: &[u8],
         vars: &[(&str, &str)],
     ) -> std::process::Child {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_hrafnar"))
+        let mut child = Command::new(&self.binary)
             .args(args)
-            .envs(vars.iter().copied())
             .current_dir(&self.project)
             .env("HOME", self.root.join("home"))
             .env("XDG_CONFIG_HOME", self.root.join("config"))
             .env("XDG_DATA_HOME", self.root.join("data"))
             .env("XDG_STATE_HOME", self.root.join("state"))
+            .envs(vars.iter().copied())
             .env("TMPDIR", self.root.join("tmp"))
             .env(hrafnar::lock::TEST_PATH_ENV, self.root.join("launch.lock"))
             .env("PATH", &self.path)
@@ -367,6 +380,65 @@ fn a_message_to_a_run_in_flight_is_continued_by_that_run_in_its_environment() {
     let _ = std::fs::remove_dir_all(&env.root);
 }
 
+#[test]
+fn a_message_from_another_maki_state_directory_spares_the_turn() {
+    let env = Env::new();
+    std::fs::write(
+        env.root.join("config/hrafnar/config.toml"),
+        "[_defaults]\nprofile = \"p\"\n[profiles.p]\nmaki = { model = \"openrouter/qwen\" }\n",
+    )
+    .expect("maki config");
+    let stub = env.root.join("bin/maki");
+    let script = r#"#!/bin/sh
+while [ "$#" -gt 1 ]; do
+    case "$1" in --session-id|--resume) SID="$2"; break ;; esac
+    shift
+done
+cat >/dev/null
+trap 'printf "%s\n" "{\"type\":\"result\",\"is_error\":true,\"session_id\":\"$SID\",\"subtype\":\"error\",\"stop_reason\":\"cancelled\"}"; exit 130' INT
+printf '%s\n' "{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"$SID\"}"
+while :; do sleep 0.05; done
+"#;
+    std::fs::write(&stub, version::answering(Harness::Maki, script)).expect("stub");
+    std::fs::set_permissions(&stub, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+        .expect("chmod");
+    let owner = env.spawn(&["--harness", "maki"], "owner", b"task");
+    let sid = env.signalable();
+    let refuse = || {
+        let sent = env
+            .spawn_with(
+                &["message", &sid],
+                "sender",
+                b"follow-up",
+                &[("XDG_STATE_HOME", "relative")],
+            )
+            .wait_with_output()
+            .expect("message exits");
+        let err = String::from_utf8_lossy(&sent.stderr);
+        assert_eq!(sent.status.code(), Some(1), "{err}");
+        assert!(
+            err.contains("XDG_STATE_HOME")
+                && err.contains("/state/maki/sessions")
+                && err.contains("/home/.local/state/maki/sessions"),
+            "{err}"
+        );
+    };
+    refuse(); // Only the marker can supply the directory.
+    assert_eq!(env.signalable(), sid);
+    let stopped = env
+        .spawn(&["interrupt", &sid], "sender", b"")
+        .wait_with_output()
+        .expect("interrupt exits");
+    assert!(
+        stopped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&stopped.stderr)
+    );
+    owner.wait_with_output().expect("run exits");
+    refuse(); // Only the row can supply it now.
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
 /// What a message would continue with comes from every row of the session, so
 /// one that cannot be read refuses it while the turn still runs.
 #[test]
@@ -441,6 +513,7 @@ fn a_missing_harness_is_named_by_a_messages_dry_run_and_refused_by_the_real_one(
     std::fs::rename(&stub, &hidden).expect("hide the harness");
     // Only the stub's directory, so a claude installed on the host is not found.
     let narrow = Env {
+        binary: env.binary.clone(),
         root: env.root.clone(),
         project: env.project.clone(),
         path: env.root.join("bin").display().to_string(),
@@ -802,6 +875,35 @@ fn a_closed_launch_refuses_messages_while_its_turn_is_in_flight() {
         String::from_utf8_lossy(&ended.stderr)
     );
     let _ = owner.wait_with_output();
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
+#[test]
+fn finish_refuses_a_claude_worker_without_hook_settings() {
+    use std::os::unix::ffi::OsStrExt;
+
+    // current_exe resolves the symlink. Its target cannot be encoded in
+    // Claude's JSON settings, even though argv and the project are UTF-8.
+    let mut env = Env::new();
+    let target = env.root.join(std::ffi::OsStr::from_bytes(b"hrafnar-\xff"));
+    std::fs::copy(&env.binary, &target).expect("copy executable");
+    env.binary = env.root.join("hrafnar");
+    std::os::unix::fs::symlink(target, &env.binary).expect("link executable");
+    let output = env
+        .spawn_with(
+            &["--harness", "claude", "--launch-id", "holder"],
+            "missing-hook",
+            b"the task",
+            &[("FINISH_BIN", env!("CARGO_BIN_EXE_hrafnar"))],
+        )
+        .wait_with_output()
+        .expect("worker exits");
+    assert!(output.status.success(), "{output:?}");
+    let result =
+        std::fs::read_to_string(env.root.join("home/finish-result")).expect("finish attempted");
+    assert_eq!(result.trim(), "1");
+    let error = std::fs::read_to_string(env.root.join("home/finish-error")).expect("finish error");
+    assert!(error.contains("with a finish hook"), "{error}");
     let _ = std::fs::remove_dir_all(&env.root);
 }
 

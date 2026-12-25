@@ -49,8 +49,12 @@ pub enum CommandExit {
     /// itself classified it. Not a promise that waiting helps: some limits
     /// never reset.
     QuotaRefused,
+    /// A panic unwound out of `main`.
+    Panicked,
     /// `hrafnar` was stopped by this signal: 128 plus its number.
     Signalled(i32),
+    /// A relayed failure above the shell's signal range, such as exit 255.
+    RelayedFailure(i32),
 }
 
 impl CommandExit {
@@ -66,7 +70,9 @@ impl CommandExit {
             Self::DeadlinePassed => 7,
             Self::AuthRefused => 8,
             Self::QuotaRefused => 9,
+            Self::Panicked => 101,
             Self::Signalled(sig) => 128 + sig,
+            Self::RelayedFailure(code) => code,
         }
     }
 
@@ -84,7 +90,9 @@ impl CommandExit {
             7 => Self::DeadlinePassed,
             8 => Self::AuthRefused,
             9 => Self::QuotaRefused,
-            129..=255 => Self::Signalled(code - 128),
+            101 => Self::Panicked,
+            129..=255 if code - 128 <= libc::SIGRTMAX() => Self::Signalled(code - 128),
+            129..=255 => Self::RelayedFailure(code),
             _ => Self::Failed,
         }
     }
@@ -165,6 +173,7 @@ mod tests {
             CommandExit::DeadlinePassed,
             CommandExit::AuthRefused,
             CommandExit::QuotaRefused,
+            CommandExit::Panicked,
             CommandExit::Signalled(libc::SIGTERM),
         ] {
             assert_eq!(CommandExit::from_code(exit.code()), exit);
@@ -173,6 +182,24 @@ mod tests {
         assert_eq!(CommandExit::QuotaRefused.code(), 9);
         assert_eq!(CommandExit::from_code(77), CommandExit::Failed);
         assert_eq!(CommandExit::from_code(-1), CommandExit::Failed);
+    }
+
+    #[test]
+    fn relayed_signals_stop_at_the_platform_limit() {
+        let max = libc::SIGRTMAX();
+        assert_eq!(CommandExit::from_code(128), CommandExit::Failed);
+        for signal in [1, max] {
+            assert_eq!(
+                CommandExit::from_code(128 + signal),
+                CommandExit::Signalled(signal)
+            );
+        }
+        for code in [128 + max + 1, 255] {
+            let exit = CommandExit::from_code(code);
+            assert_eq!(exit, CommandExit::RelayedFailure(code));
+            assert_eq!(exit.code(), code);
+        }
+        assert_eq!(CommandExit::from_code(256), CommandExit::Failed);
     }
 
     #[test]
