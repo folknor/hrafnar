@@ -19,6 +19,7 @@ static SCRATCH_ID: AtomicUsize = AtomicUsize::new(0);
 const STUB: &str = r#"#!/bin/sh
 cat > /dev/null
 echo start >> "$HOME/starts.log"
+if [ -e "$HOME/slow" ]; then sleep 6; fi
 SID=""
 prev=""
 for a in "$@"; do
@@ -183,6 +184,40 @@ fn hold(path: &std::path::Path) -> std::fs::File {
     let file = std::fs::File::create(path).expect("lock file");
     file.lock().expect("held");
     file
+}
+
+/// Under the default spacing the second harness could not start until the
+/// first run ended.
+#[test]
+fn a_run_with_no_spacing_lets_the_next_launch_while_it_runs() {
+    let env = Env::new();
+    std::fs::write(env.root.join("home/slow"), "").expect("slow");
+    let started = |count: usize| {
+        let since = Instant::now();
+        while env.starts() < count {
+            assert!(
+                since.elapsed() < Duration::from_secs(8),
+                "harness {count} never started"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    };
+    let mut first = env.spawn(&["--launch-spacing-secs", "0"]);
+    started(1);
+    let second = env.spawn(&["--launch-spacing-secs", "0"]);
+    started(2);
+    assert!(
+        first.try_wait().expect("wait").is_none(),
+        "the second waited for the first run to end"
+    );
+    for run in [first, second] {
+        let out = run.wait_with_output().expect("run ends");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 #[test]

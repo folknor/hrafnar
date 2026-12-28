@@ -55,7 +55,8 @@ impl HostLock {
         // known, and several can come and go.
         errln!(
             "Waiting for the hrafnar launch lock (hrafnar launches on this host take it in turn, \
-             each holding it for up to {}s after starting its harness)...",
+             each holding it for up to {}s after starting its harness, or its own \
+             --launch-spacing-secs)...",
             crate::timings::LAUNCH_SPACING.as_secs()
         );
         let start = std::time::Instant::now();

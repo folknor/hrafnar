@@ -101,6 +101,12 @@ so a long run delays no other by more than that. A run that waits prints
 `Waiting for the hrafnar launch lock` and then how long it waited. SIGINT
 or SIGTERM ends this wait, or the one for stdin, and launches nothing.
 
+`--launch-spacing-secs N` makes a run hold the lock for N seconds instead of
+30. It sets the gap after that run, not the run's own wait, so to start a
+batch closer together, pass it to every call. With 0 the next run launches at
+once. Launches packed closer together are likelier to hit a provider's rate
+limits.
+
 ## Previewing with a dry run
 
 `--dry-run` prints the assembled prompt on stdout and launches nothing. It

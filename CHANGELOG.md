@@ -5,6 +5,10 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- Pass `--launch-spacing-secs N` to a run to change how long it holds the
+  host's launch lock after launching, 30 seconds by default. It sets the gap
+  before the next queued launch; 0 removes it.
+
 - If a command panics after a signal or an overdue deadline has decided
   its exit status, the launch records that status.
 

@@ -49,7 +49,7 @@ under another account").
   attempt has ended, so its hold on the host's launch lock is released, and
   the retry takes the lock again, so any wait it prints is on other
   `hrafnar` launches. The retry holds the lock only until its claude has
-  started, not for the 30s spacing a run's first launch holds it for.
+  started, not for the spacing a run's first launch holds it for.
   Startup hooks run again. The failed attempt stays in the audit log but
   not in `hrafnar sessions`.
 - **`hrafnar message` continues a session created with the token**, such as

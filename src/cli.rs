@@ -23,7 +23,8 @@ unchanged, whether or not `bare` is in the config. Every run starts one fresh
 session on one harness, and the session ID is printed above the response so
 you can follow up with `hrafnar message <ID>` while the cache is warm. For
 several opinions, launch several `hrafnar` calls; launches on one host are
-spaced apart automatically to avoid rate limits.
+spaced apart automatically to avoid rate limits (--launch-spacing-secs N
+changes the gap a run leaves behind it).
 
 Steering a running agent: `echo \"<new info>\" | hrafnar message <ID>`. It ends
 the {INTERRUPTIBLE} turn in flight, and the run that owns the session continues it
@@ -510,6 +511,13 @@ pub struct RunArgs {
     #[arg(long, value_name = "HARNESS")]
     pub harness: Option<crate::harness::Harness>,
 
+    /// Hold the host's launch lock for N seconds after this run launches,
+    /// instead of 30: the gap before the next queued launch, not this run's
+    /// own wait. 0 lets the next one go at once. A run that ends sooner
+    /// releases it then
+    #[arg(long, value_name = "N")]
+    pub launch_spacing_secs: Option<u32>,
+
     /// Print the assembled prompt instead of sending it
     #[arg(long)]
     pub dry_run: bool,
@@ -549,6 +557,7 @@ pub fn strip_host(args: impl Iterator<Item = std::ffi::OsString>) -> anyhow::Res
         "-p",
         "--profile",
         "--harness",
+        "--launch-spacing-secs",
     ];
     let args: Vec<String> = args
         .map(|a| {
@@ -1187,6 +1196,7 @@ mod tests {
             &["-a", "bugs", "message", "abc"],
             &["--harness", "codex", "message", "abc"],
             &["--harness", "claude", "list"],
+            &["--launch-spacing-secs", "0", "message", "abc"],
         ] {
             assert!(parse(args).is_err(), "{args:?} should be refused");
         }

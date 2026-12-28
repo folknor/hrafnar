@@ -929,9 +929,14 @@ async fn dispatch(
     // then: it is no longer talking to its harness, and its result should not
     // wait on the spacing. The claude auth retry releases it sooner still,
     // before it takes the lock for its replacement.
+    let spacing = cli
+        .launch_spacing_secs
+        .map_or(crate::timings::LAUNCH_SPACING, |secs| {
+            std::time::Duration::from_secs(secs.into())
+        });
     let joined = tokio::select! {
         joined = &mut handle => Some(joined),
-        () = tokio::time::sleep(crate::timings::LAUNCH_SPACING) => None,
+        () = tokio::time::sleep(spacing) => None,
     };
     launch::release_host_lock(&host_lock);
     let joined = match joined {
