@@ -153,9 +153,18 @@ and what happens next.
 An interrupt is a turn ended by `hrafnar interrupt`, by `hrafnar message` on a
 running turn, by a signal to `hrafnar` or by its deadline
 (`hrafnar man deadline`). The digest is flagged interrupted.
-The first two exit `1`. `hrafnar` never resumes an interrupted run or files an
-incident for it. If the harness finished before the interrupt arrived, the
-answer stands and the run succeeds.
+With no answer to keep, the first two exit `1`. `hrafnar` never resumes an
+interrupted run or files an incident for it. If the harness finished before
+the interrupt arrived, the answer stands and the run succeeds.
+
+Claude runs its Stop hooks after its last reply and before it ends the turn.
+Any of these landing there cuts the hooks short. If claude then closes the
+turn as finished, the reply is kept and the run succeeds: the digest has
+`captured: true`, `terminated by hrafnar` and a note. A hook allowed to
+finish could have sent claude back to work. The reply is not kept when claude
+is killed first or had not read the outcome of background work; look in
+`hrafnar transcript` then. Hooks cut short by anything but `hrafnar` fail
+the run as unverified, with the reply printed.
 
 ## A result hrafnar could not verify
 

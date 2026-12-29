@@ -27,7 +27,7 @@
 //! `reference/claude.md` and `reference/maki.md`.
 
 pub(super) use super::claude_stream::Dialect;
-use super::claude_stream::{ClaudeMetrics, ClaudeOutcome, is_claude_init};
+use super::claude_stream::{ClaudeMetrics, ClaudeOutcome, is_claude_init, is_heartbeat};
 use super::stream::{Capture, Observer, read_stream};
 use super::*;
 
@@ -51,6 +51,9 @@ impl Observer for ClaudeObserver {
     fn line(&mut self, line: &[u8]) {
         if !self.lease.is_ready() && line.len() <= CLAUDE_INIT_SCAN_MAX && is_claude_init(line) {
             self.lease.ready();
+        }
+        if !is_heartbeat(line) {
+            self.lease.output();
         }
         if let Ok(mut metrics) = self.metrics.lock() {
             metrics.record_line(line);
@@ -580,9 +583,24 @@ pub(super) async fn run_claude_compat(
     let stderr_said = !stripped_stderr.trim().is_empty();
 
     let mut blocked = None;
+    let mut cut_short = false;
     let (mut text, outcome, session_id) = match concluded {
-        Ok(ClaudeOutcome::Answered { text, session_id }) => {
-            (text, Outcome::answered(Answer::Captured), session_id)
+        Ok(ClaudeOutcome::Answered {
+            text,
+            session_id,
+            cut,
+        }) => {
+            // Only a SIGINT the keeper delivered is hrafnar's: a request
+            // alone may have come after someone else's.
+            cut_short = cut && ended.interrupt_delivered;
+            let mut outcome = Outcome::answered(Answer::Captured);
+            if cut && !cut_short {
+                outcome = outcome.unverified(format!(
+                    "{harness}'s Stop hooks were cut short, and not by hrafnar; one could have \
+                     asked for more work"
+                ));
+            }
+            (text, outcome, session_id)
         }
         Ok(ClaudeOutcome::NoAnswer {
             stated,
@@ -675,6 +693,9 @@ pub(super) async fn run_claude_compat(
         }
     };
     let mut outcome = settle(outcome);
+    if cut_short {
+        outcome = outcome.cut_short(stopped_by_signal);
+    }
     if harness == Harness::Claude
         && !interrupt_requested
         && !runtime.lifecycle.stop_requested()

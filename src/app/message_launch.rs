@@ -336,6 +336,9 @@ pub(super) async fn steer(
         let outcome = interrupt_cmd::interrupt_observed(&session, &marker, None, true).await;
         if let Ok(outcome) = &outcome {
             turn.outcome = Some(outcome.interrupted);
+            if let Some(kept) = outcome.kept_answer() {
+                errln!("{kept}");
+            }
         }
         if let Some(sub) = submission.take() {
             match sub.settle(&data) {

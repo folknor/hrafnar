@@ -143,6 +143,8 @@ struct Run {
     state: RunState,
     /// When the marker was written: once the session was known.
     started_epoch: u64,
+    /// `inflight::Marker::last_output_epoch`; null when it is not known.
+    last_output_epoch: Option<u64>,
     retry_notice: Option<crate::inflight::RetryNoticeMark>,
 }
 
@@ -187,6 +189,7 @@ fn runs(observation: &sessions::query::Observation) -> Vec<Run> {
         project: m.project.clone(),
         state,
         started_epoch: m.started_epoch,
+        last_output_epoch: m.last_output_epoch,
         retry_notice: m.retry_notice.clone(),
     };
     let ids: std::collections::BTreeSet<&str> = observation
@@ -386,7 +389,13 @@ fn print(listing: &Listing, selected: &Selection) {
     let age = |epoch: u64| sessions::Age::at_epoch(Some(epoch), now);
     let run_line = |r: &Run| {
         let state = match r.state {
-            RunState::InFlight => format!("turn in flight since {}", age(r.started_epoch)),
+            RunState::InFlight => {
+                let output = r
+                    .last_output_epoch
+                    .map(|at| format!(", last output {}", age(at)))
+                    .unwrap_or_default();
+                format!("turn in flight since {}{output}", age(r.started_epoch))
+            }
             other => other.tag().to_owned(),
         };
         format!("session: {} ({state}; run {})", r.session, r.run_id)

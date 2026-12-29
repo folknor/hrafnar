@@ -43,8 +43,9 @@ pub enum EndedBy {
     /// Claude stopped after a tool batch at its invocation's request.
     SelfFinished,
     /// An interrupt request (`hrafnar interrupt`, `hrafnar message`, or
-    /// `hrafnar` being told to stop) ended a turn that had no answer. The
-    /// cause says which.
+    /// `hrafnar` being told to stop) ended a turn that had no answer, or cut
+    /// short what claude runs after its answer (`Outcome::cut_short`). The
+    /// cause says which request.
     Interrupted(Termination),
     /// `hrafnar` killed the process for its own reason (the codex watchdog),
     /// or was told to stop and did not start the further process the run
@@ -300,6 +301,22 @@ impl Outcome {
         self
     }
 
+    /// The interrupt took effect after the answer: the model had finished,
+    /// and `hrafnar`'s SIGINT cut short the Stop hooks claude runs before it
+    /// closes a turn. Both are true, so both are kept. The answer stands and
+    /// the run succeeds, and whoever interrupted it is told that they did:
+    /// a hook allowed to finish could have sent claude back to work. For
+    /// evidence of the cut only; a request that merely raced with an answer
+    /// is `ended`'s.
+    pub fn cut_short(mut self, stopped_by_signal: bool) -> Self {
+        self.ended_by = EndedBy::Interrupted(if stopped_by_signal {
+            Termination::Stop(StopCause::Signal)
+        } else {
+            Termination::OperatorInterrupt
+        });
+        self
+    }
+
     /// `hrafnar` was told to stop for `cause` while the run went on: name that
     /// where the run says a stop ended it, or kept it from going on.
     pub fn stopped_by(mut self, cause: StopCause) -> Self {
@@ -316,7 +333,8 @@ impl Outcome {
         self
     }
 
-    /// The command's deadline is why this run has no accepted result.
+    /// The command's deadline ended this run. Whether an accepted result came
+    /// first is `failed`'s to say.
     pub fn deadline_passed(&self) -> bool {
         matches!(
             self.termination(),
@@ -492,6 +510,11 @@ impl Outcome {
         match self.answer {
             Answer::Recovered => out.push(
                 "recovered: final answer restored from transcript (stream/-o truncated)".into(),
+            ),
+            Answer::Captured if self.interrupted() => out.push(
+                "note: the answer below was finished, but the interrupt cut short a Stop hook, \
+                 which could have asked for more work"
+                    .into(),
             ),
             Answer::Captured => {}
             // `task_complete` is not a success signal (it fires on aborted
@@ -724,6 +747,26 @@ mod tests {
         assert_eq!(o.ended_by, EndedBy::Interrupted(stranded));
         let o = Outcome::no_answer().ended(true, true, None);
         assert_eq!(o.termination(), Some(&Termination::Stop(StopCause::Signal)));
+    }
+
+    /// An answer whose Stop hook a deadline cut short: the deadline is named,
+    /// the interrupt is recorded, and the run still succeeds.
+    #[test]
+    fn a_cut_short_answer_stands_beside_its_interrupt() {
+        let o = Outcome::answered(Answer::Captured)
+            .cut_short(true)
+            .stopped_by(StopCause::Deadline { secs: 60 });
+        assert!(o.has_answer() && o.interrupted() && !o.failed());
+        let digest = Digest::default();
+        let lines = o.lines(&digest.status_facts());
+        for expected in [
+            "captured: true",
+            "terminated by hrafnar: hrafnar's deadline of 60s passed",
+        ] {
+            assert!(lines.iter().any(|l| l == expected), "{lines:?}");
+        }
+        assert!(lines.iter().any(|l| l.contains("cut short a Stop hook")));
+        assert_eq!(Outcome::interpret_summary(&digest.summary(&o)), o);
     }
 
     /// The cause is named where a stop ended the run or kept it from going

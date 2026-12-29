@@ -1543,9 +1543,10 @@ pub(super) async fn run_message(
                 };
                 let (runtime, admission) = (harness_runtime.clone(), admission.clone());
                 let previous = result.run_id.clone();
+                let kept = super::launch::answered_run(&result);
                 joined = tokio::spawn(async move {
                     let next = harness::invoke(spec, None, &runtime, &admission, previous).await;
-                    super::launch::continued_by_message(next, sid.as_str())
+                    super::launch::continued_by_message(next, sid.as_str(), kept.as_deref())
                 })
                 .await;
             }
@@ -2264,6 +2265,9 @@ async fn steer(
                 // Before settling, so a failure to settle still says it.
                 if let Ok(outcome) = &outcome {
                     turn.outcome = Some(outcome.interrupted);
+                    if let Some(kept) = outcome.kept_answer() {
+                        errln!("{kept}");
+                    }
                 }
                 // A message the run did not take by its receipt it never will.
                 if let Some(sub) = submission.take() {

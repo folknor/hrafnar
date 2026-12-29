@@ -1596,6 +1596,7 @@ impl Launch {
                     schema: handoff::PROTOCOL,
                     requested: run.clone(),
                     interrupted: false,
+                    answered: false,
                     final_session: None,
                     sidecar_written: false,
                     final_run: None,

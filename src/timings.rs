@@ -33,6 +33,11 @@ use std::time::Duration;
 /// Pause between listings for `ps --json --watch`.
 pub const PS_WATCH_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How often a run in flight rewrites its marker only to say that its harness
+/// printed something (`inflight::Marker::last_output_epoch`). The latest time
+/// is always written in the end, so this delays what `ps` shows, never loses it.
+pub const OUTPUT_PUBLISH: Duration = Duration::from_secs(15);
+
 pub const AGY_STALL_GRACE: Duration = Duration::from_secs(8 * 60);
 
 /// How often the watchdog stats the rollout. Cheap (a stat, plus a read only

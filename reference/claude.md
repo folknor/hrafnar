@@ -108,6 +108,28 @@ rejected. `SIGTERM` also left a resumable session but printed nothing
 claude installs its handler kills it with nothing printed, so the keeper's
 pid is offered for signalling only after `init`.
 
+### Stop hooks
+
+Probed on Claude Code 2.1.358 with the `stop-hook` probes of
+`scripts/claude_background_probe.py`. Claude prints the turn's last message,
+runs its Stop hooks, and prints the result once they are done. `--print` waits
+for one registered with `asyncRewake` too (`stop-hook-async`). That message's
+`stop_reason` is null in the stream, as every message's is; the transcript
+has `end_turn`. While a hook runs, claude prints a `tool_progress` event with
+`heartbeat: true` every 30 seconds.
+
+| what ended the hooks | `terminal_reason` | `result` |
+|---|---|---|
+| they finished | `completed` | the reply |
+| one answered `continue: false` (`stop-hook-ends`) | `stop_hook_prevented` | the reply |
+| a `SIGINT` (`stop-hook --signal=INT`) | `stop_hook_prevented` | `""` |
+
+All three say `is_error: false`, `subtype: "success"` and `stop_reason:
+"end_turn"`. A hook that exits 2 instead sends the model back to work: its
+feedback is a `user` event with `isSynthetic: true`, and one ordinary result
+follows the next reply (`stop-hook-blocks`). The `user` event an interrupt
+prints has no such mark. `Reply` in `claude_stream.rs` rests on these.
+
 Claude has no session lock of its own: two turns on one idle session both
 run. The session's claim (`claims`), taken under the per-session launch
 lock, is the only thing that serialises `hrafnar message` calls to a claude

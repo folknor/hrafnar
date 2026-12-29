@@ -58,6 +58,15 @@ elif [ -n "$RESUME" ] || [ "$MARK" = "seed" ]; then
   printf '%s\n' "{\"type\":\"result\",\"is_error\":false,\"session_id\":\"$SID\",\"num_turns\":1,\"result\":\"GOT $PROMPT FROM $MARK\"}"
   exit 0
 fi
+if [ "$MARK" = "in-stop-hook" ]; then
+    cut_short() {
+        printf '%s\n' "{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"session_id\":\"$SID\",\"num_turns\":1,\"result\":\"\",\"stop_reason\":\"end_turn\",\"terminal_reason\":\"stop_hook_prevented\"}"
+        exit 0
+    }
+    trap cut_short INT
+    printf '%s\n' '{"type":"assistant","parent_tool_use_id":null,"message":{"id":"m1","model":"m","content":[{"type":"text","text":"THE REVIEW"}]}}'
+    while :; do sleep 0.05; done
+fi
 if [ "$MARK" = "missing-hook" ]; then
     for arg in "$@"; do
         if [ "$arg" = "--settings" ]; then exit 2; fi
@@ -377,6 +386,78 @@ fn a_message_to_a_run_in_flight_is_continued_by_that_run_in_its_environment() {
         ran_out.contains("continued by a message"),
         "the answer says what it answers: {ran_out}"
     );
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
+/// A turn that had answered and sat in a Stop hook: the message moves its
+/// caller past that answer, so both sides are told where it is.
+#[test]
+fn a_message_to_an_answered_turn_says_where_its_answer_is() {
+    for by_launch in [false, true] {
+        let env = Env::new();
+        let owner = env.spawn(
+            &["--harness", "claude", "--launch-id", "hooked"],
+            "in-stop-hook",
+            b"the task",
+        );
+        let sid = env.signalable();
+        let marker = hrafnar::inflight::live_marker(&sid, Some(&env.root.join("data")))
+            .expect("live marker");
+        let listed = env
+            .spawn(&["ps", "--json"], "sender", b"")
+            .wait_with_output()
+            .expect("ps exits");
+        let listed: serde_json::Value = serde_json::from_slice(&listed.stdout).expect("json");
+        assert!(
+            listed["launches"][0]["runs"][0]["last_output_epoch"].is_u64(),
+            "{listed}"
+        );
+        let args = if by_launch {
+            vec!["message", "--launch", "hooked"]
+        } else {
+            vec!["message", &sid]
+        };
+        let sent = env
+            .spawn(&args, "sender", b"the follow-up")
+            .wait_with_output()
+            .expect("message exits");
+        let ran = owner.wait_with_output().expect("run exits");
+        let pointer = format!("hrafnar sessions --run {}", marker.run_id);
+        let sent_err = String::from_utf8_lossy(&sent.stderr);
+        assert!(sent.status.success(), "{sent_err}");
+        assert!(sent_err.contains(&pointer), "{by_launch}: {sent_err}");
+        let ran_out = String::from_utf8_lossy(&ran.stdout);
+        let ran_err = String::from_utf8_lossy(&ran.stderr);
+        assert!(ran.status.success(), "{ran_out}\n{ran_err}");
+        assert!(ran_out.contains("GOT the follow-up"), "{ran_out}");
+        assert!(ran_out.contains(&pointer), "{ran_out}");
+        assert!(ran_err.contains(&pointer), "{ran_err}");
+        let kept = env
+            .spawn(&["sessions", "--run", &marker.run_id], "sender", b"")
+            .wait_with_output()
+            .expect("sessions exits");
+        let kept = String::from_utf8_lossy(&kept.stdout);
+        assert!(kept.contains("THE REVIEW"), "it is there: {kept}");
+        let _ = std::fs::remove_dir_all(&env.root);
+    }
+}
+
+#[test]
+fn a_deadline_that_cuts_a_stop_hook_short_exits_with_the_answer() {
+    let env = Env::new();
+    let ran = env
+        .spawn(
+            &["--harness", "claude", "--deadline-secs", "2"],
+            "in-stop-hook",
+            b"the task",
+        )
+        .wait_with_output()
+        .expect("run exits");
+    let out = String::from_utf8_lossy(&ran.stdout);
+    assert_eq!(ran.status.code(), Some(0), "{out}");
+    for expected in ["THE REVIEW", "captured: true", "hrafnar's deadline of 2s"] {
+        assert!(out.contains(expected), "{expected:?} in {out}");
+    }
     let _ = std::fs::remove_dir_all(&env.root);
 }
 

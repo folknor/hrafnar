@@ -156,7 +156,10 @@ fn claude_clean_result_is_an_answer() {
     let outcome =
         super::interpret_claude_output(&Redactor::default(), Dialect::Claude, &stdout, "")
             .expect("a result object");
-    let super::ClaudeOutcome::Answered { text, session_id } = outcome else {
+    let super::ClaudeOutcome::Answered {
+        text, session_id, ..
+    } = outcome
+    else {
         panic!("is_error false is an answer");
     };
     assert_eq!(text, "LAUNCHED");
@@ -273,6 +276,120 @@ fn claude_interrupted_turn_is_not_an_answer() {
         session_id.as_deref(),
         Some("4397a6d5-4943-4b52-a0b6-d20c75078bd9")
     );
+}
+
+/// A main-agent message as claude 2.1.358 prints it: `stop_reason` is null
+/// whether or not it is the turn's last.
+fn claude_message(id: &str, block: &str) -> String {
+    format!(
+        r#"{{"type":"assistant","message":{{"model":"claude-opus-5-6","id":"{id}","content":[{block}],"stop_reason":null}},"parent_tool_use_id":null}}"#
+    )
+}
+
+fn text_block(text: &str) -> String {
+    format!(r#"{{"type":"text","text":"{text}"}}"#)
+}
+
+/// The result of a turn that ended in its Stop hooks, `text` its raw `result`.
+fn stop_hook_result(stop_reason: &str, text: &str) -> String {
+    format!(
+        r#"{{"type":"result","subtype":"success","is_error":false,"session_id":"s","num_turns":2,"terminal_reason":"stop_hook_prevented","stop_reason":"{stop_reason}"{text}}}"#
+    )
+}
+
+const INTERRUPT_NOTE: &str = r#"{"type":"user","message":{"role":"user","content":[{"type":"text","text":"[Request interrupted by user]"}]},"parent_tool_use_id":null}"#;
+
+/// `(text, cut)` for an answer; `None` for hrafnar's own diagnosis that there
+/// is none.
+fn stop_hook_outcome(events: &[&str]) -> Option<(String, bool)> {
+    let outcome = super::interpret_claude_output(
+        &Redactor::default(),
+        Dialect::Claude,
+        &claude_stream(events),
+        "",
+    )
+    .expect("a result object");
+    match outcome {
+        super::ClaudeOutcome::Answered { text, cut, .. } => Some((text, cut)),
+        super::ClaudeOutcome::NoAnswer { unverified, .. } => {
+            assert!(unverified.is_some());
+            None
+        }
+    }
+}
+
+// `stop-hook --signal=INT` and `stop-hook-ends` in
+// scripts/claude_background_probe.py.
+#[test]
+fn a_reply_whose_stop_hooks_were_cut_short_is_the_answer() {
+    let reply = claude_message("m1", &text_block("HELLO"));
+    let empty = stop_hook_result("end_turn", r#","result":"""#);
+    let heartbeat =
+        r#"{"type":"tool_progress","tool_name":"Stop","parent_tool_use_id":"x","heartbeat":true}"#;
+    assert_eq!(
+        stop_hook_outcome(&[CLAUDE_INIT, &reply, heartbeat, INTERRUPT_NOTE, &empty]),
+        Some(("HELLO".into(), true))
+    );
+    // A hook that ended the run itself: claude's result holds the reply.
+    let ended = stop_hook_result("end_turn", r#","result":"HELLO""#);
+    assert_eq!(
+        stop_hook_outcome(&[CLAUDE_INIT, &reply, &ended]),
+        Some(("HELLO".into(), false))
+    );
+    // One message of two blocks, in events of their own.
+    let more = claude_message("m1", &text_block("AGAIN"));
+    assert_eq!(
+        stop_hook_outcome(&[CLAUDE_INIT, &reply, &more, INTERRUPT_NOTE, &empty]),
+        Some(("HELLO\nAGAIN".into(), true))
+    );
+}
+
+#[test]
+fn text_the_model_went_on_from_is_never_the_answer() {
+    let commentary = claude_message("m1", &text_block("let me look"));
+    let call = claude_message(
+        "m1",
+        r#"{"type":"tool_use","id":"t","name":"Bash","input":{}}"#,
+    );
+    let tool_result = r#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t"}]},"parent_tool_use_id":null}"#;
+    let feedback = r#"{"type":"user","message":{"content":[{"type":"text","text":"Stop hook feedback:"}]},"parent_tool_use_id":null,"isSynthetic":true}"#;
+    let textless = claude_message("m2", r#"{"type":"thinking","thinking":""}"#);
+    let empty = stop_hook_result("end_turn", r#","result":"""#);
+    for (went_on, why) in [
+        (vec![call.as_str(), tool_result], "a tool call"),
+        (vec![tool_result], "a tool result alone"),
+        (vec![feedback], "a Stop hook's feedback"),
+        (vec![textless.as_str()], "a later message without text"),
+        (vec!["not json"], "a line that could not be read"),
+    ] {
+        let mut events = vec![CLAUDE_INIT, commentary.as_str()];
+        events.extend(went_on);
+        events.extend([INTERRUPT_NOTE, empty.as_str()]);
+        assert!(stop_hook_outcome(&events).is_none(), "{why}");
+    }
+    // Neither a result with no text field nor one cut off at a limit is
+    // claude's sign of a finished turn.
+    for result in [
+        stop_hook_result("end_turn", ""),
+        stop_hook_result("max_tokens", r#","result":"""#),
+        empty.replace(r#""subtype":"success","#, ""),
+    ] {
+        assert!(stop_hook_outcome(&[CLAUDE_INIT, &commentary, &result]).is_none());
+    }
+}
+
+#[test]
+fn only_a_heartbeat_is_no_output() {
+    use crate::harness::claude_stream::is_heartbeat;
+    assert!(is_heartbeat(
+        br#"{"type":"tool_progress","tool_name":"Bash","heartbeat":true}"#
+    ));
+    for line in [
+        r#"{"type":"tool_progress","tool_name":"Bash"}"#.to_owned(),
+        claude_message("m", &text_block(r#"a \"heartbeat\": true"#)),
+    ] {
+        assert!(!is_heartbeat(line.as_bytes()), "{line}");
+    }
 }
 
 #[test]
@@ -738,8 +855,9 @@ fn maki_verdict(result: &str) -> super::ClaudeOutcome {
 
 #[test]
 fn maki_answers_only_on_end_turn() {
-    let super::ClaudeOutcome::Answered { text, session_id } =
-        maki_verdict(&maki_result("false", Some(r#""end_turn""#), "DONE"))
+    let super::ClaudeOutcome::Answered {
+        text, session_id, ..
+    } = maki_verdict(&maki_result("false", Some(r#""end_turn""#), "DONE"))
     else {
         panic!("is_error false with end_turn is an answer");
     };

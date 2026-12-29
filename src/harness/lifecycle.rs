@@ -154,6 +154,53 @@ struct LeaseState {
     retired: bool,
     /// The latest retry notice, carried onto a marker that goes up after it.
     retry_notice: Option<crate::inflight::RetryNoticeMark>,
+    output: OutputMark,
+}
+
+/// When the harness last printed something, and what of that is on the
+/// markers (`Lease::output`).
+struct OutputMark {
+    /// When it was observed, not when it was written.
+    epoch: Option<u64>,
+    /// `epoch` moved since the markers were last written for it.
+    dirty: bool,
+    written: Option<std::time::Instant>,
+    /// A task is waiting to write it.
+    armed: bool,
+    interval: std::time::Duration,
+}
+
+impl OutputMark {
+    /// How long until the markers may be written for it again.
+    fn wait(&self) -> std::time::Duration {
+        self.written.map_or(std::time::Duration::ZERO, |at| {
+            self.interval.saturating_sub(at.elapsed())
+        })
+    }
+}
+
+impl LeaseState {
+    fn publish_output(&mut self) {
+        let Some(epoch) = self.output.epoch else {
+            return;
+        };
+        for (_, guard) in &mut self.guards {
+            guard.record_output(epoch);
+        }
+        self.output.dirty = false;
+        self.output.written = Some(std::time::Instant::now());
+    }
+
+    /// Hold a marker raised now, with what was learned before it was.
+    fn hold(&mut self, id: crate::harness::SessionId, mut guard: crate::inflight::Guard) {
+        if let Some(notice) = &self.retry_notice {
+            guard.record_retry_notice(notice);
+        }
+        if let Some(epoch) = self.output.epoch {
+            guard.record_output(epoch);
+        }
+        self.guards.push((id, guard));
+    }
 }
 
 struct LeaseInner {
@@ -234,6 +281,13 @@ impl Lease {
                 retired: false,
                 keeper: None,
                 retry_notice: None,
+                output: OutputMark {
+                    epoch: None,
+                    dirty: false,
+                    written: None,
+                    armed: false,
+                    interval: crate::timings::OUTPUT_PUBLISH,
+                },
             }),
             ready: tokio::sync::watch::channel(false).0,
             session: tokio::sync::watch::channel(None).0,
@@ -464,16 +518,42 @@ impl Lease {
         let Ok(id) = crate::harness::SessionId::parse(session_id) else {
             return;
         };
-        let mut guard = self.marker(
+        let guard = self.marker(
             &id,
             state.keeper,
             state.retired,
             state.reservation.as_deref(),
         );
-        if let Some(notice) = &state.retry_notice {
-            guard.record_retry_notice(notice);
+        state.hold(id, guard);
+    }
+
+    /// The harness printed something: stamp every marker this lease holds,
+    /// so `hrafnar ps` can tell a hung turn from a slow one. An adapter
+    /// leaves out lines that only say something is still running.
+    ///
+    /// Written at once when the last such write is `OUTPUT_PUBLISH` old, and
+    /// otherwise by one task when it is. Without that task the last line
+    /// before a hang could go unwritten for as long as the hang lasts. It
+    /// stays armed until the latest stamp is written or the lease closes, and
+    /// every write is under the state lock, so it can neither undo another
+    /// field's update nor put a closed marker back.
+    pub fn output(&self) {
+        let Ok(mut state) = self.0.state.lock() else {
+            return;
+        };
+        if state.closed {
+            return;
         }
-        state.guards.push((id, guard));
+        state.output.epoch = Some(crate::harness::now_epoch_secs());
+        state.output.dirty = true;
+        if state.output.wait().is_zero() {
+            state.publish_output();
+        } else if !state.output.armed
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            state.output.armed = true;
+            runtime.spawn(flush_output(Arc::downgrade(&self.0), state.output.wait()));
+        }
     }
 
     /// Codex printed a retry notice: show it on every marker this lease
@@ -516,7 +596,7 @@ impl Lease {
             state.retired,
             state.reservation.as_deref(),
         );
-        state.guards.push((id, guard));
+        state.hold(id, guard);
     }
 
     /// Consume the interrupt request aimed at the session this lease holds
@@ -583,6 +663,30 @@ impl Lease {
     }
 }
 
+/// `Lease::output`'s delayed write. Holds the lease weakly, so it never
+/// keeps one alive.
+async fn flush_output(lease: std::sync::Weak<LeaseInner>, mut wait: std::time::Duration) {
+    loop {
+        tokio::time::sleep(wait).await;
+        let Some(lease) = lease.upgrade() else {
+            return;
+        };
+        let Ok(mut state) = lease.state.lock() else {
+            return;
+        };
+        // Judged again now: an output since may have written the markers, and
+        // another one followed it.
+        wait = state.output.wait();
+        if state.closed || !state.output.dirty || wait.is_zero() {
+            state.output.armed = false;
+            if !state.closed && state.output.dirty {
+                state.publish_output();
+            }
+            return;
+        }
+    }
+}
+
 /// Who closes the lease a run uses.
 pub enum LeaseUse {
     /// The run closes it in `finish` (or when dropped).
@@ -625,6 +729,9 @@ pub struct Ended {
     /// An operator interrupt request was consumed, or `hrafnar` was signalled
     /// and ended the turn. Whether it counts is the outcome's call.
     pub interrupt_requested: bool,
+    /// The keeper reports that it passed a SIGINT on to the harness while it
+    /// ran. False too when its report was lost.
+    pub interrupt_delivered: bool,
     pub stopped_by_signal: bool,
     /// Writing the prompt failed (`Ok` with no stdin to write).
     pub stdin: Result<()>,
@@ -954,6 +1061,7 @@ impl Run {
             interrupt_requested: requested
                 || self.stopped_by_signal
                 || finished.interrupt_delivered == Some(true),
+            interrupt_delivered: finished.interrupt_delivered == Some(true),
             stopped_by_signal: self.stopped_by_signal,
             stdin,
             readers: AbortOnDrop(std::mem::take(&mut self.readers)),
@@ -1053,6 +1161,49 @@ mod tests {
         let m = marker(&root, "s3").expect("marker");
         assert_eq!(m["home"], "/profile/codex-home");
         assert_eq!(m["retry_notice"]["message"], "Reconnecting... 1/5 (x)");
+    }
+
+    // The last line before a silence is the one that matters, and it is the
+    // one a plain throttle would drop.
+    #[tokio::test]
+    async fn the_last_output_before_a_silence_reaches_the_marker() {
+        let root = scratch("output");
+        let owner = Lease::learned(
+            Harness::Claude,
+            Path::new("/p"),
+            &crate::data::DataDir::at(root.clone()),
+            &crate::sessions::handoff::RunId::default(),
+            None,
+            None,
+        );
+        let stamp = || marker(&root, "o1").expect("marker")["last_output_epoch"].as_u64();
+        let interval = std::time::Duration::from_millis(100);
+        owner.0.0.state.lock().expect("state").output.interval = interval;
+        owner.output();
+        owner.set_session("o1");
+        assert!(stamp().is_some(), "an output before the marker is on it");
+        // Held back, then written by the timer though nothing else is printed.
+        let set = |epoch| {
+            let mut state = owner.0.0.state.lock().expect("state");
+            state.output.epoch = Some(epoch);
+            state.output.dirty = true;
+        };
+        owner.output();
+        set(7);
+        assert_ne!(stamp(), Some(7), "held back");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while stamp() != Some(7) {
+            assert!(std::time::Instant::now() < deadline, "never written");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        // Another field's write does not undo it, and a closed lease's timer
+        // puts no marker back.
+        owner.ready();
+        assert_eq!(stamp(), Some(7));
+        owner.output();
+        drop(owner);
+        tokio::time::sleep(interval * 2).await;
+        assert!(marker(&root, "o1").is_none());
     }
 
     #[test]

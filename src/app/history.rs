@@ -906,7 +906,17 @@ pub(super) fn run_sessions(
             } else if m.phase == crate::inflight::Phase::HandoffPending {
                 outln!("[recording] {} / waiting for the run handoff", m.harness);
             } else {
-                outln!("[in flight] {} / turn in flight since {since}", m.harness);
+                let output = m
+                    .last_output_epoch
+                    .map(|at| {
+                        let quiet = sessions::format_age(now.saturating_sub(at));
+                        format!(" / last output {quiet} ago")
+                    })
+                    .unwrap_or_default();
+                outln!(
+                    "[in flight] {} / turn in flight since {since}{output}",
+                    m.harness
+                );
             }
             outln!("       session: {}", m.session_id);
             if let Some(notice) = &m.retry_notice {

@@ -17,7 +17,8 @@ reported its session yet, and a launch between runs. Each launch shows:
   the profile entry it runs under, as `[profiles.NAME.HARNESS] (LAYER)`.
   A message shows the entry its target session was opened under instead
 - one `session:` line for each of its runs observed live, with that run's
-  state and `run_id`, and the last retry notice when there is one
+  state and `run_id`, how long ago its harness last printed anything, and
+  the last retry notice when there is one
 - with no run observed, what its journal holds: no attempt yet, or its last
   attempt and whether that attempt's outcome was written. When part of the
   journal can't be read, it says so and names the latest attempt it could
@@ -41,6 +42,16 @@ its session by (`hrafnar man message`):
 - **`[no turn]`**: no run of it is observed in flight. It may not have
   started one yet, be between runs, or be finishing up
 - **`[unknown]`**: a marker that could show its run cannot be read
+
+`last output` helps tell a hung turn from a slow one, but silence is no
+proof: a harness prints nothing during a long command or a long thought.
+Claude's reports that a tool or hook is still running don't count as output.
+The time can lag by about 15 seconds. It is missing when `hrafnar` has seen
+no output yet, and always for grok, which prints only when it ends.
+`hrafnar transcript` shows what the session did last. A claude turn whose
+answer is there but which stays in flight is usually waiting for a Stop
+hook; `hrafnar interrupt` ends it and keeps the answer
+(`hrafnar man failures`).
 
 A run that can't be joined to an open launch is listed on its own: its
 launch has ended, or isn't recorded, or started while `hrafnar ps` was
@@ -102,5 +113,5 @@ Each snapshot is a JSON object with these fields.
 
 Each run has `session`, `run_id`, `predecessor`, `launch`, `harness`,
 `project`, `state` (`in_flight`, `recording`, `cleanup_pending` or
-`ambiguous`), `started_epoch` (when its session became known) and
-`retry_notice`.
+`ambiguous`), `started_epoch` (when its session became known),
+`last_output_epoch` (null when not known) and `retry_notice`.

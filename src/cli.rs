@@ -348,7 +348,9 @@ it. A run already recording waits for its exact handoff without signalling.
 A provider refusal is reported separately from whether the targeted turn
 was interrupted. A confirmed refusal recorded only in audit exits 0.
 A run started by a hrafnar build that cannot hand off its result must finish
-first. The interrupted run exits 1, like any run that produced no answer. To stop a
+first. The interrupted run exits 1, like any run that produced no answer; a
+claude turn that had finished its reply and was running its Stop hooks keeps
+that answer and exits 0. To stop a
 turn and send new information in one step, use `hrafnar message` instead.
 
 Signalling the `hrafnar` process (Ctrl-C, SIGTERM, a stopped background task)

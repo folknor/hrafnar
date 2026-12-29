@@ -1585,6 +1585,7 @@ fn publish_stub_handoff(runtime: &Rig, run: &FixtureRun) {
             schema: hrafnar::sessions::handoff::PROTOCOL,
             requested: run.owner.run_id.clone().expect("invoke run id"),
             interrupted: run.outcome.interrupted(),
+            answered: run.outcome.interrupted() && run.outcome.has_answer(),
             final_run: run.owner.run_id.clone(),
             final_session: run.session_id.clone(),
             sidecar_written: true,
@@ -1836,8 +1837,9 @@ fn stub_await_sigint(harness: Harness) -> String {
             r#",\"subtype\":\"error_during_execution\",\"terminal_reason\":\"aborted_tools\""#,
         ),
     };
+    // A function, since the line has quotes of its own that a trap's would end.
     format!(
-        "trap '{result}; exit {code}' INT\nwhile :; do sleep 0.05; done",
+        "aborted() {{ {result}; exit {code}; }}\ntrap aborted INT\nwhile :; do sleep 0.05; done",
         code = sigint_exit(harness)
     )
 }
@@ -2182,6 +2184,55 @@ async fn a_claude_compatible_answer_that_beats_the_interrupt_stands() {
             "{harness}: the verb says the run ended first"
         );
     }
+}
+
+/// A claude that finished its reply and sits in a Stop hook: a SIGINT ends
+/// the hook and prints a result with no text (claude 2.1.358).
+fn stub_in_stop_hook() -> String {
+    let result = claude_stub_result(
+        false,
+        r#",\"subtype\":\"success\",\"result\":\"\",\"stop_reason\":\"end_turn\",\"terminal_reason\":\"stop_hook_prevented\""#,
+    );
+    format!(
+        "cut_short() {{ {result}; exit 0; }}\ntrap cut_short INT\n{}\n{CLAUDE_STUB_INIT}\n",
+        r#"printf '%s\n' "{\"type\":\"assistant\",\"message\":{\"id\":\"m1\",\"model\":\"m\",\"content\":[{\"type\":\"text\",\"text\":\"THE ANSWER\"}]},\"parent_tool_use_id\":null}""#
+    )
+}
+
+#[tokio::test]
+async fn an_answer_whose_stop_hook_the_interrupt_cut_short_is_kept() {
+    let scratch = Scratch::new();
+    let body = format!("{}while :; do sleep 0.05; done", stub_in_stop_hook());
+    let (run, outcome) = compat_interrupt_stub(Harness::Claude, &scratch, &body).await;
+    assert_eq!(run.text, "THE ANSWER");
+    assert!(run.outcome.has_answer() && !run.outcome.failed());
+    let summary = summary_of(&run);
+    assert!(summary.captured && summary.interrupted, "both are true");
+    let outcome = outcome.expect("the verb succeeds");
+    assert!(outcome.interrupted, "the interrupt did end the hook");
+    assert!(
+        outcome.kept_answer().is_some(),
+        "and says the answer stands"
+    );
+}
+
+#[tokio::test]
+async fn a_stop_hook_cut_short_by_someone_else_fails_the_run_and_keeps_the_text() {
+    let scratch = Scratch::new();
+    let body = format!("{}kill -INT $$\nsleep 5", stub_in_stop_hook());
+    let run = run_claude_stub(&scratch, &body, &fast_runtime(&scratch), None)
+        .await
+        .expect("run completes");
+    assert_eq!(run.text, "THE ANSWER");
+    assert!(run.outcome.failed() && !run.outcome.interrupted());
+    assert!(
+        run.outcome
+            .unverified
+            .as_deref()
+            .is_some_and(|why| why.contains("not by hrafnar")),
+        "{:?}",
+        run.outcome
+    );
 }
 
 /// claude ended its turn with a successful result and waits for background

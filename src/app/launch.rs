@@ -392,6 +392,7 @@ impl RecordCtx {
             schema: sessions::handoff::PROTOCOL,
             requested: id.clone(),
             interrupted: outcome_of(requested).is_some_and(harness::Outcome::interrupted),
+            answered: outcome_of(requested).is_some_and(|o| o.interrupted() && o.has_answer()),
             final_run: final_run.run_id.clone(),
             final_session: final_run.session_id.clone(),
             sidecar_written: recording.written(),
@@ -1103,6 +1104,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
             _ => None,
         };
         let previous = outcome.last_launched().run_id.clone();
+        let kept = answered_run(outcome.last_launched());
         let on_token = outcome.last_launched().credential
             == Some(harness::claude_token::CREDENTIAL_TOKEN_COMMAND);
         ctx.publish_receipts(&outcome, rows);
@@ -1119,7 +1121,7 @@ pub(super) async fn run_launch(launch: Launch, ctx: std::sync::Arc<RecordCtx>) -
         };
         let next = harness::invoke(spec, None, &launch.runtime, &launch.admission, previous).await;
         outcome = TaskOutcome {
-            invocations: vec![continued_by_message(next, sid.as_str())],
+            invocations: vec![continued_by_message(next, sid.as_str(), kept.as_deref())],
             selected: 0,
             prerecorded: 0,
             recovery_stopped: None,
@@ -1279,6 +1281,11 @@ pub(super) fn take_message(
         "session {}: a message was sent to it; continuing the session with it",
         sid.as_str()
     );
+    // Said now, whatever becomes of the next turn: one that cannot start
+    // reports only its error, and one more message replaces its result.
+    if let Some(kept) = answered_run(ended) {
+        errln!("the turn it ended had finished its answer: `hrafnar sessions --run {kept}`");
+    }
     Some((sid, message))
 }
 
@@ -1313,20 +1320,40 @@ pub(super) fn warm_by_clock(
         .is_none_or(|elapsed| elapsed <= harness.stale_cutoff().as_secs())
 }
 
+/// The run id of a turn that has an answer, which a message now moves the
+/// caller past.
+pub(super) fn answered_run(ended: &harness::HarnessResult) -> Option<String> {
+    outcome_of(ended).filter(|o| o.has_answer())?;
+    Some(ended.run_id.as_ref()?.as_str().to_owned())
+}
+
 /// Label the answer of a turn a message started, so whoever reads this
 /// run's result knows it answers that message, not the prompt they sent.
+/// `kept`: the ended turn's run (`answered_run`). Its answer is what the
+/// caller asked for, and this result is all they are given, so it says where
+/// that answer is even when this turn has none.
 pub(super) fn continued_by_message(
     mut result: harness::HarnessResult,
     session: &str,
+    kept: Option<&str>,
 ) -> harness::HarnessResult {
-    if let Ok(turn) = result.output.as_mut()
-        && turn.outcome.has_answer()
-    {
-        turn.text = format!(
-            "(continued by a message sent to session {session} while this run was in flight; \
-             this answers that message)\n\n{}",
-            turn.text
+    if let Ok(turn) = result.output.as_mut() {
+        let answers = turn.outcome.has_answer();
+        if !answers && kept.is_none() {
+            return result;
+        }
+        let mut note = format!(
+            "continued by a message sent to session {session} while this run was in flight"
         );
+        if answers {
+            note.push_str("; this answers that message");
+        }
+        if let Some(run) = kept {
+            note.push_str(&format!(
+                "; the turn before it had finished its own answer: `hrafnar sessions --run {run}`"
+            ));
+        }
+        turn.text = format!("({note})\n\n{}", turn.text);
     }
     result
 }

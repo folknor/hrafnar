@@ -24,7 +24,8 @@ What happens depends on the state of the session:
   0 as soon as the message is taken; it doesn't wait for the turn. If the
   turn finishes
   before the interrupt takes effect, its answer is in `hrafnar sessions` and
-  the message still continues the session in the same run.
+  the message still continues the session in the same run. When the turn it
+  ended had an answer, the run's result also names the run that holds it.
 - **A turn in flight whose run can't take the message**: when the run is
   stopping, something its turn started survived teardown, or it has already
   taken as many messages as one run takes, `hrafnar message` continues the
@@ -76,7 +77,8 @@ confirm everything the run started is over, then prints the
 `hrafnar message` command that continues it, or why the session can't be
 continued yet. A run that is already recording its result gets no signal;
 `hrafnar interrupt` waits for that handoff instead. The interrupted run exits
-1 after a normal interruption.
+1, unless it had an answer to keep (`hrafnar man failures`, "An interrupt"):
+then it exits 0, and `hrafnar interrupt` says where the answer is.
 
 If the provider refused the invocation, `interrupt` reports the refusal
 and whether the targeted turn was interrupted. It exits 0 when it confirms

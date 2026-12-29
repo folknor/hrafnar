@@ -254,10 +254,15 @@ on that run's receipt, which the owner publishes after the replacement ends.
 Any other pair of live markers for one session reads as ambiguous, and both
 verbs ask you to retry.
 
-An interrupted run counts as failed for the exit status, is flagged
-`interrupted`, and is never auto-resumed or bundled as an incident. A request
-only counts when the run has no answer, because the harness can finish
-between the request and the signal.
+An interrupted run is flagged `interrupted`, is never auto-resumed or bundled
+as an incident, and counts as failed for the exit status unless it has an
+answer. A request beside an answer normally does not count, because the
+harness can finish between the request and the signal. The exception is a
+claude turn whose Stop hooks the signal cut short (`Outcome::cut_short`): the
+keeper delivered the SIGINT and claude's result shows the cut, so the run is
+both answered and interrupted. Its receipt says so (`Handoff::answered`), and
+an owner that takes a message after any answered turn names that turn's run in
+the next one's result, which is all its caller is given.
 
 ## Fresh ids
 

@@ -556,6 +556,7 @@ fn a_handoff_already_published_before_the_panic_is_not_republished() {
         schema: handoff::PROTOCOL,
         requested: run.clone(),
         interrupted: false,
+        answered: false,
         final_session: Some("s".into()),
         sidecar_written: true,
         final_run: None,

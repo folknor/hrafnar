@@ -57,6 +57,10 @@ pub struct Handoff {
     pub schema: u32,
     pub requested: RunId,
     pub interrupted: bool,
+    /// The interrupted turn had finished its answer, which its run recorded
+    /// (`harness::Outcome::cut_short`). Never set without `interrupted`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub answered: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub final_run: Option<RunId>,
     pub final_session: Option<String>,
@@ -146,6 +150,7 @@ mod tests {
             schema: PROTOCOL,
             requested: id.clone(),
             interrupted: true,
+            answered: false,
             final_session: Some("session".into()),
             sidecar_written: false,
             final_run: None,

@@ -212,6 +212,9 @@ fn render_result(
                 turn.outcome.interrupted(),
                 claims_kept,
             ) {
+                // An answer needs no continuing, and the message that cut its
+                // turn short may already be doing so.
+                (Some(_), true, None) if turn.outcome.has_answer() => {}
                 (Some(sid), true, None) => {
                     let _ = writeln!(stdout, "\n{}", resume_hint(result.harness, sid));
                 }

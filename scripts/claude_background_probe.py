@@ -35,7 +35,18 @@ of one probe do not collide.
 
 --after-result sends the signal 5s after the first result instead.
 
-What these showed on Claude Code 2.1.353, defaults unless stated:
+What the Stop hook probes showed on Claude Code 2.1.358. Pass SHEPR_ENV= when
+running them from a shepr pane, whose own Stop hook would run beside theirs:
+
+  stop-hook           --signal=INT: exit 0 and a success with an empty result,
+                      terminal_reason "stop_hook_prevented", stop_reason
+                      "end_turn". The reply was printed before the hook ran.
+  stop-hook-async     claude waited for the hook; the same on --signal=INT.
+  stop-hook-blocks    the feedback a synthetic user event, then a second reply
+                      and one result, the second reply's.
+  stop-hook-ends      the interrupted run's fields, with the reply as result.
+
+What the rest showed on Claude Code 2.1.353, defaults unless stated:
 
   bg-bash-natural     the model backgrounded the command, said it would report
                       when it finished and ended its turn with a result; claude
@@ -239,6 +250,41 @@ PROBES = {
         + "Run this command and report the exact text it printed:\n\n"
         + PY_SLEEP.format(secs=90, marker="PROBE-S-DONE")
     ),
+    # A Stop hook that outlasts the reply. What does the stream hold before the
+    # hook is done, and what does --signal=INT during it print?
+    "stop-hook": PREAMBLE + "Reply with exactly: HELLO",
+    # The same hook registered with asyncRewake: does --print wait for it?
+    "stop-hook-async": PREAMBLE + "Reply with exactly: HELLO",
+    # A Stop hook that sends the model back to work once: how does the stream
+    # tell the reply it refused from the last one?
+    "stop-hook-blocks": PREAMBLE + "Reply with exactly: HELLO",
+    # A Stop hook that ends the run itself (`continue: false`): is its result
+    # the interrupted one's?
+    "stop-hook-ends": PREAMBLE + "Reply with exactly: HELLO",
+}
+
+
+def stop_hook(command, **fields):
+    hook = {"type": "command", "command": command, **fields}
+    return ["--settings", json.dumps({"hooks": {"Stop": [{"hooks": [hook]}]}})]
+
+
+# Arguments a probe always passes to claude.
+PROBE_ARGS = {
+    "stop-hook": stop_hook(PY_SLEEP.format(secs=12, marker="PROBE-X-DONE")),
+    "stop-hook-async": stop_hook(
+        PY_SLEEP.format(secs=12, marker="PROBE-Y-DONE"), asyncRewake=True
+    ),
+    "stop-hook-ends": stop_hook(
+        "echo '{\"continue\": false, \"stopReason\": \"PROBE-V-DONE\"}'"
+    ),
+    "stop-hook-blocks": stop_hook(
+        "python3 -c \"import json, sys, time; "
+        "again = json.load(sys.stdin)['stop_hook_active']; "
+        "time.sleep(0 if again else 5); "
+        "again or sys.exit('PROBE-Z-DONE: now reply with exactly: GOODBYE') \" "
+        "|| exit 2"
+    ),
 }
 
 # The marker each probe's command prints, which is also how its running
@@ -257,6 +303,10 @@ MARKERS = {
     "wakeup-walkaway": "PROBE-W-DONE",
     "long-foreground": "PROBE-D-DONE",
     "mid-command": "PROBE-S-DONE",
+    "stop-hook": "PROBE-X-DONE",
+    "stop-hook-async": "PROBE-Y-DONE",
+    "stop-hook-blocks": "PROBE-Z-DONE",
+    "stop-hook-ends": "PROBE-V-DONE",
 }
 
 
@@ -289,7 +339,13 @@ def find_transcript(session_id):
 
 def leftover_markers():
     out = subprocess.run(["ps", "-eo", "pid,args"], capture_output=True, text=True).stdout
-    return [line.strip() for line in out.splitlines() if "PROBE-" in line and "ps -eo" not in line]
+    # A hook's marker is also in the --settings of the claude it was given to,
+    # which is not the hook running.
+    return [
+        line.strip()
+        for line in out.splitlines()
+        if "PROBE-" in line and "ps -eo" not in line and "--settings" not in line
+    ]
 
 
 def main():
@@ -331,7 +387,7 @@ def main():
     ]
     if fmt == "stream-json":
         args.append("--verbose")
-    args += extra
+    args += PROBE_ARGS.get(name, []) + extra
 
     start = time.monotonic()
     proc = subprocess.Popen(

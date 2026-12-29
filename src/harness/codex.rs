@@ -125,6 +125,7 @@ impl super::stream::Observer for CodexObserver {
         }
     }
     fn line(&mut self, line: &[u8]) {
+        self.lease.output();
         if let Ok(mut usage) = self.usage.lock() {
             usage.line(line);
         }

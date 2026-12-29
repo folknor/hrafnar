@@ -56,6 +56,9 @@ pub async fn run(session_id: &str) -> Result<()> {
         }
         outln!("refused: {}", delivery.reason());
     } else if outcome.interrupted {
+        if let Some(kept) = outcome.kept_answer() {
+            outln!("{kept}");
+        }
         match continuation(session_id, outcome.launch.as_deref()).await {
             None => outln!(
                 "{}",
@@ -127,6 +130,10 @@ pub fn cycle_message(session_id: &str) -> String {
 #[derive(Debug)]
 pub struct Outcome {
     pub interrupted: bool,
+    /// The interrupted turn's answer was finished and kept
+    /// (`handoff::Handoff::answered`).
+    pub answered: bool,
+    run: String,
     pub project: String,
     pub harness: crate::harness::Harness,
     /// The launch the run belonged to, whose claim decides what follows.
@@ -139,6 +146,19 @@ pub struct Outcome {
 }
 
 impl Outcome {
+    /// Where the answer of an interrupted turn that had finished one is.
+    /// Shared with `hrafnar message`. Only for a run whose row was written,
+    /// which is where it points.
+    pub fn kept_answer(&self) -> Option<String> {
+        (self.answered && self.recorded).then(|| {
+            format!(
+                "the turn had finished its answer, which is kept (`hrafnar sessions --run {}`); \
+                 the interrupt cut short a Stop hook, which could have asked for more work",
+                self.run
+            )
+        })
+    }
+
     pub fn audit_only_refusal(&self) -> Option<&'static str> {
         self.delivery
             .filter(|_| self.audit_only)
@@ -391,6 +411,8 @@ fn handoff_outcome(
     let same_session = done.final_session.as_deref() == Some(session_id);
     Outcome {
         interrupted: done.interrupted,
+        answered: done.interrupted && done.answered,
+        run: done.requested.as_str().to_owned(),
         project: marker.project.clone(),
         harness,
         launch: marker.launch.clone(),
@@ -503,6 +525,7 @@ mod handoff_tests {
                     schema: handoff::PROTOCOL,
                     requested: id.clone(),
                     interrupted: false,
+                    answered: false,
                     final_session: Some(sid.as_str().to_owned()),
                     sidecar_written: true,
                     final_run: None,

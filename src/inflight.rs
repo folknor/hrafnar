@@ -93,6 +93,13 @@ pub struct Marker {
     /// working. A diagnostic: the notice can predate a recovery.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_notice: Option<RetryNoticeMark>,
+    /// When the harness last printed something, heartbeats left out
+    /// (`harness::lifecycle::Lease::output`). Absent until it has, for grok,
+    /// whose output comes all at the end, and on markers written before it
+    /// existed. A diagnostic: a harness is also silent through a long command
+    /// or a long thought.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_output_epoch: Option<u64>,
     /// Where the harness keeps this session's transcript (codex's home,
     /// claude's config directory, agy's data directory), exactly as the run resolved it before
     /// launch: the only record of it until the invocation's row is written,
@@ -154,6 +161,8 @@ struct MarkerWire {
     #[serde(default)]
     retry_notice: Option<RetryNoticeMark>,
     #[serde(default)]
+    last_output_epoch: Option<u64>,
+    #[serde(default)]
     home: Option<crate::recorded_path::RecordedPath>,
     #[serde(default)]
     mailbox: u32,
@@ -211,6 +220,7 @@ impl TryFrom<MarkerWire> for Marker {
             launch: w.launch,
             credential: w.credential,
             retry_notice: w.retry_notice,
+            last_output_epoch: w.last_output_epoch,
             home: w.home,
             mailbox: w.mailbox,
             nested_required: w.nested_required,
@@ -404,6 +414,14 @@ impl Guard {
     pub fn record_retry_notice(&mut self, notice: &RetryNoticeMark) {
         if let Some((path, marker)) = self.0.as_mut() {
             marker.retry_notice = Some(notice.clone());
+            if let Err(e) = write_marker(path, marker) {
+                errln!("warning: failed to update inflight marker: {e}");
+            }
+        }
+    }
+    pub fn record_output(&mut self, epoch: u64) {
+        if let Some((path, marker)) = self.0.as_mut() {
+            marker.last_output_epoch = Some(epoch);
             if let Err(e) = write_marker(path, marker) {
                 errln!("warning: failed to update inflight marker: {e}");
             }
@@ -825,6 +843,7 @@ fn mark_checked(
         launch: crate::launches::current().map(|id| id.as_str().to_owned()),
         credential: credential.map(str::to_owned),
         retry_notice: None,
+        last_output_epoch: None,
         home: home.map(Into::into),
         mailbox: MAILBOX,
         nested_required: crate::broker::nested_required(),
@@ -1594,6 +1613,7 @@ mod tests {
                 launch: None,
                 credential: None,
                 retry_notice: None,
+                last_output_epoch: None,
                 home: None,
                 mailbox: MAILBOX,
                 nested_required: false,

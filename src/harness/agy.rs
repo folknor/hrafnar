@@ -1083,6 +1083,7 @@ impl Observer for AgyObserver {
     }
 
     fn line(&mut self, line: &[u8]) {
+        self.lease.output();
         let seen = match self.stream.lock() {
             Ok(mut stream) => stream.record(line),
             Err(_) => return,

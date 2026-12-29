@@ -5,6 +5,23 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- A claude turn interrupted, stopped or past its deadline while a Stop hook
+  runs keeps the answer it had finished: the run exits 0, and its digest has
+  both `captured: true` and `interrupted`. `hrafnar interrupt` and `hrafnar
+  message` say where the answer is. If you read `interrupted` as "no answer",
+  read `captured` instead.
+
+- A claude run whose Stop hook ends it with `continue: false` succeeds with its
+  answer instead of failing as unverified.
+
+- `hrafnar ps` and `hrafnar sessions` show how long ago a turn in flight last
+  printed anything, and `ps --json` has it as `last_output_epoch`. `ps --json
+  --watch` prints a snapshot when it moves, at most every 15 seconds or so per
+  run.
+
+- When a message continues a run whose turn had already answered, the result
+  names the run that holds that answer.
+
 - Pass `--launch-spacing-secs N` to a run to change how long it holds the
   host's launch lock after launching, 30 seconds by default. It sets the gap
   before the next queued launch; 0 removes it.

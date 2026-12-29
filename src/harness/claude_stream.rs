@@ -109,6 +109,9 @@ pub(super) struct ClaudeMetrics {
     last_result: Option<LastResult>,
     /// Last real main-agent text, separate from a terminal refusal's text.
     interim: String,
+    /// The last main-agent message since the last result, while nothing shows
+    /// the model went on working after it (`Reply`).
+    reply: Option<Reply>,
     /// The last line that was not blank, kept only until a result arrives:
     /// it is what the error for a run without one quotes.
     last_line: Vec<u8>,
@@ -488,11 +491,36 @@ impl AuthEvidence {
     }
 }
 
+/// The text of one main-agent message, held as the answer a result may turn
+/// out to lack. claude prints a finished turn's last message, runs its Stop
+/// hooks, and only then prints the result. A SIGINT during a hook prints that
+/// result with no text (`ENDED_AT_STOP_HOOK`), so the message is the answer.
+///
+/// The message itself never says it is the last: its `stop_reason` is null in
+/// the stream. So anything showing that the model went on (a tool call or
+/// its result, feedback from a Stop hook), or that a line was missed, drops
+/// it, and commentary from before a tool call is never taken for an answer.
+#[derive(Clone)]
+struct Reply {
+    /// claude prints a message's content blocks as events of their own, which
+    /// share its id.
+    message: String,
+    text: String,
+}
+
+/// The `terminal_reason` of a turn the model had finished (`stop_reason:
+/// "end_turn"`) that ended in its Stop hooks: a hook answered `continue:
+/// false`, and the result holds the reply as usual, or a SIGINT cut the hooks
+/// short, and its text is `""` (`reference/claude.md`, "Stop hooks").
+const ENDED_AT_STOP_HOOK: &str = "stop_hook_prevented";
+
 /// The last `result` line of the stream.
 #[derive(Clone)]
 enum LastResult {
     Read {
         result: ClaudeResult,
+        /// The turn's last message (`Reply`), when it had text.
+        reply: Option<String>,
         /// A main-agent auth error came since the result before this one.
         auth_error: bool,
         /// Its `api_error` is the string `usage_limit_reached` (`quota_named`).
@@ -698,6 +726,7 @@ impl ClaudeMetrics {
     pub(super) fn skipped(&mut self) {
         self.auth.skipped = true;
         self.interval.damaged = true;
+        self.reply = None;
         self.results_read.unread = true;
         // A line discarded after a result, oversized (no notice is that
         // long) or cut by a read error, could be an event of a turn under way.
@@ -823,6 +852,68 @@ impl ClaudeMetrics {
         }
     }
 
+    /// Follow the main agent's last message (`Reply`). Read through untyped
+    /// fields, so an unfamiliar one never hides an event that drops it.
+    fn record_reply(&mut self, line: &[u8]) {
+        let Ok(event) = serde_json::from_slice::<serde_json::Value>(line) else {
+            self.reply = None;
+            return;
+        };
+        if event
+            .get("parent_tool_use_id")
+            .is_some_and(|p| !p.is_null())
+        {
+            return;
+        }
+        let blocks = event
+            .pointer("/message/content")
+            .and_then(|c| c.as_array())
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let has = |kind: &str| {
+            blocks
+                .iter()
+                .any(|b| b.get("type").and_then(|t| t.as_str()) == Some(kind))
+        };
+        match event.get("type").and_then(|t| t.as_str()) {
+            Some("user") => {
+                // Not every user event: the interrupt that cuts the hooks
+                // short prints one too, after the reply it leaves standing.
+                let feedback = event.get("isSynthetic") == Some(&serde_json::Value::Bool(true));
+                if feedback || has("tool_result") {
+                    self.reply = None;
+                }
+            }
+            Some("assistant") => {
+                let field = |path: &str| event.pointer(path).and_then(|v| v.as_str());
+                let id = field("/message/id").filter(|_| {
+                    event.get("error").is_none_or(serde_json::Value::is_null)
+                        && field("/message/model") != Some("<synthetic>")
+                        && !has("tool_use")
+                });
+                let Some(id) = id else {
+                    self.reply = None;
+                    return;
+                };
+                if self.reply.as_ref().is_none_or(|r| r.message != id) {
+                    self.reply = Some(Reply {
+                        message: id.to_owned(),
+                        text: String::new(),
+                    });
+                }
+                if let Some(reply) = &mut self.reply {
+                    for text in blocks.iter().filter_map(|b| b.get("text")?.as_str()) {
+                        if !reply.text.is_empty() {
+                            reply.text.push('\n');
+                        }
+                        reply.text.push_str(text);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     /// The turn this result closes is the run's, until another follows it.
     fn record_result(&mut self, line: &[u8]) {
         // An earlier turn ended in this run, which a resend would repeat.
@@ -831,10 +922,12 @@ impl ClaudeMetrics {
         // Closed by this result whether or not it reads: a candidate before
         // it is never a later refusal's.
         let interval = std::mem::take(&mut self.interval);
+        let reply = self.reply.take().map(|r| r.text);
         self.last_line = Vec::new();
         self.last_result = Some(match serde_json::from_slice::<ClaudeResult>(line) {
             Ok(result) => LastResult::Read {
                 result,
+                reply: reply.filter(|text| !text.trim().is_empty()),
                 auth_error,
                 quota: serde_json::from_slice::<ResultApiError>(line)
                     .is_ok_and(|r| quota_named(r.api_error.as_ref())),
@@ -879,6 +972,9 @@ impl ClaudeMetrics {
         if self.dialect == Dialect::Claude {
             self.record_ledger(line);
             self.record_background(line);
+            if !blank {
+                self.record_reply(line);
+            }
             // Read from the first line that carries one: every turn has an
             // init, and those after a result are not parsed for it.
             if self.reported_version.is_none() && self.turn_results == 0 {
@@ -1123,6 +1219,19 @@ pub(super) fn is_claude_init(line: &[u8]) -> bool {
     })
 }
 
+/// Whether `line` only says that a tool or hook is still running: claude
+/// prints a `tool_progress` with `heartbeat: true` every 30 seconds for one,
+/// however stuck it is, so it is no sign of the session getting anywhere.
+pub(super) fn is_heartbeat(line: &[u8]) -> bool {
+    // Every line passes through here, and almost none is one.
+    let marker = b"\"heartbeat\"";
+    line.windows(marker.len()).any(|w| w == marker)
+        && serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|v| {
+            v.get("type").and_then(|t| t.as_str()) == Some("tool_progress")
+                && v.get("heartbeat") == Some(&serde_json::Value::Bool(true))
+        })
+}
+
 /// The result object that ends the stream: one per run, whatever the outcome.
 /// Only the fields that decide the outcome are modelled here; `ClaudeMetrics`
 /// accumulates usage and served details while the full stream is read.
@@ -1144,9 +1253,10 @@ struct ClaudeResult {
     terminal_reason: Option<String>,
     #[serde(default)]
     api_error_status: Option<u32>,
-    /// maki's turn ending, kept as raw JSON so that a missing key, `null` and
-    /// an unfamiliar value stay distinguishable: decoding into a closed type
-    /// would fail the whole result on a new value and lose its text.
+    /// maki's turn ending, and claude's last model response's, kept as raw
+    /// JSON so that a missing key, `null` and an unfamiliar value stay
+    /// distinguishable: decoding into a closed type would fail the whole
+    /// result on a new value and lose its text.
     #[serde(default, deserialize_with = "present")]
     stop_reason: Option<serde_json::Value>,
 }
@@ -1163,6 +1273,10 @@ pub(super) enum ClaudeOutcome {
     Answered {
         text: String,
         session_id: Option<String>,
+        /// claude's Stop hooks were cut short: the answer is the model's
+        /// last message (`Reply`), and a hook that had finished could have
+        /// sent claude back to work. Who cut them the stream does not say.
+        cut: bool,
     },
     /// A result object that is not an answer. The session exists, so this is
     /// `Ok` with its ID kept. `stated` is the harness's own account; a field
@@ -1258,6 +1372,7 @@ impl ClaudeMetrics {
         };
         // Neither a turn that went on after the result nor a result that
         // cannot be read says why the run was refused: no verdict for either.
+        let mut cut = None;
         let (verdict, auth, blocked) = match (unfinished, last) {
             (Some(reason), _) => (Verdict::unverified(reason), None, None),
             (None, LastResult::Unreadable { excerpt, .. }) => (
@@ -1271,6 +1386,7 @@ impl ClaudeMetrics {
                 None,
                 LastResult::Read {
                     result,
+                    reply,
                     auth_error,
                     quota,
                     interval,
@@ -1327,6 +1443,22 @@ impl ClaudeMetrics {
                             "{harness}'s last reply came before it had read the outcome of \
                              background work it started"
                         ))
+                    } else if verdict == Verdict::default()
+                        && self.dialect == Dialect::Claude
+                        && result.terminal_reason.as_deref() == Some(ENDED_AT_STOP_HOOK)
+                        && text.is_empty()
+                    {
+                        // Only the text claude is known to print for a cut:
+                        // a missing one is no sign of it.
+                        cut = reply.clone().filter(|_| result.result.is_some());
+                        if cut.is_some() {
+                            verdict
+                        } else {
+                            Verdict::unverified(format!(
+                                "{harness}'s turn ended in its Stop hooks and its result holds \
+                                 no reply"
+                            ))
+                        }
                     } else {
                         verdict
                     };
@@ -1334,7 +1466,11 @@ impl ClaudeMetrics {
             }
         };
         if verdict == Verdict::default() {
-            return Ok(ClaudeOutcome::Answered { text, session_id });
+            return Ok(ClaudeOutcome::Answered {
+                cut: cut.is_some(),
+                text: cut.unwrap_or(text),
+                session_id,
+            });
         }
         Ok(ClaudeOutcome::NoAnswer {
             stated: verdict.stated,
@@ -1394,6 +1530,7 @@ fn with_facts(mut reason: String, facts: &[String], text: &str) -> String {
 /// | is_error | subtype / terminal_reason | verdict                              |
 /// |----------|---------------------------|--------------------------------------|
 /// | false    | success / completed       | answer                               |
+/// | false    | success / ended in a Stop hook, the model's turn finished | answer |
 /// | false    | a classified stop         | stated: claude stopped, and the stop |
 /// | false    | anything else             | unverified                           |
 /// | true     | anything                  | stated: claude reported an error     |
@@ -1402,10 +1539,15 @@ fn with_facts(mut reason: String, facts: &[String], text: &str) -> String {
 /// A classified stop is also kept beside a reported error.
 fn claude_verdict(result: &ClaudeResult, text: &str) -> Verdict {
     let subtype = result.subtype.as_deref().filter(|s| *s != "success");
+    // `stop_reason` tells a finished turn from one cut off at a limit, which
+    // a Stop hook can end as well. Every field claude prints for it is
+    // required: this ending is not `completed`, so nothing is taken as read.
+    let finished = result.subtype.as_deref() == Some("success")
+        && result.stop_reason.as_ref().and_then(|r| r.as_str()) == Some("end_turn");
     let terminal = result
         .terminal_reason
         .as_deref()
-        .filter(|t| *t != "completed");
+        .filter(|t| *t != "completed" && !(*t == ENDED_AT_STOP_HOOK && finished));
     if result.is_error == Some(false) && subtype.is_none() && terminal.is_none() {
         return Verdict::default();
     }
