@@ -50,6 +50,14 @@ rather than the call's: its resource limits and umask. On a terminal with
 `stty tostop` set, writing to it can stop the command where a direct call
 in the foreground would not; harness tool calls have no terminal.
 
+## Telling a worker from your own session
+
+Every harness process `hrafnar` starts, for a fresh run, a message or a
+resume, has `HRAFNAR_WORKER_RUN` set to its run ID, never empty, and a
+profile's `env` can't change it. The harness's hooks inherit it. Use it in a
+hook or a script of yours that should act only in sessions you started
+yourself: do nothing when it is set and not empty.
+
 ## When the turn ends
 
 When a session's turn ends, the `hrafnar` commands it started end too:

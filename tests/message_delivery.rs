@@ -34,6 +34,7 @@ fn scratch() -> std::path::PathBuf {
 /// environment. Every turn it starts adds a line to `$HOME/turns`.
 const STUB: &str = r#"#!/bin/sh
 echo turn >> "$HOME/turns"
+echo "$HRAFNAR_WORKER_RUN" >> "$HOME/worker-runs"
 SID=""
 RESUME=""
 prev=""
@@ -386,6 +387,43 @@ fn a_message_to_a_run_in_flight_is_continued_by_that_run_in_its_environment() {
         ran_out.contains("continued by a message"),
         "the answer says what it answers: {ran_out}"
     );
+    let _ = std::fs::remove_dir_all(&env.root);
+}
+
+/// Tools outside hrafnar tell a worker from the operator's own session by
+/// this variable (`broker::WORKER_ENV`), on a resume as on a fresh run.
+#[test]
+fn every_turn_has_its_run_id_in_the_worker_variable() {
+    let env = Env::new();
+    std::fs::write(
+        env.root.join("config/hrafnar/config.toml"),
+        "[_defaults]\nprofile = \"p\"\n[profiles.p]\n\
+         claude = { model = \"opus\", env = { HRAFNAR_WORKER_RUN = \"\" } }\n",
+    )
+    .expect("config");
+    let fresh = env
+        .spawn(&["--harness", "claude"], "seed", b"the task")
+        .wait_with_output()
+        .expect("run exits");
+    assert!(fresh.status.success(), "{fresh:?}");
+    let out = String::from_utf8(fresh.stdout).expect("stdout");
+    let sid = out
+        .lines()
+        .find_map(|line| line.strip_prefix("session: "))
+        .expect("session");
+    let resumed = env
+        .spawn(&["message", sid], "seed", b"more")
+        .wait_with_output()
+        .expect("message exits");
+    assert!(resumed.status.success(), "{resumed:?}");
+    let data = hrafnar::data::DataDir::at(env.root.join("data"));
+    let recorded: Vec<String> = hrafnar::sessions::read_all_in(&data)
+        .iter()
+        .map(|row| row.run_id.clone().expect("run id"))
+        .collect();
+    let seen = std::fs::read_to_string(env.root.join("home/worker-runs")).expect("stub log");
+    assert_eq!(seen.lines().collect::<Vec<_>>(), recorded);
+    assert_eq!(recorded.len(), 2);
     let _ = std::fs::remove_dir_all(&env.root);
 }
 

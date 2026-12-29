@@ -57,6 +57,12 @@ pub fn own_depth() -> u32 {
 /// (`harness::lifecycle`): a process that sees it runs inside a session
 /// hrafnar launched, broker or none. Never removed on capture: it is the
 /// harness's own, and each level sets its own.
+///
+/// A contract with tools outside hrafnar too (`docs/nested.md`): set and not
+/// empty for every harness process, resumed or fresh, over any profile's
+/// value. shepr's claude hooks do nothing when they see it, or they would
+/// report a worker as the agent of the pane it was started from, and its Stop
+/// hook would hold the worker's turn open.
 pub const WORKER_ENV: &str = "HRAFNAR_WORKER_RUN";
 
 /// Whether this process runs inside a harness hrafnar started.
