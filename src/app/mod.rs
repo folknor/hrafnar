@@ -657,13 +657,14 @@ async fn dispatch(
         Some(cli::Command::Transcript {
             id,
             json,
+            watch,
             from,
             limit,
             expect,
             agent,
             agents,
         }) => {
-            transcript::run(&transcript::Request {
+            let request = transcript::Request {
                 id,
                 json: *json,
                 from: *from,
@@ -672,7 +673,12 @@ async fn dispatch(
                 selector,
                 agent: agent.as_deref(),
                 agents: *agents,
-            })?;
+            };
+            if *watch {
+                transcript::watch(&request, lifecycle)?;
+            } else {
+                transcript::run(&request)?;
+            }
             return Ok(CommandExit::Success);
         }
         Some(cli::Command::Incidents { limit }) => {

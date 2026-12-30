@@ -99,7 +99,7 @@ pub enum Kind {
     ToolResult,
 }
 
-#[derive(Debug, Clone, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub struct Entry {
     /// Ordinal over the decoded view, 0-based, in physical order.
     pub n: usize,

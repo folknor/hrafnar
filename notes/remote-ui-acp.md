@@ -52,13 +52,13 @@ A server on each host, with the existing apps as clients. A sketch:
 - **Terminals:** alacritty over ssh stays for shells.
 
 What exists already: `entries` decodes claude, codex and agy transcripts into
-one entry model; launch, message, interrupt and the session records are
-shared across harnesses. `hrafnar __serve` is not this server: it runs one
+one entry model, and `hrafnar transcript --json --watch` follows one live;
+launch, message, interrupt and the session records are shared across
+harnesses. `hrafnar __serve` is not this server: it runs one
 command per ssh connection for `-H`.
 
 What is missing:
 
-- following a transcript live; `hrafnar transcript` reads snapshots
 - token-by-token text, which needs work in each adapter
 - grok and maki transcripts, which `hrafnar transcript` refuses
 - steering without interrupting: a message sent mid-turn interrupts the turn

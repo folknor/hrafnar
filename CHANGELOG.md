@@ -5,6 +5,11 @@ output. Each entry says what to do if you relied on the old behaviour.
 
 ## Unreleased
 
+- Run `hrafnar transcript ID --json --watch` to follow a session live. Each
+  line holds the entries that are new or changed; pass its `continuation` with
+  `--expect` to pick up after a lost connection
+  (`hrafnar man transcript`).
+
 - A claude turn interrupted, stopped or past its deadline while a Stop hook
   runs keeps the answer it had finished: the run exits 0, and its digest has
   both `captured: true` and `interrupted`. `hrafnar interrupt` and `hrafnar

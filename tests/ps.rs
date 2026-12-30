@@ -1,7 +1,8 @@
 //! `hrafnar ps` end to end: a real run held mid-turn by a stub claude is
 //! listed in flight with its launch, labels, harness and profile, and is gone
-//! from the listing once it ends. Run as child processes in a home, config,
-//! data and temp directory of their own.
+//! from the listing once it ends. `hrafnar transcript --watch` follows such a
+//! run here too. Run as child processes in a home, config, data and temp
+//! directory of their own.
 
 #[path = "support/version.rs"]
 mod version;
@@ -265,6 +266,92 @@ fn a_run_in_flight_is_listed_with_its_launch_and_gone_once_it_ends() {
     assert_eq!(after["runs_without_launch"], serde_json::json!([]));
 }
 
+/// Started before claude has written anything, a transcript watch waits for
+/// the file, follows it past the end of the run, resumes from a continuation
+/// and ends with its reader.
+#[test]
+fn a_transcript_watch_follows_a_run_from_before_its_first_record() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let env = Env::new();
+    let mut run = env
+        .command(&["--harness", "claude", "--launch-id", "busy"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("run");
+    run.stdin
+        .take()
+        .expect("stdin")
+        .write_all(b"hold on")
+        .expect("prompt");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let session = loop {
+        let (listing, _) = env.ps(&["--json"]);
+        if let Some(session) = listing["launches"][0]["runs"][0]["session"].as_str() {
+            break session.to_owned();
+        }
+        assert!(std::time::Instant::now() < deadline, "{listing:#}");
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+
+    let start = |more: &[&str]| {
+        let mut args = vec!["transcript", session.as_str(), "--json", "--watch"];
+        args.extend_from_slice(more);
+        env.command(&args).spawn().expect("watch")
+    };
+    let page = |line: Option<std::io::Result<String>>| -> serde_json::Value {
+        serde_json::from_str(&line.expect("a line").expect("read")).expect("one object per line")
+    };
+    let mut watch = start(&[]);
+    let mut lines = BufReader::new(watch.stdout.take().expect("stdout")).lines();
+    let mut said = String::new();
+    BufReader::new(watch.stderr.take().expect("stderr"))
+        .read_line(&mut said)
+        .expect("stderr");
+    assert!(said.contains("waiting for it"), "{said}");
+
+    let dir = env.root.join("home/.claude/projects/-p");
+    std::fs::create_dir_all(&dir).expect("claude project");
+    let mut file = std::fs::File::create(dir.join(format!("{session}.jsonl"))).expect("file");
+    let mut say = |role: &str, text: &str| {
+        writeln!(
+            file,
+            r#"{{"type":"{role}","message":{{"role":"{role}","content":"{text}"}}}}"#
+        )
+        .expect("record");
+    };
+    say("user", "hold on");
+    let mut first = page(lines.next());
+    // The file may have been seen before its first record.
+    if first["total"] == 0 {
+        first = page(lines.next());
+    }
+    assert_eq!(first["entries"][0]["text"], "hold on");
+    say("assistant", "holding");
+    let second = page(lines.next());
+    assert_eq!(second["entries"].as_array().expect("entries").len(), 1);
+    assert_eq!(second["entries"][0]["n"], 1);
+    assert_eq!(second["entries"][0]["text"], "holding");
+
+    std::fs::write(env.root.join("release"), "").expect("release");
+    assert!(run.wait().expect("run ends").success());
+    say("user", "and after");
+    // The recorded run can bring a line of its own.
+    while page(lines.next())["entries"][0]["text"] != "and after" {}
+    assert!(watch.try_wait().expect("status").is_none());
+    drop(lines);
+    assert!(watch.wait().expect("watch ends").success());
+
+    let token = first["continuation"].as_str().expect("token");
+    let mut resumed = start(&["--expect", token]);
+    let mut lines = BufReader::new(resumed.stdout.take().expect("stdout")).lines();
+    let rest = page(lines.next());
+    assert_eq!(rest["from"], 1);
+    assert_eq!(rest["entries"].as_array().expect("entries").len(), 2);
+    drop(lines);
+    assert!(resumed.wait().expect("watch ends").success());
+}
+
 #[test]
 fn watch_requires_json() {
     let out = Env::new().command(&["ps", "--watch"]).output().expect("ps");
@@ -294,7 +381,7 @@ fn watch_streams_changed_snapshots_and_stops_when_the_idle_reader_leaves() {
     };
     assert_eq!(next(), idle);
     // Leave the view unchanged across a refresh before admitting the run.
-    std::thread::sleep(2 * hrafnar::timings::PS_WATCH_INTERVAL);
+    std::thread::sleep(2 * hrafnar::timings::WATCH_INTERVAL);
     // Hold the same launch in two observable states.
     let lock = std::fs::File::create(env.root.join("launch.lock")).expect("lock file");
     lock.lock().expect("hold launch lock");

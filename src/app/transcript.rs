@@ -21,6 +21,13 @@
 //! from another session or stream never matches, even over an identical or
 //! empty prefix. `--agents` is a separate, live inventory: it is not pinned by
 //! any continuation, because it spans files a page does not hold.
+//!
+//! `--watch` prints a page per change, each holding only the entries that
+//! differ from what the reader has. The difference is taken over the whole
+//! decoded view, never over the bytes appended, because a later record can
+//! reclassify an earlier entry and a file can be rewritten. A continuation
+//! names what a reader has as exactly as it names a page, so `--expect`
+//! resumes a watch with no state kept here: the prefix is decoded again.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -82,7 +89,21 @@ impl Continuation {
     }
 }
 
+/// A run in flight whose harness has not written its transcript yet: the one
+/// miss a watch waits out.
+#[derive(Debug)]
+struct NotWritten(String);
+
+impl std::fmt::Display for NotWritten {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NotWritten {}
+
 /// Where the main transcript is and how to decode it.
+#[derive(PartialEq)]
 struct Source {
     path: PathBuf,
     harness: harness::Harness,
@@ -104,9 +125,18 @@ fn unread_rows<T>(snapshot: &sessions::query::Snapshot<T>, id: &str) -> Vec<Stri
 /// streams (`--agent`, `--agents`): the session is then found by its main
 /// transcript or, with that gone, by its surviving subagent directory, and
 /// the path is where the main transcript is or was, from which the subagent
-/// directory and every continuation key derive.
-fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
-    let snapshot = sessions::query::Snapshot::read_elided();
+/// directory and every continuation key derive. `quiet` leaves what of the
+/// session log could not be read to `Source::unreadable`, for a caller that
+/// asks again and again.
+fn locate(id: &str, selector: Option<&str>, streams: bool, quiet: bool) -> Result<Source> {
+    let read = || {
+        if quiet {
+            sessions::query::Snapshot::read_elided_quiet_in(crate::data::DataDir::process())
+        } else {
+            sessions::query::Snapshot::read_elided()
+        }
+    };
+    let snapshot = read();
     if snapshot.find(id).is_some() {
         return locate_in(&snapshot, id, selector, streams);
     }
@@ -149,12 +179,7 @@ fn locate(id: &str, selector: Option<&str>, streams: bool) -> Result<Source> {
     }
     // No marker. The run may have recorded and ended since the rows were read:
     // read them again before deciding the session is not hrafnar's.
-    locate_in(
-        &sessions::query::Snapshot::read_elided(),
-        id,
-        selector,
-        streams,
-    )
+    locate_in(&read(), id, selector, streams)
 }
 
 /// The format of a harness's transcript, or the refusal naming what is served.
@@ -244,8 +269,16 @@ fn in_flight(
         harness::locate_in_home(harness, Some(home), id).unwrap_or(Located::UnknownHome)
     };
     let under = home.display().to_string();
+    let unwritten = matches!(located, Located::Absent);
+    let path = settled(located, harness, &what, sought(streams), &under).map_err(|e| {
+        if unwritten {
+            anyhow::Error::new(NotWritten(e.to_string()))
+        } else {
+            e
+        }
+    })?;
     Ok(Source {
-        path: settled(located, harness, &what, sought(streams), &under)?,
+        path,
         harness,
         format,
         spans: Vec::new(),
@@ -508,83 +541,291 @@ fn subagents_of(source: &Source, flag: &str) -> Result<PathBuf> {
     Ok(crate::transcript::claude_subagents_dir(&source.path))
 }
 
+/// The one stream of a session a request reads.
+struct Target<'a> {
+    stream: Stream,
+    path: PathBuf,
+    /// The spans that can attribute its entries.
+    recorded: &'a [(String, harness::TranscriptSpan)],
+    agent: Option<AgentHead>,
+}
+
+impl<'a> Target<'a> {
+    fn of(req: &Request, source: &'a Source) -> Result<Self> {
+        let Some(agent) = req.agent else {
+            return Ok(Self {
+                stream: Stream::Main,
+                path: source.path.clone(),
+                recorded: &source.spans,
+                agent: None,
+            });
+        };
+        if !crate::transcript::is_agent_id(agent) {
+            bail!("--agent {agent}: an agent id is letters, digits, `_` and `-`");
+        }
+        let dir = subagents_of(source, "--agent")?;
+        Ok(Self {
+            stream: Stream::Agent(agent.to_owned()),
+            path: crate::transcript::claude_subagent_file(&dir, agent),
+            // Spans are sealed over the main file only.
+            recorded: &[],
+            agent: Some(AgentHead {
+                agent_id: agent.to_owned(),
+                meta: read_meta(&crate::transcript::claude_subagent_meta(&dir, agent)),
+            }),
+        })
+    }
+
+    fn read(&self, id: &str, format: entries::Format) -> Result<Vec<u8>> {
+        let path = &self.path;
+        // Only codex keeps a transcript in another form than it wrote.
+        let read = match format {
+            entries::Format::Codex => crate::transcript::read_transcript(path),
+            entries::Format::Claude | entries::Format::Agy => crate::transcript::read_regular(path),
+        };
+        match read {
+            Ok(bytes) => Ok(bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && self.agent.is_some() => bail!(
+                "session {id} has no subagent file for {}: {} (`--agents` lists them)",
+                stream_name(&self.stream),
+                path.display()
+            ),
+            Err(e) => bail!("{} could not be read: {e}", path.display()),
+        }
+    }
+}
+
+/// The prefix of `bytes` the continuation `token` names, or the refusal when
+/// the stream `key` binds no longer starts with it.
+fn held<'a>(token: &str, key: &[u8], bytes: &'a [u8]) -> Result<&'a [u8]> {
+    let expected = Continuation::parse(token)?;
+    let held = bytes
+        .get(..expected.bytes)
+        .filter(|prefix| digest(key, prefix) == expected.sha256);
+    let Some(view) = held else {
+        bail!(
+            "--expect {} does not match this stream as it is now: it changed under \
+             the earlier pages, or the token is from another session or stream; read \
+             again from --from 0 without --expect",
+            expected.token()
+        );
+    };
+    Ok(view)
+}
+
 pub(super) fn run(req: &Request) -> Result<()> {
-    let source = locate(req.id, req.selector, req.agents || req.agent.is_some())?;
+    let streams = req.agents || req.agent.is_some();
+    let source = locate(req.id, req.selector, streams, false)?;
     if req.agents {
         return inventory(req, &source);
     }
-    let (stream, path, recorded, agent) = match req.agent {
-        None => (
-            Stream::Main,
-            source.path.clone(),
-            source.spans.as_slice(),
-            None,
-        ),
-        Some(agent) => {
-            if !crate::transcript::is_agent_id(agent) {
-                bail!("--agent {agent}: an agent id is letters, digits, `_` and `-`");
-            }
-            let dir = subagents_of(&source, "--agent")?;
-            let head = AgentHead {
-                agent_id: agent.to_owned(),
-                meta: read_meta(&crate::transcript::claude_subagent_meta(&dir, agent)),
-            };
-            (
-                Stream::Agent(agent.to_owned()),
-                crate::transcript::claude_subagent_file(&dir, agent),
-                // Spans are sealed over the main file only.
-                &[][..],
-                Some(head),
-            )
-        }
-    };
-    // Only codex keeps a transcript in another form than it wrote.
-    let read = match source.format {
-        entries::Format::Codex => crate::transcript::read_transcript(&path),
-        entries::Format::Claude | entries::Format::Agy => crate::transcript::read_regular(&path),
-    };
-    let bytes = match read {
-        Ok(bytes) => bytes,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound && agent.is_some() => bail!(
-            "session {} has no subagent file for {}: {} (`--agents` lists them)",
-            req.id,
-            stream_name(&stream),
-            path.display()
-        ),
-        Err(e) => bail!("{} could not be read: {e}", path.display()),
-    };
-    let key = source_key(source.format, &source.path, &stream);
-    let view = match req.expect.map(Continuation::parse).transpose()? {
-        Some(expected) => {
-            let held = bytes
-                .get(..expected.bytes)
-                .filter(|prefix| digest(&key, prefix) == expected.sha256);
-            let Some(view) = held else {
-                bail!(
-                    "--expect {} does not match this stream as it is now: it changed under \
-                     the earlier pages, or the token is from another session or stream; read \
-                     again from --from 0 without --expect",
-                    expected.token()
-                );
-            };
-            view
+    let target = Target::of(req, &source)?;
+    let bytes = target.read(req.id, source.format)?;
+    let view = match req.expect {
+        Some(token) => {
+            let key = source_key(source.format, &source.path, &target.stream);
+            held(token, &key, &bytes)?
         }
         None => complete_prefix(&bytes),
     };
+    let decoded = entries::decode(source.format, view);
+    let limit = req.limit.unwrap_or(usize::MAX);
+    let mut out = page(req.id, &source, target, &bytes, view, &decoded, |entry| {
+        entry.n >= req.from && entry.n - req.from < limit
+    });
+    out.from = req.from;
+    if req.json {
+        outln!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    print_text(&out);
+    Ok(())
+}
+
+/// What `watch` has read and printed so far.
+struct Watch<'a> {
+    req: &'a Request<'a>,
+    /// None until located, and again after a failure, to be located afresh.
+    source: Option<Source>,
+    located: std::time::Instant,
+    /// What the last read was of. While it stands there is nothing to read.
+    stamp: Option<Stamp>,
+    /// The entries the reader has. None until the first line is printed.
+    entries: Option<Vec<entries::Entry>>,
+    /// The rest of the last line, less what moves with every record.
+    frame: String,
+}
+
+/// Which file was read and its state just before, with the subagent's
+/// sidecar, which can change when the stream does not.
+#[derive(PartialEq)]
+struct Stamp {
+    path: PathBuf,
+    file: Option<(u64, u64, Option<std::time::SystemTime>)>,
+    agent: String,
+}
+
+impl Stamp {
+    fn of(target: &Target) -> Result<Self> {
+        use std::os::unix::fs::MetadataExt;
+        Ok(Self {
+            path: target.path.clone(),
+            file: std::fs::metadata(&target.path)
+                .ok()
+                .map(|meta| (meta.ino(), meta.len(), meta.modified().ok())),
+            agent: serde_json::to_string(&target.agent)?,
+        })
+    }
+}
+
+impl<'a> Watch<'a> {
+    fn new(req: &'a Request<'a>) -> Self {
+        Self {
+            req,
+            source: None,
+            located: std::time::Instant::now(),
+            stamp: None,
+            entries: None,
+            frame: String::new(),
+        }
+    }
+
+    /// Look once: the line to print, if anything changed.
+    fn look(&mut self, quiet: bool) -> Result<Option<String>> {
+        let req = self.req;
+        if self.source.is_none() || self.located.elapsed() >= crate::timings::WATCH_RELOCATE {
+            let found = locate(req.id, req.selector, req.agent.is_some(), quiet)?;
+            self.located = std::time::Instant::now();
+            if self.source.as_ref() != Some(&found) {
+                self.source = Some(found);
+                self.stamp = None;
+            }
+        }
+        match &self.source {
+            Some(source) => {
+                let line = Self::changes(
+                    req,
+                    source,
+                    &mut self.stamp,
+                    &mut self.entries,
+                    &mut self.frame,
+                )?;
+                Ok(line)
+            }
+            None => Ok(None),
+        }
+    }
+
+    /// The page that takes a reader from `entries` to `source` as it is now.
+    fn changes(
+        req: &Request,
+        source: &Source,
+        stamp: &mut Option<Stamp>,
+        entries: &mut Option<Vec<entries::Entry>>,
+        frame: &mut String,
+    ) -> Result<Option<String>> {
+        let target = Target::of(req, source)?;
+        // Taken before the read, so a write during it shows on the next look.
+        let now = Stamp::of(&target)?;
+        if stamp.as_ref() == Some(&now) {
+            return Ok(None);
+        }
+        let bytes = target.read(req.id, source.format)?;
+        let first = entries.is_none();
+        let had = match (entries.take(), req.expect) {
+            (Some(had), _) => had,
+            (None, Some(token)) => {
+                let key = source_key(source.format, &source.path, &target.stream);
+                entries::decode(source.format, held(token, &key, &bytes)?).entries
+            }
+            (None, None) => Vec::new(),
+        };
+        let view = complete_prefix(&bytes);
+        let decoded = entries::decode(source.format, view);
+        let mut out = page(req.id, source, target, &bytes, view, &decoded, |entry| {
+            had.get(entry.n) != Some(entry)
+        });
+        out.from = out.entries.first().map_or(out.total, |e| e.entry.n);
+        let rest = serde_json::to_string(&(&out.path, &out.agent, out.total, &out.coverage))?;
+        let line = if first || !out.entries.is_empty() || rest != *frame {
+            Some(serde_json::to_string(&out)?)
+        } else {
+            None
+        };
+        *frame = rest;
+        *stamp = Some(now);
+        *entries = Some(decoded.entries);
+        Ok(line)
+    }
+}
+
+/// `hrafnar transcript ID --json --watch`. Runs until its reader leaves or it
+/// is stopped: a session can always be continued, so no turn's end is its end.
+pub(super) fn watch(req: &Request, lifecycle: &crate::supervisor::Lifecycle) -> Result<()> {
+    let mut watch = Watch::new(req);
+    let mut waiting = false;
+    let mut failed = false;
+    while !lifecycle.stop_requested() {
+        let started = waiting || watch.entries.is_some();
+        match watch.look(started) {
+            Ok(line) => {
+                failed = false;
+                if let Some(line) = line {
+                    outln!("{line}");
+                }
+            }
+            Err(e) if watch.entries.is_none() && e.is::<NotWritten>() => {
+                failed = false;
+                if !waiting {
+                    errln!("{e}; waiting for it");
+                }
+                waiting = true;
+            }
+            // A look can catch a file being moved or a marker mid-change, so
+            // only a second failure in a row, from a fresh search, ends a
+            // watch that was under way.
+            Err(_) if started && !failed => {
+                failed = true;
+                watch.source = None;
+            }
+            Err(e) => return Err(e),
+        }
+        if !crate::out::reader_still_connected(crate::timings::WATCH_INTERVAL)? {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// The page of `view`, a prefix of the stream's `bytes`, holding the entries
+/// `pick` takes. Its `from` is the caller's to set.
+fn page<'a>(
+    id: &'a str,
+    source: &'a Source,
+    target: Target<'a>,
+    bytes: &[u8],
+    view: &[u8],
+    decoded: &'a entries::Decoded,
+    pick: impl Fn(&entries::Entry) -> bool,
+) -> Page<'a> {
+    let Target {
+        stream,
+        path,
+        recorded,
+        agent,
+    } = target;
     let boundary = view.len();
     let continuation = Continuation {
         bytes: boundary,
-        sha256: digest(&key, view),
+        sha256: digest(&source_key(source.format, &source.path, &stream), view),
     };
-    let decoded = entries::decode(source.format, view);
-
     let spans: Vec<SpanView> = recorded
         .iter()
         .map(|(run_id, span)| SpanView {
             run_id,
             start: span.start,
             end: span.end,
-            verified: span_holds(source.format, span, &path, &bytes),
+            verified: span_holds(source.format, span, &path, bytes),
         })
         .collect();
     // Exactly one verified span must hold the entry: a file rewritten back
@@ -608,23 +849,22 @@ pub(super) fn run(req: &Request) -> Result<()> {
     let page: Vec<EntryView> = decoded
         .entries
         .iter()
-        .skip(req.from)
-        .take(req.limit.unwrap_or(usize::MAX))
+        .filter(|entry| pick(entry))
         .map(|entry| EntryView {
             entry,
             run_id: owner(entry),
         })
         .collect();
 
-    let out = Page {
-        session: req.id,
+    Page {
+        session: id,
         harness: source.harness,
         agent,
         path: path.to_string_lossy().into_owned(),
         bytes: boundary,
         continuation: continuation.token(),
         total,
-        from: req.from,
+        from: 0,
         entries: page,
         coverage: Coverage {
             skipped: &decoded.skipped,
@@ -633,13 +873,7 @@ pub(super) fn run(req: &Request) -> Result<()> {
             unattributed,
             unreadable: &source.unreadable,
         },
-    };
-    if req.json {
-        outln!("{}", serde_json::to_string_pretty(&out)?);
-        return Ok(());
     }
-    print_text(&out);
-    Ok(())
 }
 
 fn stream_name(stream: &Stream) -> String {
@@ -1021,6 +1255,7 @@ mod tests {
         std::fs::create_dir_all(&dir).expect("sessions");
 
         let early = in_flight_now(&marker(sid, "codex", Some(&home)), sid, None, false);
+        assert!(early.as_ref().is_err_and(anyhow::Error::is::<NotWritten>));
         let early = error_of(early);
         assert!(
             early.contains("has a codex turn in flight")
@@ -1131,6 +1366,105 @@ mod tests {
             line.starts_with("#0 tool_result ERROR: (error: denied)"),
             "{line}"
         );
+        std::fs::remove_dir_all(&root).expect("cleanup");
+    }
+
+    fn request<'a>(id: &'a str, expect: Option<&'a str>) -> Request<'a> {
+        Request {
+            id,
+            json: true,
+            from: 0,
+            limit: None,
+            expect,
+            selector: None,
+            agent: None,
+            agents: false,
+        }
+    }
+
+    // What a reader has after a line: its entries' numbers, the kinds sent,
+    // the total and the continuation.
+    fn sent(line: Option<String>) -> (Vec<u64>, Vec<String>, u64, String) {
+        let line = line.expect("a line");
+        let page: serde_json::Value = serde_json::from_str(&line).expect("json");
+        let entries = page["entries"].as_array().expect("entries");
+        (
+            entries.iter().filter_map(|e| e["n"].as_u64()).collect(),
+            entries
+                .iter()
+                .filter_map(|e| e["kind"].as_str().map(str::to_owned))
+                .collect(),
+            page["total"].as_u64().expect("total"),
+            page["continuation"].as_str().expect("token").to_owned(),
+        )
+    }
+
+    // An earlier entry a later record reclassifies is sent again, alone, to a
+    // watch under way and to one resumed from before; so is a recorded run's
+    // span, with no entries; and a rewritten file refuses the resume while a
+    // watch under way follows it.
+    #[test]
+    fn a_watch_sends_only_what_changed() {
+        let root = scratch();
+        let file = root.join("rollout-1-s.jsonl");
+        let user = r#"{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}"#;
+        let mirror = r#"{"type":"event_msg","payload":{"type":"user_message","message":"hi"}}"#;
+        let answer = crate::codex_fixtures::assistant_message("done", "final_answer");
+        std::fs::write(&file, format!("{user}\n")).expect("rollout");
+        let mut source = Source {
+            path: file.clone(),
+            harness: harness::Harness::Codex,
+            format: entries::Format::Codex,
+            spans: Vec::new(),
+            unreadable: Vec::new(),
+        };
+        let req = request("s", None);
+        let (mut stamp, mut had, mut frame) = (None, None, String::new());
+        let mut look = |source: &Source, moved: bool| {
+            if moved {
+                stamp = None;
+            }
+            Watch::changes(&req, source, &mut stamp, &mut had, &mut frame).expect("look")
+        };
+        let (ns, kinds, total, token) = sent(look(&source, true));
+        assert_eq!((ns, total), (vec![0], 1));
+        assert_eq!(kinds, ["unconfirmed"]);
+        assert!(look(&source, false).is_none(), "nothing changed");
+        assert!(look(&source, true).is_none(), "read again, nothing changed");
+
+        std::fs::write(&file, format!("{user}\n{mirror}\n")).expect("mirror");
+        let (ns, kinds, total, _) = sent(look(&source, true));
+        assert_eq!((ns, total), (vec![0], 1));
+        assert_eq!(kinds, ["user"]);
+
+        // The last line is still being written.
+        std::fs::write(&file, format!("{user}\n{mirror}\n{answer}\n{user}")).expect("answer");
+        let (ns, _, total, _) = sent(look(&source, true));
+        assert_eq!((ns, total), (vec![1], 2));
+
+        let resumed = |token: &str| {
+            let req = request("s", Some(token));
+            Watch::changes(&req, &source, &mut None, &mut None, &mut String::new())
+        };
+        let (ns, kinds, total, last) = sent(resumed(&token).expect("resumed"));
+        assert_eq!((ns, total), (vec![0, 1], 2));
+        assert_eq!(kinds, ["user", "assistant"]);
+        let (ns, _, total, _) = sent(resumed(&last).expect("resumed"));
+        assert_eq!((ns, total), (vec![], 2), "up to date still gets a line");
+
+        let sealed = harness::span::seal(&harness::span::Opening::fresh(), &file).expect("seal");
+        source.spans.push(("run".into(), sealed.span));
+        let line = look(&source, true).expect("the span is news");
+        let page: serde_json::Value = serde_json::from_str(&line).expect("json");
+        assert_eq!(page["entries"], serde_json::json!([]));
+        assert_eq!(page["coverage"]["spans"][0]["run_id"], "run");
+
+        std::fs::write(&file, format!("{answer}\n")).expect("rewrite");
+        let (ns, _, total, _) = sent(look(&source, true));
+        assert_eq!((ns, total), (vec![0], 1));
+        let req = request("s", Some(&last));
+        let refused = Watch::changes(&req, &source, &mut None, &mut None, &mut String::new());
+        assert!(refused.is_err_and(|e| e.to_string().contains("does not match")));
         std::fs::remove_dir_all(&root).expect("cleanup");
     }
 

@@ -187,6 +187,39 @@ came from another session or stream, the read is refused, and the stream
 must be read again from the start. Without `--expect`, each call reads the
 file as it is now.
 
+## Following a session
+
+`hrafnar transcript ID --json --watch` prints the transcript as it is now, as
+one JSON object on one line, then another line for each change. It takes
+`--agent` too. Every line has the fields "Output" describes, but its
+`entries` are only those that are new or changed since the line before. To
+keep a copy up to date:
+
+1. Put each entry at its number `n`, replacing the one there.
+2. Drop every entry numbered `total` or above.
+
+An earlier entry comes again when it changes, such as an `unconfirmed` one
+that turned out to be `user`. It does not come again only because its run was
+recorded and it gained a `run_id`: you get a line whose `coverage.spans`
+holds the run, and an entry between a verified span's `start` and `end` is
+that run's. `from` is the number of the first entry on the line.
+
+An entry is printed when the harness has written it to its transcript, so
+text arrives a message at a time, not a word at a time. The end of a turn is
+not marked: `hrafnar ps --json --watch` says what is running
+(`hrafnar man ps`). The watch goes on between turns, and shows the next one
+when the session is continued.
+
+To pick up where you left off, pass the last line's `continuation` with
+`--expect`. The first line then holds what changed since. If it is refused,
+the transcript was rewritten: drop your copy and watch without `--expect`.
+The continuation of an ordinary page works too, once you have read every
+page up to it.
+
+A session whose first run is in flight and has written no transcript yet is
+waited for. The watch ends when you interrupt it, close the pipe, or the
+transcript can no longer be read.
+
 ## Output
 
 The text form prints one line per entry, long text cut, then the coverage and

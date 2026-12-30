@@ -366,7 +366,7 @@ pub(super) fn watch(selected: &Selection, lifecycle: &crate::supervisor::Lifecyc
             outln!("{current}");
             previous = current;
         }
-        if !crate::out::reader_still_connected(crate::timings::PS_WATCH_INTERVAL)? {
+        if !crate::out::reader_still_connected(crate::timings::WATCH_INTERVAL)? {
             break;
         }
     }

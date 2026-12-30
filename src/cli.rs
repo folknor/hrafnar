@@ -392,7 +392,14 @@ Paging: --from and --limit select entries. Each page prints a continuation;
 pass it with --expect on the next call to read the same stream's same bytes,
 so a page never shifts under a file that grew or was rewritten in between. A
 refused continuation means start again from --from 0. Without --expect each
-call reads the file as it is now. More in `hrafnar man transcript`.";
+call reads the file as it is now.
+
+Following a session: --json --watch prints a line for each change, until you
+interrupt it or close the pipe. Put each entry at its number `n`, replacing
+the one there, and drop any numbered `total` or above. To pick up after a lost
+connection, pass the last line's continuation with --expect. A first turn in
+flight that has written no transcript yet is waited for. Whether a turn is
+running is `hrafnar ps`'s to say. More in `hrafnar man transcript`.";
 
 const PS_AFTER_HELP: &str = "\
 One entry per launch (a `hrafnar` run or message) whose command has not
@@ -827,6 +834,12 @@ pub enum Command {
         /// Print one JSON object instead of text
         #[arg(long)]
         json: bool,
+
+        /// With --json, print the transcript as it is now, then keep watching:
+        /// each change is one object per line, holding only the entries that
+        /// are new or changed. With --expect, start from what that page showed
+        #[arg(long, requires = "json", conflicts_with_all = ["from", "limit", "agents"])]
+        watch: bool,
 
         /// Start at this entry number
         #[arg(long, value_name = "N", default_value = "0")]

@@ -271,7 +271,10 @@ async fn connect_and_run(
         origin_host: crate::config::hostname().to_string(),
     };
     // From here the command may have started there.
-    let watching = matches!(cli.command, Some(Command::Ps { watch: true, .. }));
+    let watching = matches!(
+        cli.command,
+        Some(Command::Ps { watch: true, .. } | Command::Transcript { watch: true, .. })
+    );
     let (observed, writer) =
         observe(to_far, from_far, rest, &hello, signals, deadline, watching).await;
     end_ssh(&mut child).await;
@@ -545,7 +548,7 @@ async fn observe(
 
     let mut heard = tokio::time::Instant::now();
     let mut beat = tokio::time::interval(HEARTBEAT);
-    let mut check_reader = tokio::time::interval(crate::timings::PS_WATCH_INTERVAL);
+    let mut check_reader = tokio::time::interval(crate::timings::WATCH_INTERVAL);
     let mut seq = 0u32;
     let mut first: Option<i32> = None;
     let mut forced: Option<tokio::time::Instant> = None;

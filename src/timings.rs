@@ -30,8 +30,13 @@
 
 use std::time::Duration;
 
-/// Pause between listings for `ps --json --watch`.
-pub const PS_WATCH_INTERVAL: Duration = Duration::from_millis(500);
+/// Pause between looks for `ps --json --watch` and `transcript --json --watch`.
+pub const WATCH_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How often `transcript --watch` searches for the transcript and reads the
+/// session's rows again. Both cost far more than the stat every look makes,
+/// and all that waits for them is attribution and a file that moved.
+pub const WATCH_RELOCATE: Duration = Duration::from_secs(5);
 
 /// How often a run in flight rewrites its marker only to say that its harness
 /// printed something (`inflight::Marker::last_output_epoch`). The latest time
