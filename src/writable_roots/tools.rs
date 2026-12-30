@@ -12,9 +12,10 @@
 //! A tool is granted only when its marker is a regular file anywhere in the
 //! project: the motivating project keeps its `pnpm-lock.yaml` three
 //! directories down, so a root-only check misses the case this exists for.
-//! Detection reads environment variables and the project's file list only. It
-//! never reads a tool's own config files and never runs the tool: a store
-//! moved by `.npmrc`, `pnpm-workspace.yaml`, `go env -w` or similar, and
+//! Detection reads environment variables and the project's file list. It never
+//! runs a tool, and reads one config file, pnpm's global one, because what it
+//! says decides whether pnpm is given a store (`pnpm`). A store moved by
+//! `pnpm-workspace.yaml`, `.npmrc`, `go env -w` or similar, and
 //! pnpm's store on another filesystem (`<mount>/.pnpm-store`), are left to a
 //! declared root. Running a tool at launch would execute whatever `PATH`
 //! finds, and `PATH` differs between logins.
@@ -34,6 +35,7 @@ use std::path::{Component, Path, PathBuf};
 
 use super::Host;
 use super::host::EntryKind;
+use super::pnpm::Store;
 
 /// Where a root's path comes from.
 #[derive(Debug, Clone, Copy)]
@@ -49,6 +51,8 @@ pub(super) enum Source {
     Xdg(Xdg, &'static str),
     /// `$HOME` joined by the suffix.
     Home(&'static str),
+    /// pnpm's store, whose order also takes in its global config (`pnpm`).
+    PnpmStore,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -86,7 +90,7 @@ pub(super) struct Tool {
     pub roots: &'static [ToolRoot],
 }
 
-use Source::{Env, EnvListFirst, Home, Xdg as X};
+use Source::{Env, EnvListFirst, Home, PnpmStore, Xdg as X};
 
 /// The map. Defaults are each tool's documented Linux locations.
 pub(super) const TOOLS: &[Tool] = &[
@@ -94,11 +98,9 @@ pub(super) const TOOLS: &[Tool] = &[
         key: "pnpm",
         markers: &["pnpm-lock.yaml", "pnpm-workspace.yaml"],
         roots: &[
-            // `$PNPM_HOME/store` wins over the XDG default. Not the whole
-            // pnpm data home, which also holds globally installed binaries.
             ToolRoot {
                 why: "pnpm store",
-                sources: &[Env("PNPM_HOME", "store"), X(Xdg::Data, "pnpm/store")],
+                sources: &[PnpmStore],
             },
             ToolRoot {
                 why: "pnpm metadata cache",
@@ -229,6 +231,14 @@ fn resolve(key: &str, root: &ToolRoot, host: &impl Host) -> Option<Resolved> {
                     return found(join(home.join(xdg.home_default()), suffix), true);
                 }
             }
+            PnpmStore => match super::pnpm::store(host) {
+                Store::Explicit(path) => return found(path, false),
+                Store::Default { path, home } => return found(path, home),
+                Store::Unusable(why) => {
+                    errln!("warning: {key}: not granting the {}: {why}", root.why);
+                    return None;
+                }
+            },
             Home(suffix) => {
                 if let Some(home) = absolute_home(host) {
                     return found(join(home, suffix), true);
@@ -292,14 +302,25 @@ fn is_marker(root: &Path, rel: &Path, host: &impl Host) -> bool {
     true
 }
 
-/// The roots of every tool whose marker the project holds, in map order.
-pub(super) fn detect(root: &Path, host: &impl Host) -> Vec<Resolved> {
+/// The tools whose marker the project holds, in map order.
+#[derive(Default)]
+pub struct Detected(Vec<&'static Tool>);
+
+impl Detected {
+    pub fn pnpm(&self) -> bool {
+        self.0.iter().any(|tool| tool.key == "pnpm")
+    }
+}
+
+/// Look for every tool's markers. Apart from deriving their roots, because a
+/// run whose roots are not derived still has to be told what they lack.
+pub fn scan(root: &Path, host: &impl Host) -> Detected {
     let markers = all_markers();
     let listed = match host.find_markers(root, &markers) {
         Ok(listed) => listed,
         Err(error) => {
             errln!("warning: not granting package manager stores: {error}");
-            return Vec::new();
+            return Detected::default();
         }
     };
     let present: Vec<&PathBuf> = listed
@@ -319,9 +340,19 @@ pub(super) fn detect(root: &Path, host: &impl Host) -> Vec<Resolved> {
             continue;
         };
         errln!("note: {}: detected by {}", tool.key, marker.display());
-        out.extend(tool.roots.iter().filter_map(|r| resolve(tool.key, r, host)));
+        out.push(tool);
     }
-    out
+    Detected(out)
+}
+
+/// The roots of the detected tools, in map order.
+pub(super) fn roots(detected: &Detected, host: &impl Host) -> Vec<Resolved> {
+    detected
+        .0
+        .iter()
+        .flat_map(|tool| tool.roots.iter().map(|root| (tool.key, root)))
+        .filter_map(|(key, root)| resolve(key, root, host))
+        .collect()
 }
 
 #[cfg(test)]
@@ -330,7 +361,7 @@ mod tests {
     use crate::writable_roots::test_host::{FakeHost, cwd};
 
     fn paths(host: &FakeHost) -> Vec<(String, bool)> {
-        detect(&cwd(), host)
+        roots(&scan(&cwd(), host), host)
             .into_iter()
             .map(|r| (r.path.display().to_string(), r.default))
             .collect()

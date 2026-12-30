@@ -13,6 +13,15 @@ pub trait Host {
     /// The contents of a file, or `None` if it cannot be read.
     fn read_to_string(&self, path: &Path) -> Option<String>;
     fn is_dir(&self, path: &Path) -> bool;
+    /// The homes no grant may contain: the one the run gets, and hrafnar's own
+    /// where a profile's environment moves it.
+    fn homes(&self) -> Vec<PathBuf> {
+        self.var("HOME").map(PathBuf::from).into_iter().collect()
+    }
+    fn euid(&self) -> u32;
+    /// The permission bits of the directory `path` leads to, when this user
+    /// owns it.
+    fn own_dir_mode(&self, path: &Path) -> Option<u32>;
     /// What `path` itself is, without following a final symlink.
     fn entry_kind(&self, path: &Path) -> EntryKind;
     /// Every file under `root` whose basename is one of `names`, relative to
@@ -145,12 +154,40 @@ fn walk_markers(root: &Path, names: &[&str]) -> Vec<PathBuf> {
     found
 }
 
-/// The real host.
-pub struct RealHost;
+/// The real host, seen through the environment a run gets: hrafnar's own with
+/// the profile's variables over it. The tools a run starts resolve their paths
+/// from that one, so a grant derived from any other could miss them.
+#[derive(Default)]
+pub struct RealHost<'a> {
+    pub env: Option<&'a std::collections::BTreeMap<String, String>>,
+}
 
-impl Host for RealHost {
+impl Host for RealHost<'_> {
     fn var(&self, key: &str) -> Option<String> {
-        std::env::var(key).ok().filter(|v| !v.is_empty())
+        self.env
+            .and_then(|env| env.get(key).cloned())
+            .or_else(|| std::env::var(key).ok())
+            .filter(|v| !v.is_empty())
+    }
+
+    fn homes(&self) -> Vec<PathBuf> {
+        [self.var("HOME"), std::env::var("HOME").ok()]
+            .into_iter()
+            .flatten()
+            .filter(|home| !home.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    }
+
+    fn euid(&self) -> u32 {
+        // SAFETY: no arguments, no failure, no memory touched.
+        unsafe { libc::geteuid() }
+    }
+
+    fn own_dir_mode(&self, path: &Path) -> Option<u32> {
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::metadata(path).ok()?;
+        (meta.is_dir() && meta.uid() == self.euid()).then(|| meta.mode() & 0o7777)
     }
 
     fn read_link(&self, path: &Path) -> Option<PathBuf> {
@@ -209,10 +246,31 @@ mod tests {
     fn the_real_host_treats_an_empty_variable_as_unset() {
         // SAFETY: single-threaded test, and the variable is removed after.
         unsafe { std::env::set_var("HRAFNAR_EMPTY_PROBE", "") };
-        assert_eq!(RealHost.var("HRAFNAR_EMPTY_PROBE"), None);
+        assert_eq!(RealHost::default().var("HRAFNAR_EMPTY_PROBE"), None);
         unsafe { std::env::set_var("HRAFNAR_EMPTY_PROBE", "x") };
-        assert_eq!(RealHost.var("HRAFNAR_EMPTY_PROBE").as_deref(), Some("x"));
+        assert_eq!(
+            RealHost::default().var("HRAFNAR_EMPTY_PROBE").as_deref(),
+            Some("x")
+        );
         unsafe { std::env::remove_var("HRAFNAR_EMPTY_PROBE") };
+    }
+
+    /// A profile's variable reaches derivation, and moving `HOME` that way
+    /// leaves the operator's own home protected too.
+    #[test]
+    fn a_profiles_environment_overlays_the_ambient_one() {
+        let env = std::collections::BTreeMap::from([
+            ("HOME".to_string(), "/srv/build-home".to_string()),
+            ("PATH".to_string(), String::new()),
+        ]);
+        let host = RealHost { env: Some(&env) };
+        assert_eq!(host.var("HOME").as_deref(), Some("/srv/build-home"));
+        assert_eq!(host.var("PATH"), None, "an empty value is unset");
+        let own = std::env::var("HOME").expect("HOME");
+        assert_eq!(
+            host.homes(),
+            [PathBuf::from("/srv/build-home"), PathBuf::from(own)]
+        );
     }
 
     fn scratch() -> PathBuf {
@@ -248,7 +306,9 @@ mod tests {
         write(&repo.join("uv.lock"));
         std::fs::write(project.join(".gitignore"), "gen/\n").expect("ignore");
         let names = ["go.mod", "pnpm-lock.yaml", "package-lock.json", "uv.lock"];
-        let mut found = RealHost.find_markers(&project, &names).expect("listing");
+        let mut found = RealHost::default()
+            .find_markers(&project, &names)
+            .expect("listing");
         found.sort();
         assert_eq!(
             found,

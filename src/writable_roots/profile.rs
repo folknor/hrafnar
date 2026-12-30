@@ -1,7 +1,9 @@
 use std::path::{Path, PathBuf};
 
+use super::derivation::derive_for;
 use super::filter::push_root;
-use super::{GrantedRoot, Host, derive};
+use super::tools::{self, Detected};
+use super::{GrantedRoot, Host};
 
 /// Paths outside `cwd` that a build needs write access to, plus any a profile
 /// asked for.
@@ -23,7 +25,7 @@ pub fn derive_with(cwd: &Path, host: &impl Host, profile_roots: &[String]) -> Ve
             why: "profile writable_roots",
         })
         .collect();
-    derive_configured(cwd, host, &roots)
+    derive_configured(cwd, host, &roots, &tools::scan(cwd, host))
 }
 
 /// One root as configured, before expansion, and the table it came from.
@@ -39,8 +41,9 @@ pub fn derive_configured(
     cwd: &Path,
     host: &impl Host,
     roots: &[ConfiguredRoot],
+    detected: &Detected,
 ) -> Vec<GrantedRoot> {
-    let mut out = derive(cwd, host);
+    let mut out = derive_for(cwd, host, detected);
     for ConfiguredRoot { raw: root, why } in roots {
         let Some(expanded) = expand(root, host) else {
             // `expand` has already explained why the configured path failed.

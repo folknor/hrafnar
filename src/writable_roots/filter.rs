@@ -95,7 +95,7 @@ pub(super) fn push_root_as(
     // hrafnar's own logs. The workspace check below catches them only when
     // the workspace sits under `$HOME`; a project under `/srv` with an
     // override pointing at `$HOME` would pass it.
-    if let Some(home) = host.var("HOME").map(PathBuf::from) {
+    for home in host.homes() {
         // Resolved as roots are, so a home not yet created under a
         // symlinked parent still matches where that parent leads.
         let homes = [resolve(host, &home), Some(home)];

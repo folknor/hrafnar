@@ -87,6 +87,11 @@ impl DataDir {
     pub fn incidents(&self) -> Option<PathBuf> {
         self.child("incidents")
     }
+    /// One run's generated pnpm config directory (`writable_roots::pnpm`).
+    /// Absolute, since the run it is handed to has another cwd.
+    pub fn pnpm_config(&self, run_id: &str) -> Option<PathBuf> {
+        Some(self.absolute_base()?.join("hrafnar/pnpm").join(run_id))
+    }
     pub fn audit(&self, project: &Path, scope: &LogScope) -> Option<PathBuf> {
         let name = project
             .file_name()

@@ -49,7 +49,8 @@
 //!   it is reading a stable contract rather than predicting a behaviour. The
 //!   test is determinism, not whether a variable happens to look standard:
 //!   `$XDG_RUNTIME_DIR` looks generic and is fragile, because a login that
-//!   skips pam_systemd never sets it;
+//!   skips pam_systemd never sets it. The one path taken from it is pnpm's
+//!   lock directory, because pnpm itself puts it there (see `pnpm`);
 //! - it grants only paths that a build provably needs, and only ones that
 //!   neither sit **inside** the workspace (writable anyway, so granting them
 //!   widens nothing while implying it did) nor **contain** it (`~` and a
@@ -66,6 +67,7 @@ mod dependencies;
 mod derivation;
 mod filter;
 mod host;
+pub mod pnpm;
 mod profile;
 mod tools;
 
@@ -75,6 +77,13 @@ mod test_host;
 pub use derivation::derive;
 pub use host::{Host, RealHost};
 pub use profile::{ConfiguredRoot, derive_configured, derive_with};
+pub use tools::{Detected, scan};
+
+/// Where a path leads, its missing tail kept: the form grants are held in, so
+/// the one to compare against them.
+pub fn resolve(host: &impl Host, path: &std::path::Path) -> Option<std::path::PathBuf> {
+    filter::resolve(host, path)
+}
 
 /// One derived grant: the path, and why a build needs it.
 #[derive(Debug, Clone, PartialEq, Eq)]

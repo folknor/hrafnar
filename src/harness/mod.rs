@@ -477,6 +477,7 @@ pub async fn invoke(
             project_root,
             profile_roots,
             &launch.settings.standing_roots,
+            launch.settings.env.as_ref(),
         )
     };
     let setup = match launch
@@ -524,6 +525,9 @@ pub async fn invoke(
         );
     }
 
+    // Held until this function returns, by when the harness is torn down and
+    // its nested runs are settled, or kept when that was not confirmed.
+    let mut pnpm_home = None;
     let mut prepared = None;
     let result = match setup {
         Err(e) => Err(NotEstablished::before_spawn(e)),
@@ -536,8 +540,21 @@ pub async fn invoke(
             let git = tokio::task::spawn_blocking(move || crate::git_watch::Snapshot::take(&root))
                 .await
                 .ok();
+            pnpm_home = plan.pnpm_config_home(
+                harness != Harness::Codex || codex::slash_tmp_writable(&launch.settings),
+                launch.settings.env.as_ref(),
+                &runtime.data,
+                runtime.run_id.as_str(),
+            );
+            let mut running = launch.clone();
+            if let Some(home) = &pnpm_home {
+                running.settings.env.get_or_insert_default().insert(
+                    crate::writable_roots::pnpm::ConfigHome::VAR.into(),
+                    home.path().to_string_lossy().into_owned(),
+                );
+            }
             let result = state
-                .run(&launch, &plan, launched, runtime, admission)
+                .run(&running, &plan, launched, runtime, admission)
                 .await;
             match git {
                 Some(git) => {
@@ -654,6 +671,11 @@ pub async fn invoke(
         && result.leftovers.is_clean()
     {
         result.leftovers.unknown = Some(why.clone());
+    }
+    if result.leftovers.unknown.is_some()
+        && let Some(home) = pnpm_home.take()
+    {
+        home.keep();
     }
     if let Some(owner) = &runtime.launch {
         // A fresh run's id is bound before anything reuses or records it.

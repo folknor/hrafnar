@@ -54,6 +54,15 @@ fn push_environment_root_as(
 /// Returns an empty vec when nothing is needed: a workspace whose build stays
 /// entirely inside itself derives no grants and is left with codex's defaults.
 pub fn derive(cwd: &Path, host: &impl Host) -> Vec<GrantedRoot> {
+    derive_for(cwd, host, &super::tools::scan(cwd, host))
+}
+
+/// `derive` for the package managers already found in the project.
+pub(super) fn derive_for(
+    cwd: &Path,
+    host: &impl Host,
+    detected: &super::tools::Detected,
+) -> Vec<GrantedRoot> {
     let mut out: Vec<GrantedRoot> = Vec::new();
 
     // The build lock. Fatal when missing, and never inside the workspace.
@@ -203,7 +212,7 @@ pub fn derive(cwd: &Path, host: &impl Host) -> Vec<GrantedRoot> {
 
     // The stores and caches of every package manager the project uses, from
     // the keyed map in `tools`.
-    for root in super::tools::detect(cwd, host) {
+    for root in super::tools::roots(detected, host) {
         push_environment_root_as(&mut out, cwd, host, &root.path, root.why, root.default);
     }
 

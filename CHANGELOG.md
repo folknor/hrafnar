@@ -33,6 +33,15 @@ output. Each entry says what to do if you relied on the old behaviour.
   if the sessions directory has changed. If the check fails, send again
   with the original `XDG_STATE_HOME` and `HOME`.
 
+- `pnpm install` works in a codex or grok `workspace-write` run and leaves no
+  store in the project: the run is granted pnpm's lock directory, and told
+  its default store through `PNPM_CONFIG_HOME`. That needs pnpm 12. If you
+  have a global pnpm `config.yaml`, set `storeDir` in it
+  (`hrafnar man writable-roots`).
+
+- Writable roots are derived from the environment the run gets, so a
+  profile's `env` now counts.
+
 - A launch no longer prints a line for each writable root. Read them with
   `hrafnar sessions ID`.
 

@@ -38,7 +38,7 @@ directory, doesn't count.
 
 | Tool | Markers | Roots |
 |---|---|---|
-| pnpm | `pnpm-lock.yaml`, `pnpm-workspace.yaml` | store: `$PNPM_HOME/store`, else `pnpm/store` under `$XDG_DATA_HOME`; `pnpm` under `$XDG_CACHE_HOME`; `pnpm` under `$XDG_STATE_HOME` |
+| pnpm | `pnpm-lock.yaml`, `pnpm-workspace.yaml` | the store and lock directory, under "pnpm" below; `pnpm` under `$XDG_CACHE_HOME`; `pnpm` under `$XDG_STATE_HOME` |
 | npm | `package-lock.json`, `npm-shrinkwrap.json` | `$npm_config_cache`, else `$NPM_CONFIG_CACHE`, else `~/.npm` |
 | bun | `bun.lock`, `bun.lockb` | `$BUN_INSTALL_CACHE_DIR`, else `$BUN_INSTALL/install/cache`, else `~/.bun/install/cache` |
 | uv | `uv.lock` | `$UV_CACHE_DIR`, else `uv` under `$XDG_CACHE_HOME`; `$UV_PYTHON_INSTALL_DIR`, else `uv/python` under `$XDG_DATA_HOME` |
@@ -50,11 +50,47 @@ An unset or relative XDG variable means its default: `~/.cache`,
 absolute path. Set to anything else, such as `GOCACHE=off`, it drops that
 root with a warning, and the default isn't granted in its place.
 
-Only the environment is read, never a tool's own config files. A store
-moved in `.npmrc`, `pnpm-workspace.yaml` or `go env -w`, and a pnpm store
-that pnpm places on another filesystem than your home, aren't found: add
-them to the standing `writable_roots`. `requirements.txt` is a guess at
-pip, since other tools read it too.
+The environment is the one the run gets, a profile's `env` included. No
+tool's own config is read, except pnpm's global `config.yaml`. A store moved
+in `pnpm-workspace.yaml` or `go env -w` isn't found: add it to the standing
+`writable_roots`. `requirements.txt` is a guess at pip, since other tools
+read it too.
+
+## pnpm
+
+The store granted is the one pnpm uses for a project that sets none:
+`$pnpm_config_store_dir`, else `storeDir` in pnpm's global `config.yaml`,
+else `$PNPM_HOME/store`, else `pnpm/store` under `$XDG_DATA_HOME`.
+
+Left to itself, a sandboxed pnpm passes over its default store and makes one
+inside the project. So when nothing above names a store, a codex or grok run
+gets a `PNPM_CONFIG_HOME` whose `config.yaml` names the default one. A
+project's own `storeDir` still wins, and so does anything on pnpm's command
+line. Your `auth.ini` is still read. The directory goes when the run ends.
+
+pnpm also locks outside the project, in
+`$XDG_RUNTIME_DIR/pnpm-store-operation-locks-UID`. Codex and fresh grok runs
+are granted that directory alone, created if missing. With no usable
+`$XDG_RUNTIME_DIR`, pnpm locks under `/tmp`, which needs no grant.
+
+What to expect:
+
+- **You have a global `config.yaml` without `storeDir`:** it is used as it
+  is, and the launch warns with the line to add.
+- **Your roots leave out the store or the lock**, through a codex `config`
+  override or a resumed grok session: the launch warns, and no store is set
+  that the run can't write.
+- **The project is on another filesystem than the store:** packages are
+  copied from the default store, which needs room on both. Outside, pnpm
+  uses a store on the project's filesystem. To keep to that one, set
+  `storeDir` in the project and grant it.
+- **pnpm older than 12** ignores `PNPM_CONFIG_HOME` and still makes a store
+  inside the project. Set `storeDir` in your global pnpm config.
+- **Agy** gets the store but neither the lock nor `PNPM_CONFIG_HOME`: its
+  shell has no network, so run installs elsewhere.
+
+This holds for commands that keep the environment the run started with. A
+codex `shell_environment_policy` or a shell startup file can change it.
 
 ## Filters
 

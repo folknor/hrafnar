@@ -10,6 +10,7 @@ pub(super) struct FakeHost {
     canon: HashMap<PathBuf, PathBuf>,
     files: HashMap<PathBuf, String>,
     dirs: Vec<PathBuf>,
+    owned: HashMap<PathBuf, u32>,
     missing: Vec<PathBuf>,
     markers: Result<Vec<PathBuf>, String>,
 }
@@ -22,6 +23,7 @@ impl FakeHost {
             canon: HashMap::new(),
             files: HashMap::new(),
             dirs: Vec::new(),
+            owned: HashMap::new(),
             missing: Vec::new(),
             markers: Ok(Vec::new()),
         }
@@ -49,6 +51,11 @@ impl FakeHost {
         self.dirs.push(PathBuf::from(at));
         self
     }
+    /// A directory of this user's (uid 1000), with its permission bits.
+    pub(super) fn owned(mut self, at: &str, mode: u32) -> Self {
+        self.owned.insert(PathBuf::from(at), mode);
+        self
+    }
     pub(super) fn var(mut self, key: &str, value: &str) -> Self {
         self.vars.insert(key.to_string(), value.to_string());
         self
@@ -68,6 +75,12 @@ impl FakeHost {
 impl Host for FakeHost {
     fn var(&self, key: &str) -> Option<String> {
         self.vars.get(key).cloned()
+    }
+    fn euid(&self) -> u32 {
+        1000
+    }
+    fn own_dir_mode(&self, path: &Path) -> Option<u32> {
+        self.owned.get(path).copied()
     }
     fn read_link(&self, path: &Path) -> Option<PathBuf> {
         self.links.get(path).cloned()

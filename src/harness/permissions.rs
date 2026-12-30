@@ -27,13 +27,17 @@
 //!
 //! `PermissionPlan` holds one invocation's derived roots and effective grants.
 //! The effective paths are the only grants execution and recording use,
-//! so the values that widen a run are literally the ones recorded. Grok preparation replaces the requested selector only after its
-//! profile setup succeeds; a setup failure keeps the request for the failed
-//! launch record without claiming a harness process ran.
+//! so the values that widen a run are literally the ones recorded. Grok
+//! preparation replaces the requested selector only after its profile setup
+//! succeeds; a setup failure keeps the request for the failed launch record
+//! without claiming a harness process ran.
 use super::{Harness, grok};
 use crate::config::SandboxLevel;
-use crate::writable_roots::GrantedRoot;
+use crate::writable_roots::{self, GrantedRoot, RealHost, pnpm};
 use std::path::Path;
+
+/// The variables a run gets over hrafnar's own.
+type LaunchEnv<'a> = Option<&'a std::collections::BTreeMap<String, String>>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Permissions(NativePermissions);
@@ -358,8 +362,11 @@ pub(super) struct PermissionPlan {
     // Provenance of this invocation's roots, retained after preparation
     // replaces a fresh request with its prepared native profile.
     policy: RootPolicy,
-    /// The project's `.git`, when this plan granted it.
-    git_grant: Option<String>,
+    /// Grants that say nothing about whether a build's roots were found: the
+    /// project's `.git` and pnpm's lock directory.
+    not_build: Vec<String>,
+    /// What the project's pnpm needs, on a run hrafnar can supply it to.
+    pnpm: Option<pnpm::Needs>,
     root: std::path::PathBuf,
 }
 
@@ -423,12 +430,22 @@ fn project_git_grant(harness: Harness, root: &Path) -> Option<GrantedRoot> {
 impl PermissionPlan {
     /// Keep workspace-write diagnostics, but skip all derivation. Even an
     /// identical path owes its grant solely to the replacing override.
-    pub fn codex_override(permissions: Permissions, root: &Path, paths: Vec<String>) -> Self {
+    pub fn codex_override(
+        permissions: Permissions,
+        root: &Path,
+        paths: Vec<String>,
+        env: LaunchEnv,
+    ) -> Self {
+        let host = RealHost { env };
+        let policy = permissions.roots();
+        let pnpm = (policy == RootPolicy::Derive && writable_roots::scan(root, &host).pnpm())
+            .then(|| pnpm::Needs::discover(&host));
         Self {
-            policy: permissions.roots(),
+            policy,
             permissions,
             paths,
-            git_grant: None,
+            not_build: Vec::new(),
+            pnpm,
             root: root.to_path_buf(),
         }
     }
@@ -441,7 +458,9 @@ impl PermissionPlan {
         root: &Path,
         profile_roots: &[String],
         standing_roots: &[crate::writable_roots::ConfiguredRoot],
+        env: LaunchEnv,
     ) -> Self {
+        let host = RealHost { env };
         let policy = permissions.roots();
         // A resume passes its recorded roots back as profile roots, and a
         // recorded project `.git` would reach the generic filter, which
@@ -475,12 +494,19 @@ impl PermissionPlan {
             )
             .filter(|r| not_project_git(&r.raw))
             .collect();
+        let detected = match policy {
+            RootPolicy::Derive | RootPolicy::Recorded => writable_roots::scan(root, &host),
+            RootPolicy::Ignore => writable_roots::Detected::default(),
+        };
+        // Not agy: its shell has no network to install over, and it hides the
+        // runtime directory, so pnpm there locks in `/tmp` where a pnpm on the
+        // host does not (`reference/agy.md`).
+        let pnpm = (detected.pnpm() && !matches!(permissions.0, NativePermissions::Agy(_)))
+            .then(|| pnpm::Needs::discover(&host));
         let granted = match policy {
-            RootPolicy::Derive => crate::writable_roots::derive_configured(
-                root,
-                &crate::writable_roots::RealHost,
-                &configured,
-            ),
+            RootPolicy::Derive => {
+                writable_roots::derive_configured(root, &host, &configured, &detected)
+            }
             RootPolicy::Recorded | RootPolicy::Ignore => Vec::new(),
         };
         let mut paths = match &permissions.0 {
@@ -489,7 +515,15 @@ impl PermissionPlan {
             }
             _ => granted.iter().map(|g| g.path.clone()).collect(),
         };
-        let mut git_grant = None;
+        let mut not_build = Vec::new();
+        if policy == RootPolicy::Derive
+            && let Some(lock) = pnpm.as_ref().and_then(pnpm::Needs::lock_grant)
+        {
+            if !paths.contains(&lock) {
+                paths.push(lock.clone());
+            }
+            not_build.push(lock);
+        }
         match &permissions.0 {
             NativePermissions::Codex(_) | NativePermissions::Agy(_) => {
                 if policy == RootPolicy::Derive
@@ -497,7 +531,7 @@ impl PermissionPlan {
                     && !paths.contains(&grant.path)
                 {
                     paths.push(grant.path.clone());
-                    git_grant = Some(grant.path);
+                    not_build.push(grant.path);
                 }
             }
             NativePermissions::Grok(_) => {
@@ -510,11 +544,11 @@ impl PermissionPlan {
         // agy silently grants nothing for an `--add-dir` that is not an
         // existing directory (the run started normally and nothing was
         // mounted for it, agy 1.5.32), so such a root is dropped here rather
-        // than recorded as a grant the shell never got. The record holds effective roots only, so a resume
-        // does not carry it either; a fresh launch or a later derivation
-        // grants it once it exists. A directory removed between this check
-        // and agy's start is still recorded; agy reports nothing that
-        // could confirm the grant.
+        // than recorded as a grant the shell never got. The record holds
+        // effective roots only, so a resume does not carry it either; a fresh
+        // launch or a later derivation grants it once it exists. A directory
+        // removed between this check and agy's start is still recorded; agy
+        // reports nothing that could confirm the grant.
         if matches!(permissions.0, NativePermissions::Agy(_)) {
             // Left missing, a default package manager store would be dropped
             // on every launch, since the sandboxed tool cannot create it
@@ -550,7 +584,8 @@ impl PermissionPlan {
             permissions,
             paths,
             policy,
-            git_grant,
+            not_build,
+            pnpm,
             root: root.to_path_buf(),
         }
     }
@@ -559,14 +594,53 @@ impl PermissionPlan {
         self.policy == RootPolicy::Derive
     }
 
-    /// No effective root outside the workspace, not counting the project's
-    /// own `.git`, which says nothing about whether a build's roots were
-    /// found. Checked against the effective paths, which a codex `config`
-    /// override may have replaced with entries inside the workspace.
+    /// No effective root outside the workspace, not counting `not_build`.
+    /// Checked against the effective paths, which a codex `config` override
+    /// may have replaced with entries inside the workspace.
     pub fn lacks_build_roots(&self) -> bool {
         self.paths
             .iter()
-            .all(|p| self.git_grant.as_ref() == Some(p) || Path::new(p).starts_with(&self.root))
+            .all(|p| self.not_build.contains(p) || Path::new(p).starts_with(&self.root))
+    }
+
+    /// Report what the final roots leave the project's pnpm without, and make
+    /// the config directory that names its store when it needs one. Called
+    /// after adapter preparation, which can still change the roots.
+    ///
+    /// `tmp` is whether the harness leaves `/tmp` writable.
+    pub fn pnpm_config_home(
+        &self,
+        tmp: bool,
+        env: LaunchEnv,
+        data: &crate::data::DataDir,
+        run_id: &str,
+    ) -> Option<pnpm::ConfigHome> {
+        let needs = self.pnpm.as_ref()?;
+        let host = RealHost { env };
+        let real = |path: &Path| {
+            writable_roots::resolve(&host, path).unwrap_or_else(|| path.to_path_buf())
+        };
+        // Both sides resolved: an override's roots are held as written.
+        let roots: Vec<_> = std::iter::once(real(&self.root))
+            .chain(self.paths.iter().map(|root| real(Path::new(root))))
+            .collect();
+        let writable = |path: &Path| {
+            let path = real(path);
+            roots.iter().any(|root| path.starts_with(root))
+        };
+        let (problems, store) = needs.settle(writable, tmp);
+        for problem in problems {
+            errln!("warning: {problem}");
+        }
+        let store = store?;
+        let made = data
+            .pnpm_config(run_id)
+            .ok_or_else(|| std::io::Error::other("hrafnar has no data directory"))
+            .and_then(|at| needs.config_home(store, at));
+        made.inspect_err(|e| {
+            errln!("warning: pnpm may put a store inside the project: cannot set its store: {e}");
+        })
+        .ok()
     }
 
     /// Commit a successfully created native profile without changing provenance.
@@ -593,7 +667,7 @@ mod tests {
         }];
         let root = Path::new("/srv/hrafnar-probe-project");
         let write = Permissions::profile(Harness::Codex, Some(&SandboxLevel::WorkspaceWrite));
-        let plan = PermissionPlan::new(write, root, &[], &standing);
+        let plan = PermissionPlan::new(write, root, &[], &standing, None);
         assert!(
             plan.paths
                 .iter()
@@ -605,7 +679,7 @@ mod tests {
             Permissions::profile(Harness::Codex, Some(&SandboxLevel::ReadOnly)),
             Permissions::profile(Harness::Claude, None),
         ] {
-            let plan = PermissionPlan::new(permissions, root, &[], &standing);
+            let plan = PermissionPlan::new(permissions, root, &[], &standing, None);
             assert!(plan.paths.is_empty(), "{:?}", plan.paths);
         }
     }

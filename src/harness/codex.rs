@@ -1201,7 +1201,8 @@ pub(super) fn prepare(launch: &super::LaunchSpec) -> super::permissions::Permiss
     let settings = &launch.settings;
     let permissions = settings.permissions.clone();
     if let Some(paths) = config_writable_roots_override(&settings.config) {
-        let plan = PermissionPlan::codex_override(permissions, &launch.root, paths);
+        let plan =
+            PermissionPlan::codex_override(permissions, &launch.root, paths, settings.env.as_ref());
         if plan.derives() && !settings.standing_roots.is_empty() {
             errln!(
                 "note: codex: profile config override of sandbox_workspace_write.writable_roots replaces standing writable_roots"
@@ -1214,7 +1215,28 @@ pub(super) fn prepare(launch: &super::LaunchSpec) -> super::permissions::Permiss
         &launch.root,
         &settings.writable_roots,
         &settings.standing_roots,
+        settings.env.as_ref(),
     )
+}
+
+/// Whether the profile leaves `/tmp` writable: codex grants it, and again
+/// through `TMPDIR` when that names it, unless told not to.
+pub(super) fn slash_tmp_writable(settings: &super::RunSettings) -> bool {
+    use crate::writable_roots::{Host, RealHost};
+    let excluded = |name: &str| {
+        let key = format!("sandbox_workspace_write.{name}");
+        settings
+            .config
+            .iter()
+            .rev()
+            .filter_map(|entry| entry.split_once('='))
+            .find(|(k, _)| k.trim() == key)
+            .is_some_and(|(_, value)| value.trim() == "true")
+    };
+    let env = settings.env.as_ref();
+    !excluded("exclude_slash_tmp")
+        || (RealHost { env }.var("TMPDIR").as_deref() == Some("/tmp")
+            && !excluded("exclude_tmpdir_env_var"))
 }
 
 /// The writable roots a profile `config` entry sets, when one does.
