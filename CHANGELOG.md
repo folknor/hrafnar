@@ -33,8 +33,8 @@ output. Each entry says what to do if you relied on the old behaviour.
   if the sessions directory has changed. If the check fails, send again
   with the original `XDG_STATE_HOME` and `HOME`.
 
-- Codex launch notes credit a profile's `sandbox_workspace_write.writable_roots`
-  override for every root it grants, even when a standing root matches.
+- A launch no longer prints a line for each writable root. Read them with
+  `hrafnar sessions ID`.
 
 - Relayed commands that exit above the platform's signal range keep their
   exit code, including 255, without being classified as signalled.

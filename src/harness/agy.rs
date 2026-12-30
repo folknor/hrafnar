@@ -1168,8 +1168,8 @@ pub(super) async fn run_agy(
     session
         .validate(harness)
         .map_err(NotEstablished::before_spawn)?;
-    // The effective paths, the same list the launch announces and records,
-    // and the same flags on every continuation, which share this
+    // The effective paths, the same list the launch records, and
+    // the same flags on every continuation, which share this
     // invocation's broker.
     let broker_dir = runtime
         .broker

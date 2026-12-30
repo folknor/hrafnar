@@ -26,9 +26,8 @@
 //! received differ.
 //!
 //! `PermissionPlan` holds one invocation's derived roots and effective grants.
-//! The effective paths are the only grants execution, announcement and
-//! recording use, so the values that widen a run are literally the ones
-//! recorded. Grok preparation replaces the requested selector only after its
+//! The effective paths are the only grants execution and recording use,
+//! so the values that widen a run are literally the ones recorded. Grok preparation replaces the requested selector only after its
 //! profile setup succeeds; a setup failure keeps the request for the failed
 //! launch record without claiming a harness process ran.
 use super::{Harness, grok};
@@ -242,8 +241,7 @@ impl Permissions {
     /// "No such file or directory"); one more `--add-dir` for that directory
     /// is all it takes, the connect and the broker's ancestry check both pass
     /// inside the sandbox. It is a live transport, not a root: never in the
-    /// plan, so never announced or recorded, and rendered afresh by each
-    /// process from its own invocation's broker. `Own` gets none, by the rule
+    /// plan, so never recorded, and rendered afresh by each process from its own invocation's broker. `Own` gets none, by the rule
     /// that an omitted `sandbox` means agy's own settings and no flags.
     pub(super) fn agy_args(
         &self,
@@ -353,11 +351,9 @@ impl Permissions {
     }
 }
 
-/// Effective grant facts shared by adapter setup, arguments, announcements and records.
-/// Only grants that contributed to the effective set can supply reasons.
+/// Effective grant facts shared by adapter setup, arguments and records.
 pub(super) struct PermissionPlan {
     pub permissions: Permissions,
-    pub granted: Vec<GrantedRoot>,
     pub paths: Vec<String>,
     // Provenance of this invocation's roots, retained after preparation
     // replaces a fresh request with its prepared native profile.
@@ -432,7 +428,6 @@ impl PermissionPlan {
             policy: permissions.roots(),
             permissions,
             paths,
-            granted: Vec::new(),
             git_grant: None,
             root: root.to_path_buf(),
         }
@@ -480,7 +475,7 @@ impl PermissionPlan {
             )
             .filter(|r| not_project_git(&r.raw))
             .collect();
-        let mut granted = match policy {
+        let granted = match policy {
             RootPolicy::Derive => crate::writable_roots::derive_configured(
                 root,
                 &crate::writable_roots::RealHost,
@@ -502,8 +497,7 @@ impl PermissionPlan {
                     && !paths.contains(&grant.path)
                 {
                     paths.push(grant.path.clone());
-                    git_grant = Some(grant.path.clone());
-                    granted.push(grant);
+                    git_grant = Some(grant.path);
                 }
             }
             NativePermissions::Grok(_) => {
@@ -515,13 +509,12 @@ impl PermissionPlan {
         }
         // agy silently grants nothing for an `--add-dir` that is not an
         // existing directory (the run started normally and nothing was
-        // mounted for it, agy 1.5.32), so such a root is
-        // dropped here rather than announced and recorded as a grant the
-        // shell never got. The record holds effective roots only, so a resume
+        // mounted for it, agy 1.5.32), so such a root is dropped here rather
+        // than recorded as a grant the shell never got. The record holds effective roots only, so a resume
         // does not carry it either; a fresh launch or a later derivation
         // grants it once it exists. A directory removed between this check
-        // and agy's start is still announced and recorded; agy reports
-        // nothing that could confirm the grant.
+        // and agy's start is still recorded; agy reports nothing that
+        // could confirm the grant.
         if matches!(permissions.0, NativePermissions::Agy(_)) {
             // Left missing, a default package manager store would be dropped
             // on every launch, since the sandboxed tool cannot create it
@@ -545,7 +538,6 @@ impl PermissionPlan {
                 }
                 exists
             });
-            granted.retain(|g| paths.contains(&g.path));
         }
         if policy == RootPolicy::Ignore && !profile_roots.is_empty() {
             errln!(
@@ -556,7 +548,6 @@ impl PermissionPlan {
         }
         Self {
             permissions,
-            granted,
             paths,
             policy,
             git_grant,
@@ -577,9 +568,6 @@ impl PermissionPlan {
             .iter()
             .all(|p| self.git_grant.as_ref() == Some(p) || Path::new(p).starts_with(&self.root))
     }
-    pub fn uses_recorded_roots(&self) -> bool {
-        self.policy == RootPolicy::Recorded
-    }
 
     /// Commit a successfully created native profile without changing provenance.
     pub fn grok_profile(&mut self, roots: grok::RootSet) {
@@ -595,8 +583,8 @@ impl PermissionPlan {
 mod tests {
     use super::*;
 
-    /// Standing roots reach a write run with their own reason, and a run
-    /// that takes no roots skips them without the warning a profile's get.
+    /// Standing roots reach a write run, and a run that takes no roots
+    /// skips them without the warning a profile's get.
     #[test]
     fn standing_roots_apply_to_a_write_run_and_are_skipped_otherwise() {
         let standing = [crate::writable_roots::ConfiguredRoot {
@@ -606,18 +594,19 @@ mod tests {
         let root = Path::new("/srv/hrafnar-probe-project");
         let write = Permissions::profile(Harness::Codex, Some(&SandboxLevel::WorkspaceWrite));
         let plan = PermissionPlan::new(write, root, &[], &standing);
-        let grant = plan
-            .granted
-            .iter()
-            .find(|g| g.path == "/srv/hrafnar-standing-root-probe")
-            .expect("granted");
-        assert_eq!(grant.why, "project [_sandbox] writable_roots");
+        assert!(
+            plan.paths
+                .iter()
+                .any(|p| p == "/srv/hrafnar-standing-root-probe"),
+            "{:?}",
+            plan.paths
+        );
         for permissions in [
             Permissions::profile(Harness::Codex, Some(&SandboxLevel::ReadOnly)),
             Permissions::profile(Harness::Claude, None),
         ] {
             let plan = PermissionPlan::new(permissions, root, &[], &standing);
-            assert!(plan.granted.is_empty(), "{:?}", plan.granted);
+            assert!(plan.paths.is_empty(), "{:?}", plan.paths);
         }
     }
 

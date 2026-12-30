@@ -57,8 +57,8 @@
 //!   which is never the narrow grant this promises), and never one carrying
 //!   `..`, which would defeat both checks lexically and let codex resolve `/..`
 //!   to `/`;
-//! - every grant carries a reason and is printed at launch, so the effective
-//!   permissions of a run are visible rather than inferred;
+//! - every grant is recorded with the run and shown by `hrafnar sessions ID`,
+//!   so its effective permissions are visible rather than inferred;
 //! - it is passed *before* profile `config` overrides, so a profile can still
 //!   restate `sandbox_workspace_write.writable_roots` and win.
 

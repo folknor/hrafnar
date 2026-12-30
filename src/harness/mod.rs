@@ -203,35 +203,6 @@ fn new_temp_file(tag: &str) -> Result<String> {
 const STDOUT_CAPTURE_CAP: usize = 64 << 20; // 64 MiB
 const STDERR_CAPTURE_CAP: usize = 8 << 20; // 8 MiB
 
-/// Root sets already announced this process, so an identical set is printed once
-/// while a *different* one always prints.
-///
-/// A run and its automatic retries or resumes share one profile in one
-/// directory, so every invocation derives the same set and a plain "have we
-/// announced?" flag would do. Keying on the set instead costs nothing and
-/// removes the trap: the moment roots can differ between invocations, a flag
-/// would leave the *wider* run unannounced while the
-/// operator had seen only the narrower block, which is precisely the invisible
-/// permission this announcement exists to prevent.
-/// Keyed by harness too: the lines name it, and the same set granted to a
-/// second harness is a second widening.
-#[allow(clippy::type_complexity)]
-static ROOTS_ANNOUNCED: std::sync::Mutex<
-    Option<std::collections::HashSet<(Harness, Vec<String>)>>,
-> = std::sync::Mutex::new(None);
-
-/// Whether this exact root set still needs announcing for this harness.
-fn claim_roots_announcement(harness: Harness, paths: &[String]) -> bool {
-    match ROOTS_ANNOUNCED.lock() {
-        Ok(mut guard) => guard
-            .get_or_insert_with(Default::default)
-            .insert((harness, paths.to_vec())),
-        // A poisoned lock means another thread panicked mid-announcement.
-        // Announcing twice is noise; staying silent about a widening is not.
-        Err(_) => true,
-    }
-}
-
 /// Buffer shared between a reader task and the runner.
 ///
 /// The reader appends as bytes arrive rather than returning at EOF, so the
@@ -537,31 +508,7 @@ pub async fn invoke(
     own_runtime.evidence = crate::contained::Evidence::default();
     let runtime = &own_runtime;
     let derives = plan.derives();
-    let resumes_profile = plan.uses_recorded_roots();
     let root_paths = &plan.paths;
-    let granted_roots = &plan.granted;
-    // Announced once per distinct root set, not once per invocation: an
-    // automatic retry or resume relaunches the same profile and would
-    // otherwise repeat an identical block.
-    //
-    // What is announced is the *effective* set, not the derived one. Keying
-    // either the guard or the loop on `granted_roots` broke the "every grant is
-    // printed" fence three ways: a profile `config` override that replaced the
-    // roots printed the derived paths instead of the ones the run actually got,
-    // one that *added* roots to an empty derivation printed nothing at all, and
-    // an override to `[]` printed grants the run did not receive. The whole
-    // justification for deriving from ambient environment is that the result is
-    // visible rather than inferred, so the line must follow the run.
-    if !root_paths.is_empty() && claim_roots_announcement(harness, root_paths) {
-        let other = if resumes_profile {
-            "recorded with the session"
-        } else {
-            "profile config override"
-        };
-        for line in announcement_lines(harness, other, granted_roots, root_paths) {
-            errln!("{line}");
-        }
-    }
     // A workspace-write run that ends up with nothing outside the workspace is
     // usually a stripped environment rather than a workspace that needs nothing
     // (see `writable_roots::derive`, which has a legitimate zero case). It is
@@ -795,35 +742,6 @@ fn report_git_changes(harness: Harness, changes: &[String]) {
     for line in changes {
         errln!("  {line}");
     }
-}
-
-/// The `writable root` lines for a launch: one per **effective** root, carrying
-/// the derivation's reason where the path came from the derivation and saying so
-/// plainly where it did not.
-///
-/// Split out from `invoke` because the defect this replaced was invisible in
-/// hrafnar: the announcement read from the derived set while the run used the
-/// effective one, so the two could disagree with nothing failing. A pure
-/// function over both sets is the only shape that can be tested.
-fn announcement_lines(
-    harness: Harness,
-    other: &str,
-    granted_roots: &[crate::writable_roots::GrantedRoot],
-    root_paths: &[String],
-) -> Vec<String> {
-    root_paths
-        .iter()
-        .map(|path| {
-            // A derived root can state why a build needs it; one that arrived
-            // another way (a codex `config` override, or a grok profile root
-            // another project added) cannot, and must not borrow a reason from
-            // a derivation it did not come from.
-            match granted_roots.iter().find(|g| &g.path == path) {
-                Some(grant) => format!("{harness}: writable root {} ({})", grant.path, grant.why),
-                None => format!("{harness}: writable root {path} ({other})"),
-            }
-        })
-        .collect()
 }
 
 /// Write the prompt to stdin and close it. Run on the task `lifecycle::Run`

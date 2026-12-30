@@ -770,7 +770,6 @@ async fn generated_profile_resume_recreates_recorded_roots_and_refuses_a_mismatc
                 expected.paths(),
                 "only the recorded set, no host grants"
             );
-            assert!(plan.uses_recorded_roots());
             assert!(!plan.derives());
             let config: toml::Table = std::fs::read_to_string(home.join("sandbox.toml"))
                 .expect("recreated profile")
